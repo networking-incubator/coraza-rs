@@ -226,8 +226,8 @@ receive an entry twice. `Transaction::process_logging` remains as an alias, so
 it also removes temporary upload files and returns their cleanup errors.
 Dropping a transaction calls `finish` and ignores its error.
 `Parser::on_error_log` provides a synchronous callback for matched rules with
-the `log` action; use `MatchedRule::error_log` to format the
-Coraza-compatible line.
+the `log` action and for engine stops (see [Engine events](#engine-events)); use
+`MatchedRule::error_log` to format the Coraza-compatible line.
 
 `finish` also removes temporary upload files unless `SecUploadKeepFiles` keeps
 them: `On` keeps all files and `RelevantOnly` keeps them only when a matched
@@ -269,6 +269,29 @@ quadratic in the matches of one rule and, with a long URI, the URI length times
 the matches. With them each line has a bounded size and the entry grows
 linearly with the rule's matches Q (about 0.8 KB per match in the test shape,
 1.9 MB for 1000 matches of one rule with a 60 KB path).
+
+### Engine events
+
+When the engine interrupts on its own, it records a synthetic `MatchedRule` with
+rule ID 0, severity CRITICAL and the tag `coraza-rs/engine/<state>`. `<state>`
+is one of `RequestBodyLimit`, `RequestBodyBuffer`, `RequestBodyBufferRead`,
+`MultipartUploadBan`, `ResponseBodyLimit`, `ResponseBodyBuffer`,
+`ResponseBodyBufferRead`, `RuleEvaluationMemoryBudget`, `OperatorNotInspected`
+or `EventsOmitted` (the audit-only summary described below). Events are recorded
+in `On` and `DetectionOnly` (not `Off`), read through
+`Transaction::engine_events()`, and never added to `matched_rules()`. Each kept
+event goes to the `Parser::on_error_log` callback and to audit parts `H` and
+`K`. When `SecAuditLogRelevantStatus` is unset, `RelevantOnly` audits a
+transaction that has one; when it is set, only the status decides. A transaction
+keeps at most 16; later stops are only counted
+(`Transaction::engine_events_omitted()`) and appear as that one extra audit
+message, with no callback. Events carry empty client, server and URI fields on
+purpose: their transaction ID is the key to correlate them with the request.
+Consumers that filter on `rule_id > 0` drop these lines and must also accept ID
+0 to receive them. Engine events do not raise `HIGHEST_SEVERITY` or the audit
+entry's severity, so a transaction stopped only by the engine can report a lower
+severity, or none. An `OperatorNotInspected` event names the rule whose operator
+refused in its data (`rule <id>`).
 
 ## Custom transformations
 
@@ -751,10 +774,10 @@ earlier factory. A registered operator must be `Send` and `Sync`.
   recorded one, as a would-be 403 in `DetectionOnly` stays 403, or the response
   status when none was recorded, because the engine was switched `Off`),
   judged without the phase 5 rules, which did not run; it carries the rules
-  recorded before the stop and, in the default mode, the interruption with rule
-  id 0. A parse that the budget stopped leaves the rules 64 KiB at least, so
-  that the rule that denies on the body error, the baseline's 200002, can still
-  record its match and answer.
+  recorded before the stop, the `RuleEvaluationMemoryBudget` engine event and,
+  in the default mode, the interruption with rule id 0. A parse that the budget
+  stopped leaves the rules 64 KiB at least, so that the rule that denies on the
+  body error, the baseline's 200002, can still record its match and answer.
   `Transaction::rule_evaluation_stopped_by_memory_budget` reports it, in every
   engine mode, for a host that lets a `DetectionOnly` transaction through. The
   flag is the signal; the returned interruption follows the engine mode, so

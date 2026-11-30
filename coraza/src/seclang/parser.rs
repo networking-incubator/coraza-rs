@@ -310,7 +310,7 @@ pub struct Parser {
     /// Load-time warnings, in parse order
     warnings: Vec<String>,
 
-    /// Optional callback for rules with the `log` action.
+    /// Optional callback for logged rule matches and engine stops.
     error_log: Option<ErrorLog>,
 
     /// Optional host-provided debug sink.
@@ -528,7 +528,10 @@ impl Parser {
         self.compile()
     }
 
-    /// Set a callback that receives each rule with the `log` action when it matches.
+    /// Set a callback that receives each matching rule with the `log` action and each retained engine event.
+    ///
+    /// An engine stop (see `Transaction::engine_events`) has rule ID `0`. A transaction keeps at most 16; later
+    /// stops only increment `Transaction::engine_events_omitted` and do not invoke the callback.
     pub fn on_error_log(&mut self, log: impl Fn(&MatchedRule) + Send + Sync + 'static) {
         self.error_log = Some(ErrorLog::new(log));
     }

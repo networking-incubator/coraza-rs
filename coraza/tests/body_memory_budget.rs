@@ -34,6 +34,7 @@ use std::{
 use common::smallest_budget;
 use coraza::{
     actions::{ActionType, CustomAction, RuleMetadata},
+    audit_log::MatchedRule,
     operators::{Operator, Outputs},
     seclang::Parser,
     transaction::{Transaction, VariableCollection},
@@ -662,6 +663,13 @@ fn a_multipart_body_the_parser_stopped_in_cannot_carry_an_unchecked_upload_past_
     // A malformed part stops the parser the same way, in front of an upload it never reads.
     let malformed = fields_then(1, &format!("--b\r\nBad Header\r\n\r\nx\r\n{upload}"));
     assert_eq!(status(&malformed, None), (Some(413), true, false));
+    // That refusal comes after the body phase and is recorded as an engine event.
+    let mut tx = waf.new_transaction();
+    tx.add_request_header("Content-Type", content_type);
+    tx.process_request_headers();
+    tx.process_request_body(malformed.as_bytes());
+    let tags: Vec<_> = tx.engine_events().iter().flat_map(MatchedRule::tags).collect();
+    assert_eq!(tags, ["coraza-rs/engine/MultipartUploadBan"]);
 
     // A body that is not multipart at all has no part for an upload to hide in.
     let mut tx = waf.new_transaction();

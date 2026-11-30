@@ -230,10 +230,14 @@ pub struct TransactionInner {
     debug_log_level: Option<u8>,
     /// Optional connector-owned audit callback inherited from the WAF.
     audit_log_callback: Option<AuditLogCallback>,
-    /// Optional connector callback for rules with the `log` action.
+    /// Optional connector callback for logged rule matches and engine stops.
     error_log: Option<ErrorLog>,
     /// Rules matched by this transaction.
     matched_rules: Vec<MatchedRule>,
+    /// Engine-originated stops, kept apart from `matched_rules`.
+    engine_events: Vec<MatchedRule>,
+    /// Engine stops after the first `MAX_ENGINE_EVENTS`, counted but not retained.
+    engine_events_omitted: usize,
     /// Transaction start time, used in audit records.
     started: SystemTime,
     /// The last phase evaluated.
@@ -434,6 +438,8 @@ const RULE_RESERVE_AFTER_STOP_BYTES: usize = 64 * 1024;
 const MAX_POOL_SIZE: usize = 16;
 /// Maximum estimated dynamic capacity retained by one WAF's transaction pool.
 const MAX_POOL_RETAINED_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum engine-stop events retained per transaction; later stops are only counted.
+const MAX_ENGINE_EVENTS: usize = 16;
 
 impl TransactionPool {
     /// Create an empty per-WAF pool.
@@ -548,6 +554,8 @@ impl TransactionInner {
         self.audit_log_callback = None;
         self.error_log = None;
         self.matched_rules = Vec::new();
+        self.engine_events = Vec::new();
+        self.engine_events_omitted = 0;
         self.started = std::time::UNIX_EPOCH;
         self.last_phase = None;
         self.audit_attempted = false;
@@ -798,6 +806,7 @@ impl TransactionInner {
             .matched_rules
             .capacity()
             .saturating_mul(size_of::<MatchedRule>())
+            .saturating_add(self.engine_events.capacity().saturating_mul(size_of::<MatchedRule>()))
             .saturating_add(self.finalization_errors.capacity().saturating_mul(size_of::<Failure>()))
             .saturating_add(
                 self.removed_rule_id_ranges
@@ -1001,6 +1010,8 @@ impl Transaction {
             audit_log_callback: None,
             error_log: None,
             matched_rules: Vec::new(),
+            engine_events: Vec::new(),
+            engine_events_omitted: 0,
             started,
             config,
             rules,
@@ -1237,7 +1248,7 @@ impl Transaction {
         self.audit_log_callback = Some(callback);
     }
 
-    /// Attach the connector's matched-rule callback.
+    /// Attach the connector's error-log callback for rule matches and engine stops.
     pub(crate) fn set_error_log(&mut self, log: ErrorLog) {
         self.error_log = Some(log);
     }
@@ -1245,6 +1256,19 @@ impl Transaction {
     /// Rules that matched during this transaction, in evaluation order.
     pub fn matched_rules(&self) -> &[MatchedRule] {
         &self.matched_rules
+    }
+
+    /// Engine-originated stops (body limits, buffer failures, upload ban, memory budget, refused host operator).
+    ///
+    /// Each has rule ID 0 and is recorded in `On` and `DetectionOnly`, not `Off`. At most 16 are kept; later
+    /// ones are only counted in [`Transaction::engine_events_omitted`].
+    pub fn engine_events(&self) -> &[MatchedRule] {
+        &self.engine_events
+    }
+
+    /// Engine stops beyond the 16 kept in [`Transaction::engine_events`].
+    pub fn engine_events_omitted(&self) -> usize {
+        self.engine_events_omitted
     }
 
     /// Whether this transaction's WAF uses multiphase rule evaluation.
@@ -1284,6 +1308,73 @@ impl Transaction {
         }
         self.matched_rules.push(matched);
         self.computed.rule_budget.keep_pending();
+    }
+
+    /// A synthetic rule-ID-0 match for an engine event; `message` falls back to `state` when empty.
+    fn engine_event(&self, state: &str, status: i32, message: &str, disruptive: bool) -> MatchedRule {
+        let tag = format!("coraza-rs/engine/{state}");
+        let mut rule = RuleMetadata::new();
+        rule.severity = Some(RuleSeverity::Critical);
+        rule.tags.push(tag.clone());
+        // Native part K writes only the raw text, so it carries the tag and the message.
+        rule.raw = if message.is_empty() {
+            tag
+        } else {
+            format!("{tag}: {message}")
+        };
+        rule.log = true;
+        rule.audit_log = true;
+        rule.status = status;
+        rule.phase = self.last_phase.unwrap_or(RulePhase::RequestBody);
+        let mut matched = MatchData::new_empty();
+        message.clone_into(&mut matched.message);
+        if message.is_empty() {
+            state.clone_into(&mut matched.message);
+        }
+        MatchedRule {
+            rule,
+            matches: vec![matched],
+            disruptive_action: Some("deny"),
+            disruptive,
+            client_ip: String::new(),
+            server_ip: String::new(),
+            uri: String::new(),
+            transaction_id: self.unique_id.get().into_owned(),
+        }
+    }
+
+    /// The only way the engine may interrupt on its own: it records an ID-0 engine event (at most 16 kept, the
+    /// rest counted, none with the engine `Off`), then interrupts with `interruption_rule_id`, which a retained
+    /// event names in its data, and sends the event to the error-log callback.
+    #[cold]
+    pub(crate) fn engine_stop(
+        &mut self,
+        interruption_rule_id: i32,
+        state: &'static str,
+        status: i32,
+        message: &'static str,
+    ) {
+        // As `record_match` computes it for a rule.
+        let disruptive = self.rule_engine == RuleEngineStatus::On
+            && self.interruption.is_none()
+            && self.last_phase != Some(RulePhase::Logging);
+        let recorded = self.rule_engine != RuleEngineStatus::Off;
+        let retained = recorded && self.engine_events.len() < MAX_ENGINE_EVENTS;
+        if retained {
+            let mut event = self.engine_event(state, status, message, disruptive);
+            if interruption_rule_id != 0
+                && let Some(first) = event.matches.first_mut()
+            {
+                first.data = format!("rule {interruption_rule_id}");
+            }
+            self.engine_events.push(event);
+        } else if recorded {
+            self.engine_events_omitted = self.engine_events_omitted.saturating_add(1);
+        }
+        self.interrupt(interruption_rule_id, "deny", status, message);
+        if retained && let (Some(error_log), Some(event)) = (self.error_log.as_ref(), self.engine_events.last()) {
+            error_log.write(event);
+        }
     }
 
     /// Reserves what recording `matched` takes beyond its matches, which the rule charged as it found them: its
@@ -1371,7 +1462,7 @@ impl Transaction {
     /// Estimate dynamic memory retained for request and response body data.
     ///
     /// This includes body buffers, raw body variables, parsed body collections,
-    /// cached dynamic `@pm` matchers, and match data. Collection backing capacities are
+    /// cached dynamic `@pm` matchers, match data, and engine events. Collection backing capacities are
     /// counted, so this is a conservative estimate for connector retained-body budgets.
     pub fn body_memory_bytes(&self) -> usize {
         let dynamic_pm_bytes = self
@@ -1393,7 +1484,8 @@ impl Transaction {
             self.request_body_buffer.allocated_bytes(),
             self.response_body_buffer.allocated_bytes(),
             dynamic_pm_bytes,
-            self.matched_rules_memory_bytes(),
+            Self::matched_rules_memory_bytes(&self.matched_rules),
+            Self::matched_rules_memory_bytes(&self.engine_events),
         ]
         .into_iter()
         .fold(0_usize, usize::saturating_add)
@@ -1503,15 +1595,16 @@ impl Transaction {
     /// and for `RelevantOnly` the relevance of the status of the interruption or would-be interruption the transaction
     /// holds: the 503, unless an earlier rule recorded one, as a would-be 403 in `DetectionOnly` stays 403, or the
     /// response status when none was recorded, because the engine was switched `Off`), judged without the phase 5
-    /// rules, which did not run. It carries the rules recorded before the stop and, as for any interruption, rule id 0
-    /// for this one. A parse that the budget stopped leaves the rules 65,536 bytes at least, so that the rule that
-    /// denies on the body error can record its match and answer. What a rule needs for one value while it evaluates it
-    /// is not charged: it is gone when the value is done, and bounded by the policy and the largest value, never by the
-    /// number of values or rules. A `capture` rule takes up to `G + min(G, 10)` copies of the value, one per group of
-    /// its pattern (`G` counts the whole match) and the first ten again in the operator's outputs; a `multiMatch` rule
-    /// one per transformation that changes the value. `setvar` expands its key and value and `setenv` expands its
-    /// value before checking the write budget, even if the write is refused. Each field's temporary size depends on
-    /// its expanded length: repeated references append the same value once per reference.
+    /// rules, which did not run. It carries the rules recorded before the stop, the `RuleEvaluationMemoryBudget` engine
+    /// event and, as for any interruption, rule id 0 for this one. A parse that the budget stopped leaves the rules
+    /// 65,536 bytes at least, so that the rule that denies on the body error can record its match and answer. What a
+    /// rule needs for one value while it evaluates it is not charged: it is gone when the value is done, and bounded by
+    /// the policy and the largest value, never by the number of values or rules. A `capture` rule takes up to
+    /// `G + min(G, 10)` copies of the value, one per group of its pattern (`G` counts the whole match) and the first
+    /// ten again in the operator's outputs; a `multiMatch` rule one per transformation that changes the value. `setvar`
+    /// expands its key and value and `setenv` expands its value before checking the write budget, even if the write is
+    /// refused. Each field's temporary size depends on its expanded length: repeated references append the same value
+    /// once per reference.
     /// `msg` and `logdata` are cut before they are copied (a value that is not UTF-8 is converted only as far as
     /// the cut, three source bytes past it at most; its temporary text can be up to three times that prefix, then is
     /// cut and freed). Nothing is charged without a budget, and the scores a rule sets below the budget are the same
@@ -1625,7 +1718,12 @@ impl Transaction {
     fn interrupt_for_rule_memory(&mut self) -> bool {
         let stopped = self.computed.rule_budget.is_stopped();
         if stopped {
-            self.interrupt(0, "deny", 503, "rule evaluation memory budget exhausted");
+            self.engine_stop(
+                0,
+                "RuleEvaluationMemoryBudget",
+                503,
+                "rule evaluation memory budget exhausted",
+            );
         }
         stopped
     }
@@ -1680,9 +1778,9 @@ impl Transaction {
     }
 
     /// Estimate backing storage copied into matched-rule results.
-    fn matched_rules_memory_bytes(&self) -> usize {
-        self.matched_rules.iter().fold(
-            allocation_bytes(self.matched_rules.capacity().saturating_mul(size_of::<MatchedRule>())),
+    fn matched_rules_memory_bytes(rules: &Vec<MatchedRule>) -> usize {
+        rules.iter().fold(
+            allocation_bytes(rules.capacity().saturating_mul(size_of::<MatchedRule>())),
             |total, rule| {
                 let strings = [
                     rule.rule.allocated_bytes(),
@@ -1911,7 +2009,11 @@ impl Transaction {
                         || self.response_status.get().into_owned(),
                         |value| value.status.to_string(),
                     );
-                let audited = self.matched_rules.iter().any(|matched| matched.rule.audit_log);
+                let audited = self
+                    .matched_rules
+                    .iter()
+                    .chain(&self.engine_events)
+                    .any(|matched| matched.rule.audit_log);
                 logger.is_relevant(audited, &status)
             },
         };
@@ -2139,7 +2241,21 @@ impl Transaction {
             });
         }
 
-        let audited = self.matched_rules.iter().filter(|matched| matched.rule.audit_log);
+        let omitted = (self.engine_events_omitted > 0).then(|| MatchedRule {
+            disruptive_action: None,
+            ..self.engine_event(
+                "EventsOmitted",
+                0,
+                &format!("{} additional engine stop events omitted", self.engine_events_omitted),
+                false,
+            )
+        });
+        let audited = self
+            .matched_rules
+            .iter()
+            .chain(&self.engine_events)
+            .chain(&omitted)
+            .filter(|matched| matched.rule.audit_log);
         let messages = if has(AuditLogPart::RulesMatched) {
             audited
                 .flat_map(|matched| {
@@ -2267,7 +2383,8 @@ impl Transaction {
         self.debug_log(DebugLevel::Trace, "Transaction interruption detail", || {
             [DebugField::Text(data)]
         });
-        let interruption = Interruption {
+        // Built only where stored, so a later (ignored) interruption allocates nothing.
+        let interruption = || Interruption {
             rule_id,
             action: action.to_owned(),
             status: u16::try_from(status).unwrap_or(0),
@@ -2281,11 +2398,11 @@ impl Transaction {
             RuleEngineStatus::On => {
                 if self.interruption.is_none() {
                     self.interruption_after_release = self.last_phase == Some(RulePhase::Logging);
-                    self.interruption = Some(interruption);
+                    self.interruption = Some(interruption());
                 }
             },
             RuleEngineStatus::DetectionOnly => {
-                self.would_be_interruption.get_or_insert(interruption);
+                self.would_be_interruption.get_or_insert_with(interruption);
             },
             RuleEngineStatus::Off => {},
         }
@@ -3181,9 +3298,13 @@ impl Drop for Transaction {
     reason = "transaction tests use fixed valid inputs"
 )]
 mod tests {
-    use std::sync::{
-        Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+    use std::{
+        collections::BTreeMap,
+        str::FromStr as _,
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        },
     };
 
     use super::{
@@ -3201,6 +3322,12 @@ mod tests {
         types::{AuditEngineStatus, AuditLogPart, BodyLimitAction, RuleEngineStatus, RulePhase, RuleVariable},
     };
 
+    /// The states of the engine events of `tx`, in order.
+    pub(super) fn engine_states(tx: &Transaction) -> Vec<&str> {
+        let tags = tx.engine_events().iter().flat_map(MatchedRule::tags);
+        tags.filter_map(|tag| tag.strip_prefix("coraza-rs/engine/")).collect()
+    }
+
     /// The byte keys and values of a map collection, sorted so the test does not depend on
     /// hash-map iteration order.
     fn byte_entries(tx: &Transaction, variable: RuleVariable) -> Vec<(Vec<u8>, Vec<u8>)> {
@@ -3215,6 +3342,293 @@ mod tests {
             .collect();
         entries.sort();
         entries
+    }
+
+    /// Public variables compared between a fresh and a pooled transaction.
+    const POOL_RESET_VARIABLES: &str = "\
+        RESPONSE_CONTENT_TYPE ARGS_COMBINED_SIZE FILES_COMBINED_SIZE FULL_REQUEST_LENGTH INBOUND_DATA_ERROR
+        MATCHED_VAR MATCHED_VAR_NAME MULTIPART_DATA_AFTER OUTBOUND_DATA_ERROR QUERY_STRING REMOTE_ADDR
+        REMOTE_HOST REMOTE_PORT REQBODY_ERROR REQBODY_ERROR_MSG REQBODY_PROCESSOR_ERROR
+        REQBODY_PROCESSOR_ERROR_MSG REQBODY_PROCESSOR REQUEST_BASENAME REQUEST_BODY REQUEST_BODY_LENGTH
+        REQUEST_FILENAME REQUEST_LINE REQUEST_METHOD REQUEST_PROTOCOL REQUEST_URI REQUEST_URI_RAW
+        RESPONSE_BODY RESPONSE_CONTENT_LENGTH RESPONSE_PROTOCOL RESPONSE_STATUS SERVER_ADDR SERVER_NAME
+        SERVER_PORT HIGHEST_SEVERITY STATUS_LINE DURATION ARGS ARGS_GET ARGS_POST ARGS_PATH FILES_SIZES
+        FILES_NAMES MULTIPART_FILENAME MULTIPART_NAME MATCHED_VARS FILES REQUEST_COOKIES REQUEST_HEADERS
+        RESPONSE_HEADERS RES_BODY_PROCESSOR FILES_TMPNAMES TX RULE ENV URLENCODED_ERROR RESPONSE_ARGS
+        RESPONSE_XML REQUEST_XML MULTIPART_PART_HEADERS MULTIPART_INVALID_QUOTING MULTIPART_STRICT_ERROR
+        RES_BODY_ERROR RES_BODY_ERROR_MSG RES_BODY_PROCESSOR_ERROR RES_BODY_PROCESSOR_ERROR_MSG
+        ARGUMENTS_LIMIT_REACHED MULTIPART_DUPLICATE_PART_HEADER MULTIPART_FILENAME_CHARSET
+        MULTIPART_FILENAME_LANGUAGE URI_PARSE_ERROR\
+    ";
+
+    const POOL_RESET_RULES: &str = "SecRuleEngine On\n\
+        SecRequestBodyAccess On\n\
+        SecResponseBodyAccess On\n\
+        SecResponseBodyMimeType application/json\n\
+        SecArgumentsLimit 3\n\
+        SecRule REQUEST_HEADERS:X-Dirty \"@rx (d)(i)(r)(t)(y)\" \"id:1,phase:1,pass,capture,setvar:tx.score=+5,setenv:dirty=1,ctl:ruleRemoveById=99,ctl:requestBodyProcessor=JSON,ctl:responseBodyProcessor=JSON,ctl:auditLogParts=+E,severity:2\"\n\
+        SecRule ARGS \"@contains x\" \"id:2,phase:2,pass,log\"\n\
+        SecRule RESPONSE_ARGS \"@contains y\" \"id:3,phase:4,pass,log\"\n\
+        SecRule REQUEST_URI \"@unconditionalMatch\" \"id:4,phase:5,pass,setvar:tx.late=1\"\n";
+
+    fn public_transaction_snapshot(tx: &Transaction) -> BTreeMap<&'static str, String> {
+        let mut out = BTreeMap::new();
+        for name in POOL_RESET_VARIABLES.split_whitespace() {
+            let variable = RuleVariable::from_str(name).unwrap();
+            let value = match tx.collection(variable) {
+                Some(VariableCollection::Single(single)) => format!("{:?}", single.get_bytes()),
+                Some(VariableCollection::Map(map) | VariableCollection::Names(_, map)) => {
+                    let mut entries: Vec<_> = map.iter().map(|(key, value)| format!("{key}={value:?}")).collect();
+                    entries.sort();
+                    format!("{entries:?}")
+                },
+                None => "<none>".to_owned(),
+            };
+            out.insert(name, value);
+        }
+        out.insert("@id", tx.id().into_owned());
+        out.insert("@rule_engine", format!("{:?}", tx.rule_engine()));
+        out.insert("@request_body_access", format!("{}", tx.request_body_access()));
+        out.insert("@response_body_access", format!("{}", tx.response_body_access()));
+        out.insert("@request_body_limit", format!("{}", tx.request_body_limit()));
+        out.insert("@response_body_limit", format!("{}", tx.response_body_limit()));
+        out.insert("@interruption", format!("{:?}", tx.interruption()));
+        out.insert("@would_be", format!("{:?}", tx.would_be_interruption()));
+        out.insert("@last_phase", format!("{:?}", tx.last_phase()));
+        out.insert("@matched_rules", format!("{}", tx.matched_rules().len()));
+        out.insert("@engine_events", format!("{}", tx.engine_events().len()));
+        out.insert("@engine_events_omitted", format!("{}", tx.engine_events_omitted()));
+        out.insert("@limit_reached", format!("{}", tx.arguments_limit_reached()));
+        out.insert("@budget", format!("{:?}", tx.body_memory_budget()));
+        out.insert("@req_copy", format!("{:?}", tx.request_body_copy()));
+        out.insert("@resp_copy", format!("{:?}", tx.response_body_copy()));
+        out.insert("@req_stats", format!("{:?}", tx.request_body_stats()));
+        out.insert("@resp_stats", format!("{:?}", tx.response_body_stats()));
+        out.insert("@audit_parts", format!("{:?}", tx.audit_log().parts));
+        out
+    }
+
+    #[test]
+    fn pooled_state_matches_a_fresh_state() {
+        let mut parser = crate::seclang::Parser::new();
+        parser.config_mut().audit_engine = AuditEngineStatus::Off;
+        parser.config_mut().response_body_limit = 1;
+        parser.config_mut().response_body_limit_action = BodyLimitAction::Reject;
+        parser.from_string(POOL_RESET_RULES).unwrap();
+        let waf = parser.into_waf().unwrap();
+
+        let fresh_tx = waf.new_transaction_with_id("fresh");
+        let fresh = public_transaction_snapshot(&fresh_tx);
+        let pool = Arc::clone(fresh_tx.pool.as_ref().unwrap());
+        let config = Arc::clone(&fresh_tx.config);
+        let rules = Arc::clone(&fresh_tx.rules);
+        drop(fresh_tx);
+        assert_eq!(pool.len(), 1, "the fresh state entered the pool");
+
+        let mut dirty = waf.new_transaction_with_id("dirty");
+        assert_eq!(pool.len(), 0, "the dirty transaction reused the pooled state");
+        dirty.set_body_memory_budget(Some(1 << 20));
+        dirty.process_uri(
+            "http://u:p@[::1]:8080//a%2fb/c?x=1&x=2&a=b&c=d#frag",
+            "POST",
+            "HTTP/1.1",
+        );
+        dirty.set_remote_addr("10.0.0.1");
+        dirty.set_remote_port(1234);
+        dirty.set_server_addr("10.0.0.2");
+        dirty.set_server_port(80);
+        dirty.set_server_name("example");
+        dirty.add_path_argument("p", "x");
+        dirty.add_request_header("X-Dirty", "dirty");
+        dirty.add_request_header("Cookie", "a=b; c=d");
+        dirty.add_request_header("Content-Type", "application/json");
+        dirty.process_request_headers();
+        dirty.process_request_body(br#"{"k":"x","z":{"q":"x"}}"#);
+        dirty.add_response_header("Content-Type", "application/json");
+        dirty.process_response_headers(201, "HTTP/2");
+        assert_eq!(
+            dirty
+                .process_response_body(br#"{"y":"y"}"#)
+                .map(|interruption| (interruption.rule_id, interruption.status)),
+            Some((0, 500))
+        );
+        for _ in 0..16 {
+            dirty.engine_stop(0, "ResponseBodyLimit", 500, "");
+        }
+        assert_eq!(
+            (dirty.engine_events().len(), dirty.engine_events_omitted()),
+            (16, 1),
+            "the dirty state has full events and an omitted count"
+        );
+        dirty.finish().unwrap();
+        assert!(dirty.matched_rules().len() >= 3, "the dirty request matched rules 1-4");
+        assert_eq!(
+            dirty.get_variable(RuleVariable::TX, Some("score")).as_deref(),
+            Some("5")
+        );
+        drop(dirty);
+        assert_eq!(pool.len(), 1, "the dirty state entered the pool");
+
+        let reused = Transaction::with_pool(config, rules, "fresh", Arc::clone(&pool));
+        assert_eq!(pool.len(), 0, "the pooled state was taken");
+        let pooled = public_transaction_snapshot(&reused);
+        let diffs: Vec<_> = fresh
+            .iter()
+            .filter(|(key, value)| pooled.get(*key) != Some(*value))
+            .map(|(key, value)| format!("{key}: fresh={value} pooled={:?}", pooled.get(*key)))
+            .collect();
+        assert!(
+            diffs.is_empty(),
+            "pooled state differs from fresh:\n{}",
+            diffs.join("\n")
+        );
+    }
+
+    /// Error-log calls collected by a test callback.
+    type Calls = Arc<Mutex<Vec<MatchedRule>>>;
+
+    /// A transaction under `engine` that rejects request bodies over 4 bytes, with the error-log calls and the
+    /// number of audit entries (`RelevantOnly`) it produces.
+    fn engine_stop_fixture(engine: &str, rules: &str) -> (Transaction, Calls, Arc<AtomicUsize>) {
+        let (calls, audits) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicUsize::new(0)));
+        let (logged, audited) = (Arc::clone(&calls), Arc::clone(&audits));
+        let mut parser = crate::seclang::Parser::new();
+        *parser.config_mut() = WafConfig {
+            audit_engine: AuditEngineStatus::RelevantOnly,
+            audit_log_parts: crate::types::parse_audit_log_parts("ABHKZ").unwrap(),
+            ..WafConfig::default()
+        };
+        parser.on_error_log(move |matched| logged.lock().unwrap().push(matched.clone()));
+        parser.on_audit_log(move |_| {
+            audited.fetch_add(1, Ordering::Relaxed);
+        });
+        parser
+            .from_string(&format!(
+                "SecRuleEngine {engine}\nSecRequestBodyAccess On\nSecRequestBodyLimit 4\n\
+                 SecRequestBodyInMemoryLimit 4\nSecRequestBodyLimitAction Reject\n{rules}"
+            ))
+            .unwrap();
+        let tx = parser.into_waf().unwrap().new_transaction_with_id("engine-stop");
+        (tx, calls, audits)
+    }
+
+    #[test]
+    fn a_body_limit_stop_is_an_engine_event_when_enforced() {
+        let (mut tx, calls, _) = engine_stop_fixture("On", "");
+        assert!(tx.process_request_headers().is_none());
+        let before = tx.body_memory_bytes();
+        let stop = tx
+            .process_request_body(b"12345")
+            .map(|stop| (stop.rule_id, stop.status));
+        assert_eq!(stop, Some((0, 413)));
+
+        assert_eq!(tx.engine_events().len(), 1, "one engine event");
+        let event = tx.engine_events().first().unwrap();
+        assert!(
+            tx.body_memory_bytes() >= before + event.transaction_id.capacity() + event.uri.capacity(),
+            "the memory estimate counts the engine event"
+        );
+        assert_eq!((event.rule_id(), event.rule.status, event.disruptive), (0, 413, true));
+        assert_eq!(event.tags(), ["coraza-rs/engine/RequestBodyLimit"]);
+        assert_eq!(event.message(), "RequestBodyLimit");
+        assert!(tx.matched_rules().is_empty(), "an engine event is not a rule match");
+        assert_eq!(calls.lock().unwrap().len(), 1, "one error-log call");
+        let audit = tx.audit_log();
+        assert_eq!(audit.messages.len(), 1, "one audit message");
+        let message = audit.messages.first().unwrap();
+        assert_eq!((message.message.as_str(), message.data.id), ("RequestBodyLimit", 0));
+        assert!(
+            message.error_message.contains("RequestBodyLimit"),
+            "{}",
+            message.error_message
+        );
+    }
+
+    #[test]
+    fn a_detection_only_engine_stop_is_logged_and_audited_without_a_rule_match() {
+        let (mut tx, calls, audits) = engine_stop_fixture("DetectionOnly", "");
+        assert!(tx.process_request_headers().is_none());
+        assert!(tx.process_request_body(b"12345").is_none());
+        assert_eq!(
+            tx.would_be_interruption().map(|stop| (stop.rule_id, stop.status)),
+            Some((0, 413))
+        );
+        assert_eq!(tx.engine_events().len(), 1);
+        assert!(tx.engine_events().iter().all(|event| !event.disruptive));
+        assert!(tx.matched_rules().is_empty());
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        tx.process_logging().unwrap();
+        assert_eq!(
+            audits.load(Ordering::Relaxed),
+            1,
+            "RelevantOnly audits the engine event"
+        );
+    }
+
+    #[test]
+    fn an_engine_stop_with_the_engine_off_records_nothing() {
+        let (mut tx, calls, audits) = engine_stop_fixture("Off", "");
+        tx.engine_stop(0, "RequestBodyLimit", 413, "");
+        assert!(tx.interruption().is_none() && tx.would_be_interruption().is_none());
+        assert!(tx.engine_events().is_empty());
+        assert!(calls.lock().unwrap().is_empty());
+        tx.process_logging().unwrap();
+        assert_eq!(audits.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn engine_events_are_capped_and_the_rest_counted_in_the_audit() {
+        let (mut tx, calls, _) = engine_stop_fixture("DetectionOnly", "");
+        for _ in 0..20 {
+            tx.engine_stop(
+                0,
+                "RuleEvaluationMemoryBudget",
+                503,
+                "rule evaluation memory budget exhausted",
+            );
+        }
+        assert_eq!((tx.engine_events().len(), tx.engine_events_omitted()), (16, 4));
+        assert_eq!(calls.lock().unwrap().len(), 16, "omitted stops reach no callback");
+        let audit = tx.audit_log();
+        assert_eq!(audit.messages.len(), 17);
+        let omitted: Vec<_> = audit
+            .messages
+            .iter()
+            .filter(|message| message.message.contains("omitted"))
+            .collect();
+        assert_eq!(omitted.len(), 1);
+        assert_eq!(
+            omitted.first().map(|message| message.message.as_str()),
+            Some("4 additional engine stop events omitted")
+        );
+        assert!(
+            audit
+                .format(crate::types::AuditLogFormat::Native)
+                .contains("coraza-rs/engine/EventsOmitted: 4 additional engine stop events omitted"),
+            "native part K keeps the count"
+        );
+        assert!(tx.matched_rules().is_empty());
+    }
+
+    #[test]
+    fn an_engine_stop_after_a_rule_denial_does_not_replace_it() {
+        let (mut tx, calls, _) = engine_stop_fixture(
+            "On",
+            "SecRule REQUEST_URI \"@unconditionalMatch\" \"id:7,phase:1,deny,status:403\"",
+        );
+        assert_eq!(
+            tx.process_request_headers().map(|stop| (stop.rule_id, stop.status)),
+            Some((7, 403))
+        );
+        tx.engine_stop(0, "RequestBodyLimit", 413, "");
+        assert_eq!(
+            tx.interruption().map(|stop| (stop.rule_id, stop.status)),
+            Some((7, 403))
+        );
+        assert_eq!(tx.engine_events().len(), 1, "one engine event");
+        let event = tx.engine_events().first().unwrap();
+        assert!(!event.disruptive, "the stop did not take effect");
+        assert_eq!(calls.lock().unwrap().len(), 1);
     }
 
     #[test]
@@ -5738,6 +6152,7 @@ v\r\n\
             Some("6")
         );
         assert_eq!(tx.would_be_interruption().map(|item| item.status), Some(500));
+        assert_eq!(engine_states(&tx), ["ResponseBodyLimit"]);
 
         let config = WafConfig {
             rule_engine: RuleEngineStatus::On,
@@ -5754,6 +6169,7 @@ v\r\n\
         tx.process_response_headers(200, "HTTP/1.1");
 
         assert_eq!(tx.process_response_body(b"attack").map(|item| item.status), Some(500));
+        assert_eq!(engine_states(&tx), ["ResponseBodyLimit"]);
         assert_eq!(tx.get_variable(RuleVariable::ResponseBody, None).as_deref(), Some(""));
         assert_eq!(
             tx.get_variable(RuleVariable::ResponseContentLength, None).as_deref(),
@@ -7580,6 +7996,7 @@ payload\r\n\
                 },
                 RuleEngineStatus::Off => unreachable!(),
             }
+            assert_eq!(engine_states(&tx), ["RuleEvaluationMemoryBudget"], "{engine:?}");
         }
     }
 
@@ -9137,7 +9554,10 @@ content\r\n\
 
     #[test]
     fn request_body_phase_runs_after_ingest_failure_in_detection_only() {
-        for failure in [BufferFailure::Accept, BufferFailure::Replay] {
+        for (failure, state) in [
+            (BufferFailure::Accept, "RequestBodyBuffer"),
+            (BufferFailure::Replay, "RequestBodyBufferRead"),
+        ] {
             for (engine, detection_only) in [("On", false), ("DetectionOnly", true)] {
                 let mut parser = crate::seclang::Parser::new();
                 parser
@@ -9158,6 +9578,7 @@ content\r\n\
                     tx.get_variable(RuleVariable::InboundDataError, None).as_deref(),
                     Some("1")
                 );
+                assert_eq!(engine_states(&tx), [state]);
                 let phase_ran = tx.matched_rules().iter().any(|matched| matched.rule.id == 151);
                 if detection_only {
                     assert_eq!(interruption, None);
@@ -9333,7 +9754,10 @@ content\r\n\
 
     #[test]
     fn response_body_phase_runs_after_ingest_failure_in_detection_only() {
-        for failure in [BufferFailure::Accept, BufferFailure::Replay] {
+        for (failure, state) in [
+            (BufferFailure::Accept, "ResponseBodyBuffer"),
+            (BufferFailure::Replay, "ResponseBodyBufferRead"),
+        ] {
             for (engine, detection_only) in [("On", false), ("DetectionOnly", true)] {
                 let mut parser = crate::seclang::Parser::new();
                 parser
@@ -9357,6 +9781,7 @@ content\r\n\
                     tx.get_variable(RuleVariable::OutboundDataError, None).as_deref(),
                     Some("1")
                 );
+                assert_eq!(engine_states(&tx), [state]);
                 let phase_ran = tx.matched_rules().iter().any(|matched| matched.rule.id == 152);
                 if detection_only {
                     assert_eq!(interruption, None);

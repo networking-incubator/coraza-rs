@@ -29,8 +29,8 @@
 //! - Renders the target with Go's `url.ParseRequestURI(...).String()`, the form Go Coraza's middleware passes to
 //!   `ProcessURI`, instead of the raw request bytes
 //! - Sets the connection variables and processes HTTP requests through the WAF (async)
-//! - Writes Go Coraza's error log line for every matched rule with `log`, as its CRS test harness does, and answers
-//!   `/reflect` as CRS's albedo test backend
+//! - Writes Go Coraza's error log line for every matched rule with `log` and every engine stop, as its CRS test harness
+//!   does, and answers `/reflect` as CRS's albedo test backend
 //! - Supports concurrent requests via tokio
 //!
 //! Usage:
@@ -1549,7 +1549,7 @@ impl BackendResponse {
 }
 
 /// Has the WAF write Go Coraza's error log line to `logfile` for each matched rule with
-/// `log`, as its CRS test harness reads it.
+/// `log` and each engine stop, as its CRS test harness reads it.
 #[expect(
     clippy::print_stderr,
     reason = "The standalone FTW server reports audit log write failures to its console."

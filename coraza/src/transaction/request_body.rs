@@ -90,7 +90,7 @@ impl Transaction {
             if body.len() >= limit.saturating_sub(self.request_body_buffer.len()) {
                 self.inbound_data_error.set("1");
                 if self.config.request_body_limit_action == BodyLimitAction::Reject {
-                    self.interrupt(0, "deny", 413, "");
+                    self.engine_stop(0, "RequestBodyLimit", 413, "");
                     if self.interruption.is_some() {
                         self.request_body_buffer.refuse(body.len());
                         return self.interruption.clone();
@@ -104,7 +104,7 @@ impl Transaction {
 
         if ingest_error {
             self.inbound_data_error.set("1");
-            self.interrupt(0, "deny", 500, "");
+            self.engine_stop(0, "RequestBodyBuffer", 500, "");
             // Detection-only records a would-be interruption; the body phase
             // must still evaluate its rules rather than being skipped.
             if self.interruption.is_some() {
@@ -140,7 +140,7 @@ impl Transaction {
                     self.request_body_buffer.set_inspected(length);
                 } else {
                     self.inbound_data_error.set("1");
-                    self.interrupt(0, "deny", 500, "");
+                    self.engine_stop(0, "RequestBodyBufferRead", 500, "");
                     if self.interruption.is_some() {
                         return self.interruption.clone();
                     }
@@ -156,7 +156,12 @@ impl Transaction {
             if self.interruption.is_none() {
                 self.multipart_strict_error.set("1");
                 self.inbound_data_error.set("1");
-                self.interrupt(0, "deny", 413, "multipart file uploads are unavailable on this host");
+                self.engine_stop(
+                    0,
+                    "MultipartUploadBan",
+                    413,
+                    "multipart file uploads are unavailable on this host",
+                );
             }
         }
         self.interruption.clone()
@@ -313,7 +318,12 @@ impl Transaction {
         if published_upload {
             self.multipart_strict_error.set("1");
             self.inbound_data_error.set("1");
-            self.interrupt(0, "deny", 413, "multipart file uploads are unavailable on this host");
+            self.engine_stop(
+                0,
+                "MultipartUploadBan",
+                413,
+                "multipart file uploads are unavailable on this host",
+            );
             if self.interruption.is_some() {
                 return None;
             }
@@ -2596,7 +2606,7 @@ pub(super) fn publish_json_arguments(tx: &mut Transaction, arguments: &JsonArgum
 #[cfg(test)]
 #[expect(clippy::unwrap_used, reason = "multipart tests use fixed fixtures")]
 mod multipart_tests {
-    use crate::transaction::Transaction;
+    use crate::transaction::{Transaction, tests::engine_states};
 
     /// Process `body` as `multipart/form-data` and return the transaction.
     fn process(body: &[u8]) -> Transaction {
@@ -3328,6 +3338,7 @@ PAYLOAD\r\n\
         assert!(tx.uploaded_paths.is_empty(), "no temporary upload was created");
         assert!(!tx.request_body_stats().spilled, "the body stayed in memory");
         assert_eq!(tx.multipart_strict_error.get(), "1");
+        assert_eq!(engine_states(&tx), ["MultipartUploadBan"]);
     }
 
     #[test]
