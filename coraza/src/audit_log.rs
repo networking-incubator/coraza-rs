@@ -480,11 +480,11 @@ fn escape_log_message(text: &str) -> String {
     escaped
 }
 
-/// Callback used to emit rules with the `log` action.
+/// Callback used to emit rules with the `log` action and engine stops.
 #[derive(Clone)]
 pub(crate) struct ErrorLog(Arc<ErrorLogCallback>);
 
-/// Thread-safe callback invoked for each matching logged rule.
+/// Thread-safe callback invoked for each matching logged rule and each retained engine stop.
 type ErrorLogCallback = dyn Fn(&MatchedRule) + Send + Sync;
 
 impl ErrorLog {

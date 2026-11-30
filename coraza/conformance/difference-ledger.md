@@ -89,6 +89,11 @@ adding them requires a shared-corpus fixture first.
 - Body-limit `Reject` under `SecRuleEngine DetectionOnly`. Go Coraza sets a blocking
   interruption even in detection-only mode; this port records
   `would_be_interruption` and inspects the bytes retained up to the limit.
+- Engine-originated stops. Go Coraza's `Transaction.Interrupt` only records the interruption: no rule match,
+  error-log callback or audit message. This port also records an ID-0 engine event for each stop (at most 16 kept,
+  the rest counted), sends it to the error-log callback and audit parts `H` and `K`, and, when
+  `SecAuditLogRelevantStatus` is unset, lets it make a `RelevantOnly` audit relevant (a configured status filter
+  alone decides otherwise).
 - Zero body limits. Go Coraza refuses `SecRequestBodyLimit 0`,
   `SecRequestBodyInMemoryLimit 0` and `SecResponseBodyLimit 0` during configuration
   validation; this port accepts zero, treats any non-empty body as over the limit while

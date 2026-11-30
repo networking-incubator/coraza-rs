@@ -361,10 +361,18 @@ mod tests {
         TEST_CAP.with(|cap| cap.set(None));
 
         assert_eq!(
-            interruption.map(|value| value.status),
-            Some(500),
+            interruption.map(|value| (value.rule_id, value.status)),
+            Some((964, 500)),
             "refusing an uninspected value must interrupt instead of reporting a clean miss"
         );
+        assert_eq!(tx.engine_events().len(), 1, "one engine event");
+        let event = tx.engine_events().first().unwrap();
+        assert_eq!(event.tags(), ["coraza-rs/engine/OperatorNotInspected"]);
+        assert_eq!(
+            event.rule.raw,
+            "coraza-rs/engine/OperatorNotInspected: host operator refused to inspect input"
+        );
+        assert!(event.error_log().contains("[data \"rule 964\"]"));
     }
 
     #[test]

@@ -273,7 +273,7 @@ sets every row marked "set", and its harness fails when one of them is missing.
 | `per_connection_buffer_limit_bytes`, route `request_body_buffer_limit` | listener, cluster, route | at least the largest `SecRequestBodyLimit` in use, at most 16 MiB (16 MiB, set) | Envoy answers 413 or 500 itself at its 1 MiB default |
 | `max_request_headers_kb` | connection manager | its default, 60 | a 1 MiB cookie header costs seconds of CPU |
 | `accept_http_10` | connection manager `http_protocol_options` | off, its default | with an unmodified CRS tree, HTTP/1.0 request lines also match CRS rule 905110 |
-| Wasm log level | Envoy `--component-log-level` | `wasm` at `warn` or more verbose | rule lines, configure-time warnings, rate-limited connector-decision lines and each policy's `enforces` line with its count of rules that switch the rule engine or request body access off, all logged at `warn`, are dropped; the lines naming those rules are logged at `info`; audit lines are logged at `critical`, so only `off` drops them |
+| Wasm log level | Envoy `--component-log-level` | `wasm` at `warn` or more verbose | rule and engine-stop lines, configure-time warnings, rate-limited connector-decision lines and each policy's `enforces` line with its count of rules that switch the rule engine or request body access off, all logged at `warn`, are dropped; the lines naming those rules are logged at `info`; audit lines are logged at `critical`, so only `off` drops them |
 
 `REMOTE_ADDR` is only as trustworthy as `use_remote_address` and
 `xff_num_trusted_hops`: without them, every rule keyed on the client address,
@@ -592,8 +592,8 @@ engine writes its audit entry for
 the transaction if the audit configuration selects it (`SecAuditEngine`, and for `RelevantOnly` the relevance of the
 status of the interruption or would-be interruption the transaction holds: the 503, unless an earlier rule recorded one,
 as a would-be 403 in `DetectionOnly` stays 403, or the response status when none was recorded, because the engine was
-switched `Off`), judged without the phase 5 rules, which did not run; it carries the rules recorded before the stop and,
-in the default mode, the interruption with rule id 0 and status 503, and does not mark a `DetectionOnly` transaction as
+switched `Off`), judged without the phase 5 rules, which did not run; it carries the rules recorded before the stop, the
+`RuleEvaluationMemoryBudget` engine event and, in the default mode, the interruption with rule id 0 and status 503, and does not mark a `DetectionOnly` transaction as
 interrupted, as for any would-be interruption: the telemetry above is how the stop is seen there. The
 `inspection_reason` is chosen in this order: `finalization_error`, `request_body_not_inspected` (a request body released
 unread, or one a processor failed on), the first outcome the stream recorded, such as the `body_partially_inspected` of
