@@ -70,7 +70,7 @@ def main() -> None:
     expect("MANIFEST", lambda _: None, 0, "parity differential verified", "unchanged manifest.json")
     # A Go module bump that ran only `cargo xtask corpus-refresh`, which rewrites
     # both module pins in manifest.json.
-    for field, value in (("version", "v0.3.7"), ("module_sum", "h1:FAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAK=")):
+    for field, value in (("version", "v0.3.6"), ("module_sum", "h1:FAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAK=")):
         edit = set_fields(("source", "oracle"), field, value)
         expect("MANIFEST", edit, 1, "parity differential mismatch", f"Go module {field} bump without --update")
     expect("TABLES", lambda _: None, 0, "parity differential verified", "unchanged tables.json")

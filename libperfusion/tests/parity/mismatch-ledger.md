@@ -7,10 +7,13 @@ ids. The direct and generated differential tests, the SQL corpus baselines
 and the `speed` benchmark read them from there; a test checks that every id
 there appears here.
 
-The selected oracle is `libinjection-go` v0.3.6 (release commit
-`355a9b39be7f692a976372cb34b675f45ec07188`), pinned as `v0.3.6` in
+The selected oracle is `libinjection-go` v0.3.7 (tag commit
+`0ff89f043bb56e7b117c5563e17dd8dfc5723676`), pinned as `v0.3.7` in
 `xtask/tools/go.mod` with checksum
-`h1:cXqACFY1anDzC9W127WguanVYvzvvcdQJI0BmErixdk=`. The direct suite covers
+`h1:gkHsTmd9vRP4xdUGe9gL//1ETQ0rU2DclU3l0it0muc=`. v0.3.7 carries the
+GHSA-3xx6-w25q-cx8h fix (TAB and CR ignored in URL scheme checks, `&Tab;` and
+`&NewLine;` decoded); the corpus results are unchanged by it, see the
+deliberate deviations below. The direct suite covers
 869 corpus and binary cases across SQL/XSS public results, SQL token and fold
 streams, and five HTML contexts. The generated suite covers 770 deterministic
 byte and grammar inputs.
@@ -131,6 +134,17 @@ these shapes; each is covered by a test in `tests/regressions.rs`.
 | 20 opt-in dialect identifiers (`strict-sql-lookup`) | absent | present when enabled | These improve some function-call detections but can reclassify UNION columns; the default lookup omits them. `sqli_with_strict_fallback()` adds 16 of them on a retry and `ATTACH`, `COPY`, `DETACH` and `VACUUM` only directly after a `;`. See `data/sqli_keywords_strict.txt` |
 | 12 URL-bearing attributes and the `MATH` tag added | absent | present | Local attributes inspect colon-terminated schemes to avoid prose false positives; upstream does not inspect these URL-bearing attributes. See `data/xss_tables_local.txt` |
 | `1&n` fingerprint added; three-token suppression kept only for `s&n` and `n&1` | `1&n` absent; `s&n`, `n&1`, `1&1`, `1&v` and `1&s` suppressed at exactly three raw tokens | `01&N` in `data/sqli_keywords_local.txt`; `1&1`, `1&v` and `1&s` flagged at three tokens | `1 or id=id`, `-1 or pass`, `1 or 1`, `0 or 1` and `1 or 'a'` broaden `WHERE id = <input>` and passed CRS at PL1. A number on the left is not prose; `s&n` and `n&1` ("sexy and 17") stay suppressed, and `n&n` is never listed. False-positive classes: every short `N and\|or word` phrase and every numeric pair |
+
+### Stricter than the pinned oracle on URL schemes
+
+v0.3.7 stopped narrowing a numeric reference above `0xFF` to 8 bits, so
+`<a href="&#330;avascript:alert(1)">` is clean there. libperfusion keeps the
+C-style truncation (`&#330;` reads as `J`, the same as `&#x144;` reads as `D`),
+so it reports XSS. A browser does not read `&#330;` as `J`, so this is a false
+positive, not a missed attack. It is kept deliberately: a false positive is
+preferred to a false negative. The input is pinned by the unit test
+`url_schemes` in `libperfusion/src/xss.rs`. It is not in the corpus, so it is
+not a row in `reviewed-differences.tsv`.
 
 ### Measured effect on the pinned upstream sample data
 
