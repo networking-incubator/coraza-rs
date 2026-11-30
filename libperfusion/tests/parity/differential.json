@@ -2,8 +2,8 @@
   "schema": 1,
   "oracle": {
     "repository": "https://github.com/corazawaf/libinjection-go",
-    "version": "v0.3.6",
-    "module_sum": "h1:cXqACFY1anDzC9W127WguanVYvzvvcdQJI0BmErixdk=",
+    "version": "v0.3.7",
+    "module_sum": "h1:gkHsTmd9vRP4xdUGe9gL//1ETQ0rU2DclU3l0it0muc=",
     "go_toolchain_flavors": [
       {
         "version": "go1.27.x",
@@ -38,7 +38,7 @@
     "sqli_token.go": "466f90c777cae2fa7ee48b88fc4c79eb48aa03d0904f6023a4480181196a3134",
     "sqli.go": "a1e5bd2887a6f04e8262d58fe7add7144023c787e03ec4b466df984f25e41bac",
     "xss_decls.go": "5c39d0d1b96efe075c30c108c602e31e50a3d8c565342206144012bd9f5b759c",
-    "xss_helpers.go": "d9b1e66d21d0d316a51cd1e547eef4352f99ed74f89fc5190f8d10d0753ea8a9",
+    "xss_helpers.go": "0e01a17d89ae3e343649b80e53bc1a15eb6f55c2e4e2b356bd677b6e6692b88b",
     "html5.go": "d8614fcb7e5dfdb21beac94382d9e109dbb2d4cfac1f1ea0aeb016adf698af80",
     "xss.go": "768f919a0f0dd54cb9777fee388c539632b16f1ccec8701529c4d476d96e4aaf",
     "LICENSE": "3296b49ab7f460064a220ce0c5b0ea698a9c82a3d72bec5f10d0e0529cce1023"

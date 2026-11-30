@@ -775,6 +775,9 @@ mod tests {
         assert!(is_black_url(b"  \xa0JaVa\0Script:alert(1)"));
         assert!(is_black_url(b"&#106;ava\nscript:"));
         assert!(is_black_url(b"&#x144;ata:"));
+        // Deliberately stricter than libinjection-go v0.3.7, which reads this as clean.
+        // See mismatch-ledger.md, "Stricter than the pinned oracle on URL schemes".
+        assert!(is_black_url(b"&#330;avascript:"));
         assert!(!is_black_url(b"https://example.com/java"));
         assert!(!is_black_url(b"blobstore/1.png"));
         assert!(is_black_url(b"blob:https://example.test/id"));
