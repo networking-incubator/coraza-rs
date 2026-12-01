@@ -176,15 +176,75 @@ adding them requires a shared-corpus fixture first.
   with `t:cmdLine` benefit: ```who``ami``` and `who$()ami` still pass CRS at
   PL1. CRS 932270 reads the backtick before `~` as a command start, so
   `` `~+` ``, ``a`~+` ``, ``a`"~+`` and ``cd`~-`` match it at PL1 (keeping every
-  backtick, as Go does, misses the first two). Known miss: 932238 (critical, 5
-  points at PL3 and PL4) no longer sees a backtick command start, which Go
-  matches: ``echo `whoami` ``, ``x;`whoami` ``, ``foo`whoami` ``,
-  ``a:`whoami` ``. A backtick at a word start cannot be kept for it: it would
-  sit between the space and the keyword of 932140, a PL1 bypass, and in a word
-  it has the bytes of ``Proc`ess``. These requests still block: the `whoami`
-  examples at PL1 through 932235, 932260 and 932380, and ``a:`ps aux` `` from
-  PL2 (it passes PL1 as in Go). A backtick right after a `%` is kept, so 932238
-  still sees ``echo %`whoami` ``. Still open: only the empty pair ``` `` ```
+  backtick, as Go does, misses the first two). No single output serves every
+  rule. A backtick between two word bytes must go for ``Proc`ess`` (932120). It
+  must stay, as the boundary of a word or as a command start, for a Windows
+  keyword (`if`, `for`, `exist`, `defined`) that a backtick separates from the
+  word before it (932140, PL1: its keywords need a space or `)` before them, so
+  removing the backtick glues the keyword to that word), for ``x`whoami` `` and
+  ``foo`uname -a`` (932237, PL3, in the path, `User-Agent` and `Referer`) and for
+  `` echo `whoami` ``, ``x;`whoami` `` and
+  ``@{[`whoami`]}`` (932238, PL3). So a rule with the built-in `t:cmdLine` reads
+  up to three outputs, each only when the one before missed (a miss, not an
+  uninspected value), and only for a value whose input to `t:cmdLine` held a
+  backtick, which an earlier transformation can make (`t:urlDecodeUni` of
+  `%60`):
+  - the output above, which is the only one for a value without a backtick;
+  - Go's output, which keeps every backtick, run through the rest of the rule's
+    transformations (`t:normalizePath` after `t:cmdLine` too);
+  - PowerShell's, in which each escape that ends the word before it is one
+    space and the other backticks go as above, so ``iex "1`nWrite-Output RAN"``
+    reads `iex 1 write-output ran`, where the output above glues `1nwrite-output`
+    and Go's has `n` before the cmdlet, and ``Start-Pro`cess`0calc`` reads
+    `start-process calc`, where Go's keeps the backtick inside the name. Measured
+    on PowerShell 7.4.2 (its tokenizer, and `iex` of a double-quoted string).
+    The escapes that end the word before them are `` `n `` and `` `r ``, which
+    end a statement, `` `t ``, `` `f `` and `` `v ``, which are whitespace, `` `0 ``
+    (NUL), and the `` `u{...} `` (one to six hex digits, either case) of U+0000,
+    U+0009 to U+000D, U+0020, `&`, `(`, `)`, `,`, `;`, `{`, `|`, `}`, U+0085,
+    U+00A0, U+1680, U+2000 to U+200A, U+2028, U+2029, U+202F, U+205F and
+    U+3000. `` `a ``, `` `b ``, `` `e `` (an ESC byte in PowerShell 7; only the
+    letter in Windows PowerShell 5.1, where ``Proc`ess`` is `Process`), an
+    uppercase letter, the other control characters, quotes, `<`, `>`, U+180E,
+    U+200B, U+FEFF and every other `` `u{...} `` stick to the next word, so they
+    are not read as a space. A pair of backticks is a literal backtick: only the
+    last of an odd run starts an escape. Not tested: Windows PowerShell 5.1,
+    which has no `` `e `` and no `` `u{...} ``.
+
+  The rule matches when any output does, so what it matches is the union of the
+  matches of this engine's output above and Go's, and PowerShell's besides.
+  A value counts once (`setvar` runs once, and a step of a `multiMatch` rule
+  matches once), and a reading that is the one before it is not evaluated
+  again. `MATCHED_VAR`, `logdata`, `TX:0` and the captures are those of the
+  first output that matched, so a value that matched before reports what it
+  did, and one that is newly caught reports Go's or PowerShell's bytes, in
+  the debug log too. A value that a host operator refuses (`@rbl` and
+  `@inspectFile` when their in-flight cap is full, an operator of an embedder
+  that returns `NotInspected`) is not read again, and still stops the request
+  as before; an operator that gives a verdict is called once for each output it
+  is given. A negated operator (`!@rx`, `!@pm`, `!@within`) matches when any
+  output is outside the pattern, with or without `capture`. None of the 13 CRS
+  rules that have `t:cmdLine` is negated; a custom rule with `!@op` and
+  `t:cmdLine` matches more often than before on a value with a backtick, as in
+  Go (``abc`def`` is outside `!@rx ^[a-z]+$` in Go's output, `abcdef` is not,
+  so `deny` fires). With `capture`, the output inside the pattern is a miss that
+  holds the captures of the pattern that matched: it is read again too, and when
+  no output matches the captures are those of the first. Only a rule's SecLang
+  `t:cmdLine` has other outputs: a `cmdline` that an embedder registers with
+  `Parser::register_transformation` has one output, its own, and so does a
+  `TransformationChain` that a Rust caller builds with `add`, even of
+  `transformations::cmd_line`. A value without a backtick pays a flag check;
+  one with a backtick that no output matches pays a second run of the rule's
+  transformations for each output that differs (the first is the one a rule
+  always ran), and a `multiMatch` rule builds them for every step at once,
+  since each step is evaluated in turn. Not closed, here or in Go: a value that needs a backtick
+  kept in one place and removed in another in the same output, such as a
+  keyword glued to the word before it by one backtick and followed by another
+  that 932140 needs removed; the pattern of the rule would have to change.
+  With this 932238 sees what it did in Go, and a request that is
+  blocked at PL1 through 932235, 932260 and 932380 keeps the 5 points of 932238
+  at PL3. A backtick right after a `%` is kept in the first output, so 932238
+  sees ``echo %`whoami`` there too. Still open: only the empty pair ``` `` ```
   is normalized. A substitution that prints nothing (`` `~` ``, `` `:` ``,
   `` `true` ``, `$()`) still hides the word from the `t:cmdLine` rules:
   ``;c`~`at /e`~`tc/pa`~`sswd``, ``;c`:`at /e`:`tc/pa`:`sswd`` and

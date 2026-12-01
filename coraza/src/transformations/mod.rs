@@ -40,6 +40,7 @@ pub use simple::{
     cmd_line, compress_whitespace, lowercase, remove_comments, remove_comments_char, remove_whitespace,
     replace_comments, trim, trim_left, trim_right, uppercase, url_decode,
 };
+pub(crate) use simple::{cmd_line_go, cmd_line_powershell, cmd_line_primary};
 
 /// Result returned by a transformation.
 ///

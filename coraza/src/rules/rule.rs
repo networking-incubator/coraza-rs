@@ -20,7 +20,7 @@
 
 //! Compiled SecLang rule data.
 
-use std::{borrow::Cow, mem::size_of};
+use std::mem::size_of;
 
 use crate::{
     actions::{ActionImplementation, ActionType, CompiledAction, RuleMetadata},
@@ -28,10 +28,11 @@ use crate::{
     debug_log::{DebugEvent, DebugField, DebugLevel},
     operators::{OperatorOutcome, Outputs},
     rules::{
-        RuleOperator, TransformationValue, VariableSpec,
+        CmdLineReading, RuleOperator, TransformationValue, VariableSpec,
         multiphase::{CollectiveMatches, is_multiphase_double_evaluation, multiphase_skip_variable},
     },
     transaction::Transaction,
+    transformations::TransformationError,
     types::{RulePhase, RuleVariable},
 };
 
@@ -84,6 +85,20 @@ enum PendingMatch {
         location: MatchLocation,
     },
 }
+
+/// The selected value an operator result is for, as the log and the match name it.
+#[derive(Clone, Copy)]
+struct ValueRef<'a> {
+    /// The id of the rule being evaluated, which a chain link logs as its own.
+    rule_id: i32,
+    /// The variable the value came from.
+    variable: RuleVariable,
+    /// The key of the value in the variable.
+    key: &'a str,
+}
+
+/// An operator result and the match it made, if any: the captures it left, its outcome, and the match.
+type Verdict = (Outputs, OperatorOutcome, Option<MatchData>);
 
 impl Rule {
     /// Creates an empty rule.
@@ -481,21 +496,18 @@ impl Rule {
                 let mut pending = Vec::new();
                 let snapshot_rest = self.must_snapshot_match_values(variable.variable());
                 for (index, value) in borrowed_values.iter().enumerate() {
-                    let candidates = self.transform_candidates(tx, id, value.variable(), value.value());
-                    let Some(candidate) = candidates.into_iter().next() else {
+                    let target = ValueRef {
+                        rule_id: id,
+                        variable: value.variable(),
+                        key: value.key(),
+                    };
+                    let Some((outputs, outcome, matched)) =
+                        self.evaluate_single_value(tx, operator, target, value.value())
+                    else {
+                        Self::log_operator_outcome(tx, id, value.variable(), OperatorOutcome::NotMatched);
                         continue;
                     };
-                    Self::log_operator_argument(tx, id, value.variable(), candidate.as_bytes());
-                    let mut outputs = Outputs::new(self.metadata.capture);
-                    let outcome = operator.evaluate_outcome(tx, candidate.as_bytes(), &mut outputs);
-                    if outcome == OperatorOutcome::NotMatched && outputs.is_empty() {
-                        Self::log_operator_outcome(tx, id, value.variable(), outcome);
-                        continue;
-                    }
 
-                    let matched = (outcome == OperatorOutcome::Matched)
-                        .then(|| Self::new_match(tx, value.variable(), value.key(), candidate))
-                        .flatten();
                     // The list that holds this value and those after it is made at once, to the size it is charged:
                     // it is gone with the rule, like the list of the selected values.
                     let left = borrowed_values.len().saturating_sub(index);
@@ -558,14 +570,56 @@ impl Rule {
                         }
                     },
                     PendingMatch::Owned(value) => {
-                        let candidates = self.transform_candidates(tx, id, value.variable, &value.value);
-                        for candidate in candidates {
-                            Self::log_operator_argument(tx, id, value.variable, candidate.as_bytes());
-                            let mut outputs = Outputs::new(self.metadata.capture);
-                            let outcome = operator.evaluate_outcome(tx, candidate.as_bytes(), &mut outputs);
-                            let matched = (outcome == OperatorOutcome::Matched)
-                                .then(|| Self::new_match(tx, value.variable, &value.key, candidate))
+                        if self.metadata.multi_match {
+                            // One result per step of the chain, so a step counts once, whichever reading matched.
+                            let target = ValueRef {
+                                rule_id: id,
+                                variable: value.variable,
+                                key: &value.key,
+                            };
+                            let (slots, errors) = self.metadata.transformations.apply_multimatch_slots(&value.value);
+                            Self::log_transformation_errors(tx, id, value.variable, &errors);
+                            for slot in slots {
+                                Self::log_operator_argument(tx, id, value.variable, slot.primary.as_bytes());
+                                let mut outputs = Outputs::new(self.metadata.capture);
+                                let outcome = operator.evaluate_outcome(tx, slot.primary.as_bytes(), &mut outputs);
+                                let other = (outcome == OperatorOutcome::NotMatched
+                                    && slot.alternates.iter().any(Option::is_some))
+                                .then(|| {
+                                    let readings = slot.alternates.into_iter().flatten();
+                                    self.evaluate_readings(tx, operator, target, readings)
+                                })
                                 .flatten();
+                                let (outputs, outcome, matched) = other.unwrap_or_else(|| {
+                                    let matched = (outcome == OperatorOutcome::Matched)
+                                        .then(|| Self::new_match(tx, value.variable, &value.key, slot.primary))
+                                        .flatten();
+                                    (outputs, outcome, matched)
+                                });
+                                if !self.apply_operator_result(
+                                    tx,
+                                    id,
+                                    chain_level,
+                                    collective_matched_values,
+                                    inspection_refused,
+                                    &mut matched_values,
+                                    value.variable,
+                                    outputs,
+                                    outcome,
+                                    matched,
+                                ) {
+                                    return matched_values;
+                                }
+                            }
+                        } else {
+                            let target = ValueRef {
+                                rule_id: id,
+                                variable: value.variable,
+                                key: &value.key,
+                            };
+                            let (outputs, outcome, matched) = self
+                                .evaluate_single_value(tx, operator, target, &value.value)
+                                .unwrap_or_else(|| self.plain_miss());
                             if !self.apply_operator_result(
                                 tx,
                                 id,
@@ -587,16 +641,14 @@ impl Rule {
                             let Some(value) = tx.find_match_ref_at(variable, location) else {
                                 continue;
                             };
-                            let candidates = self.transform_candidates(tx, id, value.variable(), value.value());
-                            let Some(candidate) = candidates.into_iter().next() else {
-                                continue;
+                            let target = ValueRef {
+                                rule_id: id,
+                                variable: value.variable(),
+                                key: value.key(),
                             };
-                            Self::log_operator_argument(tx, id, value.variable(), candidate.as_bytes());
-                            let mut outputs = Outputs::new(self.metadata.capture);
-                            let outcome = operator.evaluate_outcome(tx, candidate.as_bytes(), &mut outputs);
-                            let matched = (outcome == OperatorOutcome::Matched)
-                                .then(|| Self::new_match(tx, value.variable(), value.key(), candidate))
-                                .flatten();
+                            let (outputs, outcome, matched) = self
+                                .evaluate_single_value(tx, operator, target, value.value())
+                                .unwrap_or_else(|| self.plain_miss());
                             (value.variable(), outputs, outcome, matched)
                         };
                         if !self.apply_operator_result(
@@ -620,32 +672,13 @@ impl Rule {
         matched_values
     }
 
-    /// Transform one selected value and warn once with all transformation errors.
-    fn transform_candidates<'a>(
-        &self,
+    /// Warn once with all the errors of the transformations of one value.
+    fn log_transformation_errors(
         tx: &Transaction,
         rule_id: i32,
         variable: RuleVariable,
-        input: &'a [u8],
-    ) -> Vec<TransformationValue<'a>> {
-        let (candidates, errors) = if self.metadata.multi_match {
-            let (candidates, errors) = self.metadata.transformations.apply_multimatch_cow(input);
-            let candidates = candidates
-                .into_iter()
-                .map(|candidate| match candidate {
-                    Cow::Borrowed(value) => TransformationValue::Borrowed(value),
-                    Cow::Owned(value) => TransformationValue::Owned(value),
-                })
-                .collect();
-            (candidates, errors)
-        } else {
-            let (candidate, errors) = self.metadata.transformations.apply_cow(input);
-            let candidate = match candidate {
-                Cow::Borrowed(value) => TransformationValue::Borrowed(value),
-                Cow::Owned(value) => TransformationValue::Owned(value),
-            };
-            (vec![candidate], errors)
-        };
+        errors: &[TransformationError],
+    ) {
         if !errors.is_empty() {
             tx.debug_log_fields(DebugLevel::Warn, "Error transforming argument for rule", || {
                 let mut fields = Vec::with_capacity(errors.len().saturating_add(2));
@@ -655,7 +688,95 @@ impl Rule {
                 fields
             });
         }
-        candidates
+    }
+
+    /// Whether an operator result is a plain miss: no match, and no capture to keep.
+    fn is_miss(outcome: OperatorOutcome, outputs: &Outputs) -> bool {
+        outcome == OperatorOutcome::NotMatched && outputs.is_empty()
+    }
+
+    /// The result of a value that did not match and left nothing to keep.
+    fn plain_miss(&self) -> Verdict {
+        (Outputs::new(self.metadata.capture), OperatorOutcome::NotMatched, None)
+    }
+
+    /// Evaluate the operator on one value of a rule without `multiMatch`, and make the match if there is one. `None` is
+    /// a plain miss: no match, and no capture to keep, which is what nearly every value of a request gives.
+    ///
+    /// A value is read as the transformations give it. When that does not match and `t:cmdLine` found a backtick in the
+    /// value, it is read as Go's `t:cmdLine` gives it and then as `PowerShell` does, each only if the one before
+    /// missed, and each only if it differs from the first. See [`Self::evaluate_readings`]. The value counts once: the
+    /// result is that of the first reading that matched, or the first reading's when none did.
+    ///
+    /// A result of [`OperatorOutcome::NotInspected`] is final, as a match is: the engine refuses the request where the
+    /// operator is a host operator that fails closed, and a second reading would give the host operator the value
+    /// twice.
+    fn evaluate_single_value(
+        &self,
+        tx: &Transaction,
+        operator: &RuleOperator,
+        target: ValueRef<'_>,
+        input: &[u8],
+    ) -> Option<Verdict> {
+        let ValueRef { rule_id, variable, key } = target;
+        let chain = &self.metadata.transformations;
+        let (candidate, saw_backtick, errors) = chain.apply_primary_cow(input);
+        Self::log_transformation_errors(tx, rule_id, variable, &errors);
+        Self::log_operator_argument(tx, rule_id, variable, &candidate);
+        let mut outputs = Outputs::new(self.metadata.capture);
+        let outcome = operator.evaluate_outcome(tx, &candidate, &mut outputs);
+        // A miss with captures (a negated operator whose pattern matched) is read again too: the captures are kept
+        // when no other reading matches.
+        if saw_backtick && outcome == OperatorOutcome::NotMatched {
+            let readings = CmdLineReading::ALL.into_iter().filter_map(|reading| {
+                let (reading, errors) = chain.apply_cmd_line_fallback(input, &candidate, reading);
+                Self::log_transformation_errors(tx, rule_id, variable, &errors);
+                reading
+            });
+            if let Some(other) = self.evaluate_readings(tx, operator, target, readings) {
+                return Some(other);
+            }
+        }
+        if Self::is_miss(outcome, &outputs) {
+            return None;
+        }
+        let matched = (outcome == OperatorOutcome::Matched)
+            .then(|| Self::new_match(tx, variable, key, TransformationValue::from(candidate)))
+            .flatten();
+        Some((outputs, outcome, matched))
+    }
+
+    /// Evaluate the operator on other readings of a value whose first reading missed, in order, until one gives a
+    /// verdict that is not a miss: a match, or a value the operator did not inspect. Returns that result and the match
+    /// if there is one, or `None` when every reading missed, so that the caller keeps the first reading's result and
+    /// with it its captures, which a negated operator leaves where its pattern matched. Each reading has its argument
+    /// and its outcome in the log, the outcome of the last being the caller's to log.
+    ///
+    /// The readings are not charged to the rule's memory budget, which charges what a match keeps: each lives for one
+    /// operator call, and the match of one, `new_match`, is charged as any.
+    #[cold]
+    fn evaluate_readings(
+        &self,
+        tx: &Transaction,
+        operator: &RuleOperator,
+        target: ValueRef<'_>,
+        readings: impl Iterator<Item = Vec<u8>>,
+    ) -> Option<Verdict> {
+        let ValueRef { rule_id, variable, key } = target;
+        for reading in readings {
+            // The one before it missed.
+            Self::log_operator_outcome(tx, rule_id, variable, OperatorOutcome::NotMatched);
+            Self::log_operator_argument(tx, rule_id, variable, &reading);
+            let mut outputs = Outputs::new(self.metadata.capture);
+            let outcome = operator.evaluate_outcome(tx, &reading, &mut outputs);
+            if outcome != OperatorOutcome::NotMatched {
+                let matched = (outcome == OperatorOutcome::Matched)
+                    .then(|| Self::new_match(tx, variable, key, TransformationValue::Owned(reading)))
+                    .flatten();
+                return Some((outputs, outcome, matched));
+            }
+        }
+        None
     }
 
     /// Log an operator argument only at Trace level, where value exposure is explicit.
@@ -932,6 +1053,333 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["pass", "setvar"]
         );
+    }
+
+    /// An embedder's own `cmdline`, which writes a backtick as `#`.
+    struct HashBacktick;
+
+    impl crate::transformations::CustomTransformation for HashBacktick {
+        fn transform(&self, input: &[u8]) -> crate::transformations::TransformationResult {
+            (
+                input
+                    .iter()
+                    .map(|&byte| if byte == b'`' { b'#' } else { byte })
+                    .collect(),
+                true,
+                None,
+            )
+        }
+    }
+
+    /// What a rule 990 matched in `ARGS:q` with each of `values`, and what it left in `TX.seen` and `TX.hits`.
+    fn cmd_line_run(rules: &str, values: &[&str]) -> (Vec<Vec<u8>>, Option<String>, Option<String>) {
+        let waf = build_waf(rules);
+        let mut tx = waf.new_transaction_with_id("cmd-line-readings");
+        for value in values {
+            tx.add_get_argument("q", *value);
+        }
+        assert!(tx.process_request_headers().is_none());
+        let matches = tx
+            .matched_rules()
+            .first()
+            .map(|matched| matched.matches.iter().map(|item| item.value.clone()).collect())
+            .unwrap_or_default();
+        (
+            matches,
+            tx.get_variable(RuleVariable::TX, Some("seen")),
+            tx.get_variable(RuleVariable::TX, Some("hits")),
+        )
+    }
+
+    /// The rule that needs the backtick as a word boundary, as CRS 932140 does.
+    const BOUNDARY_RULE: &str = "SecRule ARGS:q \"@rx \\b(if exist)\\b\" \
+        \"id:990,phase:1,pass,capture,t:none,t:cmdLine,setvar:TX.seen=%{MATCHED_VAR}|%{TX.0},setvar:TX.hits=+1\"";
+
+    // `t:cmdLine` removes the backtick of ``x`if exist``, which glues `xif`; Go keeps it. A rule that misses on the
+    // first reading reads the value as Go does, and the match, `MATCHED_VAR` and the capture are those of the reading
+    // that matched, once.
+    #[test]
+    fn a_cmd_line_rule_that_misses_reads_the_value_again_as_go_does() {
+        let (matches, seen, hits) = cmd_line_run(BOUNDARY_RULE, &["X`IF Exist x"]);
+        assert_eq!(matches, [b"x`if exist x".to_vec()]);
+        assert_eq!(seen.as_deref(), Some("x`if exist x|if exist"));
+        assert_eq!(hits.as_deref(), Some("1"));
+
+        // The first reading matches: it is the one reported, and the value counts once.
+        let (matches, seen, hits) = cmd_line_run(BOUNDARY_RULE, &["x;if `exist x"]);
+        assert_eq!(matches, [b"x if exist x".to_vec()]);
+        assert_eq!(seen.as_deref(), Some("x if exist x|if exist"));
+        assert_eq!(hits.as_deref(), Some("1"));
+
+        // SecLang names are not case sensitive.
+        let (matches, _seen, _hits) = cmd_line_run(&BOUNDARY_RULE.replace("t:cmdLine", "t:CmdLINE"), &["X`IF Exist x"]);
+        assert_eq!(matches, [b"x`if exist x".to_vec()]);
+
+        // Neither reading matches, with a backtick and without one.
+        for value in ["x`if `exist x", "xif exist x", "x`i`f exist x"] {
+            let (matches, seen, hits) = cmd_line_run(BOUNDARY_RULE, &[value]);
+            assert!(matches.is_empty(), "{value}");
+            assert_eq!((seen, hits), (None, None), "{value}");
+        }
+    }
+
+    // A negated operator with `capture` misses on the reading its pattern matches, and still has the captures of that
+    // match: the rule reads the value again all the same, and when no reading matches it keeps the captures of the
+    // first reading, as it did before there were other readings.
+    #[test]
+    fn a_negated_operator_that_captures_is_read_again_and_keeps_the_first_captures_on_a_miss() {
+        let tx_of = |pattern: &str, value: &str| {
+            let waf = build_waf(&format!(
+                "SecRule ARGS:q \"!@rx {pattern}\" \
+                 \"id:990,phase:1,pass,capture,t:none,t:cmdLine,setvar:TX.seen=%{{MATCHED_VAR}},setvar:TX.hits=+1\""
+            ));
+            let mut tx = waf.new_transaction_with_id("cmd-line-negated-capture");
+            tx.add_get_argument("q", value);
+            assert!(tx.process_request_headers().is_none());
+            tx
+        };
+        // The first reading is inside the pattern, Go's is outside it: the rule matches on Go's reading.
+        let tx = tx_of("^([a-z]+)$", "ab`c");
+        assert_eq!(tx.get_variable(RuleVariable::TX, Some("hits")).as_deref(), Some("1"));
+        assert_eq!(tx.get_variable(RuleVariable::TX, Some("seen")).as_deref(), Some("ab`c"));
+        // Every reading is inside the pattern: no match, and the captures are the first reading's, not the last's.
+        let tx = tx_of("^([a-z`]+)$", "A`b");
+        assert_eq!(tx.get_variable(RuleVariable::TX, Some("hits")), None);
+        assert_eq!(tx.get_variable(RuleVariable::TX, Some("1")).as_deref(), Some("ab"));
+        // Without a backtick there is one reading, as before.
+        let tx = tx_of("^([a-z]+)$", "abc");
+        assert_eq!(tx.get_variable(RuleVariable::TX, Some("hits")), None);
+        assert_eq!(tx.get_variable(RuleVariable::TX, Some("1")).as_deref(), Some("abc"));
+    }
+
+    // The expanded `logdata` of a match reads the capture and the matched value of the reading that matched.
+    #[test]
+    fn the_log_data_of_a_match_is_that_of_the_reading_that_matched() {
+        let waf = build_waf(
+            "SecRule ARGS:q \"@rx \\b(if exist)\\b\" \
+             \"id:990,phase:1,pass,capture,t:none,t:cmdLine,logdata:'%{TX.0}|%{MATCHED_VAR}'\"",
+        );
+        for (value, data) in [
+            ("X`IF Exist x", "if exist|x`if exist x"),
+            ("x;if `exist x", "if exist|x if exist x"),
+        ] {
+            let mut tx = waf.new_transaction_with_id("cmd-line-log-data");
+            tx.add_get_argument("q", value);
+            assert!(tx.process_request_headers().is_none());
+            let matched = tx.matched_rules().first().unwrap();
+            assert_eq!(matched.matches.first().unwrap().data, data, "{value}");
+        }
+    }
+
+    // The pattern of CRS 4.31's 932120 reads a cmdlet between two bytes that are not `-`, a digit or a letter. The
+    // reading that removes the backtick glues a cmdlet to the escape letter before it (`1nwrite-output`), and Go's
+    // reading, which keeps it, has that letter before the cmdlet; `PowerShell` runs the command after the escape.
+    #[test]
+    fn a_cmdlet_rule_with_word_boundaries_sees_the_readings_that_keep_them() {
+        let rules = "SecRule ARGS:q \"@rx (?i)(?:^|[^\\-0-9a-z])(?:start-process|get-date|get-process|write-output|invoke-expression|powershell)(?:$|[^\\-0-9a-z])\" \
+            \"id:990,phase:1,pass,capture,t:none,t:cmdLine,setvar:TX.seen=%{MATCHED_VAR},setvar:TX.hits=+1\"";
+        for (value, seen) in [
+            // The backtick before the cmdlet stays in Go's reading, where it is the boundary.
+            ("iex \"`n`Start-Process calc\"", "iex `n`start-process calc"),
+            ("iex \"x`n`Start-Process calc\"", "iex x`n`start-process calc"),
+            ("iex(\"`n`Start-Process calc\")", "iex(`n`start-process calc)"),
+            ("iex x`n`Get-Date", "iex x`n`get-date"),
+            ("\"`n`Start-Process calc\"|iex", "`n`start-process calc|iex"),
+            // The escape that ends a statement is a space in `PowerShell`'s reading, and nothing else gives a
+            // boundary.
+            ("iex \"1`nWrite-Output RAN\"", "iex 1 write-output ran"),
+            ("iex \"1`r`tWr`ite-Out`put RAN\"", "iex 1 write-output ran"),
+            // The backtick after the cmdlet is its boundary in Go's reading, and the `}` of an escape before it is one
+            // in the first.
+            ("iex \"Get-Process`nx\"", "iex get-process`nx"),
+            ("iex \"1`u{a}Write-Output RAN\"", "iex 1u{a}write-output ran"),
+            // The escapes that end a cmdlet name without being whitespace: the NUL, a pipe, an ampersand, a
+            // parenthesis and a brace. The in-word backtick goes in the same reading.
+            ("iex \"1`0Write-Output RAN\"", "iex 1 write-output ran"),
+            ("Start-Pro`cess`0calc", "start-process calc"),
+            ("Start-Pro`cess`u{0}calc", "start-process calc"),
+            ("Start-Pro`cess`u{7c}x", "start-process x"),
+            ("Start-Pro`cess`u{26}", "start-process "),
+            ("Inv`oke-Expression`u{28}'calc')", "invoke-expression calc)"),
+            ("Inv`oke-Expression`u{7b}calc}", "invoke-expression calc}"),
+            // The first reading, with a boundary of its own.
+            ("Wr`ite-Out`put RAN", "write-output ran"),
+        ] {
+            let (matches, got, hits) = cmd_line_run(rules, &[value]);
+            assert_eq!(matches.len(), 1, "{value}");
+            assert_eq!(got.as_deref(), Some(seen), "{value}");
+            assert_eq!(hits.as_deref(), Some("1"), "{value}");
+        }
+        // These escapes stick to the next word, in every reading: nothing to match.
+        for value in [
+            "iex \"1`eWrite-Output RAN\"",
+            "iex \"1`aWrite-Output RAN\"",
+            "iex \"1`NWrite-Output RAN\"",
+        ] {
+            let (matches, _got, _hits) = cmd_line_run(rules, &[value]);
+            assert!(matches.is_empty(), "{value}");
+        }
+    }
+
+    // The value after the first to match is evaluated through `Located` (the value stays in the collection) or
+    // `Owned` (a copy, when a per-match action can change the collection): each reads the second reading, once.
+    #[test]
+    fn each_path_of_a_cmd_line_rule_counts_a_value_once() {
+        // Borrowed for the first value to match, and `Located` for the rest.
+        let (matches, _seen, hits) = cmd_line_run(
+            BOUNDARY_RULE,
+            &["miss", "a`if exist b", "if exist c", "d`if exist e", "x`i`f exist"],
+        );
+        assert_eq!(
+            matches,
+            [
+                b"a`if exist b".to_vec(),
+                b"if exist c".to_vec(),
+                b"d`if exist e".to_vec()
+            ]
+        );
+        assert_eq!(hits.as_deref(), Some("3"));
+
+        // `Owned`: `TX` is a collection the rule's own `setvar` writes, so its values are copied before the first
+        // match's actions run.
+        let waf =
+            build_waf("SecRule TX \"@rx \\b(if exist)\\b\" \"id:991,phase:1,pass,t:none,t:cmdLine,setvar:TX.hits=+1\"");
+        let mut tx = waf.new_transaction_with_id("cmd-line-owned");
+        tx.set_tx_variable("first", "a`if exist b");
+        tx.set_tx_variable("second", "if exist c");
+        tx.set_tx_variable("third", "d`IF EXIST e");
+        assert!(tx.process_request_headers().is_none());
+        let matched = tx.matched_rules().first().unwrap();
+        assert_eq!(
+            matched
+                .matches
+                .iter()
+                .map(|item| item.value.as_slice())
+                .collect::<Vec<_>>(),
+            [b"a`if exist b".as_slice(), b"if exist c", b"d`if exist e"]
+        );
+        assert_eq!(tx.get_variable(RuleVariable::TX, Some("hits")).as_deref(), Some("3"));
+    }
+
+    // A step of a `multiMatch` rule matches at most once, whichever of its readings matches.
+    #[test]
+    fn a_multi_match_step_with_two_readings_matches_once() {
+        // Neither the original value nor the first reading matches; Go's reading does.
+        let rules =
+            "SecRule ARGS:q \"@rx \\bif\\b\" \"id:990,phase:1,pass,multiMatch,t:none,t:cmdLine,setvar:TX.hits=+1\"";
+        let (matches, _seen, hits) = cmd_line_run(rules, &["X`IF"]);
+        assert_eq!(matches, [b"x`if".to_vec()]);
+        assert_eq!(hits.as_deref(), Some("1"));
+        // The original value matches, and so would Go's reading of the step: the step counts, and the original
+        // too, as each step of a `multiMatch` rule does.
+        let (matches, _seen, hits) = cmd_line_run(rules, &["x`if"]);
+        assert_eq!(matches, [b"x`if".to_vec()]);
+        assert_eq!(hits.as_deref(), Some("1"));
+        // The first reading matches at its step, and Go's would too: once.
+        let both = "SecRule ARGS:q \"@rx if\" \"id:990,phase:1,pass,multiMatch,t:none,t:cmdLine,setvar:TX.hits=+1\"";
+        let (matches, _seen, hits) = cmd_line_run(both, &["X`IF"]);
+        assert_eq!(matches, [b"xif".to_vec()]);
+        assert_eq!(hits.as_deref(), Some("1"));
+        // The step of a rule that has two readings holds both, and the rule reads the original value too.
+        let (matches, _seen, hits) = cmd_line_run(both, &["x`if"]);
+        assert_eq!(matches, [b"x`if".to_vec(), b"xif".to_vec()]);
+        assert_eq!(hits.as_deref(), Some("2"));
+    }
+
+    // The reading of `PowerShell` is a reading of a `multiMatch` step too: the step counts once, and the match is the
+    // reading that matched.
+    #[test]
+    fn a_multi_match_step_reads_the_powershell_output_after_the_other_two() {
+        let rules = "SecRule ARGS:q \"@rx (?i)(?:^|[^\\-0-9a-z])write-output(?:$|[^\\-0-9a-z])\" \
+            \"id:990,phase:1,pass,multiMatch,t:none,t:cmdLine,setvar:TX.seen=%{MATCHED_VAR},setvar:TX.hits=+1\"";
+        let (matches, seen, hits) = cmd_line_run(rules, &["iex 1`nWrite-Output RAN"]);
+        assert_eq!(matches, [b"iex 1 write-output ran".to_vec()]);
+        assert_eq!(seen.as_deref(), Some("iex 1 write-output ran"));
+        assert_eq!(hits.as_deref(), Some("1"));
+        // The escape of a word before it does not change that.
+        let (matches, _seen, hits) = cmd_line_run(rules, &["iex 1`nWr`ite-Out`put RAN"]);
+        assert_eq!(matches, [b"iex 1 write-output ran".to_vec()]);
+        assert_eq!(hits.as_deref(), Some("1"));
+        let (matches, _seen, _hits) = cmd_line_run(rules, &["iex 1`eWrite-Output RAN"]);
+        assert!(matches.is_empty());
+    }
+
+    // The value can have a backtick only after an earlier transformation: `%60` is one once `t:urlDecodeUni` has run.
+    #[test]
+    fn a_backtick_that_an_earlier_transformation_makes_is_read_again_too() {
+        let rules = "SecRule ARGS:q \"@rx \\b(if exist)\\b\" \
+            \"id:990,phase:1,pass,t:none,t:urlDecodeUni,t:cmdLine,setvar:TX.seen=%{MATCHED_VAR},setvar:TX.hits=+1\"";
+        let (matches, seen, hits) = cmd_line_run(rules, &["X%60IF+Exist+x"]);
+        assert_eq!(matches, [b"x`if exist x".to_vec()]);
+        assert_eq!(seen.as_deref(), Some("x`if exist x"));
+        assert_eq!(hits.as_deref(), Some("1"));
+    }
+
+    // The transformations after `t:cmdLine` run on each reading.
+    #[test]
+    fn the_rest_of_the_chain_is_applied_to_every_reading() {
+        let rules = "SecRule ARGS:q \"@rx ^/`whoami$\" \
+            \"id:990,phase:1,pass,t:none,t:cmdLine,t:normalizePath,setvar:TX.seen=%{MATCHED_VAR}\"";
+        let (matches, seen, _hits) = cmd_line_run(rules, &["/a/../`WhoAmI"]);
+        assert_eq!(matches, [b"/`whoami".to_vec()]);
+        assert_eq!(seen.as_deref(), Some("/`whoami"));
+    }
+
+    // A reading that is not the first is a reading of `t:cmdLine`, the built-in one: `t:none` after it leaves a chain
+    // that has none, and an embedder's own `cmdline` is read by that and nothing else.
+    #[test]
+    fn only_a_chain_that_ends_with_the_built_in_cmd_line_reads_it_again() {
+        let rules = "SecRule ARGS:q \"@rx ^a`b$\" \"id:990,phase:1,pass,t:none,t:cmdLine,t:none,setvar:TX.hits=+1\"";
+        let (matches, _seen, hits) = cmd_line_run(rules, &["A`b"]);
+        assert!(matches.is_empty());
+        assert_eq!(hits, None);
+        let rules = "SecRule ARGS:q \"@rx ^a`b$\" \"id:990,phase:1,pass,t:none,t:cmdLine,t:none,t:lowercase,setvar:TX.hits=+1\"";
+        let (matches, _seen, _hits) = cmd_line_run(rules, &["A`b"]);
+        assert_eq!(matches, [b"a`b".to_vec()]);
+
+        let mut parser = Parser::new();
+        parser.register_transformation("cmdline", Arc::new(HashBacktick));
+        parser
+            .from_string("SecRule ARGS:q \"@rx ^a`b$\" \"id:990,phase:1,pass,t:none,t:cmdLine,setvar:TX.hits=+1\"")
+            .unwrap();
+        let waf = parser.into_waf().unwrap();
+        let mut tx = waf.new_transaction_with_id("custom-cmdline");
+        tx.add_get_argument("q", "a`b");
+        assert!(tx.process_request_headers().is_none());
+        assert!(
+            tx.matched_rules().is_empty(),
+            "the embedder's `cmdline` is the only reading"
+        );
+    }
+
+    // A negated operator matches when a reading is outside the pattern, which here is the second, as the first,
+    // `abcdef`, is inside it. Documented in the difference ledger.
+    #[test]
+    fn a_negated_operator_matches_when_either_reading_is_outside_the_pattern() {
+        let rules = "SecRule ARGS:q \"!@rx ^[a-z]+$\" \"id:990,phase:1,pass,t:none,t:cmdLine,setvar:TX.hits=+1\"";
+        let (matches, _seen, hits) = cmd_line_run(rules, &["abc`def"]);
+        assert_eq!(matches, [b"abc`def".to_vec()]);
+        assert_eq!(hits.as_deref(), Some("1"));
+        let (matches, _seen, _hits) = cmd_line_run(rules, &["abcdef"]);
+        assert!(matches.is_empty());
+        // The first reading is outside the pattern: it is the match.
+        let (matches, _seen, hits) = cmd_line_run(rules, &["abc1`def"]);
+        assert_eq!(matches, [b"abc1def".to_vec()]);
+        assert_eq!(hits.as_deref(), Some("1"));
+    }
+
+    // `!@rx` with `capture` returns a miss that holds the captures of the pattern that matched, so a rule that denied
+    // on Go's reading of ``abc`def`` must deny here too, and a value without a backtick that is inside the pattern
+    // must not.
+    #[test]
+    fn a_negated_capturing_deny_rule_denies_when_go_s_reading_is_outside_the_pattern() {
+        let waf = build_waf("SecRule ARGS:x \"!@rx ^[a-z]+$\" \"id:1,phase:1,deny,capture,t:none,t:cmdLine\"");
+        for (value, rule_id) in [("abc`def", Some(1)), ("abcdef", None)] {
+            let mut tx = waf.new_transaction_with_id("cmd-line-negated-deny");
+            tx.add_get_argument("x", value);
+            let interruption = tx.process_request_headers();
+            assert_eq!(interruption.map(|value| value.rule_id), rule_id, "{value}");
+        }
     }
 
     #[test]

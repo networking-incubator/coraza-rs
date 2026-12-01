@@ -546,6 +546,13 @@ pub(crate) fn compile_action(
                     .transformations
                     .add_custom(argument, Arc::clone(transformation))
                     .map_err(ActionError::InvalidArguments)?;
+            } else if argument.eq_ignore_ascii_case("cmdline") {
+                // The built-in `t:cmdLine` is a step of its own, which a rule reads again where a backtick makes its
+                // output ambiguous; an embedder's `cmdline` (the branch above) is not.
+                metadata
+                    .transformations
+                    .add_cmd_line(argument)
+                    .map_err(ActionError::InvalidArguments)?;
             } else {
                 let function = transformation_by_name(argument)
                     .ok_or_else(|| ActionError::InvalidArguments(format!("unknown transformation: {argument}")))?;

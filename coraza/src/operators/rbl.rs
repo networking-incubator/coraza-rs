@@ -375,6 +375,31 @@ mod tests {
         assert!(event.error_log().contains("[data \"rule 964\"]"));
     }
 
+    // A value with a backtick under `t:cmdLine` is read again when the first reading misses, but a refusal is not a
+    // miss: the request is stopped, once, and the lookup is not tried on another reading.
+    #[test]
+    fn an_exhausted_in_flight_cap_fails_closed_on_a_value_with_a_backtick() {
+        use super::TEST_CAP;
+
+        let mut parser = Parser::new();
+        parser
+            .from_string("SecRule ARGS:q \"!@rbl example.invalid\" \"id:965,phase:1,pass,t:none,t:cmdLine\"")
+            .unwrap();
+        let waf = parser.into_waf().unwrap();
+        let mut tx = waf.new_transaction_with_id("rbl-cap-cmd-line");
+        tx.add_get_argument("q", b"192.0.2.1`");
+
+        TEST_CAP.with(|cap| cap.set(Some(0)));
+        let interruption = tx.process_request_headers();
+        TEST_CAP.with(|cap| cap.set(None));
+
+        assert_eq!(
+            interruption.map(|value| (value.rule_id, value.status)),
+            Some((965, 500))
+        );
+        assert_eq!(tx.engine_events().len(), 1, "one engine event");
+    }
+
     #[test]
     fn a_resolver_error_is_no_match() {
         // A NUL byte cannot be part of a resolver request, so this fails without

@@ -227,13 +227,12 @@ fn crs_932140_sees_a_powershell_backtick_before_a_windows_keyword() {
     }
 }
 
-/// Known miss, pinned so a rule-file fix flips it: `t:cmdLine` removes a backtick unless the next
-/// byte that is not removed is `~`, so PL3 rule 932238 loses it as a command start, in a word
-/// (``Proc`ess`` has the same bytes) and at a word start (the 932140 shapes above need it removed). Each
-/// request still blocks at PL1 (932235, 932260 and 932380 read `t:none`, 932140 reads `for`), and
-/// at PL3 its inbound score drops by 5.
+/// A rule with `t:cmdLine` that misses on a value with a backtick is evaluated again on the reading that keeps every
+/// backtick, as Go's `t:cmdLine` does. So PL3 rule 932238 sees a backtick command start (``echo `whoami` ``), which
+/// the reading that removes the backtick (``Proc`ess`` is one word to 932120) turns into a word, and the request keeps
+/// the inbound score of 5 that 932238 adds, as in Go.
 #[test]
-fn crs_932238_known_miss_of_a_backtick_command_start() {
+fn crs_932238_sees_a_backtick_command_start() {
     for value in [
         "foo`whoami`",
         "foo`whoami",
@@ -252,19 +251,9 @@ fn crs_932238_known_miss_of_a_backtick_command_start() {
         "x,`whoami`",
         "for /f %i `in(`whoami`) do echo %i",
         "for /f \"usebackq\" %i in (`whoami`) do echo %i",
+        "@{[`whoami`]}",
     ] {
-        for (waf, multiphase) in engines(3).iter().zip([false, true]) {
-            let (interruption, matched) = run(waf, &query(value), None, b"");
-            assert!(
-                !matched.contains(&932_238),
-                "932238 now matches {value:?} (multiphase={multiphase}): turn this into a catch"
-            );
-            assert_eq!(
-                interruption,
-                Some(949_110),
-                "multiphase={multiphase}, matched {matched:?}"
-            );
-        }
+        assert_blocked_by(3, 932_238, &query(value), None, b"");
         for (waf, multiphase) in engines(1).iter().zip([false, true]) {
             let (interruption, matched) = run(waf, &query(value), None, b"");
             assert_eq!(
@@ -274,6 +263,46 @@ fn crs_932238_known_miss_of_a_backtick_command_start() {
             );
         }
     }
+}
+
+/// 932237 reads the request path and `User-Agent` and `Referer` at PL3, with the same chain as 932238, so it sees a
+/// backtick command start there too.
+#[test]
+fn crs_932237_sees_a_backtick_command_start_in_the_path_and_the_headers() {
+    for value in ["x`whoami`", "foo`uname -a"] {
+        for header in ["User-Agent", "Referer"] {
+            assert_header_blocked_by(3, 932_237, header, value);
+        }
+    }
+    assert_blocked_by(3, 932_237, "/a/x%60whoami%60", None, b"");
+    assert_blocked_by(3, 932_237, "/a/foo%60uname%20-a", None, b"");
+}
+
+/// CRS 932140 (PL1) needs a space or `)` before `if`, `for`, `exist` and `defined`, so `t:cmdLine` removing a backtick
+/// in a word, ``x`if``, glued `xif` and the request passed at PL1: Go keeps the backtick, and blocks. A rule that
+/// misses is read again as Go reads it, so each blocks through 932140 at every paranoia level.
+#[test]
+fn crs_932140_sees_a_backtick_that_ends_a_word_before_a_windows_keyword() {
+    for value in [
+        "x`if exist x del x",
+        "1`for %a in (x) do calc",
+        "x`if defined x echo y",
+        "if exist`x del x",
+    ] {
+        for paranoia in 1..=3 {
+            assert_blocked_by(paranoia, 932_140, &query(value), None, b"");
+        }
+    }
+}
+
+/// The reading that removes the backtick keeps every catch it had: a backtick inside a word of a `PowerShell` command
+/// (932120) and of a shell one (932160), in the same request as one that needs it kept.
+#[test]
+fn the_reading_that_removes_a_backtick_still_catches_what_it_caught() {
+    assert_blocked_by(1, 932_120, &query("Invoke`-`Expression $x"), None, b"");
+    assert_blocked_by(1, 932_120, &query("x`if `Start`-Proc`ess calc"), None, b"");
+    assert_blocked_by(1, 932_160, &query("x`if exist x;c``at /e``tc/pa``sswd"), None, b"");
+    assert_blocked_by(1, 932_140, &query("cmd /c \"if `defined x calc\""), None, b"");
 }
 
 /// CRS 932130 (`[^\)]+` inside `$(...)`) needs a byte between the parentheses, and bash runs an empty
