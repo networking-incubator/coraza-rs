@@ -426,3 +426,77 @@ fn writer_routes_events_to_the_selected_standard_stream() {
     assert!(String::from_utf8_lossy(&output.stdout).contains("[INFO] stdout debug marker"));
     assert!(String::from_utf8_lossy(&output.stderr).contains("[WARN] stderr debug marker"));
 }
+
+/// A custom transformation that always fails, so a rule logs one warning for it where it runs.
+struct AlwaysFails;
+
+impl coraza::transformations::CustomTransformation for AlwaysFails {
+    fn transform(&self, _input: &[u8]) -> coraza::transformations::TransformationResult {
+        (
+            Vec::new(),
+            false,
+            Some(coraza::transformations::TransformationError::new("always fails")),
+        )
+    }
+}
+
+/// Each reading of a `t:cmdLine` rule has its argument and its outcome in the log, in pairs, and the warning of a
+/// transformation that ran before `t:cmdLine` is given once: not again for the other readings.
+#[test]
+fn the_readings_of_a_cmd_line_rule_are_logged_in_pairs_and_its_warnings_once() {
+    let logger = Arc::new(CaptureLogger::default());
+    let mut parser = Parser::new().with_debug_logger(share_logger(&logger));
+    parser.config_mut().debug_log_level = 9;
+    parser.register_transformation("failing", Arc::new(AlwaysFails));
+    parser
+        .from_string("SecRule ARGS:q \"@rx \\b(if exist)\\b\" \"id:990,phase:1,pass,t:none,t:failing,t:cmdLine\"")
+        .unwrap();
+    let waf = parser.compile().unwrap();
+
+    for (value, outcomes) in [
+        // The first reading, `xif exist x`, misses; Go's, which keeps the backtick, matches.
+        (
+            "x`if exist x",
+            ["Evaluating operator: NO MATCH", "Evaluating operator: MATCH"].as_slice(),
+        ),
+        // Both miss, and so does the reading of the escape: three arguments, three outcomes.
+        ("x`nif`xexist", ["Evaluating operator: NO MATCH"; 3].as_slice()),
+        // One reading.
+        ("plain", ["Evaluating operator: NO MATCH"].as_slice()),
+    ] {
+        let before = logger.events().len();
+        let mut tx = waf.new_transaction_with_id("cmd-line-log");
+        tx.add_get_argument("q", value);
+        tx.process_request_headers();
+        let events: Vec<_> = logger.events().into_iter().skip(before).collect();
+        let for_rule = |message: &str| {
+            events
+                .iter()
+                .filter(|event| event.message == message && event.fields.contains(&"rule_id=990".to_owned()))
+                .count()
+        };
+
+        assert_eq!(for_rule("Evaluating operator argument"), outcomes.len(), "{value}");
+        let observed: Vec<_> = events
+            .iter()
+            .filter(|event| {
+                event.message.starts_with("Evaluating operator:") && event.fields.contains(&"rule_id=990".to_owned())
+            })
+            .map(|event| event.message)
+            .collect();
+        assert_eq!(observed, outcomes, "{value}");
+        // The value the first reading was given is logged once, whatever the number of readings.
+        assert_eq!(for_rule("Error transforming argument for rule"), 1, "{value}");
+        // Each argument is followed by its outcome before the next argument.
+        let order: Vec<_> = events
+            .iter()
+            .filter(|event| {
+                event.fields.contains(&"rule_id=990".to_owned())
+                    && (event.message == "Evaluating operator argument"
+                        || event.message.starts_with("Evaluating operator:"))
+            })
+            .map(|event| event.message == "Evaluating operator argument")
+            .collect();
+        assert!(order.chunks(2).all(|pair| pair == [true, false]), "{value}: {order:?}");
+    }
+}

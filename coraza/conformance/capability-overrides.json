@@ -302,7 +302,7 @@
         "go_reference": "internal/transformations/cmd_line.go",
         "fixtures": [],
         "differences": [
-          "Removes the backtick, which Go keeps, except one backtick of a run whose next byte that is not removed or a backtick is ~, or that is all that is between a written ( and the next written ), or a written [ and the next written ], or whose last byte written before it is %."
+          "Removes the backtick, which Go keeps, except one backtick of a run whose next byte that is not removed or a backtick is ~, or that is all that is between a written ( and the next written ), or a written [ and the next written ], or whose last byte written before it is %. A rule with the built-in t:cmdLine that misses on a value with a backtick is evaluated again on Go's output (every backtick kept), then on a PowerShell output (each escape that ends the word before it written as a space), and matches when any does, so its matches are those of the previous output and Go's, and PowerShell's besides; a negated operator matches when any output is outside it, with or without capture; a host operator that refuses a value is not read again; only a SecLang t:cmdLine has other outputs, not a cmdline registered by the embedder nor transformations::cmd_line added to a TransformationChain with add."
         ]
       },
       "compressWhitespace": {

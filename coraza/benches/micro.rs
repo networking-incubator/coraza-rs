@@ -29,8 +29,10 @@
 //!   over a 128 `KiB` inspected value and request-backed short parameter (P-08).
 //! - `operators` and `configure`: focused macro, phrase, regex, `SQLi` fallback, repeated action-update, indexed target
 //!   updates, 30k-rule load, transaction reuse, and representative request workloads.
-//! - `crs`: a full phase-1+2 pass with the real CRS ruleset (aggregate gate for every per-rule multiplier). Skipped
-//!   with a message when the CRS checkout is absent: fetch it with `envoy-coraza/crs-fetch.sh` or pass `--crs DIR`.
+//! - `crs`: a full phase-1+2 pass with the real CRS ruleset (aggregate gate for every per-rule multiplier), on a
+//!   10-argument form, the same form with a backtick in each value (which the `t:cmdLine` rules read again), and ten 2
+//!   `KiB` values with and without one. Skipped with a message when the CRS checkout is absent: fetch it with
+//!   `envoy-coraza/crs-fetch.sh` or pass `--crs DIR`.
 //!
 //! Every benchmark reports ns/iteration as median/min/max over `--repetitions`
 //! timed runs of `--iterations` iterations after a warm-up, matching the paired
@@ -233,6 +235,31 @@ fn crs_body() -> Vec<u8> {
         body.push_str(&form_encode(value));
     }
     body.into_bytes()
+}
+
+/// The body of [`crs_body`] with one backtick inside the first or last word of each value.
+fn crs_body_with_backticks() -> Vec<u8> {
+    let body = String::from_utf8_lossy(&crs_body()).into_owned();
+    [
+        ("user01", "us`er01"),
+        ("save", "sa`ve"),
+        ("Hello", "Hell`o"),
+        ("plain", "pl`ain"),
+        ("en-US", "en`-US"),
+        ("0123456789abcdef", "01234567`89abcdef"),
+        ("page=3", "page=3`"),
+        ("false", "fal`se"),
+    ]
+    .iter()
+    .fold(body, |body, (plain, ticked)| body.replace(plain, ticked))
+    .into_bytes()
+}
+
+/// A form body of ten arguments, each `repeats` copies of `phrase` long (about 2 `KiB`).
+fn large_form_body(phrase: &str, repeats: usize) -> Vec<u8> {
+    (0..10)
+        .flat_map(|index| format!("a{index}={}&", phrase.repeat(repeats)).into_bytes())
+        .collect()
 }
 
 /// A 20-entry request where every argument matches one rule.
@@ -903,6 +930,35 @@ fn bench_crs(args: &Args, rows: &mut Vec<(&'static str, Timings)>) -> Result<(),
             run_phase12(&waf, uri, &body);
         }),
     ));
+
+    // Values with a backtick, which the `t:cmdLine` rules read again where their first output does not match, and
+    // ten values of 2 KiB with and without one.
+    let backticked = crs_body_with_backticks();
+    let plain_large = large_form_body("lorem ipsum dolor sit amet ", 76);
+    let backticked_large = large_form_body("lorem ip`sum dolor sit amet ", 73);
+    for (name, body) in [
+        ("crs/phase12_10args_backtick", &backticked),
+        ("crs/phase12_10x2k_plain", &plain_large),
+        ("crs/phase12_10x2k_backtick", &backticked_large),
+    ] {
+        let checked = phase12(&waf, uri, body);
+        if checked.interruption().is_some() {
+            return Err(format!(
+                "{name} interrupted: {:?}",
+                checked
+                    .matched_rules()
+                    .iter()
+                    .map(|matched| matched.rule.id())
+                    .collect::<Vec<_>>()
+            ));
+        }
+        rows.push((
+            name,
+            time_repetitions(args.iterations, args.repetitions, || {
+                run_phase12(&waf, uri, body);
+            }),
+        ));
+    }
     Ok(())
 }
 
