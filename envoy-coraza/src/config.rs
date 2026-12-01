@@ -160,7 +160,7 @@
 //!   `MAX_RULE_DATA_FILES`, `MAX_RULE_DATA_FILE_BYTES`, `MAX_RULE_DATA_TOTAL_BYTES`, `MAX_RULE_DATA_READ_BYTES` and
 //!   `MAX_NAME_BYTES` (4096, with the engine's 64-component rule) for rule-data names; `MAX_AUTHORITIES`; and
 //!   `MAX_REQUEST_BODY_LIMIT`/`MAX_RESPONSE_BODY_LIMIT`. The engine's `MAX_INCLUDED_FILES` is per top-level parse, so
-//!   here it applies per policy. CRS 4.30 sets no request-body limit; the engine default (128 `MiB`) is over the
+//!   here it applies per policy. CRS 4.31 sets no request-body limit; the engine default (128 `MiB`) is over the
 //!   `MAX_REQUEST_BODY_LIMIT` WASM ceiling, so every policy starts at that ceiling instead (see the body access entry
 //!   below) and a `SecRequestBodyLimit` above it is rejected. The rule caps are low because rule insertion scans for
 //!   duplicate ids, so collecting one policy is quadratic: 30,000 flat rules measured about 0.8 s natively (1.2 s with
