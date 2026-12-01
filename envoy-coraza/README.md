@@ -606,7 +606,7 @@ with the same matches and scores. What is not charged is what a rule needs for o
 gone when it is done and bounded by the policy and the largest value, never by the number of values or rules: a
 `capture` rule takes up to `G + min(G, 10)` copies of the value (`G` groups in its pattern, the whole match counted, and
 the first ten again in the operator's outputs; nine nested groups that each hold the whole value measure 19, CRS
-4.30.0's `capture` rules have at most three groups), a `multiMatch` rule one per transformation that changes the value
+4.31.0's `capture` rules have at most three groups), a `multiMatch` rule one per transformation that changes the value
 (4.3 for six), `setvar` and `setenv` at most two, `msg` and `logdata` none. This connector registers no custom body
 processor; one an embedder adds is not limited by the budget, but what it publishes is taken from what the rules have
 left, with no 64 KiB reserve. Before the budget bounded the rules, they could keep many times the body (a 4 MiB value
@@ -718,6 +718,22 @@ The baseline already sets `SecRequestBodyAccess On` and
 `SecRequestBodyLimit 13107200`. Without it, the filter's own defaults still
 inspect request bodies (see [Request body access](#request-body-access)), but
 no rule refuses a body the engine cannot parse.
+
+From CRS 4.31.0, a policy that sets `tx.allowed_methods` or
+`tx.allowed_http_versions` must wrap each entry in pipes, with a space between
+entries. The old space-separated form makes rules 911100 and 920430 match every
+request. The embedded defaults already use the new form. For example, to allow
+`PUT` and only HTTP/1.0, HTTP/1.1 and HTTP/2, set both between
+`Include crs/crs-setup.conf` and `Include crs/rules/*.conf`:
+
+```
+SecAction "id:100001,phase:1,pass,nolog,\
+    setvar:'tx.allowed_methods=|GET| |HEAD| |POST| |OPTIONS| |PUT|',\
+    setvar:'tx.allowed_http_versions=|HTTP/1.0| |HTTP/1.1| |HTTP/2|'"
+```
+
+A `directives_map` entry is one JSON string, so write the line break after the
+backslash as `\\\n` there, or write the directive on one line without the backslashes.
 
 The embedded tree differs from upstream CRS in one file:
 `crs/rules/REQUEST-905-COMMON-EXCEPTIONS.conf` is a comment-only stub. Upstream

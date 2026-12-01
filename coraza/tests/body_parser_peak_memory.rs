@@ -1582,7 +1582,7 @@ fn the_part_header_flood_case_publishes_every_header_of_every_part() {
 ///
 /// - `capture` takes `G + min(G, 10) - 1` copies for a pattern of `G` groups, the whole match counted: `Rx` copies
 ///   every group, then the operator's outputs keep the first ten. Nine nested groups that each hold the whole value
-///   make 19 (`G` = 10), and CRS 4.30.0's own capture rules have at most three groups. The constant is sized for this
+///   make 19 (`G` = 10), and CRS 4.31.0's own capture rules have at most three groups. The constant is sized for this
 ///   pattern.
 /// - `multiMatch` takes one per transformation that changes the value: 4.3 for six that all do.
 /// - These fixtures' `setvar` expansions take up to two copies (1.75 measured). Repeated references can take more.

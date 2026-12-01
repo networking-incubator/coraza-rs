@@ -791,7 +791,7 @@ earlier factory. A registered operator must be `Send` and `Sync`.
   number of values or of rules. A `capture` rule takes up to `G + min(G, 10)`
   copies of the value (one per group of its pattern, `G` counting the whole
   match, and the first ten again in the operator's outputs; nine nested groups
-  that each hold the whole value measure 19, and CRS 4.30.0's own `capture`
+  that each hold the whole value measure 19, and CRS 4.31.0's own `capture`
   rules have at most three groups), a `multiMatch` rule one per transformation
   that changes the value (4.3 for six). `setvar` expands its key and value and
   `setenv` expands its value before the write is checked against the budget,

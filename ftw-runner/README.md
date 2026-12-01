@@ -86,10 +86,11 @@ CRS_DIR=/path/to/coreruleset \
   ./testdata/crs/run-crs.sh
 ```
 
-The expected inventory is 327 files, 5231 test cases, 5237 stages and 669
-loaded rules. The raw suite is Apache-oriented and this runner does not apply
-Go's CRS overrides, so the run reports the known failures instead of passing
-completely; see [`testdata/crs/README.md`](testdata/crs/README.md).
+`CRS_DIR` is a checkout of CRS v4.31.0. The expected inventory is 336 files,
+5328 test cases, 5334 stages and 681 loaded rules. The raw suite is
+Apache-oriented and this runner does not apply Go's CRS overrides, so the run
+reports the known failures instead of passing completely; see
+[`testdata/crs/README.md`](testdata/crs/README.md).
 
 ## Self-tests
 
@@ -147,7 +148,7 @@ reaches CRS. The raw CRS expectations therefore describe Apache: `920280-3`,
 server returns 505, `920290-1` expects Apache's empty-Host 400, and `920290-4`
 expects rule 920290 to see the empty Host. Those tests fail against this
 runner. Go's own CRS harness rewrites part of that difference in
-`tests/regression/coraza-overrides.yaml`; this runner does not apply overrides.
+`testing/coreruleset/.ftw-overrides.yml`; this runner does not apply overrides.
 
 Go Coraza's middleware hands the WAF `req.URL.String()`, not the bytes on the
 wire, so the server renders the target the same way before `ProcessURI`: `<`,

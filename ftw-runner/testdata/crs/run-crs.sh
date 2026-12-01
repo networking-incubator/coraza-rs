@@ -2,14 +2,14 @@
 # Reproduce the CRS raw-suite run against the Rust FTW server.
 #
 # Required:
-#   CRS_DIR      CRS checkout at v4.30.0 (e03a4f6)
+#   CRS_DIR      CRS checkout at v4.31.0 (af4996c)
 #   CORAZA_REF   Go Coraza v3.8.1 module directory (the pinned engine)
 #
 # The runner exits non-zero when the known Apache-oriented expectations fail;
 # see README.md in this directory.
 set -eu
 
-: "${CRS_DIR:?set CRS_DIR to the CRS checkout at v4.30.0}"
+: "${CRS_DIR:?set CRS_DIR to the CRS checkout at v4.31.0}"
 : "${CORAZA_REF:?set CORAZA_REF to the Go Coraza v3.8.1 module directory}"
 
 if [ ! -d "$CORAZA_REF" ] || [ ! -f "$CORAZA_REF/coraza.conf-recommended" ]; then
@@ -17,8 +17,8 @@ if [ ! -d "$CORAZA_REF" ] || [ ! -f "$CORAZA_REF/coraza.conf-recommended" ]; the
     exit 1
 fi
 if [ ! -d "$CRS_DIR/rules" ] || [ ! -f "$CRS_DIR/crs-setup.conf.example" ] ||
-    [ ! -d "$CRS_DIR/tests/regression/tests" ]; then
-    printf 'CRS_DIR is not a CRS v4.30.0 checkout: %s\n' "$CRS_DIR" >&2
+    [ ! -d "$CRS_DIR/tests/regression/tests" ] || [ ! -d "$CRS_DIR/tests/regression/plugins" ]; then
+    printf 'CRS_DIR is not a CRS v4.31.0 checkout: %s\n' "$CRS_DIR" >&2
     exit 1
 fi
 
@@ -30,11 +30,13 @@ failed="$out/failed.txt"
 
 mkdir -p "$out"
 
-# Same composition as Go Coraza's CRS harness: engine defaults, the response
-# MIME type it sets, the CRS test settings, then the CRS configuration and
-# rules. The test settings (rule 900005) are the block from
-# tests/regression/README.md; rule 999999 makes the X-CRS-Test marker request
-# run no rules.
+# Starts like Go Coraza's CRS harness: engine defaults, the response MIME type
+# it sets, the CRS test settings, then the CRS configuration and rules. Unlike
+# Go's harness it also loads the CRS test plugins. The test settings (rule
+# 900005) are the block from tests/regression/README.md; rule 999999 makes the
+# X-CRS-Test marker request run no rules. The plugins load in the order of CRS's
+# INSTALL.md and the coraza-crs image: setup, plugin config, plugin before,
+# rules, plugin after.
 {
     printf 'Include %s/coraza.conf-recommended\n\n' "$CORAZA_REF"
     printf 'SecResponseBodyMimeType text/plain\n\n'
@@ -66,7 +68,10 @@ SecRule REQUEST_HEADERS:X-CRS-Test "@rx ^.*$" \
   ctl:ruleRemoveById=1-999999"
 SETTINGS
     printf '\nInclude %s/crs-setup.conf.example\n' "$CRS_DIR"
+    printf 'Include %s/tests/regression/plugins/*-config.conf\n' "$CRS_DIR"
+    printf 'Include %s/tests/regression/plugins/*-before.conf\n' "$CRS_DIR"
     printf 'Include %s/rules/*.conf\n' "$CRS_DIR"
+    printf 'Include %s/tests/regression/plugins/*-after.conf\n' "$CRS_DIR"
 } >"$conf"
 
 cargo build --release -p coraza --example ftw_server_async --features async-server
@@ -75,9 +80,9 @@ cd "$root/ftw-runner"
 GOWORK=off GOTOOLCHAIN=local go run . \
     --rules "$conf" \
     --test-dir "$CRS_DIR/tests/regression/tests" \
-    --expected-files 327 \
-    --expected-tests 5231 \
-    --expected-stages 5237 \
-    --expected-rules 669 \
+    --expected-files 336 \
+    --expected-tests 5328 \
+    --expected-stages 5334 \
+    --expected-rules 681 \
     --manifest "$manifest" \
     --failed-out "$failed"

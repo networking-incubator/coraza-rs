@@ -378,3 +378,22 @@ fn crs_932140_sees_a_backtick_loop_variable() {
         }
     }
 }
+
+/// CRS 4.31 932120 (PL1) matches a `PowerShell` command only after `t:cmdLine` removes the backtick. The reading that
+/// removes it is not always the one that exposes the command (Go's and `PowerShell`'s readings differ on a backtick
+/// before `n`, `0` or a newline), so the rule must be evaluated on those readings when the first misses.
+#[test]
+fn crs_932120_sees_a_powershell_command_behind_a_backtick_escape() {
+    for value in [
+        "iex \"`n`Start-Process calc\"",
+        "iex \"x`n`Start-Process calc\"",
+        "iex(\"`n`Start-Process calc\")",
+        "iex x`n`Get-Date",
+        "\"`n`Start-Process calc\"|iex",
+        "iex \"Get-Process`nx\"",
+        "iex \"1`nWrite-Output RAN\"",
+        "Start-Pro`cess`0calc",
+    ] {
+        assert_blocked_by(1, 932_120, &query(value), None, b"");
+    }
+}

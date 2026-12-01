@@ -1732,6 +1732,62 @@ mod tests {
         );
     }
 
+    /// Ids of the rules that match one `method` request with `version`, under the README's CRS policy with `snippet`
+    /// between the setup file and the rules.
+    #[cfg(feature = "embed-crs")]
+    fn crs_matches_with(snippet: &str, method: &str, version: &str) -> Vec<i32> {
+        let generation = parse_generation(
+            &serde_json::json!({
+                "directives_map": {"p": [
+                    "Include @recommended-conf", "SecRuleEngine On", "Include crs/crs-setup.conf", snippet,
+                    "Include crs/rules/*.conf"
+                ]},
+                "default_directives": "p"
+            })
+            .to_string(),
+        );
+        let mut transaction = generation.select("example.com").unwrap().waf.new_transaction();
+        transaction.process_uri("/", method, version);
+        transaction.add_request_header("Host", "example.com");
+        transaction.add_request_header("User-Agent", "curl/8.0");
+        transaction.add_request_header("Accept", "*/*");
+        drop(transaction.process_request_headers());
+        transaction.matched_rules().iter().map(|rule| rule.rule.id()).collect()
+    }
+
+    /// The README's piped `tx.allowed_methods` and `tx.allowed_http_versions` example lets a `PUT` and HTTP/2 through
+    /// 911100 and 920430, the old space-separated form makes both match, and a method outside the list still matches.
+    #[cfg(feature = "embed-crs")]
+    #[test]
+    fn the_readme_allowed_methods_example_works_with_the_embedded_crs() {
+        let snippet = include_str!("../README.md")
+            .lines()
+            .skip_while(|line| !line.starts_with("SecAction \"id:100001,"))
+            .take_while(|line| *line != "```")
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(snippet.contains("|PUT|"), "the README has the example: {snippet:?}");
+        let snippet = snippet.as_str();
+
+        let matched = crs_matches_with(snippet, "PUT", "HTTP/2");
+        assert!(
+            ![911_100, 920_430].iter().any(|id| matched.contains(id)),
+            "matched {matched:?}"
+        );
+        let matched = crs_matches_with(snippet, "PATCH", "HTTP/2");
+        assert!(
+            matched.contains(&911_100),
+            "PATCH is not in the list, matched {matched:?}"
+        );
+
+        let old_form = snippet.replace('|', "");
+        let matched = crs_matches_with(&old_form, "PUT", "HTTP/2");
+        assert!(
+            [911_100, 920_430].iter().all(|id| matched.contains(id)),
+            "matched {matched:?}"
+        );
+    }
+
     /// The embedded name of the CRS file that held rules 905100 and 905110.
     #[cfg(feature = "embed-crs")]
     const CRS_905_KEY: &str = "crs/rules/REQUEST-905-COMMON-EXCEPTIONS.conf";
