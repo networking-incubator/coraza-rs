@@ -63,12 +63,6 @@ const MAX_HEADER_VALUE_BYTES: usize = 64 * 1024;
 /// Maximum bytes accepted across one direction's headers.
 const MAX_HEADERS_BYTES: usize = 1024 * 1024;
 
-const REQUEST_BLOCK_BODY: &[u8] = b"";
-const RESPONSE_BLOCK_BODY: &[u8] = b"Upstream response blocked\n";
-const REQUEST_INCOMPLETE_BODY: &[u8] = b"Request inspection unavailable\n";
-const RESPONSE_INCOMPLETE_BODY: &[u8] = b"Response inspection unavailable\n";
-const UNSUPPORTED_BODY: &[u8] = b"Request feature is not supported\n";
-
 /// Whether a body processor reported an error on the request body of `tx`: it stopped where it failed, so what
 /// follows was not inspected, and the XML processor, which drops a document it refuses whole, kept none of it.
 fn body_processor_failed(tx: &Transaction) -> bool {
@@ -371,7 +365,6 @@ pub(crate) struct CorazaHttp {
     request_body_failed: bool,
     unread_request_body: UnreadRequestBody,
     request_mode: RequestMode,
-    request_method: String,
     request_protocol: String,
     request_body_size: usize,
     response_body_size: usize,
@@ -402,7 +395,6 @@ impl CorazaHttp {
             request_body_failed: false,
             unread_request_body: UnreadRequestBody::Absent,
             request_mode: RequestMode::Inspect,
-            request_method: String::new(),
             request_protocol: String::new(),
             request_body_size: 0,
             response_body_size: 0,
@@ -561,7 +553,6 @@ impl CorazaHttp {
         let Some(generation) = self.generation.clone() else {
             return self.reject_request(
                 503,
-                REQUEST_INCOMPLETE_BODY,
                 TerminalOutcome::InvalidLifecycle {
                     phase: "configuration",
                     status: 503,
@@ -571,7 +562,6 @@ impl CorazaHttp {
         if num_headers > MAX_HEADER_COUNT {
             return self.reject_request(
                 431,
-                REQUEST_INCOMPLETE_BODY,
                 TerminalOutcome::Incomplete {
                     phase: "request-headers",
                     status: 431,
@@ -582,7 +572,6 @@ impl CorazaHttp {
         let Ok(headers) = hostcalls::get_map_bytes(MapType::HttpRequestHeaders) else {
             return self.reject_request(
                 503,
-                REQUEST_INCOMPLETE_BODY,
                 TerminalOutcome::Incomplete {
                     phase: "request-headers-hostcall",
                     status: 503,
@@ -592,7 +581,6 @@ impl CorazaHttp {
         if !headers_within_limits(&headers, num_headers) {
             return self.reject_request(
                 431,
-                REQUEST_INCOMPLETE_BODY,
                 TerminalOutcome::Incomplete {
                     phase: "request-headers",
                     status: 431,
@@ -627,18 +615,10 @@ impl CorazaHttp {
         };
         let authority = raw_authority.as_slice();
         let Some(authority_text) = str::from_utf8(authority).ok() else {
-            return self.reject_request(
-                400,
-                REQUEST_INCOMPLETE_BODY,
-                TerminalOutcome::InvalidAuthority { status: 400 },
-            );
+            return self.reject_request(400, TerminalOutcome::InvalidAuthority { status: 400 });
         };
         let Some(normalized_authority) = normalize_authority(authority, &scheme) else {
-            return self.reject_request(
-                400,
-                REQUEST_INCOMPLETE_BODY,
-                TerminalOutcome::InvalidAuthority { status: 400 },
-            );
+            return self.reject_request(400, TerminalOutcome::InvalidAuthority { status: 400 });
         };
         let Some((policy_name, policy)) = generation.select_named(&normalized_authority) else {
             return self.unmatched_authority(generation);
@@ -652,7 +632,6 @@ impl CorazaHttp {
             Ok(None) => {
                 return self.reject_request(
                     503,
-                    REQUEST_INCOMPLETE_BODY,
                     TerminalOutcome::Incomplete {
                         phase: "request-metadata",
                         status: 503,
@@ -660,7 +639,6 @@ impl CorazaHttp {
                 );
             },
         };
-        metadata.method.clone_into(&mut self.request_method);
         metadata.protocol.clone_into(&mut self.request_protocol);
         let diagnostics_before = self.diagnostic_count();
         let prepared = prepare_transaction(self, policy, authority_text, headers, &metadata);
@@ -671,7 +649,6 @@ impl CorazaHttp {
             Err(ConnectionMetadataError::MissingClientAddress) => {
                 return self.reject_request(
                     503,
-                    REQUEST_INCOMPLETE_BODY,
                     TerminalOutcome::Incomplete {
                         phase: "request-client-address",
                         status: 503,
@@ -691,18 +668,10 @@ impl CorazaHttp {
             return Action::Continue;
         }
         if metadata.method.eq_ignore_ascii_case("CONNECT") || has_upgrade(headers) {
-            return self.reject_request(
-                501,
-                UNSUPPORTED_BODY,
-                TerminalOutcome::Unsupported("upgrade-or-connect"),
-            );
+            return self.reject_request(501, TerminalOutcome::Unsupported("upgrade-or-connect"));
         }
         if body_access && has_unsupported_content_encoding(headers) {
-            return self.reject_request(
-                415,
-                UNSUPPORTED_BODY,
-                TerminalOutcome::Unsupported("request-content-encoding"),
-            );
+            return self.reject_request(415, TerminalOutcome::Unsupported("request-content-encoding"));
         }
         self.request_body_action_after_headers(body_access, end_of_stream)
     }
@@ -711,7 +680,7 @@ impl CorazaHttp {
     /// allows that or has no policies.
     fn unmatched_authority(&mut self, generation: &Generation) -> Action {
         if generation.refuses_unmatched() {
-            return self.reject_request(421, REQUEST_INCOMPLETE_BODY, TerminalOutcome::UnmatchedAuthorityRefused);
+            return self.reject_request(421, TerminalOutcome::UnmatchedAuthorityRefused);
         }
         self.lifecycle.bypass_request();
         self.request_mode = RequestMode::Uninspected;
@@ -742,7 +711,6 @@ impl CorazaHttp {
         if body_size < self.request_body_size {
             return self.reject_request(
                 503,
-                REQUEST_INCOMPLETE_BODY,
                 TerminalOutcome::InvalidLifecycle {
                     phase: "request-body-size-regressed",
                     status: 503,
@@ -757,7 +725,6 @@ impl CorazaHttp {
         if body_size > MAX_REQUEST_BODY_BYTES {
             return self.reject_request(
                 413,
-                REQUEST_INCOMPLETE_BODY,
                 TerminalOutcome::BodyTooLarge {
                     phase: "request-body",
                     status: 413,
@@ -770,7 +737,7 @@ impl CorazaHttp {
 
         let interruption = match self.inspect_request_body(body_size, body_access) {
             Ok(interruption) => interruption,
-            Err(outcome) => return self.reject_request(503, REQUEST_INCOMPLETE_BODY, outcome),
+            Err(outcome) => return self.reject_request(503, outcome),
         };
         // The rules of the phase were stopped by the budget the root left them: the rules after the stop were not
         // evaluated, so the request is refused whatever the engine mode, as the engine's own interruption would say
@@ -780,11 +747,7 @@ impl CorazaHttp {
             .as_ref()
             .is_some_and(|tx| tx.rule_evaluation_stopped_by_memory_budget())
         {
-            return self.reject_request(
-                503,
-                REQUEST_INCOMPLETE_BODY,
-                TerminalOutcome::BodyMemoryBudgetStopped { phase: "request-body" },
-            );
+            return self.reject_request(503, TerminalOutcome::BodyMemoryBudgetStopped { phase: "request-body" });
         }
         if let Some(interruption) = interruption {
             return self.reject_interruption(&interruption, "request-body", InterruptionPhase::RequestBody);
@@ -796,16 +759,11 @@ impl CorazaHttp {
             .as_ref()
             .is_some_and(|tx| tx.request_body_stopped_by_memory_budget())
         {
-            return self.reject_request(
-                503,
-                REQUEST_INCOMPLETE_BODY,
-                TerminalOutcome::BodyMemoryBudgetStopped { phase: "request-body" },
-            );
+            return self.reject_request(503, TerminalOutcome::BodyMemoryBudgetStopped { phase: "request-body" });
         }
         if self.tx.as_ref().is_some_and(|tx| tx.arguments_limit_reached()) {
             return self.reject_request(
                 413,
-                REQUEST_INCOMPLETE_BODY,
                 TerminalOutcome::Incomplete {
                     phase: "request-body-inspection",
                     status: 413,
@@ -910,7 +868,6 @@ impl CorazaHttp {
         if !self.lifecycle.request_body() {
             return self.reject_request(
                 503,
-                REQUEST_INCOMPLETE_BODY,
                 TerminalOutcome::InvalidLifecycle {
                     phase: "request-body-before-headers",
                     status: 503,
@@ -920,7 +877,6 @@ impl CorazaHttp {
         if body_size < self.request_body_size {
             return self.reject_request(
                 503,
-                REQUEST_INCOMPLETE_BODY,
                 TerminalOutcome::InvalidLifecycle {
                     phase: "request-body-size-regressed",
                     status: 503,
@@ -931,7 +887,6 @@ impl CorazaHttp {
         if self.tx.is_none() {
             return self.reject_request(
                 503,
-                REQUEST_INCOMPLETE_BODY,
                 TerminalOutcome::InvalidLifecycle {
                     phase: "request-transaction-missing",
                     status: 503,
@@ -941,7 +896,6 @@ impl CorazaHttp {
         if body_size > MAX_REQUEST_BODY_BYTES {
             return self.reject_request(
                 413,
-                REQUEST_INCOMPLETE_BODY,
                 TerminalOutcome::BodyTooLarge {
                     phase: "request-body",
                     status: 413,
@@ -952,7 +906,6 @@ impl CorazaHttp {
         if !self.update_accounting() {
             return self.reject_request(
                 503,
-                REQUEST_INCOMPLETE_BODY,
                 TerminalOutcome::RetainedBodyBudgetExhausted { phase: "request-body" },
             );
         }
@@ -973,7 +926,6 @@ impl CorazaHttp {
         if !request_complete && !matches!(self.lifecycle.request, RequestStage::Headers | RequestStage::Body) {
             return self.reject_request(
                 503,
-                REQUEST_INCOMPLETE_BODY,
                 TerminalOutcome::InvalidLifecycle {
                     phase: "request-trailers-order",
                     status: 503,
@@ -983,7 +935,6 @@ impl CorazaHttp {
         if num_trailers > MAX_HEADER_COUNT {
             return self.reject_request(
                 431,
-                REQUEST_INCOMPLETE_BODY,
                 TerminalOutcome::Incomplete {
                     phase: "request-trailers",
                     status: 431,
@@ -993,7 +944,6 @@ impl CorazaHttp {
         let Ok(trailers) = hostcalls::get_map_bytes(MapType::HttpRequestTrailers) else {
             return self.reject_request(
                 503,
-                REQUEST_INCOMPLETE_BODY,
                 TerminalOutcome::Incomplete {
                     phase: "request-trailers-hostcall",
                     status: 503,
@@ -1003,7 +953,6 @@ impl CorazaHttp {
         if !headers_within_limits(&trailers, num_trailers) {
             return self.reject_request(
                 431,
-                REQUEST_INCOMPLETE_BODY,
                 TerminalOutcome::Incomplete {
                     phase: "request-trailers",
                     status: 431,
@@ -1039,7 +988,6 @@ impl CorazaHttp {
             return self.refuse_response(
                 502,
                 None,
-                RESPONSE_INCOMPLETE_BODY,
                 TerminalOutcome::Incomplete {
                     phase: "response-headers",
                     status: 502,
@@ -1050,7 +998,6 @@ impl CorazaHttp {
             return self.refuse_response(
                 502,
                 None,
-                RESPONSE_INCOMPLETE_BODY,
                 TerminalOutcome::Incomplete {
                     phase: "response-headers-hostcall",
                     status: 502,
@@ -1061,7 +1008,6 @@ impl CorazaHttp {
             return self.refuse_response(
                 502,
                 None,
-                RESPONSE_INCOMPLETE_BODY,
                 TerminalOutcome::Incomplete {
                     phase: "response-headers",
                     status: 502,
@@ -1082,7 +1028,6 @@ impl CorazaHttp {
             return self.refuse_response(
                 502,
                 None,
-                RESPONSE_INCOMPLETE_BODY,
                 TerminalOutcome::Incomplete {
                     phase: "response-status",
                     status: 502,
@@ -1100,18 +1045,12 @@ impl CorazaHttp {
             return Action::Continue;
         }
         if status == 101 {
-            return self.refuse_response(
-                501,
-                None,
-                UNSUPPORTED_BODY,
-                TerminalOutcome::Unsupported("response-upgrade"),
-            );
+            return self.refuse_response(501, None, TerminalOutcome::Unsupported("response-upgrade"));
         }
         if !self.lifecycle.begin_response() {
             return self.refuse_response(
                 503,
                 None,
-                RESPONSE_INCOMPLETE_BODY,
                 TerminalOutcome::InvalidLifecycle {
                     phase: "response-headers-order",
                     status: 503,
@@ -1145,12 +1084,7 @@ impl CorazaHttp {
             .as_deref()
             .is_some_and(|tx| tx.response_body_access() && tx.is_response_body_processable());
         if inspects_body && has_unsupported_content_encoding(headers) {
-            return self.refuse_response(
-                502,
-                None,
-                RESPONSE_INCOMPLETE_BODY,
-                TerminalOutcome::Unsupported("response-content-encoding"),
-            );
+            return self.refuse_response(502, None, TerminalOutcome::Unsupported("response-content-encoding"));
         }
         // Phase 4 runs now when no body will be inspected; otherwise the headers wait for the body's verdict.
         if end_of_stream || !inspects_body {
@@ -1181,7 +1115,6 @@ impl CorazaHttp {
             return self.refuse_response(
                 503,
                 None,
-                RESPONSE_INCOMPLETE_BODY,
                 TerminalOutcome::InvalidLifecycle {
                     phase: "response-body-before-headers",
                     status: 503,
@@ -1192,7 +1125,6 @@ impl CorazaHttp {
             return self.refuse_response(
                 502,
                 None,
-                RESPONSE_INCOMPLETE_BODY,
                 TerminalOutcome::InvalidLifecycle {
                     phase: "response-body-size-regressed",
                     status: 502,
@@ -1205,7 +1137,6 @@ impl CorazaHttp {
             return self.refuse_response(
                 502,
                 None,
-                RESPONSE_INCOMPLETE_BODY,
                 TerminalOutcome::BodyTooLarge {
                     phase: "response-body",
                     status: 502,
@@ -1217,7 +1148,6 @@ impl CorazaHttp {
             return self.refuse_response(
                 503,
                 None,
-                RESPONSE_INCOMPLETE_BODY,
                 TerminalOutcome::RetainedBodyBudgetExhausted { phase: "response-body" },
             );
         }
@@ -1249,7 +1179,6 @@ impl CorazaHttp {
             return self.refuse_response(
                 503,
                 None,
-                RESPONSE_INCOMPLETE_BODY,
                 TerminalOutcome::InvalidLifecycle {
                     phase: "response-trailers-order",
                     status: 503,
@@ -1260,7 +1189,6 @@ impl CorazaHttp {
             return self.refuse_response(
                 502,
                 None,
-                RESPONSE_INCOMPLETE_BODY,
                 TerminalOutcome::Incomplete {
                     phase: "response-trailers",
                     status: 502,
@@ -1271,7 +1199,6 @@ impl CorazaHttp {
             return self.refuse_response(
                 502,
                 None,
-                RESPONSE_INCOMPLETE_BODY,
                 TerminalOutcome::Incomplete {
                     phase: "response-trailers-hostcall",
                     status: 502,
@@ -1282,7 +1209,6 @@ impl CorazaHttp {
             return self.refuse_response(
                 502,
                 None,
-                RESPONSE_INCOMPLETE_BODY,
                 TerminalOutcome::Incomplete {
                     phase: "response-trailers",
                     status: 502,
@@ -1316,7 +1242,7 @@ impl CorazaHttp {
             // The check of the root after the phase can fail first when the rules were stopped (the reserve a stopped
             // parse leaves them can outlast the body copies that are released), which is still the stop of the rules.
             Err(_) if rules_stopped => return self.refuse_response_budget_stopped(),
-            Err(outcome) => return self.refuse_response(503, None, RESPONSE_INCOMPLETE_BODY, outcome),
+            Err(outcome) => return self.refuse_response(503, None, outcome),
         };
         // The rules of the phase were stopped by the budget the root left them: the response is replaced, whatever the
         // engine mode, as a request is refused.
@@ -1410,27 +1336,21 @@ impl CorazaHttp {
         Ok(interruption)
     }
 
-    fn send_local_response(status: u32, headers: Vec<(&str, &str)>, body: Option<&[u8]>) -> Action {
+    fn send_local_response(status: u32, headers: Vec<(&str, &str)>) -> Action {
         // Keep the stream held if Envoy cannot construct the local reply.
-        if let Err(status) = hostcalls::send_http_response(status, headers, body) {
+        if let Err(status) = hostcalls::send_http_response(status, headers, Some(&[])) {
             log_error(&format!("envoy-coraza: failed to send local response: {status:?}"));
         }
         Action::Pause
     }
 
-    /// Sends the local reply that refuses this stream, without a body for a `HEAD` request, a 204 or 304, or a
-    /// redirect.
-    fn send_refusal(&self, status: u16, location: Option<&str>, body: &[u8]) -> Action {
-        let mut headers = vec![
-            ("content-type", "text/plain; charset=utf-8"),
-            ("cache-control", "no-store"),
-        ];
+    /// Sends the local reply that refuses this stream: the status, and a redirect's `location`, without a body.
+    fn send_refusal(status: u16, location: Option<&str>) -> Action {
+        let mut headers = vec![("cache-control", "no-store")];
         if let Some(location) = location {
             headers.push(("location", location));
         }
-        let no_body =
-            location.is_some() || status == 204 || status == 304 || self.request_method.eq_ignore_ascii_case("HEAD");
-        Self::send_local_response(u32::from(status), headers, Some(if no_body { &[] } else { body }))
+        Self::send_local_response(u32::from(status), headers)
     }
 
     fn reject_interruption(
@@ -1443,14 +1363,14 @@ impl CorazaHttp {
         self.request_mode = RequestMode::Replied;
         self.record_interruption(interruption, state_phase, status);
         self.finish_once(TerminalOutcome::Denied { phase, status });
-        self.send_refusal(status, location, REQUEST_BLOCK_BODY)
+        Self::send_refusal(status, location)
     }
 
-    fn reject_request(&mut self, status: u16, body: &[u8], outcome: TerminalOutcome) -> Action {
+    fn reject_request(&mut self, status: u16, outcome: TerminalOutcome) -> Action {
         self.request_mode = RequestMode::Replied;
         self.log_connector_decision(true, &outcome, status);
         self.finish_once(outcome);
-        self.send_refusal(status, None, body)
+        Self::send_refusal(status, None)
     }
 
     /// Fails the request closed after a hostcall error on a property that feeds inspection.
@@ -1464,7 +1384,6 @@ impl CorazaHttp {
         ));
         self.reject_request(
             503,
-            REQUEST_INCOMPLETE_BODY,
             TerminalOutcome::Incomplete {
                 phase: "request-property-hostcall",
                 status: 503,
@@ -1475,17 +1394,11 @@ impl CorazaHttp {
     /// Refuses the upstream response with a local reply, which Envoy sends to the client in its place: the response
     /// headers are still held, so nothing of the response has reached the client. From here on every response callback
     /// pauses, also when the reply could not be sent, since what arrives is upstream's.
-    fn refuse_response(
-        &mut self,
-        status: u16,
-        location: Option<&str>,
-        body: &'static [u8],
-        outcome: TerminalOutcome,
-    ) -> Action {
+    fn refuse_response(&mut self, status: u16, location: Option<&str>, outcome: TerminalOutcome) -> Action {
         self.response_mode = ResponseMode::Refused;
         self.log_connector_decision(true, &outcome, status);
         self.finish_once(outcome);
-        self.send_refusal(status, location, body)
+        Self::send_refusal(status, location)
     }
 
     /// Refuses a response that the memory budget stopped the inspection of, whether its parser or its rules.
@@ -1493,7 +1406,6 @@ impl CorazaHttp {
         self.refuse_response(
             502,
             None,
-            RESPONSE_INCOMPLETE_BODY,
             TerminalOutcome::BodyMemoryBudgetStopped { phase: "response-body" },
         )
     }
@@ -1506,12 +1418,7 @@ impl CorazaHttp {
     ) -> Action {
         let (status, location) = interruption_reply(interruption);
         self.record_interruption(interruption, state_phase, status);
-        self.refuse_response(
-            status,
-            location,
-            RESPONSE_BLOCK_BODY,
-            TerminalOutcome::Denied { phase, status },
-        )
+        self.refuse_response(status, location, TerminalOutcome::Denied { phase, status })
     }
 
     fn finish_once(&mut self, outcome: TerminalOutcome) {
@@ -2163,7 +2070,7 @@ mod tests {
             phase: "response-headers",
             status: 502,
         };
-        assert_eq!(stream.refuse_response(502, None, b"", outcome.clone()), Action::Pause);
+        assert_eq!(stream.refuse_response(502, None, outcome.clone()), Action::Pause);
         assert_eq!(stream.response_mode, ResponseMode::Refused);
         assert_eq!(stream.final_outcome, Some(outcome));
         assert_eq!(stream.response_headers(0, false), Action::Pause, "upstream headers");
@@ -2917,8 +2824,7 @@ mod scripted_host_tests {
 
     use super::{
         CorazaHttp, Interruption, InterruptionPhase, RequestStage, ResponseStage, TerminalOutcome, MAX_HEADER_COUNT,
-        MAX_REQUEST_BODY_BYTES, MAX_RESPONSE_BODY_BYTES, MAX_ROOT_RETAINED_BODY_BYTES, REQUEST_BLOCK_BODY,
-        RESPONSE_BLOCK_BODY, RESPONSE_INCOMPLETE_BODY, UNSUPPORTED_BODY,
+        MAX_REQUEST_BODY_BYTES, MAX_RESPONSE_BODY_BYTES, MAX_ROOT_RETAINED_BODY_BYTES,
     };
     use crate::{config::Config, policy::Generation, test_hostcalls};
 
@@ -3289,6 +3195,16 @@ mod scripted_host_tests {
         let count = script_request("a.example", "http");
         assert_eq!(stream.on_http_request_headers(count, true), Action::Pause);
         assert_eq!(test_hostcalls::local_reply_statuses(), [403], "the IP rule denies");
+        assert_status_only(&only_reply("rule denial"), 403, "rule denial");
+    }
+
+    #[test]
+    fn a_request_the_connector_refuses_is_a_status_without_a_body() {
+        let mut stream = ip_deny_stream();
+        let count = script_request("a.example", "http");
+        test_hostcalls::remove_property("source.address");
+        assert_eq!(stream.on_http_request_headers(count, true), Action::Pause);
+        assert_status_only(&only_reply("missing client address"), 503, "missing client address");
     }
 
     #[test]
@@ -6137,18 +6053,28 @@ mod scripted_host_tests {
         replies.into_iter().next().expect("one reply")
     }
 
-    /// Asserts that `stream` answered `action` with exactly one local reply, of `status` and `body`, that can be
-    /// cached by no one, and that no response callback after it lets anything through: what follows is upstream's.
-    fn refused_once(stream: &mut CorazaHttp, action: Action, status: u32, body: &[u8], label: &str) {
-        assert_eq!(action, Action::Pause, "{label}");
-        let reply = only_reply(label);
-        assert_eq!((reply.status, reply.body.as_slice()), (status, body), "{label}");
+    /// Asserts that `reply` is a refusal of `status`: no body, no `content-type` and `cache-control: no-store`.
+    fn assert_status_only(reply: &test_hostcalls::LocalReply, status: u32, label: &str) {
+        assert_eq!((reply.status, reply.body.as_slice()), (status, &b""[..]), "{label}");
+        assert!(
+            !reply.headers.iter().any(|(name, _)| name == "content-type"),
+            "{label}: {reply:?}"
+        );
         assert!(
             reply
                 .headers
                 .contains(&("cache-control".to_owned(), b"no-store".to_vec())),
             "{label}: {reply:?}"
         );
+    }
+
+    /// Asserts that `stream` answered `action` with exactly one local reply, of `status`, with no body and no
+    /// `content-type`, that can be cached by no one, and that no response callback after it lets anything through:
+    /// what follows is upstream's.
+    fn refused_once(stream: &mut CorazaHttp, action: Action, status: u32, label: &str) {
+        assert_eq!(action, Action::Pause, "{label}");
+        let reply = only_reply(label);
+        assert_status_only(&reply, status, label);
         assert!(
             !reply.headers.iter().any(|(name, _)| name == "location"),
             "{label}: {reply:?}"
@@ -6165,7 +6091,7 @@ mod scripted_host_tests {
 
     #[test]
     fn every_refusal_at_the_response_headers_is_one_local_reply() {
-        type Case<'a> = (&'a str, &'a str, &'a [(&'a str, &'a [u8])], bool, u32, &'a [u8]);
+        type Case<'a> = (&'a str, &'a str, &'a [(&'a str, &'a [u8])], bool, u32);
         let cases: [Case<'_>; 10] = [
             (
                 "phase-3 denial",
@@ -6173,7 +6099,6 @@ mod scripted_host_tests {
                 &[(":status", b"200"), ("content-type", b"text/plain"), ("x-deny", b"3")],
                 false,
                 502,
-                RESPONSE_BLOCK_BODY,
             ),
             (
                 "phase-3 denial of a HEAD response",
@@ -6181,7 +6106,6 @@ mod scripted_host_tests {
                 &[(":status", b"200"), ("content-type", b"text/plain"), ("x-deny", b"3")],
                 true,
                 502,
-                b"",
             ),
             (
                 "phase-3 denial of a 204",
@@ -6189,7 +6113,6 @@ mod scripted_host_tests {
                 &[(":status", b"204"), ("x-deny", b"3")],
                 true,
                 502,
-                RESPONSE_BLOCK_BODY,
             ),
             (
                 "phase-3 denial of a 304",
@@ -6197,7 +6120,6 @@ mod scripted_host_tests {
                 &[(":status", b"304"), ("x-deny", b"3")],
                 true,
                 502,
-                RESPONSE_BLOCK_BODY,
             ),
             (
                 "phase-3 denial of an empty 200",
@@ -6205,7 +6127,6 @@ mod scripted_host_tests {
                 &[(":status", b"200"), ("content-length", b"0"), ("x-deny", b"3")],
                 true,
                 502,
-                RESPONSE_BLOCK_BODY,
             ),
             (
                 "compressed body of an inspected type",
@@ -6217,7 +6138,6 @@ mod scripted_host_tests {
                 ],
                 false,
                 502,
-                RESPONSE_INCOMPLETE_BODY,
             ),
             (
                 "phase-4 denial of a body that is not inspected",
@@ -6229,7 +6149,6 @@ mod scripted_host_tests {
                 ],
                 false,
                 502,
-                RESPONSE_BLOCK_BODY,
             ),
             (
                 "phase-4 denial of a HEAD response",
@@ -6237,23 +6156,15 @@ mod scripted_host_tests {
                 &[(":status", b"200"), ("content-type", b"text/plain"), ("x-deny", b"4")],
                 true,
                 502,
-                b"",
             ),
-            ("upgrade", "GET", &[(":status", b"101")], false, 501, UNSUPPORTED_BODY),
-            (
-                "no status",
-                "GET",
-                &[("content-type", b"text/plain")],
-                false,
-                502,
-                RESPONSE_INCOMPLETE_BODY,
-            ),
+            ("upgrade", "GET", &[(":status", b"101")], false, 501),
+            ("no status", "GET", &[("content-type", b"text/plain")], false, 502),
         ];
-        for (label, method, headers, end_of_stream, status, body) in cases {
+        for (label, method, headers, end_of_stream, status) in cases {
             let mut stream = requested(method);
             test_hostcalls::set_response_headers(headers);
             let action = stream.on_http_response_headers(headers.len(), end_of_stream);
-            refused_once(&mut stream, action, status, body, label);
+            refused_once(&mut stream, action, status, label);
         }
     }
 
@@ -6269,7 +6180,7 @@ mod scripted_host_tests {
             ];
             test_hostcalls::set_response_headers(&headers);
             let action = stream.on_http_response_headers(headers.len(), false);
-            refused_once(&mut stream, action, status, b"", &deny);
+            refused_once(&mut stream, action, status, &deny);
         }
     }
 
@@ -6277,17 +6188,11 @@ mod scripted_host_tests {
     fn response_headers_that_cannot_be_read_are_refused_with_one_local_reply() {
         let mut stream = requested("GET");
         let action = stream.on_http_response_headers(MAX_HEADER_COUNT + 1, false);
-        refused_once(&mut stream, action, 502, RESPONSE_INCOMPLETE_BODY, "too many headers");
+        refused_once(&mut stream, action, 502, "too many headers");
         // The scripted host has no response header map to hand over.
         let mut stream = requested("GET");
         let action = stream.on_http_response_headers(1, false);
-        refused_once(
-            &mut stream,
-            action,
-            502,
-            RESPONSE_INCOMPLETE_BODY,
-            "header hostcall failed",
-        );
+        refused_once(&mut stream, action, 502, "header hostcall failed");
     }
 
     #[test]
@@ -6307,33 +6212,21 @@ mod scripted_host_tests {
         let mut stream = begin("GET");
         test_hostcalls::set_response_body(b"a secret");
         let action = stream.on_http_response_body(8, true);
-        refused_once(&mut stream, action, 502, RESPONSE_BLOCK_BODY, "phase-4 body denial");
+        refused_once(&mut stream, action, 502, "phase-4 body denial");
 
         let mut stream = begin("GET");
         let action = stream.on_http_response_body(MAX_RESPONSE_BODY_BYTES + 1, false);
-        refused_once(
-            &mut stream,
-            action,
-            502,
-            RESPONSE_INCOMPLETE_BODY,
-            "over the connector's ceiling",
-        );
+        refused_once(&mut stream, action, 502, "over the connector's ceiling");
 
         let mut stream = begin("GET");
         assert_eq!(stream.on_http_response_body(10, false), Action::Pause, "held");
         let action = stream.on_http_response_body(5, false);
-        refused_once(&mut stream, action, 502, RESPONSE_INCOMPLETE_BODY, "a body that shrank");
+        refused_once(&mut stream, action, 502, "a body that shrank");
 
         // The scripted host has no response body to hand over.
         let mut stream = begin("GET");
         let action = stream.on_http_response_body(8, true);
-        refused_once(
-            &mut stream,
-            action,
-            503,
-            RESPONSE_INCOMPLETE_BODY,
-            "body hostcall failed",
-        );
+        refused_once(&mut stream, action, 503, "body hostcall failed");
 
         let (mut stream, root) = requested_beside("GET", 0);
         test_hostcalls::set_response_headers(&inspected);
@@ -6344,53 +6237,29 @@ mod scripted_host_tests {
         );
         root.set(MAX_ROOT_RETAINED_BODY_BYTES);
         let action = stream.on_http_response_body(8, false);
-        refused_once(
-            &mut stream,
-            action,
-            503,
-            RESPONSE_INCOMPLETE_BODY,
-            "a root without room",
-        );
+        refused_once(&mut stream, action, 503, "a root without room");
 
         let mut stream = requested("GET");
         let action = stream.on_http_response_body(8, true);
-        refused_once(
-            &mut stream,
-            action,
-            503,
-            RESPONSE_INCOMPLETE_BODY,
-            "a body before its headers",
-        );
+        refused_once(&mut stream, action, 503, "a body before its headers");
 
         let mut stream = requested("GET");
         let action = stream.on_http_response_trailers(0);
-        refused_once(
-            &mut stream,
-            action,
-            503,
-            RESPONSE_INCOMPLETE_BODY,
-            "trailers before headers",
-        );
+        refused_once(&mut stream, action, 503, "trailers before headers");
 
         let mut stream = begin("GET");
         let action = stream.on_http_response_trailers(MAX_HEADER_COUNT + 1);
-        refused_once(&mut stream, action, 502, RESPONSE_INCOMPLETE_BODY, "too many trailers");
+        refused_once(&mut stream, action, 502, "too many trailers");
 
         // The scripted host has no response trailer map to hand over.
         let mut stream = begin("GET");
         let action = stream.on_http_response_trailers(1);
-        refused_once(
-            &mut stream,
-            action,
-            502,
-            RESPONSE_INCOMPLETE_BODY,
-            "trailer hostcall failed",
-        );
+        refused_once(&mut stream, action, 502, "trailer hostcall failed");
 
-        // A HEAD request gets no body in its reply.
+        // A HEAD request is refused like any other.
         let mut stream = begin("HEAD");
         let action = stream.on_http_response_body(MAX_RESPONSE_BODY_BYTES + 1, false);
-        refused_once(&mut stream, action, 502, b"", "HEAD over the connector's ceiling");
+        refused_once(&mut stream, action, 502, "HEAD over the connector's ceiling");
     }
 
     #[test]
@@ -6538,11 +6407,7 @@ mod scripted_host_tests {
             "",
         ] {
             let (reply, outcome) = request_redirect(target);
-            assert_eq!(
-                (reply.status, reply.body.as_slice()),
-                (403, REQUEST_BLOCK_BODY),
-                "{target:?}"
-            );
+            assert_eq!((reply.status, reply.body.as_slice()), (403, &b""[..]), "{target:?}");
             assert!(
                 !reply.headers.iter().any(|(name, _)| name == "location"),
                 "{target:?}: {reply:?}"
@@ -6565,12 +6430,12 @@ mod scripted_host_tests {
 
     #[test]
     fn a_response_side_redirect_target_that_is_no_header_value_is_refused_with_403() {
-        for (target, status, location, body) in [
-            ("/login?next=a%0D%0A", 302, Some(&b"/login?next=a%0D%0A"[..]), &b""[..]),
-            ("/a\r\nSet-Cookie: x=1", 403, None, RESPONSE_BLOCK_BODY),
-            ("/a\nb", 403, None, RESPONSE_BLOCK_BODY),
-            ("/a\0b", 403, None, RESPONSE_BLOCK_BODY),
-            ("", 403, None, RESPONSE_BLOCK_BODY),
+        for (target, status, location) in [
+            ("/login?next=a%0D%0A", 302, Some(&b"/login?next=a%0D%0A"[..])),
+            ("/a\r\nSet-Cookie: x=1", 403, None),
+            ("/a\nb", 403, None),
+            ("/a\0b", 403, None),
+            ("", 403, None),
         ] {
             let mut stream = requested("GET");
             let interruption = Interruption {
@@ -6588,7 +6453,7 @@ mod scripted_host_tests {
                 Action::Pause
             );
             let reply = only_reply(target);
-            assert_eq!((reply.status, reply.body.as_slice()), (status, body), "{target:?}");
+            assert_eq!((reply.status, reply.body.as_slice()), (status, &b""[..]), "{target:?}");
             let sent = reply
                 .headers
                 .iter()
@@ -6691,7 +6556,7 @@ mod scripted_host_tests {
             ("x-deny-response", b"yes"),
         ]);
         let action = stream.on_http_response_headers(3, false);
-        refused_once(&mut stream, action, 502, RESPONSE_BLOCK_BODY, "phase-4 header rule");
+        refused_once(&mut stream, action, 502, "phase-4 header rule");
     }
 
     #[test]

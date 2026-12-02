@@ -487,17 +487,16 @@ response headers, in a body chunk, at the end of the body or at its trailers:
 * a `101` upgrade response, with 501;
 * a response the filter cannot read, with 502 or 503.
 
-Every reply carries `cache-control: no-store`. A reply with a body also
-carries `content-type: text/plain; charset=utf-8`; Envoy removes that header
-from a reply with an empty body, such as one for a `HEAD` request or a
-redirect. The body names its kind:
-`Upstream response blocked` for a rule, `Response inspection unavailable` for
-a response the filter could not inspect, and `Request feature is not supported`
-for a 101. A reply has no body for a `HEAD` request, a reply status of 204 or
-304, or a redirect. Envoy sends a
-local reply issued on the response path straight to the client, without
-running the encoder filters, so headers that other filters add on the response
-path, such as security headers, are absent on a refused response. The reply
+Every reply carries `cache-control: no-store`, has no body, and the filter sets
+no `content-type` on it, whatever refused the response, so a client sees the
+status, and a redirect's `location`, and nothing of the reason. Envoy adds
+`content-type: application/grpc` to the reply to a gRPC request, and a
+`local_reply_config` with a `body_format` on the HTTP connection manager can add
+a body. A client never sees the reason: the outcome is in the connector's
+decision warnings and its filter state (see [Observability](#observability)).
+Envoy sends a local reply issued on the response path straight to the client,
+without running the encoder filters, so headers that other filters add on the
+response path, such as security headers, are absent on a refused response. The reply
 ends the stream, so a request body still arriving never reaches the backend
 (see [Request body access](#request-body-access)). After the reply the filter
 releases nothing more of the upstream response or of the request, even when
@@ -512,7 +511,8 @@ with `application/grpc+` (the match is case-sensitive, and
 status), Envoy turns every local reply into a trailers-only gRPC response:
 HTTP 200 with `grpc-status` set from the reply's status, so a rule's 403
 becomes `grpc-status: 7` (`PERMISSION_DENIED`) and the 502 of a body the filter
-could not read becomes `grpc-status: 14` (`UNAVAILABLE`). A client sees the
+could not read becomes `grpc-status: 14` (`UNAVAILABLE`). The reply has no
+body, so it carries no `grpc-message`. A client sees the
 refusal as a gRPC error, but monitoring that counts HTTP statuses sees 200, not
 the status the rule chose. Refusals in the request phase already behaved this
 way; a response-phase refusal now does too, since earlier builds rewrote a

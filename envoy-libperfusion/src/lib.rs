@@ -180,17 +180,10 @@ impl LibperfusionHttp {
         self.config.rejects_incomplete(mode)
     }
 
-    /// Sends a generic request-side rejection and marks the stream terminal.
-    fn reject_request(&mut self, status: u32, message: &'static [u8]) -> Action {
+    /// Sends a request-side rejection, a status without a body, and marks the stream terminal.
+    fn reject_request(&mut self, status: u32) -> Action {
         log::warn!("libperfusion: request outcome=reject status={status}");
-        if let Err(error) = self.send_http_response(
-            status,
-            vec![
-                ("content-type", "text/plain; charset=utf-8"),
-                ("cache-control", "no-store"),
-            ],
-            Some(message),
-        ) {
+        if let Err(error) = self.send_http_response(status, vec![("cache-control", "no-store")], Some(b"")) {
             // Without a local reply only a held stream keeps the request from the upstream.
             log::error!("libperfusion: rejection reply failed: {error:?}");
             self.request_state = RequestState::Held;
@@ -202,7 +195,7 @@ impl LibperfusionHttp {
 
     /// Sends the configured request attack response.
     fn block_request(&mut self) -> Action {
-        self.reject_request(403, b"Request blocked by security policy\n")
+        self.reject_request(403)
     }
 
     /// Rewrites held response headers before the response is released.
@@ -214,14 +207,13 @@ impl LibperfusionHttp {
             }
         }
         self.set_http_response_header(":status", Some("502"))?;
-        self.set_http_response_header("content-type", Some("text/plain; charset=utf-8"))?;
         self.set_http_response_header("cache-control", Some("no-store"))?;
         Ok(())
     }
 
-    /// Replaces the held response body with a generic message.
+    /// Empties the held response body.
     fn replace_blocked_response_body(&self, size: usize) -> Result<(), Status> {
-        self.set_http_response_body(0, size, b"Upstream response blocked\n")
+        self.set_http_response_body(0, size, b"")
     }
 
     /// Holds the stream after a failed response rewrite so the original response is never released.
@@ -246,14 +238,10 @@ impl LibperfusionHttp {
 
     /// Strips the held or released body chunk after blocking a response.
     fn continue_blocked_response_body(&mut self, body_size: usize, end_of_stream: bool) -> Action {
-        let stripped = if end_of_stream {
-            if body_size > 0 {
-                self.replace_blocked_response_body(body_size)
-            } else {
-                Ok(())
-            }
+        let stripped = if end_of_stream && body_size == 0 {
+            Ok(())
         } else {
-            self.set_http_response_body(0, body_size, b"")
+            self.replace_blocked_response_body(body_size)
         };
         if let Err(status) = stripped {
             self.hold_response("strip", status);
@@ -310,7 +298,7 @@ impl LibperfusionHttp {
         }
         if let Some(reason) = inspection.incomplete() {
             if self.reject_incomplete(self.request_mode()) {
-                return self.reject_request(reason.status_code(), b"Request inspection incomplete\n");
+                return self.reject_request(reason.status_code());
             }
         }
         Self::report_inspection("request", self.request_mode(), inspection);
@@ -458,7 +446,7 @@ impl HttpContext for LibperfusionHttp {
         }
         if let Some(reason) = incomplete {
             if self.reject_incomplete(self.request_mode()) {
-                return self.reject_request(reason.status_code(), b"Request inspection incomplete\n");
+                return self.reject_request(reason.status_code());
             }
         }
         if self.request_state == RequestState::Streaming {
@@ -495,7 +483,7 @@ impl HttpContext for LibperfusionHttp {
                     .as_ref()
                     .and_then(Inspection::incomplete)
                     .unwrap_or(Incomplete::BodyUnavailable);
-                return self.reject_request(reason.status_code(), b"Request inspection incomplete\n");
+                return self.reject_request(reason.status_code());
             }
             if let Some(inspection) = self.request.as_ref() {
                 Self::report_inspection("request", self.request_mode(), inspection);
@@ -513,7 +501,7 @@ impl HttpContext for LibperfusionHttp {
                     .as_ref()
                     .and_then(Inspection::incomplete)
                     .unwrap_or(Incomplete::BodyUnavailable);
-                return self.reject_request(reason.status_code(), b"Request inspection incomplete\n");
+                return self.reject_request(reason.status_code());
             }
             if let Some(inspection) = self.request.as_ref() {
                 Self::report_inspection("request", self.request_mode(), inspection);
@@ -568,14 +556,7 @@ impl HttpContext for LibperfusionHttp {
         let reject_headers = has_detection && self.response_mode() == Mode::Block
             || incomplete.is_some() && self.reject_incomplete(self.response_mode());
         if reject_headers && streaming && !end_of_stream {
-            match self.send_http_response(
-                502,
-                vec![
-                    ("content-type", "text/plain; charset=utf-8"),
-                    ("cache-control", "no-store"),
-                ],
-                Some(b"Upstream response blocked\n"),
-            ) {
+            match self.send_http_response(502, vec![("cache-control", "no-store")], Some(b"")) {
                 Ok(()) => {
                     self.response_state = ResponseState::Done;
                     log::warn!("libperfusion: response outcome=blocked status=502");

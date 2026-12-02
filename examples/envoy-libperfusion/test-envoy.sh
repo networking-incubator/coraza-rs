@@ -47,6 +47,17 @@ check_status() {
     [[ $actual == "$expected" ]] || fail "$description returned HTTP $actual, expected $expected"
 }
 
+# Checks that a refusal's body, written to `$1` by `request`, is empty and that its headers, in `$1.headers`, have no
+# `content-type` except the one in `$REFUSED_CONTENT_TYPE`, which Envoy adds to the reply to a gRPC request: a refusal
+# is a status without a body.
+check_empty_body() {
+    local content_type
+    [[ ! -s $1 ]] || fail "$2 returned a body"
+    content_type=$(grep --ignore-case '^content-type:' "$1.headers" | tr -d '\r' || true)
+    [[ -z $content_type || ${content_type,,} == "content-type: ${REFUSED_CONTENT_TYPE:-}" ]] \
+        || fail "$2 carried a content-type: $content_type"
+}
+
 # Creates an exactly 8 MiB text body with a detector probe in its final bytes.
 make_large_body_with_tail() {
     local destination=$1
@@ -78,7 +89,7 @@ make_large_nul_body_with_tail() {
 request() {
     local output=$1
     shift
-    curl --silent --show-error --output "$output" --write-out '%{http_code}' "$@"
+    curl --silent --show-error --output "$output" --dump-header "$output.headers" --write-out '%{http_code}' "$@"
 }
 
 wait_for_envoy() {
@@ -114,8 +125,10 @@ status=$(request "$temp_dir/response" --request POST --data-urlencode 'query=hel
 check_status 200 "$status" 'Istio-compatible clean request body'
 status=$(request "$temp_dir/response" --header 'x-untrusted: <script>alert(1)</script>' http://127.0.0.1:10000/)
 check_status 403 "$status" 'Istio-compatible blocked request header'
+check_empty_body "$temp_dir/response" 'Istio-compatible blocked request header'
 status=$(request "$temp_dir/response" --data-urlencode 'query=1 UNION SELECT password FROM users' http://127.0.0.1:10000/echo)
 check_status 403 "$status" 'Istio-compatible blocked request body'
+check_empty_body "$temp_dir/response" 'Istio-compatible blocked request body'
 status=$(request "$temp_dir/response" http://127.0.0.1:10000/health)
 check_status 200 "$status" 'request after Istio-compatible body rejection'
 "${compose[@]}" down >/dev/null
@@ -198,6 +211,7 @@ dd if=/dev/zero of="$temp_dir/upload-too-large" bs=1048576 count=9 status=none
 status=$(request "$temp_dir/response" --request POST --header 'content-type: application/octet-stream' \
     --data-binary "@$temp_dir/upload-too-large" http://127.0.0.1:10000/upload)
 check_status 413 "$status" '9 MiB upload'
+check_empty_body "$temp_dir/response" '9 MiB upload'
 
 "${compose[@]}" down >/dev/null
 ENVOY_CONFIG=envoy.yaml "${compose[@]}" up --detach
@@ -217,30 +231,33 @@ fi
 ENVOY_CONFIG=envoy-response-blocking.yaml "${compose[@]}" up --detach
 wait_for_envoy
 
-status=$(request "$temp_dir/response" --dump-header "$temp_dir/headers" --http2-prior-knowledge \
+status=$(request "$temp_dir/response" --http2-prior-knowledge \
     --header 'content-type: application/grpc' --header 'te: trailers' \
     --data-binary "@$temp_dir/grpc-request" \
     http://127.0.0.1:10000/gateway_api_conformance.echo_basic.grpcecho.GrpcEcho/Echo)
 check_status 200 "$status" 'blocked gRPC response'
-if ! grep --ignore-case --quiet '^grpc-status: 14' "$temp_dir/headers"; then
+REFUSED_CONTENT_TYPE=application/grpc check_empty_body "$temp_dir/response" 'blocked gRPC response'
+if ! grep --ignore-case --quiet '^grpc-status: 14' "$temp_dir/response.headers"; then
     fail 'blocked gRPC response did not return the local UNAVAILABLE status'
 fi
 
 status=$(request "$temp_dir/response" http://127.0.0.1:10000/health)
 check_status 200 "$status" 'request after blocked gRPC response'
 
-status=$(request "$temp_dir/response" --dump-header "$temp_dir/headers" \
+status=$(request "$temp_dir/response" \
     'http://127.0.0.1:10000/?q=%253Cscript%253Ealert(1)%253C%252Fscript%253E')
 check_status 502 "$status" 'reflected response-body XSS'
+check_empty_body "$temp_dir/response" 'reflected response-body XSS'
 if grep --quiet --fixed-strings 'alert(1)' "$temp_dir/response"; then
     fail 'blocked response body leaked the XSS payload'
 fi
 
-status=$(request "$temp_dir/response" --dump-header "$temp_dir/headers" \
+status=$(request "$temp_dir/response" \
     --header 'x-echo-set-header: set-cookie:preview=%253Cscript%253Ealert(1)%253C%252Fscript%253E' \
     http://127.0.0.1:10000/)
 check_status 502 "$status" 'reflected response-header XSS'
-if grep --ignore-case --quiet '^set-cookie:' "$temp_dir/headers"; then
+check_empty_body "$temp_dir/response" 'reflected response-header XSS'
+if grep --ignore-case --quiet '^set-cookie:' "$temp_dir/response.headers"; then
     fail 'blocked response retained an upstream Set-Cookie header'
 fi
 
