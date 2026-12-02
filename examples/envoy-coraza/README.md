@@ -64,7 +64,8 @@ The filter answers every response it refuses with a local reply when it
 decides (see
 [Refused responses](../../envoy-coraza/README.md#refused-responses)). The
 runner checks that each kind of refusal reaches the client within two seconds
-with its documented status and without a byte of the upstream response: a
+with its documented status, no body, no `content-type` (a gRPC reply has Envoy's
+`application/grpc`) and not a byte of the upstream response: a
 `HEAD` response, a 204, a 304 and an empty 200 that rule 104 denies at their
 headers; a gzip-encoded `text/plain` response (502); a phase-4 rule of the
 `p4.local` policy that denies on a `TX` variable a phase-3 rule set, for a body
@@ -72,8 +73,8 @@ that policy does not inspect (502); an
 inspected body of 1 MiB + 1 byte sent in 64 KiB writes (502), beside one of
 exactly 1 MiB that passes; a response that rule 104 denies at its headers,
 which is 502 over plain HTTP and, for an HTTP/2 request with
-`content-type: application/grpc`, HTTP 200 with `grpc-status: 14` and
-`grpc-message: Upstream response blocked`; and, in the CRS run, a `HEAD`
+`content-type: application/grpc`, HTTP 200 with `grpc-status: 14` and no
+`grpc-message`; and, in the CRS run, a `HEAD`
 request for a 500 page on `crs2.local`, a CRS policy at paranoia level 2 where
 rule 959100 denies in phase 4 (403). The `redir.local` policy redirects with a
 target built from a query argument on the request side (rule 120) and on the

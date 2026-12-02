@@ -45,7 +45,7 @@ command -v python3 >/dev/null 2>&1 || fail 'python3 is required for chunked requ
 request() {
     local output=$1
     shift
-    curl --silent --show-error --output "$output" --write-out '%{http_code}' "$@"
+    curl --silent --show-error --output "$output" --dump-header "$output.headers" --write-out '%{http_code}' "$@"
 }
 
 request_with_trailer() {
@@ -201,18 +201,24 @@ PY
 }
 
 # Requests what the filter refuses on the response path and checks that the client gets `expected` at once, with no
-# byte of what the backend sent: a refused response must neither hang until Envoy's idle timeout nor leak.
+# byte of what the backend sent and no body at all: a refused response must neither hang until Envoy's idle timeout
+# nor leak. It carries no `content-type` either, except the `application/grpc` Envoy adds to the reply to a gRPC
+# request, which the caller allows with REFUSED_CONTENT_TYPE.
 check_refused_response() {
     local expected=$1
     local label=$2
     shift 2
-    local result status seconds
+    local result status seconds size content_type
     result=$(curl --silent --show-error --max-time 10 --output "$temp_dir/refused" \
-        --dump-header "$temp_dir/refused-headers" --write-out '%{http_code} %{time_total}' "$@") \
+        --dump-header "$temp_dir/refused-headers" --write-out '%{http_code} %{time_total} %{size_download}' "$@") \
         || fail "$label: the request failed"
-    read -r status seconds <<<"$result"
+    read -r status seconds size <<<"$result"
     check_status "$expected" "$status" "$label"
     awk -v seconds="$seconds" 'BEGIN { exit !(seconds < 2) }' || fail "$label took ${seconds}s"
+    [[ $size == 0 ]] || fail "$label carried a body of $size bytes"
+    content_type=$(grep --ignore-case '^content-type:' "$temp_dir/refused-headers" | tr -d '\r' || true)
+    [[ -z $content_type || ${content_type,,} == "content-type: ${REFUSED_CONTENT_TYPE:-}" ]] \
+        || fail "$label carried a content-type: $content_type"
     if grep --quiet --ignore-case --fixed-strings --regexp=LEAK-MARKER --regexp=secret \
         "$temp_dir/refused" "$temp_dir/refused-headers"; then
         fail "$label leaked upstream response bytes"
@@ -224,6 +230,13 @@ check_status() {
     local actual=$2
     local label=$3
     [[ $actual == "$expected" ]] || fail "$label returned HTTP $actual, expected $expected"
+}
+
+# Checks that a refusal's body, written to `$1` by `request`, is empty and that its headers, in `$1.headers`, have no
+# `content-type`: a refusal is a status without a body.
+check_empty_body() {
+    [[ ! -s $1 ]] || fail "$2 carried a body"
+    ! grep --quiet --ignore-case '^content-type:' "$1.headers" || fail "$2 carried a content-type"
 }
 
 backend_count() {
@@ -379,6 +392,7 @@ check_status 200 "$status" 'normal request after aborted held request'
 before=$(backend_count /phase1-deny)
 status=$(request "$temp_dir/response" http://127.0.0.1:10001/phase1-deny)
 check_status 403 "$status" 'phase-1 request denial'
+check_empty_body "$temp_dir/response" 'phase-1 request denial'
 [[ $(backend_count /phase1-deny) == "$before" ]] || fail 'phase-1 denied request reached the backend'
 
 status=$(request "$temp_dir/response" http://127.0.0.1:10001/echo)
@@ -423,6 +437,7 @@ before=$(backend_count /phase2-deny)
 status=$(request "$temp_dir/response" --header 'content-type: application/x-www-form-urlencoded' \
     --data-binary "@$temp_dir/deny-body" http://127.0.0.1:10001/phase2-deny)
 check_status 403 "$status" 'phase-2 request denial'
+check_empty_body "$temp_dir/response" 'phase-2 request denial'
 [[ $(backend_count /phase2-deny) == "$before" ]] || fail 'phase-2 denied request reached the backend'
 
 for size in 31 32 33; do
@@ -437,6 +452,7 @@ for size in 31 32 33; do
     expected=200
     (( size >= 32 )) && expected=413
     check_status "$expected" "$status" "Reject request body at N=$size"
+    (( size < 32 )) || check_empty_body "$temp_dir/response" "Reject request body at N=$size"
 
     status=$(request "$temp_dir/response" "http://127.0.0.1:10001/bytes/$size")
     check_status 200 "$status" "ProcessPartial response body at N=$size"
@@ -446,6 +462,7 @@ for size in 31 32 33; do
     expected=200
     (( size >= 32 )) && expected=500
     check_status "$expected" "$status" "Reject response body at N=$size"
+    (( size < 32 )) || check_empty_body "$temp_dir/response" "Reject response body at N=$size"
 done
 
 # Another spelling of reject.local still selects its policy.
@@ -456,10 +473,10 @@ for host in reject.local. reject.local:1; do
     check_status 413 "$status" "Reject request body for Host: $host"
 done
 
-status=$(request "$temp_dir/response" --dump-header "$temp_dir/headers" \
-    http://127.0.0.1:10001/response-deny)
+status=$(request "$temp_dir/response" http://127.0.0.1:10001/response-deny)
 check_status 502 "$status" 'phase-4 response body denial'
-if grep --ignore-case --quiet -E '^(x-upstream-secret|set-cookie):' "$temp_dir/headers"; then
+check_empty_body "$temp_dir/response" 'phase-4 response body denial'
+if grep --ignore-case --quiet -E '^(x-upstream-secret|set-cookie):' "$temp_dir/response.headers"; then
     fail 'response denial leaked an upstream sensitive header'
 fi
 if grep --quiet --fixed-strings 'secret' "$temp_dir/response"; then
@@ -553,16 +570,18 @@ check_status 200 "$status" 'inspected body of exactly 1 MiB in 64 KiB writes'
 # Envoy answers a local reply to a gRPC request (content-type application/grpc) with HTTP 200 and a grpc-status, here
 # 14 (UNAVAILABLE) for rule 104's 502, so a refused response keeps the status its rule chose only for plain HTTP.
 # Rule 104 denies at the response headers; earlier builds rewrote such a response in place, and kept 502. A
-# request-phase refusal also gives 200 with a grpc-status, but only a response-phase one carries this grpc-message.
+# request-phase refusal also gives 200 with a grpc-status. The reply has no body, so neither carries a grpc-message.
 check_refused_response 502 'phase-4 header denial of a plain HTTP response' 'http://127.0.0.1:10001/text/20?deny=1'
 printf '\0\0\0\0\0' >"$temp_dir/grpc-message"
-check_refused_response 200 'phase-4 header denial of a gRPC response' --http2-prior-knowledge --request POST \
+REFUSED_CONTENT_TYPE=application/grpc check_refused_response 200 'phase-4 header denial of a gRPC response' \
+    --http2-prior-knowledge --request POST \
     --header 'content-type: application/grpc' --header 'te: trailers' --data-binary "@$temp_dir/grpc-message" \
     'http://127.0.0.1:10001/text/20?deny=1'
 grep --quiet --ignore-case '^grpc-status: 14' "$temp_dir/refused-headers" \
     || fail 'the refused gRPC response did not carry grpc-status 14'
-grep --quiet --ignore-case '^grpc-message: Upstream response blocked' "$temp_dir/refused-headers" \
-    || fail 'the refused gRPC response did not carry the response-phase grpc-message'
+if grep --quiet --ignore-case '^grpc-message:' "$temp_dir/refused-headers"; then
+    fail 'the refused gRPC response carried a grpc-message'
+fi
 
 # A redirect target from a macro reaches the Location header percent-encoded, so CR and LF cannot split the reply.
 for target in 'r?next=a%0d%0aSet-Cookie:%20x=1' 'status/200?deny=1&u=a%0d%0aSet-Cookie:%20x=1'; do

@@ -40,10 +40,9 @@ curl -i --header 'content-type: application/json' \
   http://localhost:10000/
 ```
 
-Both requests should return HTTP 403 with the generic body
-`Request blocked by security policy`. This profile also rejects incomplete
-inspection. A body above its 8 MiB plugin cap receives 413. The route and
-listener limits must be increased together when changing this profile; the
+Both requests should return HTTP 403 with no body. This profile also rejects
+incomplete inspection. A body above its 8 MiB plugin cap receives 413. The route
+and listener limits must be increased together when changing this profile; the
 plugin cannot cap memory Envoy allocates before a callback.
 
 To let a test request reach the upstream while blocking an unsafe response:
@@ -69,10 +68,10 @@ curl -i -H 'x-echo-set-header: set-cookie:preview=%253Cscript%253Ealert(1)%253C%
 This unsafe response header should also produce HTTP 502. Stop the example when
 finished with `docker compose down`.
 
-With a direction set to block, request detections return a generic 403 and
-blocked upstream responses become a generic 502. The 502 replaces the upstream
-body and headers. SQLi/XSS signals and incomplete-coverage reasons are logged
-without logging request or response contents.
+With a direction set to block, request detections return a 403 and
+blocked upstream responses become a 502, each with no body. The 502 replaces the
+upstream body and headers. SQLi/XSS signals and incomplete-coverage reasons are
+logged without logging request or response contents.
 
 ## Verify the running filter
 
