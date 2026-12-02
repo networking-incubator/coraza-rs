@@ -23,7 +23,7 @@ indexmap = "2.14.2"
 # Single Proxy-Wasm SDK source for both Envoy filters: the Kuadrant fork wraps
 # hostcall returns in Result so host failures can fail closed.
 proxy-wasm = { git = "https://github.com/Kuadrant/proxy-wasm-rust-sdk", rev = "6ceedbbdd07a048a65d197c9bbb1f950884561fb" }
-toml = "=1.2.2"
+toml = "=1.2.3"
 
 [workspace.lints.rust]
 dead_code = "deny"
