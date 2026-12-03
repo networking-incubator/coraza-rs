@@ -246,8 +246,18 @@ disallowed_methods = "deny"
 # Wrapping arithmetic on attacker-controlled sizes and offsets would be silent; a
 # release build must trap instead. This is a security trade for speed, so the
 # performance gate must re-measure it.
+# LTO is a code-generation choice only; overflow checks stay on. No per-package
+# profile override or RUSTFLAGS may turn them off: libperfusion's release_profile
+# test only sees this profile as applied to its own test crate.
+# opt-level stays 3: "s"/"z" shrink the Wasm module but cost 7 % to 2x per request
+# (measured on V8). Do not set panic here: wasm32-wasip1 already aborts, and native
+# embedders rely on unwinding. Do not set strip: the symbol names name the frames of
+# a Wasm trap in the Envoy log.
+# If a binaryen tool (wasm-opt, wasm-merge) is used, never pass
+# --ignore-implicit-traps or --traps-never-happen: they remove fail-closed traps.
 [profile.release]
 overflow-checks = true
+lto = "thin"
 
 [workspace.lints.rustdoc]
 broken_intra_doc_links = "deny"

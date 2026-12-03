@@ -90,6 +90,7 @@ test:
 	$(MAKE) parity-manifest-check
 	cargo test --workspace $(_NOCAPTURE)
 	cargo test -p coraza --features host-operators,validate-schema $(_NOCAPTURE)
+	cargo test --release -p libperfusion --test release_profile $(_NOCAPTURE)
 
 conformance-check:
 	cargo xtask conformance-check
