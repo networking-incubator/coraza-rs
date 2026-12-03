@@ -10,7 +10,8 @@ This repository uses GitHub Actions to block risky changes early.
 - Tests: `make test` runs the corpus, table, conformance and parity-manifest
   checks, the workspace tests with default features, and then a second
   `cargo test -p coraza` pass with the `host-operators,validate-schema` umbrella
-  feature set, so the feature-gated operators keep their tests.
+  feature set, so the feature-gated operators keep their tests. It ends with a
+  `--release` test that fails if the release profile turns overflow checks off.
 - `envoy-wasm`: builds the `wasm32-wasip1` filter and runs its shell-based
   integration checks against the Envoy image pinned by digest in the compose
   files. The harness fails when the example configuration lacks a setting that the connector README's
