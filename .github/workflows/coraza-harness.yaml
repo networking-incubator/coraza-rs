@@ -39,6 +39,9 @@ jobs:
       - name: Record Go toolchain
         run: go version
 
+      - name: Lint Go modules
+        run: make go-lint
+
       - name: Run Go harness checks
         run: make go-harness-check
 
@@ -59,6 +62,33 @@ jobs:
 
       - name: Run Coraza example tests
         run: make coraza-example-test
+
+  coraza-e2e:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust
+        uses: $/.github/actions/setup-rust
+        with:
+          cache-suffix: coraza-e2e
+
+      - name: Set up Go toolchain
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: e2e/go.mod
+          cache: false
+
+      - name: Record Go toolchain
+        run: go version
+
+      - name: Run Coraza e2e suite through Envoy
+        run: make coraza-e2e
 
   ftw-smoke:
     runs-on: ubuntu-24.04

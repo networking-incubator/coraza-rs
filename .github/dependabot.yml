@@ -50,6 +50,28 @@ updates:
       prefix: "deps"
       include: "scope"
 
+  - package-ecosystem: "docker-compose"
+    directories:
+      - "/e2e"
+      - "/examples/envoy-coraza"
+      - "/examples/envoy-libperfusion"
+    cooldown:
+      default-days: 7
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    groups:
+      envoy:
+        group-by: dependency-name
+        patterns:
+          - "envoyproxy/envoy"
+    labels:
+      - "dependencies"
+      - "docker"
+    commit-message:
+      prefix: "deps"
+      include: "scope"
+
   - package-ecosystem: "github-actions"
     directory: "/"
     cooldown:
@@ -75,6 +97,7 @@ updates:
       - "/benchmarks/coraza/go"
       - "/coraza/tests/go_profiles/exporter"
       - "/coraza/tests/go_multipart/regenerate"
+      - "/e2e"
     cooldown:
       default-days: 7
     schedule:
@@ -84,6 +107,7 @@ updates:
       - dependency-name: "github.com/corazawaf/coraza/v3"
     groups:
       go-coraza:
+        group-by: dependency-name
         patterns:
           - "github.com/corazawaf/coraza/v3"
     labels:
