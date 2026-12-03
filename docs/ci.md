@@ -12,8 +12,8 @@ This repository uses GitHub Actions to block risky changes early.
   `cargo test -p coraza` pass with the `host-operators,validate-schema` umbrella
   feature set, so the feature-gated operators keep their tests.
 - `envoy-wasm`: builds the `wasm32-wasip1` filter and runs its shell-based
-  integration checks against the pinned Envoy 1.40.0 image. The harness fails
-  when the example configuration lacks a setting that the connector README's
+  integration checks against the Envoy image pinned by digest in the compose
+  files. The harness fails when the example configuration lacks a setting that the connector README's
   "Required Envoy configuration" table marks as set, and checks that a
   client-supplied `X-Forwarded-For` does not reach `REMOTE_ADDR`, that
   respelled hosts keep their policy, that invalid authorities are refused with
@@ -103,12 +103,23 @@ where downloaded tool integrity is enforced.
 
 ### `Coraza harness`
 
-- `go-harness`: checks the isolated Go benchmark module in
-  `benchmarks/coraza/go` with `gofmt -l`, `go vet`, `go test` and
-  `go run ./cmd/checkresolve`. The Go toolchain comes from that module's
-  `go.mod`, and commands run with `GOWORK=off GOTOOLCHAIN=local` so an ambient
-  workspace or implicit toolchain download cannot change the resolved engine.
+- `go-harness`: runs `make go-lint` (`gofmt -l` and `go vet` over every Go
+  module in the repository), then checks the isolated Go benchmark module in
+  `benchmarks/coraza/go` with `go test` and `go run ./cmd/checkresolve`. The
+  Go toolchain comes from `coraza/tests/go_multipart/regenerate/go.mod`, the
+  highest requirement of the modules, and commands run with
+  `GOWORK=off GOTOOLCHAIN=local` so an ambient workspace or implicit toolchain
+  download cannot change the resolved engine.
 - `coraza-examples`: runs the async FTW example server tests.
+- `coraza-e2e`: runs `make coraza-e2e`, which builds the `envoy-coraza` WASM
+  and runs the upstream Coraza e2e suite through Envoy and httpbin started with
+  `docker compose`. The stack binds the fixed host ports 8080 (Envoy) and 8081
+  (httpbin); `ENVOY_CORAZA_WASM` overrides the WASM path (the make target sets it
+  from `CARGO_TARGET_DIR`), `-keep` leaves the stack running and `-render-only`
+  only writes `e2e/.gen/envoy.yaml`, both flags passed to `go run .` in `e2e/`.
+  Only one run per host is supported: the compose project name
+  (`coraza-rs-e2e`) and the ports are fixed, so a second concurrent run replaces
+  the first one's containers.
 - `tests` also replays Go Coraza's acceptance corpus against this crate:
   `coraza/tests/go_operators.rs` runs the 29-file operator corpus in
   `coraza/tests/go_operators`, and `coraza/tests/go_profiles_replay.rs` replays
@@ -157,11 +168,11 @@ where downloaded tool integrity is enforced.
   ignored or forced-fail results. The result manifest is uploaded. It needs no
   CRS checkout.
 
-Six modules have their own `go.mod` — `ftw-runner`, `benchmarks/coraza/go`,
+Seven modules have their own `go.mod` — `ftw-runner`, `benchmarks/coraza/go`,
 `benchmarks/coraza/coordinator`, `coraza/tests/go_profiles/exporter`,
-`coraza/tests/go_multipart/regenerate` and `xtask/tools` — and none is part of the
+`coraza/tests/go_multipart/regenerate`, `xtask/tools` and `e2e` — and none is part of the
 Cargo workspace. The `go-harness` job's setup step installs the toolchain the
-multipart regenerator's `go.mod` names, the newest requirement of the three; the
+multipart regenerator's `go.mod` names, the newest requirement of the seven; the
 exporter is built on demand by the fixture regeneration command, and
 `go-fixtures-check --require-go` (in `make go-harness-check`) runs the regenerator.
 
@@ -200,10 +211,12 @@ make lint-extra
 make test
 make crs-fetch
 make test-envoy-wasm-crs
+make go-lint
 make go-harness-check
 make ftw-runner-check
 make coraza-example-test
 make ftw-smoke
+make coraza-e2e
 make audit
 make coverage-check
 ```

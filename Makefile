@@ -18,6 +18,7 @@ CORAZA_RUST_BUILD_CMD ?=
 CORAZA_RUST_DRIVER_CMD ?=
 CORAZA_GO_BUILD_CMD ?=
 CORAZA_GO_DRIVER_CMD ?=
+GO_MODULES = $(patsubst go.mod,.,$(patsubst %/go.mod,%,$(shell git ls-files --cached --others --exclude-standard 'go.mod' '*/go.mod')))
 
 # CRS state lives in envoy-coraza/crs-fetch.sh: the tracked pin
 # (envoy-coraza/crs.pin) is the single source of truth and the fetched tree
@@ -27,7 +28,7 @@ ifneq ($(V),)
   _NOCAPTURE := -- --nocapture
 endif
 
-.PHONY: all build build-envoy-wasm build-envoy-wasm-crs test-envoy-wasm-crs run-envoy-crs build-envoy-wasm-image crs-fetch crs-clean crs-restamp check clean test conformance-check conformance-refresh parity-manifest-check parity-differential go-harness-check coraza-coordinator-check coraza-parity coraza-bench ftw-runner-check coraza-example-test ftw-smoke lint lint-extra audit coverage-check fmt doc setup-hooks help
+.PHONY: all build build-envoy-wasm build-envoy-wasm-crs test-envoy-wasm-crs run-envoy-crs build-envoy-wasm-image crs-fetch crs-clean crs-restamp check clean test conformance-check conformance-refresh parity-manifest-check parity-differential go-lint go-harness-check coraza-coordinator-check coraza-parity coraza-bench ftw-runner-check coraza-example-test ftw-smoke coraza-e2e lint lint-extra audit coverage-check fmt doc setup-hooks help
 
 all: build fmt lint lint-extra test audit coverage-check
 
@@ -106,10 +107,14 @@ parity-differential:
 	cargo test -p libperfusion --test oracle_differential -- --ignored --nocapture
 	cargo test -p libperfusion --test generated_differential -- --ignored --nocapture
 
+go-lint:
+	@set -e; mods="$(GO_MODULES)"; \
+	test -n "$$mods" || { echo "go-lint: no Go modules found" >&2; exit 1; }; \
+	files="$$(gofmt -l $$mods)"; \
+	if [ -n "$$files" ]; then printf '%s\n' "$$files"; exit 1; fi; \
+	for d in $$mods; do echo "go vet $$d"; (cd $$d && GOWORK=off GOTOOLCHAIN=local go vet ./...); done
+
 go-harness-check:
-	@files="$$(cd benchmarks/coraza/go && gofmt -l .)"; \
-	if [ -n "$$files" ]; then printf '%s\n' "$$files"; exit 1; fi
-	cd benchmarks/coraza/go && GOWORK=off GOTOOLCHAIN=local go vet ./...
 	cd benchmarks/coraza/go && GOWORK=off GOTOOLCHAIN=local go test ./...
 	cd coraza/tests/go_profiles/exporter && GOWORK=off GOTOOLCHAIN=local go mod download
 	cd coraza/tests/go_multipart/regenerate && GOWORK=off GOTOOLCHAIN=local go mod download
@@ -117,9 +122,6 @@ go-harness-check:
 	cd benchmarks/coraza/go && GOWORK=off GOTOOLCHAIN=local go run ./cmd/checkresolve
 
 coraza-coordinator-check:
-	@files="$$(cd benchmarks/coraza/coordinator && gofmt -l .)"; \
-	if [ -n "$$files" ]; then printf '%s\n' "$$files"; exit 1; fi
-	cd benchmarks/coraza/coordinator && GOWORK=off GOTOOLCHAIN=local go vet ./...
 	cd benchmarks/coraza/coordinator && GOWORK=off GOTOOLCHAIN=local go test ./...
 
 coraza-parity:
@@ -149,9 +151,6 @@ coraza-bench:
 		GOWORK=off GOTOOLCHAIN=local go run . bench
 
 ftw-runner-check:
-	@files="$$(cd ftw-runner && gofmt -l .)"; \
-	if [ -n "$$files" ]; then printf '%s\n' "$$files"; exit 1; fi
-	cd ftw-runner && GOWORK=off GOTOOLCHAIN=local go vet ./...
 	cd ftw-runner && GOWORK=off GOTOOLCHAIN=local go test ./...
 
 coraza-example-test:
@@ -169,6 +168,9 @@ ftw-smoke:
 		--manifest "$(abspath $(FTW_MANIFEST))"
 	@python3 -c 'import json, sys; m = json.load(open(sys.argv[1])); bad = [k for k in ("failed", "skipped", "ignored", "forced_failed") if m["results"][k]]; (sys.exit("FTW smoke failed: %s %s" % (m["failures"], bad)) if (not m["ok"] or bad) else None)' "$(abspath $(FTW_MANIFEST))"
 	@python3 -c 'import json, sys; m = json.load(open(sys.argv[1])); incomplete = [k for k in ("files", "tests", "stages") if m["counts"][k]["selected"] != m["counts"][k]["inventory"]]; (sys.exit("FTW smoke incomplete counts: %s" % incomplete) if incomplete else None)' "$(abspath $(FTW_MANIFEST))"
+
+coraza-e2e: build-envoy-wasm
+	cd e2e && ENVOY_CORAZA_WASM="$(abspath $(CARGO_TARGET_DIR))/wasm32-wasip1/release/envoy_coraza.wasm" GOWORK=off GOTOOLCHAIN=local go run .
 
 # -------------------------------------------------------------------
 # Quality
@@ -260,8 +262,9 @@ help:
 	@echo "  test       verify corpus and run all tests"
 	@echo "  parity-manifest-check  verify the parity C and Go pins, SQL dispatch hash and Go license hash"
 	@echo "  parity-differential   run pinned C/Go corpus and generated-byte parity gates"
-	@echo "  go-harness-check      verify Go fixtures, then gofmt, vet, test and resolution-check the Go benchmark module"
-	@echo "  coraza-coordinator-check  gofmt, vet and test the Coraza benchmark coordinator"
+	@echo "  go-lint               gofmt and go vet every Go module"
+	@echo "  go-harness-check      verify Go fixtures, then test and resolution-check the Go benchmark module"
+	@echo "  coraza-coordinator-check  test the Coraza benchmark coordinator"
 	@echo "  coraza-parity         validate identities and run the correctness parity gate"
 	@echo "  coraza-bench          run the correctness gate and the paired timing protocol"
 	@echo "    CORAZA_WORKLOADS=...  workload directory (default: $(CORAZA_WORKLOADS))"
@@ -273,10 +276,11 @@ help:
 	@echo "    CORAZA_PARITY_CMD=...   parity runner command (default: go run ./cmd/parity)"
 	@echo "    CORAZA_RUST_DRIVER_CMD=... / CORAZA_GO_DRIVER_CMD=...  prebuilt driver commands"
 	@echo "    CORAZA_RUST_BUILD_CMD=... / CORAZA_GO_BUILD_CMD=...    build commands with driver commands"
-	@echo "  ftw-runner-check      gofmt, vet and test the FTW runner module"
+	@echo "  ftw-runner-check      test the FTW runner module"
 	@echo "  coraza-example-test   run the async FTW example server tests"
 	@echo "  ftw-smoke             run strict FTW conformance against the smoke fixtures"
 	@echo "    FTW_MANIFEST=...      result manifest path (default: $(FTW_MANIFEST))"
+	@echo "  coraza-e2e            build the Envoy WASM and run the upstream Coraza e2e suite through Envoy (needs docker compose)"
 	@echo ""
 	@echo "Quality:"
 	@echo "  lint       clippy + rustfmt check + license header check"

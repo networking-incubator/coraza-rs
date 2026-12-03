@@ -1,0 +1,18 @@
+name: coraza-rs-e2e
+
+services:
+  httpbin:
+    image: mccutchen/go-httpbin:2.25.0@sha256:20739736d4eb8dc1b998dff701f437b8bd62dcc46492bd0d861e89890ca36500
+    ports:
+      - "127.0.0.1:8081:8080"
+
+  envoy:
+    image: envoyproxy/envoy:v1.40.0@sha256:459f2a6404c340fe6afccd69d85527012d47f3c036765493e6f8f3113fa384de
+    command: ["-c", "/etc/envoy/envoy.yaml", "--log-level", "warning"]
+    depends_on:
+      - httpbin
+    ports:
+      - "127.0.0.1:8080:10001"
+    volumes:
+      - ./.gen/envoy.yaml:/etc/envoy/envoy.yaml:ro
+      - ${ENVOY_CORAZA_WASM:-../target/wasm32-wasip1/release/envoy_coraza.wasm}:/etc/envoy/envoy_coraza.wasm:ro

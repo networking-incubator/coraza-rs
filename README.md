@@ -17,6 +17,7 @@ detecting.
 | [`envoy-coraza/`](envoy-coraza/README.md) | Envoy Proxy-Wasm HTTP filter backed by the `coraza` crate. Every build embeds Go Coraza's recommended fail-closed baseline as `@recommended-conf`; an optional build also embeds a pinned OWASP CRS release. |
 | `examples/envoy-libperfusion/` | Local Envoy and Istio examples for the filter. |
 | `examples/envoy-coraza/` | Standalone Envoy lifecycle harness for the Coraza filter, including an embedded-CRS run. |
+| `e2e/` | Runs the upstream Coraza e2e suite against the `envoy-coraza` filter in Envoy and httpbin through `docker compose`; run it with `make coraza-e2e`. |
 | `xtask/` | Internal commands for checking and refreshing pinned corpora and generated tables. |
 | `docs/` | CI, performance, and design documentation. |
 | `.github/workflows/` | Build, test, parity, fuzz, coverage, and supply-chain workflows. |
