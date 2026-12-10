@@ -266,10 +266,13 @@ impl Transaction {
             return false;
         };
         // Go lower-cases the key with its simple mapping, so a pattern keeps the case it was written with.
-        let key = lowercase_like_go(key);
-        targets
-            .iter()
-            .any(|(removed_variable, exception)| *removed_variable == variable && exception.matches_lowered(&key))
+        // This runs per selected value, and most targets name another variable (CRS 941010 puts a
+        // `REQUEST_FILENAME` one on many rules), so the key is lower-cased only once a target names this one.
+        let mut lowered = None;
+        targets.iter().any(|(removed_variable, exception)| {
+            *removed_variable == variable
+                && exception.matches_lowered(lowered.get_or_insert_with(|| lowercase_like_go(key)))
+        })
     }
 }
 
@@ -377,6 +380,31 @@ mod tests {
             }),
             Some(81),
             "only the removed key is skipped"
+        );
+    }
+
+    #[test]
+    fn targets_for_two_variables_each_remove_only_their_own_keys() {
+        let rules = "SecAction \"id:80,phase:1,pass,\
+                     ctl:ruleRemoveTargetById=81;REQUEST_HEADERS:X-Skip,ctl:ruleRemoveTargetById=81;ARGS:Foo\"\n\
+                     SecRule ARGS|REQUEST_HEADERS \"@contains bad\" \"id:81,phase:1,deny\"";
+
+        // Each target removes its own key, whatever case the request spells it in.
+        assert_eq!(
+            interrupting_rule(rules, |transaction| {
+                transaction.add_get_argument("FOO", "bad");
+                transaction.add_request_header("x-skip", "bad");
+            }),
+            None
+        );
+        // The same names under the other variable are still inspected.
+        assert_eq!(
+            interrupting_rule(rules, |transaction| transaction.add_get_argument("x-skip", "bad")),
+            Some(81)
+        );
+        assert_eq!(
+            interrupting_rule(rules, |transaction| transaction.add_request_header("Foo", "bad")),
+            Some(81)
         );
     }
 
