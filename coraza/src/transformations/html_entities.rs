@@ -91,7 +91,8 @@ fn unescape_reference(input: &[u8], output: &mut Vec<u8>) -> usize {
     if input.get(i) == Some(&b';') {
         i += 1;
     }
-    let Some(name) = input.get(1..i) else {
+    let Some(name) = input.get(1..i).filter(|name| !name.is_empty()) else {
+        // No reference has an empty name, and a run of '&' would search the table once for each.
         output.push(b'&');
         return 1;
     };
@@ -2388,6 +2389,13 @@ mod tests {
             ("%24&lcub;j&#110;di", "%24{jndi"),
             ("&amp", "&"),
             ("&ampx", "&x"),
+            ("&", "&"),
+            ("&&&&", "&&&&"),
+            ("a & b && c", "a & b && c"),
+            ("&;", "&;"),
+            ("&;&lt;&", "&;<&"),
+            ("&&amp;&", "&&&"),
+            ("& lt;", "& lt;"),
             ("&notin;&notit;", "∉¬it;"),
             ("&#x41&#66;&#xZZ;", "AB&#xZZ;"),
             ("&unknown;&lt", "&unknown;<"),
