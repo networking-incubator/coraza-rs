@@ -88,6 +88,15 @@ adding them requires a shared-corpus fixture first.
   `@detectSQLi` flags short numeric booleans such as `1 or id`, `1 or 1` and
   `1 or 2`, including the false positives `5 or more` and `2019 or 2020`. Cases are
   pinned in `libperfusion/tests/regressions.rs`.
+- `@detectSQLi` control bytes. This one is an engine deviation, not a detector
+  class: a value the detector misses that holds `0x01` to `0x08` or `0x0E` to `0x1F`
+  is checked once more with those bytes read as spaces, so `1<0x01>or<0x01>1=1`
+  matches; Go Coraza and libinjection read it as one word. Only the operator
+  retries: a direct `libperfusion` caller, such as `envoy-libperfusion`, still
+  misses it. That SQL Server reads these bytes as blanks was not confirmed on a
+  database: sqlmap's `space2mssqlblank` tamper script uses `0x01` to `0x0F`, and
+  `0x10` to `0x1F` rest on secondary sources. Cases are pinned in
+  `coraza/src/operators/detection.rs`.
 - Body-limit `Reject` under `SecRuleEngine DetectionOnly`. Go Coraza sets a blocking
   interruption even in detection-only mode; this port records
   `would_be_interruption` and inspects the bytes retained up to the limit.
