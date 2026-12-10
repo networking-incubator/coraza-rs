@@ -36,6 +36,8 @@ must state which side was observed.
 | `raw-0043` | `1cdd835eb77c2bd1acb9003388a4c91e9b294fd01a2fed1b7701b1381f84701a` | SQLi miss | SQLi hit, fingerprint `sc` | Narrowed `#` comment whitelist; minimizes to a `#` shape. |
 | `raw-0060` | `f39efb68b9bee584cd30dcf85698b40f92cd709d48dec013d0ab919ca7f412c6` | SQLi miss | SQLi hit, fingerprint `sc` | As above. |
 | `raw-0075` | `35d086a03bd3f4508cb19796b772c6faadd39d3aa1e1969ddf130f9ab7a2e06d` | SQLi miss | SQLi hit, fingerprint `sc` | As above. |
+| `raw-0185` | `6604812e380cd8d60ac1ba1aa625a046a5bef04607db400cbf0b309c339d0659` | SQLi miss | SQLi hit, fingerprint `sc` | As above. |
+| `raw-0197` | `149a459ddfe6a630af91d971882e832a8c67552820cb82b3dc92a57ba9bd3e9c` | SQLi miss | SQLi hit, fingerprint `sc` | As above. |
 | `raw-0227` | `dc7bb8a43bc5b39a14663709e677b83f978ba3c54c1425552de5e83e207cbf81` | SQLi miss | SQLi hit, fingerprint `sc` | As above. |
 | `raw-0292` | `245ac590dddc9898908c6d974085e33488a08219c48957278145049618d69b38` | SQLi miss | SQLi hit, fingerprint `sc` | As above. |
 | `raw-0365` | `58c14b7bcbc569d32c0a70b54939c2c97aa53d4cfd68e17f7e933d515bf87527` | SQLi miss | SQLi hit, fingerprint `sc` | As above. |
@@ -71,9 +73,17 @@ engine case ID or fixture hash yet, so they are not rows in the table above;
 adding them requires a shared-corpus fixture first.
 
 - `#` comment whitelist narrowed. Cases: `raw-0043`, `raw-0060`, `raw-0075`,
-  `raw-0227`, `raw-0292`, `raw-0365`, `raw-0373`.
-- `--` comment whitelist narrowed. Cases are pinned in
-  `libperfusion/tests/regressions.rs`.
+  `raw-0185`, `raw-0197`, `raw-0227`, `raw-0292`, `raw-0365`, `raw-0373`. The
+  comment may be any length, so `@detectSQLi` flags prose in which a `#` follows
+  the first quote, such as `color "#ff007f" or rgb(255, 0, 128) if not set`.
+- `--` comment whitelist narrowed: a `--` comment that ends the value is flagged when
+  its body is white space, or when white space or a control byte follows the `--`
+  and it follows a string the value closed, so `@detectSQLi` flags `admin'-- ` and
+  `admin'-- -`, however long the comment is (a control byte after `--` is not seen
+  after a double quote),
+  including the false positives `the Smiths' -- see note`, `Size 27" -- monitor` and
+  `6' -- tall`. `admin'--x` and a quoted flag such as `'--force' option` are not
+  flagged. Cases are pinned in `libperfusion/tests/regressions.rs`.
 - MariaDB `/*M!` executable comments banned like MySQL's `/*!`. Cases are pinned in
   `libperfusion/tests/regressions.rs`.
 - Eight stacked-statement fingerprints added. Cases are pinned in

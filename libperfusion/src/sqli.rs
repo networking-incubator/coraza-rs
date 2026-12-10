@@ -40,7 +40,7 @@ pub use self::{
     lexer::{Dialect, Quote},
     token::TokenType as SqlTokenType,
 };
-use crate::bytes::{contains, find_slice};
+use crate::bytes::{contains, find_byte, find_slice};
 
 /// The most tokens a folded input, and so a fingerprint, can have.
 pub(crate) const MAX_TOKENS: usize = 5;
@@ -207,6 +207,17 @@ impl<'a, L: SqlLookup> State<'a, L> {
         self.lexer.lookup.is_fingerprint(fingerprint)
     }
 
+    /// The whole end-of-line comment that `token` starts.
+    ///
+    /// A token keeps at most `TOKEN_SIZE - 1` bytes, so its value is not the
+    /// whole of a longer comment: the comment is read from the input, up to
+    /// its line break.
+    fn eol_comment(&self, token: &Token) -> &[u8] {
+        let rest = self.input.get(token.pos..).unwrap_or_default();
+        rest.get(..find_byte(rest, 0, b'\n').unwrap_or(rest.len()))
+            .unwrap_or_default()
+    }
+
     /// Second-guesses a blacklisted fingerprint to cut false positives.
     /// Returns `true` if the input is still considered `SQLi`.
     fn not_whitelist(&self) -> bool {
@@ -243,10 +254,13 @@ impl<'a, L: SqlLookup> State<'a, L> {
                 // surrounding query rather than by the input, which is what
                 // separates an injection that closes it ("admin'#") from a
                 // self-contained literal followed by a comment ("'abc' #x").
+                //
+                // The comment is the last of two tokens, so only bytes the
+                // lexer skips as white space can follow its line break: it
+                // ends the input, whatever its length, and with or without
+                // the line break an application may trim.
                 if tokens[1].byte(0) == b'#' {
-                    return tokens[0].ty == TokenType::String
-                        && tokens[0].str_open.is_none()
-                        && tokens[1].pos + tokens[1].len == self.input.len();
+                    return tokens[0].ty == TokenType::String && tokens[0].str_open.is_none();
                 }
 
                 // For "nc", only a "/*" comment counts: trailing "--" and
@@ -288,18 +302,28 @@ impl<'a, L: SqlLookup> State<'a, L> {
                     };
                 }
 
-                // Many people put "--" in plain text, so only an input that
-                // ends with it is flagged: "1--" but not "1-- foo". ANSI SQL
-                // and MySQL both require whitespace after "--" for it to open
-                // a comment, so "-- " is the more canonical terminator and
-                // suppressing it inverts the whitelist relative to
-                // exploitability. Keep the suppression for prose, but let a
-                // comment whose body is entirely whitespace and which ends
-                // the input through.
+                // Many people put "--" in plain text, so upstream flags only
+                // a bare "--" that ends the input: "admin'--" but not
+                // "admin'-- ". MySQL requires white space or a control
+                // character after "--" for it to open a comment, so "-- " is
+                // the more canonical terminator and suppressing it inverts
+                // the whitelist relative to exploitability. Keep the
+                // suppression for prose, but let the comment through when
+                // its body is entirely white space, or when it follows a
+                // string the input closed without opening and white space or
+                // a control byte follows the "--" ("admin'-- -"), as the '#'
+                // case above does. Without that byte it is how a flag is
+                // quoted in text ("'--force' option"), so "admin'--x", a
+                // comment outside MySQL, stays suppressed as it is upstream.
+                // After a double quote the input is read as MySQL only, where
+                // the lexer opens the comment on white space alone, so the
+                // control-byte form is not seen there.
                 if tokens[1].len > 2 && tokens[1].byte(0) == b'-' {
-                    let body = tokens[1].value().get(2..).unwrap_or_default();
-                    let terminates = tokens[1].pos + tokens[1].len == self.input.len();
-                    if !(terminates && body.iter().all(u8::is_ascii_whitespace)) {
+                    let body = self.eol_comment(&tokens[1]).get(2..).unwrap_or_default();
+                    let closes_string = tokens[0].ty == TokenType::String && tokens[0].str_open.is_none();
+                    let opens = |byte: u8| lexer::is_white(byte) || byte.is_ascii_control();
+                    let spaced = body.first().copied().is_some_and(opens);
+                    if !((closes_string && spaced) || body.iter().copied().all(lexer::is_white)) {
                         return false;
                     }
                 }

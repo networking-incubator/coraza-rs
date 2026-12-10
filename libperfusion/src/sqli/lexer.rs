@@ -173,7 +173,7 @@ static LETTERS: [bool; 256] = byte_set(b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLM
 static HEX_DIGITS: [bool; 256] = byte_set(b"0123456789ABCDEFabcdef");
 static BINARY_DIGITS: [bool; 256] = byte_set(b"01");
 
-fn is_white(ch: u8) -> bool {
+pub(super) fn is_white(ch: u8) -> bool {
     WHITE[usize::from(ch)]
 }
 

@@ -117,10 +117,225 @@ fn sqli_ansi_comment_with_trailing_whitespace_terminates_the_statement() {
     assert_eq!(libperfusion::sqli(b"admin'--\t").unwrap().as_str(), "sc");
     assert_eq!(libperfusion::sqli(b"admin'--").unwrap().as_str(), "sc");
 
-    // Prose after the comment is still treated as prose.
-    assert!(libperfusion::sqli(b"admin'-- see note").is_none());
     assert!(libperfusion::sqli(b"foo--").is_none());
     assert!(libperfusion::sqli(b"--blah").is_none());
+}
+
+#[test]
+fn sqli_ansi_comment_after_an_injected_string_terminates_the_statement() {
+    // "admin'-- -" is the usual sqlmap and manual login-bypass suffix. The
+    // comment body is not white space, but the input closed a string it did
+    // not open, white space follows the "--", and the comment ends the input.
+    for payload in [
+        b"admin'-- -".as_slice(),
+        b"admin'-- x",
+        b"admin' -- -",
+        b"admin'--\tx",
+        b"admin\"-- -",
+        b"admin\" -- x",
+        b"1'-- -",
+        b"admin'-- see note",
+    ] {
+        assert_eq!(
+            libperfusion::sqli(payload).map(|fingerprint| fingerprint.as_str().to_owned()),
+            Some("sc".to_owned()),
+            "{}",
+            payload.escape_ascii()
+        );
+    }
+
+    // Without a string the input closed, text after "--" is still prose, and
+    // so is a self-contained literal followed by a comment.
+    for benign in [
+        b"note -- draft".as_slice(),
+        b"foo-- bar",
+        b"'abc' -- note",
+        b"it's fine -- see note",
+        // A variable before the comment reaches the same rule and is not a
+        // string the input closed.
+        b"@user -- see note",
+        b"@a-- x",
+    ] {
+        assert!(libperfusion::sqli(benign).is_none(), "{}", benign.escape_ascii());
+    }
+
+    // "--" with no white space after it is how a command-line flag is quoted
+    // in text, and upstream's own "foo'--'bar'" is clean. These stay misses.
+    for benign in [
+        b"Use '--dry-run' first".as_slice(),
+        b"'--force' option",
+        b"The flag can be overridden with '--no-hidden'.",
+        b"\"--help\"",
+        b"James' --> next",
+        b"foo'--'bar'",
+    ] {
+        assert!(libperfusion::sqli(benign).is_none(), "{}", benign.escape_ascii());
+    }
+
+    // The cost of sparing quoted flags: outside MySQL and MariaDB, "--x" is a
+    // comment too, so this bypass stays a miss, as it is upstream. Only the
+    // last comment is judged, so an earlier spaced one does not change that.
+    assert!(libperfusion::sqli(b"admin'--x").is_none());
+    assert!(libperfusion::sqli(b"admin'-- -\n--x").is_none());
+
+    // A number on the left was already a hit through its own branch.
+    assert_eq!(libperfusion::sqli(b"1-- foo").unwrap().as_str(), "1c");
+
+    // The accepted cost: text in which "-- " follows the first single or the
+    // first double quote has the tokens of the bypass, so a possessive, an
+    // inch or a foot mark before a spaced dash is flagged. No rule on the
+    // tokens separates these from "admin'-- x"; the '#' case has the same
+    // class.
+    for false_positive in [
+        b"the Smiths' -- see note".as_slice(),
+        b"Size 27\" -- monitor",
+        b"it's 12\" -- approx",
+        b"6' -- tall",
+    ] {
+        assert_eq!(
+            libperfusion::sqli(false_positive).map(|fingerprint| fingerprint.as_str().to_owned()),
+            Some("sc".to_owned()),
+            "{}",
+            false_positive.escape_ascii()
+        );
+    }
+}
+
+#[test]
+fn sqli_comment_followed_only_by_white_space_ends_the_input() {
+    // An end-of-line comment token stops before its line break, so
+    // "admin'-- -\n" did not end the input and passed. An application that
+    // trims its input before building the query sends "admin'-- -".
+    for payload in [
+        b"admin'#\n".as_slice(),
+        b"admin'#x\r\n",
+        b"admin'#x \n",
+        b"admin'-- \n",
+        b"admin'-- -\n",
+        b"admin'-- -\r\n",
+        b"admin'-- -\n\n",
+        b"admin'-- - \t\r\n",
+        b"1'-- -\n",
+        // The lexer skips control bytes as white space too. Java's
+        // String.trim() strips those up to 0x20, not 0x7F.
+        b"admin'-- -\n\x01",
+        b"admin'#\n\x7f",
+        b"admin'-- \n\x7f",
+    ] {
+        assert_eq!(
+            libperfusion::sqli(payload).map(|fingerprint| fingerprint.as_str().to_owned()),
+            Some("sc".to_owned()),
+            "{}",
+            payload.escape_ascii()
+        );
+    }
+
+    // Text after the line break is not a terminator, and trailing white space
+    // does not make prose SQL.
+    for benign in [
+        b"admin'-- -\nsee note".as_slice(),
+        b"admin'#x\nmore",
+        b"'abc' -- note\n",
+        b"note -- draft\n",
+        b"issue #42 is open\n",
+    ] {
+        assert!(libperfusion::sqli(benign).is_none(), "{}", benign.escape_ascii());
+    }
+}
+
+#[test]
+fn sqli_comment_terminator_is_read_past_the_token_size() {
+    // A token keeps at most 31 bytes of its text. The terminator rules used
+    // that length to find the end of the comment, so one of 32 bytes or more
+    // looked as if text followed it: "admin'-- " plus 29 bytes passed.
+    for (terminator, tail) in [("-- ", ""), ("-- ", "\n"), ("-- ", " \r\n"), ("#", ""), ("#", "\n")] {
+        for padding in [28, 29, 30, 31, 32, 60, 300] {
+            let payload = format!("admin'{terminator}{}{tail}", "a".repeat(padding));
+            assert_eq!(
+                libperfusion::sqli(payload.as_bytes()).map(|fingerprint| fingerprint.as_str().to_owned()),
+                Some("sc".to_owned()),
+                "{}",
+                payload.escape_debug()
+            );
+        }
+    }
+    assert_eq!(
+        libperfusion::sqli(b"admin'-- this comment is padded beyond thirty-one bytes")
+            .unwrap()
+            .as_str(),
+        "sc"
+    );
+
+    // The accepted cost: the 31-byte cutoff was sparing long prose in which a
+    // '#' follows the first quote. It has the tokens of "admin'#" padded, so
+    // it is flagged now, like the short product names upstream's samples hold.
+    for false_positive in [
+        b"Lines starting with a hash (\"#\") are ignored, so they can be used for comments".as_slice(),
+        b"color \"#ff007f\" or rgb(255, 0, 128) if not set",
+    ] {
+        assert_eq!(
+            libperfusion::sqli(false_positive).map(|fingerprint| fingerprint.as_str().to_owned()),
+            Some("sc".to_owned()),
+            "{}",
+            false_positive.escape_ascii()
+        );
+    }
+
+    // Length does not make prose a terminator: no string the input closed,
+    // a self-contained literal, text after the line break, or no white space
+    // after the "--".
+    let long = "a".repeat(60);
+    for benign in [
+        format!("note -- {long}"),
+        format!("'abc' -- {long}"),
+        format!("'abc' #{long}"),
+        format!("admin'-- {long}\nsee note"),
+        format!("admin'#{long}\nmore"),
+        format!("Use '--dry-run-{long}' first"),
+    ] {
+        assert!(
+            libperfusion::sqli(benign.as_bytes()).is_none(),
+            "{}",
+            benign.escape_debug()
+        );
+    }
+}
+
+#[test]
+fn sqli_dash_comment_opens_on_a_control_byte_as_in_mysql() {
+    // MySQL opens a "--" comment on white space or a control character, so
+    // "admin'--<0x01>" ends the statement there as "admin'-- " does.
+    for payload in [
+        b"admin'--\x01".as_slice(),
+        b"admin'--\x01x",
+        b"admin'--\x1f-",
+        b"admin'--\x7f-",
+        b"admin'--\x0b",
+        b"admin'--\xa0",
+    ] {
+        assert_eq!(
+            libperfusion::sqli(payload).map(|fingerprint| fingerprint.as_str().to_owned()),
+            Some("sc".to_owned()),
+            "{}",
+            payload.escape_ascii()
+        );
+    }
+    // Any other byte after the "--" still reads as a quoted flag.
+    assert!(libperfusion::sqli(b"admin'--x").is_none());
+    assert!(libperfusion::sqli(b"admin'---").is_none());
+
+    // Known gap: after a double quote the input is read as MySQL only, and
+    // there the lexer opens a "--" comment on white space alone, so the
+    // control-byte form is not seen. `@detectSQLi` still catches 0x01 to 0x1F
+    // through its control-byte retry; 0x7F is a miss everywhere.
+    for known_miss in [b"admin\"--\x01".as_slice(), b"admin\"--\x01x", b"admin\"--\x7f"] {
+        assert!(
+            libperfusion::sqli(known_miss).is_none(),
+            "{}",
+            known_miss.escape_ascii()
+        );
+    }
+    assert_eq!(libperfusion::sqli(b"admin\"-- x").unwrap().as_str(), "sc");
 }
 
 #[test]
