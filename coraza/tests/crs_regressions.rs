@@ -397,3 +397,30 @@ fn crs_932120_sees_a_powershell_command_behind_a_backtick_escape() {
         assert_blocked_by(1, 932_120, &query(value), None, b"");
     }
 }
+
+/// CRS 942100 (PL1) is `@detectSQLi`. A `MariaDB` `/*M!` executable comment was read as a plain comment, so its
+/// statement was dropped and the request passed every CRS rule at PL1. It blocks through 942100 at every level.
+#[test]
+fn crs_942100_sees_a_mariadb_executable_comment() {
+    for value in ["/*M!50000 1*/ OR 1=1", "/*M!50000union*/select 1"] {
+        for paranoia in 1..=3 {
+            assert_blocked_by(paranoia, 942_100, &query(value), None, b"");
+        }
+    }
+}
+
+/// Control bytes that SQL Server reads as blanks did not end a word in the detector, so `1<0x01>or<0x01>1=1`
+/// passed every CRS rule at PL1. `@detectSQLi` reads a missed value again with them as spaces.
+#[test]
+fn crs_942100_sees_control_bytes_used_as_blanks() {
+    for value in [
+        "x'\u{1}or\u{1}'1'='1",
+        "admin'\u{1}or\u{1}1=1--",
+        "1\u{1}or\u{1}1=1",
+        "1;drop\u{1f}table\u{1f}users",
+    ] {
+        for paranoia in 1..=3 {
+            assert_blocked_by(paranoia, 942_100, &query(value), None, b"");
+        }
+    }
+}

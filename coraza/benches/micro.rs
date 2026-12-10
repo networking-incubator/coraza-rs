@@ -49,7 +49,7 @@ use std::{env, fs, hint::black_box, path::PathBuf, process::ExitCode, time::Inst
 
 use coraza::{
     RuleVariable, TransformationChain, Waf,
-    operators::{Operator as _, Outputs, contains, pm, rx, streq, within},
+    operators::{Operator as _, Outputs, contains, detect_sqli, pm, rx, streq, within},
     seclang::Parser,
     transaction::Transaction,
     transformations::{Transformation, css_decode, html_entity_decode, js_decode, remove_nulls, url_decode_uni},
@@ -812,6 +812,25 @@ fn bench_sqli_fallback(args: &Args, rows: &mut Vec<(&'static str, Timings)>) -> 
             name,
             time_repetitions(args.iterations, args.repetitions, || {
                 black_box(libperfusion::sqli_with_strict_fallback(black_box(input)));
+            }),
+        ));
+    }
+
+    // `@detectSQLi` itself: a miss pays one scan for control bytes, and a miss that holds one pays a copy
+    // and a second detector pass.
+    let tx = Transaction::new("micro-bench-detect-sqli");
+    let operator_cases = [
+        ("sqli/operator_plain_miss", b"ordinary request parameter".as_slice()),
+        ("sqli/operator_control_byte_miss", b"ordinary\x01request parameter"),
+    ];
+    for (name, input) in operator_cases {
+        if detect_sqli().evaluate(&tx, input, &mut Outputs::default()) {
+            return Err(format!("{name} verdict changed before timing"));
+        }
+        rows.push((
+            name,
+            time_repetitions(args.iterations, args.repetitions, || {
+                black_box(detect_sqli().evaluate(&tx, black_box(input), &mut Outputs::default()));
             }),
         ));
     }

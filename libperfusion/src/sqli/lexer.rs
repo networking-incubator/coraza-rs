@@ -342,9 +342,10 @@ impl<'a, L: SqlLookup> Lexer<'a, L> {
 
         // PostgreSQL allows nested comments, which cannot be tokenized this
         // way, and MySQL's "/*!" conditional comments are an automatic ban.
+        // So are MariaDB's "/*M!" ones, which upstream reads as plain comments.
         // The nested-comment scan covers the '*' of the closing "*/" too.
         let nested = close.is_some_and(|close| find_pair(&s[body..=close], b'/', b'*').is_some());
-        let mysql_conditional = s.get(body) == Some(&b'!');
+        let mysql_conditional = matches!(s.get(body..), Some([b'!', ..] | [b'M', b'!', ..]));
         let ty = if nested || mysql_conditional {
             TokenType::Evil
         } else {
