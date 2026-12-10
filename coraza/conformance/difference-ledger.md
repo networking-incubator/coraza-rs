@@ -66,13 +66,15 @@ No known byte-identity restrictions remain in the reviewed fixtures as of this r
 
 ## Deliberate deviation classes without engine case IDs yet
 
-The detector ledger also records six deliberate classes. They have no Coraza
+The detector ledger also records seven deliberate classes. They have no Coraza
 engine case ID or fixture hash yet, so they are not rows in the table above;
 adding them requires a shared-corpus fixture first.
 
 - `#` comment whitelist narrowed. Cases: `raw-0043`, `raw-0060`, `raw-0075`,
   `raw-0227`, `raw-0292`, `raw-0365`, `raw-0373`.
 - `--` comment whitelist narrowed. Cases are pinned in
+  `libperfusion/tests/regressions.rs`.
+- MariaDB `/*M!` executable comments banned like MySQL's `/*!`. Cases are pinned in
   `libperfusion/tests/regressions.rs`.
 - Eight stacked-statement fingerprints added. Cases are pinned in
   `libperfusion/tests/regressions.rs`.

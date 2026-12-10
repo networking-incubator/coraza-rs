@@ -124,6 +124,36 @@ fn sqli_ansi_comment_with_trailing_whitespace_terminates_the_statement() {
 }
 
 #[test]
+fn sqli_mariadb_executable_comment_is_banned_like_the_mysql_one() {
+    // MariaDB runs the body of "/*M! ... */" as upstream's "/*! ... */" is
+    // run by MySQL; upstream bans only the latter.
+    for payload in [
+        b"/*M!50000 1*/ OR 1=1".as_slice(),
+        b"/*M!50000union*/select 1",
+        b"1/*M!or 1=1*/",
+        b"/*M!UNION SELECT pass FROM users*/",
+        b"/*M!",
+    ] {
+        assert_eq!(
+            libperfusion::sqli(payload).map(|fingerprint| fingerprint.as_str().to_owned()),
+            Some("X".to_owned()),
+            "{}",
+            payload.escape_ascii()
+        );
+    }
+
+    // Only the two bytes "M!" directly after "/*" make the comment executable.
+    for benign in [
+        b"/*M plain comment*/ x".as_slice(),
+        b"/* M! spaced */ x",
+        b"/*M",
+        b"/*m!lower*/ x",
+    ] {
+        assert!(libperfusion::sqli(benign).is_none(), "{}", benign.escape_ascii());
+    }
+}
+
+#[test]
 fn sqli_detects_short_stacked_statements() {
     // Length-4 fingerprints are thinly covered upstream, so a stacked
     // statement that ends cleanly passed while the same payload with one
