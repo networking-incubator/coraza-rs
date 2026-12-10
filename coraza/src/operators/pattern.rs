@@ -431,8 +431,13 @@ fn byte_escape(pattern: &[u8]) -> Option<(u8, usize)> {
 
 impl Operator for Rx {
     fn evaluate(&self, _tx: &Transaction, input: &[u8], out: &mut Outputs) -> bool {
+        // Most values miss, and a match-only search allocates nothing, so the capturing search runs
+        // only on a hit. Both read the same decoded text, so they agree.
+        if !self.regex.is_match(input) {
+            return false;
+        }
         if !out.wants_captures() {
-            return self.regex.is_match(input);
+            return true;
         }
         let Some(groups) = self.regex.captures(input) else {
             return false;
@@ -1048,6 +1053,64 @@ mod tests {
         assert_eq!(captures.len(), 10);
         assert_eq!(captures.first(), Some(&(0, b"abcdefghij".to_vec())));
         assert_eq!(captures.last(), Some(&(9, b"i".to_vec())));
+    }
+
+    #[test]
+    fn regex_match_and_captures_agree_and_a_miss_captures_nothing() {
+        let tx = Transaction::new("operator-test");
+        let inputs: [&[u8]; 12] = [
+            b"",
+            b"union  select",
+            b"aab",
+            b"aa",
+            b"\x80",
+            b"bar12",
+            b"a\xffb",
+            b"\x01",
+            b"x select y",
+            b"b",
+            b"\xe2\x82",
+            b"\xc3\xa9\xff",
+        ];
+        for pattern in [
+            r"(?i)union\s+select",
+            "^(a+)(b)?$",
+            r"\x80",
+            r"(?:foo|bar)(\d+)",
+            r"[\x00-\x1f]",
+            r"\bselect\b",
+            "^$",
+            "(a)|(b)",
+            "(é)(.)",
+            "a(.*)b",
+        ] {
+            let operator = rx(pattern).unwrap();
+            for input in inputs {
+                let captured = operator.regex.captures(input);
+                assert_eq!(
+                    operator.regex.is_match(input),
+                    captured.is_some(),
+                    "{pattern} on {}",
+                    input.escape_ascii()
+                );
+                // The operator reports the same verdict with and without captures, and a miss leaves none.
+                let mut out = Outputs::new(true);
+                assert_eq!(operator.evaluate(&tx, input, &mut out), captured.is_some());
+                assert_eq!(
+                    operator.evaluate(&tx, input, &mut Outputs::default()),
+                    captured.is_some()
+                );
+                let groups: Vec<_> = out.take_captures().collect();
+                let expected: Vec<_> = captured
+                    .unwrap_or_default()
+                    .into_iter()
+                    .take(10)
+                    .map(Option::unwrap_or_default)
+                    .enumerate()
+                    .collect();
+                assert_eq!(groups, expected, "{pattern} on {}", input.escape_ascii());
+            }
+        }
     }
 
     #[test]
