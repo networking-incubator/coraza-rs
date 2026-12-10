@@ -45,11 +45,13 @@ Each exception is keyed by both case ID and exact bytes. The test requires
 every reviewed `go`/`direct` row to be observed and no other difference, so
 unrelated differences fail.
 
-The generated suite has seven reviewed SQLi verdict differences:
-`raw-0043`, `raw-0060`, `raw-0075`, `raw-0227`, `raw-0292`, `raw-0365` and
-`raw-0373` -- the narrowed `#` comment whitelist described below: each
-minimizes to `"#` or `'#` and yields the `sc` fingerprint Go suppresses. All
-seven are pinned by case ID and exact bytes as the `go`/`generated` rows;
+The generated suite has nine reviewed SQLi verdict differences:
+`raw-0043`, `raw-0060`, `raw-0075`, `raw-0185`, `raw-0197`, `raw-0227`,
+`raw-0292`, `raw-0365` and `raw-0373` -- the narrowed `#` comment whitelist
+described below: each minimizes to `"#` or `'#` and yields the `sc`
+fingerprint Go suppresses. In `raw-0185` and `raw-0197` the comment is longer
+than a token keeps (31 bytes). All
+nine are pinned by case ID and exact bytes as the `go`/`generated` rows;
 other verdict differences fail.
 
 ## Parser diagnostics
@@ -128,8 +130,8 @@ these shapes; each is covered by a test in `tests/regressions.rs`.
 
 | Change | Upstream | libperfusion | Reason |
 | --- | --- | --- | --- |
-| `#` comment whitelist narrowed | suppresses every `sc` whose comment starts with `#` | suppressed unless the comment closes a string the input did not open and ends the input | `admin'#` is a complete MySQL authentication bypass; the blanket suppression dates from a corpus in which a bare `#` in prose was common |
-| `--` comment whitelist narrowed | suppresses any comment token longer than two bytes | allowed through when the comment body is entirely whitespace and ends the input | ANSI SQL and MySQL both require whitespace after `--`, so `admin'-- ` is the more canonical terminator and the whitelist was inverted relative to exploitability |
+| `#` comment whitelist narrowed | suppresses every `sc` whose comment starts with `#` | suppressed unless the comment closes a string the input did not open. As the last of two tokens it ends the input: only bytes the lexer skips as white space can follow its line break, so `admin'#\n` counts, and so does a comment longer than the 31 bytes a token keeps | `admin'#` is a complete MySQL authentication bypass; the blanket suppression dates from a corpus in which a bare `#` in prose was common |
+| `--` comment whitelist narrowed | suppresses any comment token longer than two bytes | allowed through when either its body is entirely whitespace, or white space or a control byte follows the `--` and the comment follows a string the input closed without opening. As the last of two tokens it ends the input: only bytes the lexer skips as white space can follow its line break. The body is read from the input, not from the 31 bytes a token keeps | MySQL requires whitespace or a control character after `--`, so `admin'-- ` is the more canonical terminator and the whitelist was inverted relative to exploitability. `admin'-- -` and `admin'-- x`, the usual sqlmap and manual suffix, passed CRS at PL1; they have the token shape of `admin'#x`. False-positive class: a value in which `--`, white space and more text follow its first single or its first double quote: a possessive (`the Smiths' -- see note`) or an inch or foot mark (`Size 27" -- monitor`, `6' -- tall`). Rule 942100 is critical, so each is a 403 at PL1; no rule on the tokens separates them from `admin'-- x`. None is in the 423 pinned `false_positives.txt` lines. Without that byte the comment stays suppressed, because that is how a flag is quoted in text (`'--force' option`). The cost is that `admin'--x`, a comment on SQL Server, PostgreSQL and SQLite but not on MySQL, stays a miss, as it is upstream; only the last comment is judged, so `admin'-- -\n--x` is a miss too. Known gap: after a double quote the input is read as MySQL only, where the lexer opens a `--` comment on white space alone, so `admin"--<0x01>` and `admin"--<0x7f>` stay misses in the detector |
 | MariaDB `/*M!` comments banned like `/*!` | only `/*!` is `Evil` | `/*M!` is `Evil` too | MariaDB runs the body of `/*M! ... */`, so `/*M!50000 1*/ OR 1=1` passed CRS at PL1 while `/*!50000 1*/ OR 1=1` was blocked. Only the two bytes `M!` directly after `/*` count; `/*M ...*/` stays a comment |
 | 8 stacked-statement fingerprints added | `01;ES`, `01;T`, `0S;ES`, `0S;T`, `01;TN`, `0S;TN`, `01;TC`, `0S;TC` absent | present | Length-4 coverage is thin upstream, so `1;WAITFOR DELAY '0:0:5'` passed while `1;WAITFOR DELAY '0:0:5',` was caught |
 | 20 opt-in dialect identifiers (`strict-sql-lookup`) | absent | present when enabled | These improve some function-call detections but can reclassify UNION columns; the default lookup omits them. `sqli_with_strict_fallback()` adds 16 of them on a retry and `ATTACH`, `COPY`, `DETACH` and `VACUUM` only directly after a `;`. See `data/sqli_keywords_strict.txt` |
@@ -156,7 +158,7 @@ asserted in `tests/upstream.rs`.
 | Sample set | Upstream C | libperfusion | Difference |
 | --- | --- | --- | --- |
 | `sqli-*.txt` (85,802) | 85,785 flagged | 85,785 flagged | none |
-| `false_positives.txt` (423) | 21 flagged | 32 flagged | eleven more: four from the `#` whitelist, seven from short numeric booleans; none from `/*M!` |
+| `false_positives.txt` (423) | 21 flagged | 32 flagged | eleven more: four from the `#` whitelist, seven from short numeric booleans; none from the `--` whitelist or `/*M!` |
 | `xss*.txt` (81,420) | 81,400 flagged | 81,395 flagged | four more than Go main, all from the `MATH` tag |
 
 The four added false positives are the cost of the `#` change and are
@@ -169,8 +171,18 @@ a `#` comment that ends the input -- so no rule separates them from the
 authentication bypass. Four product-catalog strings in 423 is the price of
 catching the bypass, and a deployment that cannot pay it should revert the
 `#` whitelist to the upstream form rather than add ad-hoc exemptions. The
-same shape accounts for the seven reviewed `raw-*` deviations in the
+same shape accounts for the nine reviewed `raw-*` deviations in the
 generated suite.
+
+Those four are short. The rule used the 31 bytes a token keeps to find the
+end of the comment, so longer text was spared by accident, and padding the
+comment was a bypass. Since the comment is read from the input, prose of any
+length in which a `#` follows the first quote is flagged too:
+`Lines starting with a hash ("#") are ignored, so they can be used for comments`
+and `color "#ff007f" or rgb(255, 0, 128) if not set` are 403s at PL1 and are
+pinned in `tests/regressions.rs`. None is in `false_positives.txt`, so the
+table above does not show this class; on system man pages, one value per
+line, it accounts for nearly all of the lines this change adds.
 
 The seven short numeric boolean false positives are the cost of the `1&n`
 row and of no longer sparing `1&1` at three tokens. The row flags

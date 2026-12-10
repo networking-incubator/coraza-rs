@@ -424,3 +424,54 @@ fn crs_942100_sees_control_bytes_used_as_blanks() {
         }
     }
 }
+
+/// A `--` comment with text after a string the value closed, `admin'-- -`, passed every CRS rule at PL1.
+#[test]
+fn crs_942100_sees_a_comment_with_text_after_an_injected_string() {
+    for value in ["admin'-- -", "admin'-- x", "1'-- -"] {
+        for paranoia in 1..=3 {
+            assert_blocked_by(paranoia, 942_100, &query(value), None, b"");
+        }
+    }
+}
+
+/// An end-of-line comment stops before its line break, so the same terminators followed by one passed every CRS
+/// rule at PL1. An application that trims its input sends them without it.
+#[test]
+fn crs_942100_sees_a_comment_terminator_followed_by_a_line_break() {
+    for value in ["admin'#\n", "admin'-- \n", "admin'-- -\n", "admin'-- -\r\n"] {
+        for paranoia in 1..=3 {
+            assert_blocked_by(paranoia, 942_100, &query(value), None, b"");
+        }
+    }
+}
+
+/// A token keeps 31 bytes of a comment, and the terminator rules took that for its end, so padding the comment to 32
+/// bytes passed every CRS rule at PL1. So did a control byte after the `--`, which opens a comment in `MySQL`.
+#[test]
+fn crs_942100_sees_a_padded_comment_terminator_and_a_control_byte_after_the_dashes() {
+    let padding = "a".repeat(60);
+    for value in [
+        format!("admin'-- {padding}"),
+        format!("admin'#{padding}"),
+        "admin'--\u{1}x".to_owned(),
+    ] {
+        for paranoia in 1..=3 {
+            assert_blocked_by(paranoia, 942_100, &query(&value), None, b"");
+        }
+    }
+}
+
+/// A flag quoted in text has no white space after its `--`, so it is not a terminator: no CRS rule matches at PL1.
+#[test]
+fn crs_pl1_passes_a_quoted_command_line_flag() {
+    for value in ["Use '--dry-run' first", "'--force' option"] {
+        for (waf, multiphase) in engines(1).iter().zip([false, true]) {
+            let (interruption, matched) = run(waf, &query(value), None, b"");
+            assert_eq!(
+                interruption, None,
+                "{value} (multiphase={multiphase}), matched {matched:?}"
+            );
+        }
+    }
+}

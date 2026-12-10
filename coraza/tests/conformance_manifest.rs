@@ -41,7 +41,7 @@ const AUDIT_LOG_SOURCE: &str = include_str!("../src/audit_log.rs");
 const STATES: [&str; 4] = ["implemented", "rejected", "accepted_without_effect", "unavailable"];
 const GO_COMMIT: &str = "d9cc9befc2721fd217ce1660a0e91aca1157221d";
 const EXAMPLE_FIXTURE_SHA: &str = "7dfaa62fe41c266f931e9d05fb8cefd7ecba57c929b11f02af0ef8737fc93c04";
-const REVIEWED_LEDGER: [(&str, &str); 17] = [
+const REVIEWED_LEDGER: [(&str, &str); 19] = [
     (
         "sql-nul-after-hex-prefix",
         "ada05d3c4ccbcb21de99ab1609081812dbe7a37e76a516595d44af97cb6ed02e",
@@ -85,6 +85,14 @@ const REVIEWED_LEDGER: [(&str, &str); 17] = [
     (
         "raw-0075",
         "35d086a03bd3f4508cb19796b772c6faadd39d3aa1e1969ddf130f9ab7a2e06d",
+    ),
+    (
+        "raw-0185",
+        "6604812e380cd8d60ac1ba1aa625a046a5bef04607db400cbf0b309c339d0659",
+    ),
+    (
+        "raw-0197",
+        "149a459ddfe6a630af91d971882e832a8c67552820cb82b3dc92a57ba9bd3e9c",
     ),
     (
         "raw-0227",
