@@ -401,6 +401,16 @@ fn count_of(len: usize) -> u32 {
 /// Lower-cases the valid UTF-8 parts of `key` and copies bytes that are not UTF-8 unchanged,
 /// so distinct invalid byte sequences stay distinct.
 fn lower_bytes(key: &[u8]) -> Vec<u8> {
+    // Most keys are ASCII (header names, `TX` and `ARGS` names), and Go's simple mapping folds an
+    // ASCII byte to its ASCII lower case.
+    if key.is_ascii() {
+        return key.to_ascii_lowercase();
+    }
+    lower_bytes_by_character(key)
+}
+
+/// [`lower_bytes`] for a key that is not all ASCII.
+fn lower_bytes_by_character(key: &[u8]) -> Vec<u8> {
     let mut lowered = Vec::with_capacity(key.len());
     let mut rest = key;
     loop {
@@ -1157,7 +1167,29 @@ impl std::fmt::Display for Map {
 #[cfg(test)]
 #[expect(clippy::unwrap_used, reason = "map tests use fixed fixtures")]
 mod tests {
-    use super::{index_buckets_bytes, index_entries_bytes, index_table_bytes};
+    use super::{index_buckets_bytes, index_entries_bytes, index_table_bytes, lower_bytes, lower_bytes_by_character};
+
+    #[test]
+    fn ascii_keys_fold_as_the_character_path_folds_them() {
+        let mut keys: Vec<Vec<u8>> = (0..=0x7F_u8).map(|byte| vec![byte]).collect();
+        keys.extend((0..=0x7F_u8).map(|byte| vec![b'A', byte, b'Z', byte]));
+        keys.extend([
+            b"".to_vec(),
+            b"User-Agent".to_vec(),
+            b"TX:Anomaly_Score".to_vec(),
+            b"ARGS:Foo[Bar]".to_vec(),
+        ]);
+        for key in keys {
+            let lowered = lower_bytes(&key);
+            assert_eq!(lowered, lower_bytes_by_character(&key), "{}", key.escape_ascii());
+            // The body budget charges this copy by the key's length.
+            assert_eq!(lowered.capacity(), key.len(), "{}", key.escape_ascii());
+        }
+        // A key that is not all ASCII keeps the character path: U+0130 folds to `i`, and bytes that
+        // are not UTF-8 stay as they are.
+        assert_eq!(lower_bytes("\u{130}A".as_bytes()), b"ia");
+        assert_eq!(lower_bytes(b"A\xffB"), b"a\xffb");
+    }
 
     #[test]
     fn table_estimate_covers_capacity_and_never_undercounts() {
