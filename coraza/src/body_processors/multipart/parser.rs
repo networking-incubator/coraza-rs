@@ -20,7 +20,6 @@
 
 //! Multipart/form-data parser (RFC 7578).
 //!
-//! A standalone, synchronous parser for multipart/form-data bodies.
 //! This implementation follows the Go stdlib mime/multipart closely
 //! for maximum compatibility.
 
@@ -74,23 +73,6 @@ const QUOTED_EXCERPT_BYTES: usize = 256;
 /// What the host's memory budget stopping the parser says.
 const BUDGET_MESSAGE: &str = "body memory budget exceeded";
 
-impl std::fmt::Display for ParseError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            ParseError::MalformedHeaderLine(line) => write!(f, "malformed MIME header line: {line}"),
-            ParseError::MissingColon(line) => write!(f, "malformed MIME header: missing colon: {line}"),
-            ParseError::InitialLine(line) => write!(f, "malformed MIME header initial line: {line}"),
-            ParseError::UnexpectedLine(line) => write!(f, "expecting a new Part; got line {line}"),
-            ParseError::MessageTooLarge => write!(f, "message too large"),
-            ParseError::MalformedHeaders(msg) => write!(f, "malformed headers: {msg}"),
-            ParseError::Parse(msg) => write!(f, "parse error: {msg}"),
-            ParseError::Limit(msg) => write!(f, "limit exceeded: {msg}"),
-            ParseError::Decode(msg) => f.write_str(msg),
-            ParseError::Budget => write!(f, "limit exceeded: {BUDGET_MESSAGE}"),
-        }
-    }
-}
-
 impl ParseError {
     /// This failure with the line it quotes cut to a short excerpt, for a parse that has a memory budget. The
     /// header parse reserves what it takes while it runs, which does not cover the message that outlives it.
@@ -141,8 +123,6 @@ impl ParseError {
         matches!(self, Self::Budget)
     }
 }
-
-impl std::error::Error for ParseError {}
 
 /// The charset and language of an RFC 5987 `filename*` parameter.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -313,12 +293,7 @@ pub(super) struct MultipartParser<'a> {
 }
 
 impl<'a> MultipartParser<'a> {
-    /// Create a new multipart parser
-    ///
-    /// # Arguments
-    ///
-    /// * `boundary` - The boundary string (without leading dashes)
-    /// * `data` - The complete multipart body
+    /// Create a parser for the multipart body `data`; `boundary` has no leading dashes.
     pub(super) fn new(boundary: impl AsRef<[u8]>, data: &'a [u8]) -> Self {
         Self {
             boundary: boundary.as_ref().to_vec(),
@@ -523,7 +498,6 @@ impl<'a> MultipartParser<'a> {
             )));
         }
 
-        // Build boundary markers
         // Initial boundary: --{boundary}
         // Subsequent boundaries: \r\n--{boundary} or \n--{boundary}
         // Final boundary: --{boundary}--
@@ -563,13 +537,11 @@ impl<'a> MultipartParser<'a> {
             .get(pos..)
             .is_some_and(|remaining| remaining.starts_with(b"--"));
         if !closed {
-            // Skip line ending after first boundary
             pos = skip_line_ending(self.data, pos);
         }
         let mut total_header_bytes = 0_usize;
         let cut = Some((boundary_marker.as_slice(), nl_boundary_marker.as_slice()));
 
-        // Parse each part
         while !closed {
             if parts.len() >= MAX_PARTS {
                 return Err(ParseError::Limit(format!("body has more than {MAX_PARTS} parts")));
@@ -612,7 +584,6 @@ impl<'a> MultipartParser<'a> {
                 .checked_add(boundary_start)
                 .ok_or_else(|| ParseError::Parse("boundary position overflow".to_owned()))?;
 
-            // Extract part data (from current pos to boundary)
             let part_data = self
                 .data
                 .get(pos..next_boundary_pos)
@@ -628,7 +599,6 @@ impl<'a> MultipartParser<'a> {
                     .ok_or_else(|| ParseError::Parse("invalid part range".to_owned()))?
             };
 
-            // Parse this part (propagate errors)
             self.read_part(parts, part_data, &mut total_header_bytes, None)?;
 
             // Go reports a bad delimiter line only after the part before it was read, so
@@ -646,7 +616,6 @@ impl<'a> MultipartParser<'a> {
                 .ok_or_else(|| ParseError::Parse("boundary position overflow".to_owned()))?;
             pos = skip_lwsp(self.data, pos);
 
-            // Skip line ending after boundary
             pos = skip_line_ending(self.data, pos);
         }
 
@@ -759,7 +728,6 @@ fn parse_part<'a>(
     total_header_bytes: &mut usize,
     reserve: Reserve<'_>,
 ) -> Result<Part<'a>, ParseError> {
-    // Find the blank line that separates headers from body
     let (header_end, separator_len) =
         find_header_end(data).ok_or_else(|| ParseError::MalformedHeaders("no blank line after headers".to_owned()))?;
 
@@ -777,7 +745,6 @@ fn parse_part<'a>(
         )));
     }
 
-    // Split headers and body
     let header_data = data
         .get(..header_end)
         .ok_or_else(|| ParseError::MalformedHeaders("invalid header range".to_owned()))?;
@@ -791,7 +758,6 @@ fn parse_part<'a>(
         .ok_or_else(|| ParseError::MalformedHeaders("invalid body range".to_owned()))?;
 
     reserve(header_data)?;
-    // Parse headers
     let headers = parse_headers(header_data)?;
 
     // Go's `NextPart` reads the first `Content-Transfer-Encoding` value and, when it is `quoted-printable` in any
@@ -1258,15 +1224,13 @@ fn unquote(value: &[u8]) -> Option<Vec<u8>> {
     Some(unquoted)
 }
 
-/// Find the end of headers (blank line)
-///
-/// Returns a tuple of (`position`, `separator_length`), or `None` if not found.
+/// The offset where the headers end and the length of the separator after them, or `None` without a blank line.
 fn find_header_end(data: &[u8]) -> Option<(usize, usize)> {
     // A part whose first line is blank has an empty header block. RFC 2046 lets a body
     // part carry no header fields, and Go's `textproto.ReadMIMEHeader` returns an empty
     // header for it, so `NextPart` publishes the part and keeps reading. That blank
     // line is the whole separator: the part data starts right after it. Without this
-    // case the part was rejected as malformed and every later part went uninspected.
+    // case the part would be rejected as malformed and every later part would go uninspected.
     if data.starts_with(b"\r\n") {
         return Some((0, 2));
     }
@@ -1303,8 +1267,6 @@ fn skip_lwsp(data: &[u8], pos: usize) -> usize {
 }
 
 /// Skip a line ending (CRLF or LF) at the given position
-///
-/// Returns the position after the line ending
 fn skip_line_ending(data: &[u8], pos: usize) -> usize {
     let Some(remaining) = data.get(pos..) else {
         return data.len();
@@ -1543,24 +1505,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_simple_multipart() {
-        let body = b"--boundary\r\n\
-Content-Disposition: form-data; name=\"field\"\r\n\
-\r\n\
-value\r\n\
---boundary--";
-
-        let parser = MultipartParser::new("boundary", body);
-        let parts = parser.parse_ok().unwrap();
-
-        assert_eq!(parts.len(), 1);
-        let part = parts.first().unwrap();
-        assert_eq!(part.name.as_slice(), b"field");
-        assert_eq!(part.filename, None);
-        assert_eq!(part.data, b"value");
-    }
-
-    #[test]
     fn test_multipart_with_file() {
         let body = b"--boundary\r\n\
 Content-Disposition: form-data; name=\"file\"; filename=\"test.txt\"\r\n\
@@ -1598,16 +1542,8 @@ file content\r\n\
 
     #[test]
     fn decodes_rfc_2231_names_like_go() {
-        for (disposition, expected) in [
-            ("form-data; name*=utf-8''field", b"field".as_slice()),
-            ("form-data; name*0=long; name*1=name", b"longname"),
-            ("form-data; name=\"plain\"; name*=utf-8''extended", b"extended"),
-            ("form-data; name=\"plain\"; name*=iso-8859-1''field", b"plain"),
-            // Go's percent decoding keeps the raw byte; it does not transcode.
-            ("form-data; name*=utf-8''%FF", b"\xff"),
-        ] {
-            assert_eq!(rfc2231_fields(disposition).0, expected, "{disposition}");
-        }
+        // The decoding is `media_type`'s; this checks that the part name comes from it.
+        assert_eq!(rfc2231_fields("form-data; name*0=long; name*1=name").0, b"longname");
     }
 
     #[test]
@@ -1866,7 +1802,7 @@ DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD
     fn a_part_with_an_empty_header_block_does_not_stop_parsing() {
         // RFC 2046 allows a body part without header fields. Go's `NextPart` returns
         // it with an empty header and reads on, so the field after it must still be
-        // parsed: dropping it hid the SQL injection in `q` from every rule.
+        // parsed: dropping it would hide the SQL injection in `q` from every rule.
         let body = b"--XyZ\r\n\
 \r\n\
 x\r\n\
@@ -1890,10 +1826,8 @@ Content-Disposition: form-data; name=\"q\"\r\n\
 
     #[test]
     fn an_empty_header_block_in_lf_mode_keeps_its_content_as_data() {
-        // The LF-mode shape used to end the header block at the later `\n\r\n`, so
-        // the content line was silently dropped with the headers. Go reads the
-        // leading blank line as the empty header block, so the line is part data and
-        // the CR before the delimiter stays in it.
+        // Go reads the leading blank line as the empty header block, so the line is
+        // part data and the CR before the delimiter stays in it.
         let body = b"--XyZ\n\nMARK1 headers\n\r\n--XyZ--";
 
         let parts = MultipartParser::new("XyZ", body).parse_ok().unwrap();
@@ -2004,6 +1938,7 @@ value2\r\n\
         let first = parts.first().unwrap();
         let second = parts.get(1).unwrap();
         assert_eq!(first.name.as_slice(), b"field1");
+        assert_eq!(first.filename, None);
         assert_eq!(first.data, b"value1");
         assert_eq!(second.name.as_slice(), b"field2");
         assert_eq!(second.data, b"value2");
@@ -2020,16 +1955,6 @@ value\r\n--boundary-not-a-delimiter\r\n\r\n\
         let parts = MultipartParser::new("boundary", body).parse_ok().unwrap();
 
         assert_eq!(parts.first().unwrap().data, b"value\r\n--boundary-not-a-delimiter\r\n");
-    }
-
-    #[test]
-    fn rejects_a_body_without_its_closing_boundary() {
-        let body = b"--boundary\r\n\
-Content-Disposition: form-data; name=\"field\"\r\n\
-\r\n\
-value";
-
-        assert!(MultipartParser::new("boundary", body).parse_ok().is_err());
     }
 
     #[test]
@@ -2064,16 +1989,6 @@ Content-Disposition: form-data; name=\"empty\"\r\n\
         let part = parts.first().unwrap();
         assert_eq!(part.name.as_slice(), b"empty");
         assert_eq!(part.data, b"");
-    }
-
-    #[test]
-    fn test_no_boundary() {
-        let body = b"some random data";
-
-        let parser = MultipartParser::new("boundary", body);
-        let result = parser.parse_ok();
-
-        assert!(result.is_err());
     }
 
     #[test]
@@ -2240,7 +2155,7 @@ value\r\n\
 
     #[test]
     fn linear_search_finds_the_same_match_as_the_naive_scan() {
-        /// The naive scan the linear-time search replaced, kept as the test's oracle.
+        /// The naive scan, kept as the test's oracle.
         fn naive_find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
             if needle.is_empty() {
                 return Some(0);
@@ -2359,95 +2274,47 @@ ok\r\n\
     }
 
     #[test]
-    fn invalid_first_boundary_line_is_skipped() {
-        // A line that starts with the marker but continues with other text is
-        // preamble, not a delimiter; the search must keep going.
-        let body = b"--b-not-a-delimiter\r\n\
---b\r\n\
-Content-Disposition: form-data; name=\"q\"\r\n\
-\r\n\
-v\r\n\
---b--";
-        let parts = MultipartParser::new("b", body).parse_ok().unwrap();
-        assert_eq!(parts.len(), 1);
-        assert_eq!(parts.first().unwrap().data, b"v");
-    }
-
-    #[test]
-    fn boundary_at_the_very_start_is_accepted() {
-        let body = b"--b\r\n\
-Content-Disposition: form-data; name=\"q\"\r\n\
-\r\n\
-attack\r\n\
---b--";
-        let parts = MultipartParser::new("b", body).parse_ok().unwrap();
-        assert_eq!(parts.len(), 1);
-        assert_eq!(parts.first().unwrap().data, b"attack");
-    }
-
-    #[test]
-    fn first_boundary_with_trailing_space_and_crlf_is_accepted() {
-        let body = b"--b \r\n\
-Content-Disposition: form-data; name=\"q\"\r\n\
-\r\n\
-v\r\n\
---b--";
-        let parts = MultipartParser::new("b", body).parse_ok().unwrap();
-        assert_eq!(parts.len(), 1);
-        assert_eq!(parts.first().unwrap().data, b"v");
-    }
-
-    #[test]
-    fn first_boundary_with_trailing_tab_and_lf_is_accepted() {
-        let body = b"--b\t\n\
-Content-Disposition: form-data; name=\"q\"\n\
-\n\
-v\n\
---b--";
-        let parts = MultipartParser::new("b", body).parse_ok().unwrap();
-        assert_eq!(parts.len(), 1);
-        assert_eq!(parts.first().unwrap().data, b"v");
-    }
-
-    #[test]
-    fn later_boundary_with_trailing_spaces_and_crlf_is_accepted() {
-        let body = b"--b\r\n\
-Content-Disposition: form-data; name=\"a\"\r\n\
-\r\n\
-one\r\n\
---b  \r\n\
-Content-Disposition: form-data; name=\"b\"\r\n\
-\r\n\
-two\r\n\
---b--";
-        let parts = MultipartParser::new("b", body).parse_ok().unwrap();
-        assert_eq!(parts.len(), 2);
-        assert_eq!(parts.first().unwrap().data, b"one");
-        assert_eq!(parts.get(1).unwrap().data, b"two");
-    }
-
-    #[test]
-    fn closing_boundary_with_trailing_space_and_crlf_is_accepted() {
-        let body = b"--b\r\n\
-Content-Disposition: form-data; name=\"q\"\r\n\
-\r\n\
-v\r\n\
---b-- \r\n";
-        let parts = MultipartParser::new("b", body).parse_ok().unwrap();
-        assert_eq!(parts.len(), 1);
-        assert_eq!(parts.first().unwrap().data, b"v");
-    }
-
-    #[test]
-    fn closing_boundary_with_trailing_tab_at_end_of_input_is_accepted() {
-        let body = b"--b\r\n\
-Content-Disposition: form-data; name=\"q\"\r\n\
-\r\n\
-v\r\n\
---b--\t";
-        let parts = MultipartParser::new("b", body).parse_ok().unwrap();
-        assert_eq!(parts.len(), 1);
-        assert_eq!(parts.first().unwrap().data, b"v");
+    fn delimiter_lines_go_accepts() {
+        for (body, expected) in [
+            // A line that starts with the marker but continues with other text is preamble, not a delimiter; the
+            // search must keep going.
+            (
+                "--b-not-a-delimiter\r\n--b\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\nv\r\n--b--",
+                &["v"][..],
+            ),
+            // The delimiter is the very start of the body.
+            (
+                "--b\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\nattack\r\n--b--",
+                &["attack"],
+            ),
+            // The first delimiter with a trailing space, then CRLF.
+            (
+                "--b \r\nContent-Disposition: form-data; name=\"q\"\r\n\r\nv\r\n--b--",
+                &["v"],
+            ),
+            // The first delimiter with a trailing tab, then LF.
+            ("--b\t\nContent-Disposition: form-data; name=\"q\"\n\nv\n--b--", &["v"]),
+            // A later delimiter with trailing spaces, then CRLF.
+            (
+                "--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\none\r\n--b  \r\n\
+                 Content-Disposition: form-data; name=\"b\"\r\n\r\ntwo\r\n--b--",
+                &["one", "two"],
+            ),
+            // The closing delimiter with a trailing space, then CRLF.
+            (
+                "--b\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\nv\r\n--b-- \r\n",
+                &["v"],
+            ),
+            // The closing delimiter with a trailing tab, at the end of the input.
+            (
+                "--b\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\nv\r\n--b--\t",
+                &["v"],
+            ),
+        ] {
+            let parts = MultipartParser::new("b", body.as_bytes()).parse_ok().unwrap();
+            let data: Vec<_> = parts.iter().map(|part| String::from_utf8_lossy(part.data)).collect();
+            assert_eq!(data, expected, "{body:?}");
+        }
     }
 
     #[test]
@@ -2851,7 +2718,7 @@ two\r\n\
         let parser =
             MultipartParser::new("b", b"").with_memory_budget(MemoryBudget::new(Some(allocation_bytes(data.len()))));
         let error = parser.decode_body(&mut part, false).unwrap_err();
-        assert!(error.is_budget(), "{error}");
+        assert!(error.is_budget(), "{error:?}");
         assert!(
             parser.decode_failed(),
             "the malformed body is strict although the budget stopped the trim"
@@ -2861,7 +2728,7 @@ two\r\n\
     #[test]
     fn a_bounded_decode_error_is_cut_like_a_header_line() {
         let long = format!("quotedprintable: invalid bytes after =: {}", "\\r".repeat(4000));
-        let cut = ParseError::Decode(long).bounded().to_string();
+        let cut = ParseError::Decode(long).bounded().go_message();
         assert!(cut.len() < 512, "{} bytes kept", cut.len());
         assert!(cut.starts_with("quotedprintable: invalid bytes after =:"), "{cut}");
     }

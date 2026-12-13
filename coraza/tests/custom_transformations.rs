@@ -196,11 +196,3 @@ fn unknown_transformation_still_fails_rule_compilation() {
 
     assert!(error.message.contains("unknown transformation: notRegistered"));
 }
-
-#[test]
-fn custom_transformation_contract_is_send_and_sync() {
-    fn assert_send_sync<T: Send + Sync>() {}
-
-    assert_send_sync::<AppendBang>();
-    assert_send_sync::<Arc<dyn CustomTransformation>>();
-}

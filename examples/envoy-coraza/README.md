@@ -39,16 +39,21 @@ their policy, that an invalid authority (`reject%2elocal`, two `Host` headers)
 is refused with 400, that dot segments and doubled slashes are resolved before
 the rules see the path, and that a header name with an underscore is refused.
 
-The built-in `@recommended-conf` no longer starts in `DetectionOnly`: a policy
-that includes it enforces unless it sets `SecRuleEngine DetectionOnly` itself.
-The example policies keep their explicit `SecRuleEngine On`. The `crs` policy's
-embedded CRS tree carries no rules 905100 and 905110. The CRS run checks that
-with the request rule 905110 exempts, an "internal dummy connection" `GET /`
-carrying a SQL injection, sent from inside the Envoy container so that its TCP
-peer, and `REMOTE_ADDR`, is 127.0.0.1: it is denied, and the `crs` policy's
-rule 107 logs that the rules saw the loopback address. With upstream's file the
-request would reach the backend. A second request claims 127.0.0.1 in
-`X-Forwarded-For` from outside and is denied too.
+A policy that includes the built-in `@recommended-conf` enforces unless it sets
+`SecRuleEngine DetectionOnly` itself; the example policies that include it set
+`SecRuleEngine On` explicitly. The `crs` policy's embedded CRS tree carries no
+rules 905100 and 905110. The CRS run checks that with the request rule 905110
+exempts, an "internal dummy connection" `GET /` carrying a SQL injection, sent
+from inside the Envoy container so that its TCP peer, and `REMOTE_ADDR`, is
+127.0.0.1: it is denied, and the `crs` policy's rule 107 logs that the rules saw
+the loopback address. With upstream's file the request would reach the backend.
+A second request claims 127.0.0.1 in `X-Forwarded-For` from outside and is
+denied too.
+
+A policy without a `SecRequestBodyAccess` line, such as `response-off` here,
+buffers and inspects request bodies; see
+[Request body access](../../envoy-coraza/README.md#request-body-access) before
+reusing these files with other policies.
 
 The backend counts requests by path and supports deterministic body, header,
 status, compressed, chunked, limit, empty-response, and trailer cases. The
@@ -90,58 +95,6 @@ The locally pinned Go Coraza v3.8.1 public transaction API has no request or
 response trailer ingestion method and exports no `REQUEST_TRAILERS` or
 `RESPONSE_TRAILERS` variables, so trailer values are not Coraza rule inputs.
 
-## Upgrade notes: behaviour changes
-
-Read the connector's
-[upgrade notes](../../envoy-coraza/README.md#upgrade-notes-behaviour-changes)
-before reusing these files with other policies. For the request body:
-
-* A policy without a `SecRequestBodyAccess` line, such as `response-off` here,
-  now buffers and inspects request bodies. It holds a streaming request body
-  (gRPC streaming, a long chunked upload) until it ends, and refuses what
-  earlier builds streamed through uninspected; the reason is the
-  `inspection_reason` health property (see [Observability](#observability)).
-  Logging depends on the source of the refusal. Connector-originated guards,
-  including the 16 MiB and retained-body budgets, argument limits and
-  content-encoding checks, use bounded `Warn` decision logs sampled at counts
-  1, 2, 4, 8, and so on per compiled generation, so an individual occurrence
-  may have no connector log line. Policy-rule denials do not add
-  connector-decision lines; Coraza's `log`/`nolog` action controls their rule
-  logging. Engine-generated interruptions are not connector decisions either.
-  * 413 for a body of `SecRequestBodyLimit` bytes or more under the default
-    `SecRequestBodyLimitAction Reject` in `SecRuleEngine On` (`denied`), and for
-    one over 16 MiB (`body_too_large`). A 20 MB upload to `off.local` that
-    earlier builds streamed through now gets 413;
-  * 413 for a multipart request with a file part in `SecRuleEngine On`
-    (`denied`, interruption `rule_id` 0): the filter has no filesystem, so the
-    engine refuses uploads. A multipart body its parser stopped in is refused
-    the same way;
-  * 413 for a URL-encoded body, or a JSON body that a rule parses as JSON (CRS
-    does for `application/*+json` and AWS JSON types), with more than
-    `SecArgumentsLimit` (1000) fields (`incomplete`);
-  * 415 for any request whose `Content-Encoding` is not `identity`
-    (`unsupported`).
-* `SecRequestBodyAccess Off` in a policy, or a phase-1
-  `ctl:requestBodyAccess=Off` rule scoped to the paths that need it, lets those
-  bodies through unread, reported as `request_body_not_inspected`, and is
-  logged at configure time. Do not key such a rule only on a request header
-  such as `Content-Type` or `Content-Encoding`: the client sends those, so any
-  client could switch inspection off; the connector's upgrade notes show
-  path-scoped rules. `SecArgumentsLimit` reads larger forms.
-  `SecRequestBodyLimit` goes up to 16777216, with the listener's
-  `per_connection_buffer_limit_bytes` and the route's
-  `request_body_buffer_limit` at least as large, as both files set them.
-* A policy that sets `SecRequestBodyLimit` above 16777216 without a
-  `SecRequestBodyAccess` line no longer loads: the filter logs
-  `rejected plugin configuration: policy "<name>" cannot run on this host:
-  SecRequestBodyLimit is <N> bytes, over the 16777216-byte WASM ceiling`. Lower
-  the limit, or add `SecRequestBodyAccess Off`.
-* A request with more than `SecArgumentsLimit` cookies (1000), across all its
-  `Cookie` headers, gets 413 (`incomplete`) in any engine mode but `Off`, or
-  400 from rule 200004 at `recommended.local`. This holds even under
-  `SecRequestBodyAccess Off` and when the request has no body; raise
-  `SecArgumentsLimit` instead.
-
 ## Compressed configuration
 
 The plugin configuration may be carried gzip-compressed and base64-encoded.
@@ -168,23 +121,9 @@ the same schema as the plain form.
 The harness explicitly enables `enable_filter_state_logs`. Its access logger
 reads the legacy interruption properties through the exact one-element paths
 `wasm.io.coraza.waf.<field>` and the additive health properties through
-`wasm.io.coraza.waf.v1.<field>`. The switch defaults to `false` and gates only
-the legacy interruption properties; all seven bounded v1 health fields are
-published for every stream pinned to a configured generation. A context
-without one cannot publish terminal health or emit generation-scoped
-connector-decision warnings.
-
-Legacy interruption state is published before the local reply:
-`event`, `rule_id`, `phase`, `action`, `status`, and, when the matched rule is
-available, `severity`, `category`, and `client_ip`. The category is the first
-case-sensitive `attack-` tag with a valid lowercase suffix, or `other`. Values
-come from the Coraza interruption and matched rule; no request body or matched
-variable is exported. The two namespaces stay separate so health does not alter
-the PR #20 fields. `status` is the validated status actually sent in the local
-reply; the current validator accepts 200–599, including 204. A policy rule
-using `deny,status:200` still prevents the request from reaching the upstream,
-but returns a 2xx local reply that can look successful to clients or
-success-based monitoring.
+`wasm.io.coraza.waf.v1.<field>`. The connector's
+[Observability](../../envoy-coraza/README.md#observability) section describes
+what the filter publishes and logs.
 
 Health values are bounded strings: `inspection_complete`, `inspection_reason`,
 decimal `policy_generation`, `request_body_truncated`,
@@ -202,75 +141,27 @@ failure/cancellation endings, so they share the stable value
 `upstream_failure_or_cancellation`.
 
 This build does not publish Envoy/Prometheus counters or gauges. It publishes
-only the optional PR #20 interruption filter-state properties, additive bounded
+only the optional legacy interruption filter-state properties, additive bounded
 health filter-state properties, and bounded error/audit/decision log lines. The
 standalone harness checks the formatted health state and audit/error logs;
 there is no `stats_tags` configuration or Prometheus metric assertion.
-
-Telemetry hostcall failures do not change enforcement. Failure diagnostics use
-fixed operation names and emit at failure counts 1, 2, 4, 8, and so on.
-Connector-originated decisions also emit bounded `Warn` lines at counts 1, 2,
-4, 8, and so on. Their counter is shared by streams pinned to one compiled
-generation in its root context; separate root contexts count independently, so
-this is not a cluster-wide limit. The first missing-client-address rejection
-and first unmatched-authority decision in each generation are logged even if
-their counts fall between those samples; later decisions use the shared
-rate-limit counter. Lines contain only the passed/refused result, a closed
-outcome, a fixed phase, a numeric status and count, plus an optional fixed
-configuration hint; they never contain request data. A status of `0` means a
-pass had no local reply. Passed decisions include unmatched-authority,
-engine-off, partially inspected and request-body-not-inspected traffic. A
-`passed` warning records the connector's local decision to allow traffic past
-this filter, with the shown inspection outcome; it does not confirm end-to-end
-delivery or successful transaction finalization. A stream can still end with
-`terminal_outcome=upstream_failure_or_cancellation` after a reset/cancellation,
-or report `inspection_reason=finalization_error` and `terminal_outcome=error` if
-finalization fails. The hints are mnemonics, not JSON syntax:
-`set_missing_client_address_allow` means the top-level setting
-`"missing_client_address": "allow"`, and `set_unmatched_authority_allow` means
-`"unmatched_authority": "allow"`. Policy-rule denials do not produce
-connector-decision lines or consume that counter: Coraza's rule-level
-`log`/`nolog` actions continue to govern their logs.
-
-Engine-off and allowed unmatched-authority streams publish health before their
-request-header callback returns, so an access log can read those states.
-A stream that ends before request headers reach this filter publishes
-`inspection_complete=false`, `inspection_reason=incomplete`, and
-`terminal_outcome=incomplete`; this records the uninspected stream without
-sending a local reply or inferring a status. Streams that finish through
-`on_done`, including resets before completion, still publish terminal state
-there, after Envoy has written the access-log line; that late state cannot
-appear in that line. No `on_log` hook is used.
-
-Selected Coraza audit records are opt-in through `SecAuditEngine`; the connector
-writes the configured audit format through Proxy-Wasm logging with existing
-parts and relevance selection, control-character escaping, a 16 KiB output
-cap, and format-specific truncation. All serialized formats pass through the
-control-character sanitizer before Proxy-Wasm logging; literal line feeds are
-escaped as the two characters `\n`, keeping each entry to one proxy-log line.
-Native-format output appends the text suffix ` [truncated]` when cut. The
-harness opts into `RelevantOnly` and checks its audit log callback. Native
-audit sinks remain unavailable in the WASM filter.
-
-JSON, JSONLegacy, and OCSF use bounded formatters that keep reduced output valid
-JSON within the cap. They mark reductions with `"truncated": true` for JSON and
-JSONLegacy, or `"unmapped": {"truncated": true}` for OCSF; request details are
-reduced before matched-rule messages. If a record needs truncation but the limit
-cannot fit the marker (18 bytes for JSON/JSONLegacy, 31 for OCSF), the formatter
-returns an empty result. The connector's 16 KiB cap is above both limits.
-
-The standalone harness observed a formatted v1 health record on an allowed
-stream; `test-envoy.sh` also checks that an engine-off pass has
+`test-envoy.sh` checks that an engine-off pass has
 `reason=engine_off outcome=uninspected complete=false generation=1
 request_truncated=false response_truncated=false telemetry_failed=false` in its
-access-log line. Its HCM log capture did not produce per-request lines for local
-replies, so formatter visibility of the PR #20 interruption properties and
-per-stream isolation across deny/allow streams remain unproven. A no-Wasm Envoy
-control showed the same access-log capture limitation, so the cause is
-unresolved in the harness. Keep that part of the Stage E host gate open.
+access-log line.
 
-The standalone harness also does not prove the Istio 1.30.5 or 1.30.7 proxy
-configuration; those host runs remain separate evidence requirements.
+The harness asserts an access-log line for two allowed streams only: a
+pass-through with a partially inspected body, and the engine-off pass. Nothing
+shows that a log formatter sees the legacy interruption properties of a denied
+stream, or that denied and allowed streams keep those properties apart. The
+harness runs the standalone Envoy 1.40 image, so it does not prove the Istio
+1.30.5 or 1.30.7 proxy configuration.
 
-This harness proves the listed standalone Envoy cases only. Istio 1.30.5 and
-1.30.7 filter-state formatter evidence must come from matching proxy hosts.
+The harness opts into `RelevantOnly` audit logging and checks its audit log
+callback. JSON, JSONLegacy, and OCSF use bounded formatters that keep reduced
+output valid JSON within the connector's 16 KiB output cap. They mark
+reductions with `"truncated": true` for JSON and JSONLegacy, or
+`"unmapped": {"truncated": true}` for OCSF; request details are reduced before
+matched-rule messages. If a record needs truncation but the limit cannot fit the
+marker (18 bytes for JSON/JSONLegacy, 31 for OCSF), the formatter returns an
+empty result. The cap is above both limits.

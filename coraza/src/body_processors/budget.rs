@@ -17,9 +17,11 @@
 //! The parsers already bound their output relative to the size of the body (a factor of it), which keeps a
 //! hostile body from amplifying without limit but still lets a large one retain a large multiple of its size.
 //! A connector with a fixed memory ceiling cannot admit that: it needs to say how many bytes the parsed form may
-//! use and have the parsers stop *before* allocating past it. [`MemoryBudget`] is that, and the cost functions
-//! here turn what a parser is about to store into the bytes [`crate::transaction::Transaction::body_memory_bytes`]
-//! would later count for it, so that the budget and the authoritative accounting agree.
+//! use and have the parsers stop *before* allocating past it. [`MemoryBudget`] is that for the parsers, and what
+//! it leaves is armed as the [`RuleBudget`] of the rules of that body phase. The cost functions here price what
+//! either is about to store, as a [`Map`] grows, in the bytes
+//! [`crate::transaction::Transaction::body_memory_bytes`] would later count for it, so that the budget and the
+//! authoritative accounting agree.
 
 use std::{
     borrow::Cow,

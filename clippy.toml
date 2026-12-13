@@ -7,7 +7,6 @@ max-struct-bools = 2
 enum-variant-size-threshold = 128
 future-size-threshold = 4096
 type-complexity-threshold = 200
-msrv = "1.99"
 stack-size-threshold = 16384
 avoid-breaking-exported-api = false
 doc-valid-idents = [
@@ -22,7 +21,3 @@ doc-valid-idents = [
   "gRPC",
   "regex",
 ]
-# No methods are banned yet; add entries here as concrete needs arise
-# (mirrors praxis's pattern, but this is a library, not a proxy, so their
-# thread::sleep/stdin bans don't apply out of the box).
-disallowed-methods = []

@@ -47,13 +47,12 @@ result manifest, and it fails the run when any of these hold:
 - Any test or forced-fail result remains.
 
 The server is started with `--strict`, which disables skip-on-failure loading
-and requires `--rules`. The existing readiness token still proves that the
-process answering on the port is the server this runner started.
+and requires `--rules`. A readiness token proves that the process answering on
+the port is the server this runner started.
 
-`--mode health-only` is the explicit replacement for the old silent fallback.
-It only checks that the server answers a few basic requests and asserts no FTW
-coverage. It does not accept `--expected-*` counts and does not write a
-manifest.
+`--mode health-only` only checks that the server answers a few basic requests
+and asserts no FTW coverage. It does not accept `--expected-*` counts and does
+not write a manifest.
 
 ## Flags
 
@@ -86,11 +85,10 @@ CRS_DIR=/path/to/coreruleset \
   ./testdata/crs/run-crs.sh
 ```
 
-`CRS_DIR` is a checkout of CRS v4.31.0. The expected inventory is 336 files,
-5328 test cases, 5334 stages and 681 loaded rules. The raw suite is
-Apache-oriented and this runner does not apply Go's CRS overrides, so the run
-reports the known failures instead of passing completely; see
-[`testdata/crs/README.md`](testdata/crs/README.md).
+`CRS_DIR` is a checkout of CRS v4.31.0. The raw suite is Apache-oriented and
+this runner does not apply Go's CRS overrides, so the run reports the known
+failures instead of passing completely; the expected inventory and the failures
+are in [`testdata/crs/README.md`](testdata/crs/README.md).
 
 ## Self-tests
 
@@ -138,17 +136,10 @@ header lines (a continuation line starting with a space or tab) are also a 400
 here, although Go's `textproto` folds them into the previous value: the pinned
 `httparse` release only exposes folding for response heads.
 
-Those behaviours are deliberate Go-parity choices, not Apache parity. Go's
-`net/http` answers 505 to a well-formed protocol with a major other than 1, and
-it accepts an empty `Host:` header (only a missing HTTP/1.1 `Host` is 400);
-Go's middleware re-adds a non-empty `Host` to the WAF header map only, so an
-empty Host is never visible to CRS. Apache instead answers 400 and never
-reaches CRS. The raw CRS expectations therefore describe Apache: `920280-3`,
-`920430-3`, `920430-8` and `920430-9` expect a 400 or a rule match where this
-server returns 505, `920290-1` expects Apache's empty-Host 400, and `920290-4`
-expects rule 920290 to see the empty Host. Those tests fail against this
-runner. Go's own CRS harness rewrites part of that difference in
-`testing/coreruleset/.ftw-overrides.yml`; this runner does not apply overrides.
+Those behaviours are deliberate Go-parity choices, not Apache parity. The raw
+CRS tests that expect Apache's answers fail against this runner, which applies
+no overrides; see
+[Why these failures are expected](testdata/crs/README.md#why-these-failures-are-expected).
 
 Go Coraza's middleware hands the WAF `req.URL.String()`, not the bytes on the
 wire, so the server renders the target the same way before `ProcessURI`: `<`,

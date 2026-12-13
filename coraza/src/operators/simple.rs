@@ -74,7 +74,7 @@ impl Operator for Eq {
 /// # Errors
 ///
 /// Returns an error for malformed variable references.
-pub fn eq(parameter: &str) -> Result<Eq, MacroError> {
+pub(crate) fn eq(parameter: &str) -> Result<Eq, MacroError> {
     Ok(Eq {
         macro_param: Macro::new(parameter)?,
     })
@@ -98,7 +98,7 @@ impl Operator for Gt {
 /// # Errors
 ///
 /// Returns an error for malformed variable references.
-pub fn gt(parameter: &str) -> Result<Gt, MacroError> {
+pub(crate) fn gt(parameter: &str) -> Result<Gt, MacroError> {
     Ok(Gt {
         macro_param: Macro::new(parameter)?,
     })
@@ -122,7 +122,7 @@ impl Operator for Ge {
 /// # Errors
 ///
 /// Returns an error for malformed variable references.
-pub fn ge(parameter: &str) -> Result<Ge, MacroError> {
+pub(crate) fn ge(parameter: &str) -> Result<Ge, MacroError> {
     Ok(Ge {
         macro_param: Macro::new(parameter)?,
     })
@@ -146,7 +146,7 @@ impl Operator for Lt {
 /// # Errors
 ///
 /// Returns an error for malformed variable references.
-pub fn lt(parameter: &str) -> Result<Lt, MacroError> {
+pub(crate) fn lt(parameter: &str) -> Result<Lt, MacroError> {
     Ok(Lt {
         macro_param: Macro::new(parameter)?,
     })
@@ -170,7 +170,7 @@ impl Operator for Le {
 /// # Errors
 ///
 /// Returns an error for malformed variable references.
-pub fn le(parameter: &str) -> Result<Le, MacroError> {
+pub(crate) fn le(parameter: &str) -> Result<Le, MacroError> {
     Ok(Le {
         macro_param: Macro::new(parameter)?,
     })
@@ -242,7 +242,7 @@ impl Operator for BeginsWith {
 /// # Errors
 ///
 /// Returns an error for malformed variable references.
-pub fn begins_with(parameter: &str) -> Result<BeginsWith, MacroError> {
+pub(crate) fn begins_with(parameter: &str) -> Result<BeginsWith, MacroError> {
     Ok(BeginsWith {
         macro_param: Macro::new(parameter)?,
     })
@@ -266,7 +266,7 @@ impl Operator for EndsWith {
 /// # Errors
 ///
 /// Returns an error for malformed variable references.
-pub fn ends_with(parameter: &str) -> Result<EndsWith, MacroError> {
+pub(crate) fn ends_with(parameter: &str) -> Result<EndsWith, MacroError> {
     Ok(EndsWith {
         macro_param: Macro::new(parameter)?,
     })

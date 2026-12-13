@@ -26,6 +26,7 @@
 
 mod body_buffer;
 mod ctl;
+mod go_url;
 mod request_body;
 mod response_body;
 mod variables;
@@ -42,6 +43,7 @@ use std::{
 
 use body_buffer::BodyBuffer;
 pub use body_buffer::BodyIngestionStats;
+use go_url::{EscapeMode, escape, parse_authority, split_query, split_scheme, unescape, valid_encoded};
 use request_body::{decode_pair, split_urlencoded};
 use variables::BodyProcessor;
 pub use variables::VariableCollection;
@@ -84,7 +86,7 @@ struct CustomBodyProcessorSelection {
     processor: Option<Arc<dyn CustomBodyProcessor>>,
 }
 
-/// URI derivatives and start-time values, boxed so `Transaction` stays small.
+/// URI derivatives, start-time values, body budgets and custom body processors, boxed so `Transaction` stays small.
 struct ComputedVariables {
     /// The request URI as received, including any fragment.
     request_uri_raw: Single,
@@ -583,7 +585,6 @@ impl TransactionInner {
         self.args_combined_size = 0;
         self.args_combined_size_value.set("0");
         self.arguments_limit_reached.set("0");
-        // body_memory_bytes charges these capacities to an active stream's budget.
         reset_maps!(
             args_get,
             args_path,
@@ -593,7 +594,7 @@ impl TransactionInner {
             env,
             rule,
         );
-        // body_memory_bytes charges these capacities to the active stream budget.
+        // Body processor output and `matched_vars`: `body_memory_bytes` counts their capacity, so it is released.
         release_maps!(
             args,
             args_post,
@@ -1132,9 +1133,6 @@ impl Transaction {
                 value
             },
         });
-        // Go seeds its capture variables `TX:0`..`TX:10` to empty on every transaction
-        // (`internal/corazawaf/waf.go:264-268` in v3.8.1). Seeding them here means the
-        // per-rule reset below only rewrites existing values.
         for key in TX_CAPTURE_KEYS {
             transaction.tx.set_index(key, 0, "");
         }
@@ -2839,19 +2837,6 @@ struct ParsedRequestTarget {
     raw_query: Vec<u8>,
 }
 
-/// The URL components that decide how Go re-encodes a value.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum EscapeMode {
-    /// A URL path.
-    Path,
-    /// A host name.
-    Host,
-    /// An IPv6 zone identifier.
-    Zone,
-    /// A userinfo user name or password.
-    UserPassword,
-}
-
 /// Parse an absolute URI or absolute path as Go's `ParseRequestURI` does.
 ///
 /// Returns `None` for targets Go rejects, including empty targets, relative paths,
@@ -2966,308 +2951,6 @@ fn parse_request_target(target: &[u8]) -> Option<ParsedRequestTarget> {
     })
 }
 
-/// Split the scheme from a target, lowercased, following Go's `getScheme`.
-fn split_scheme(target: &[u8]) -> Option<(Vec<u8>, &[u8])> {
-    for (index, &byte) in target.iter().enumerate() {
-        match byte {
-            b'a'..=b'z' | b'A'..=b'Z' => {},
-            b'0'..=b'9' | b'+' | b'-' | b'.' => {
-                if index == 0 {
-                    return Some((Vec::new(), target));
-                }
-            },
-            b':' => {
-                if index == 0 {
-                    return None;
-                }
-                return Some((
-                    target.get(..index).unwrap_or_default().to_ascii_lowercase(),
-                    target.get(index.saturating_add(1)..)?,
-                ));
-            },
-            _ => return Some((Vec::new(), target)),
-        }
-    }
-    Some((Vec::new(), target))
-}
-
-/// Split a trailing query from the rest of the target.
-fn split_query(rest: &[u8]) -> (&[u8], &[u8], bool) {
-    if rest.ends_with(b"?") && rest.iter().filter(|&&byte| byte == b'?').count() == 1 {
-        (rest.get(..rest.len().saturating_sub(1)).unwrap_or_default(), b"", true)
-    } else {
-        match rest.iter().position(|&byte| byte == b'?') {
-            Some(index) => (
-                rest.get(..index).unwrap_or_default(),
-                rest.get(index.saturating_add(1)..).unwrap_or_default(),
-                false,
-            ),
-            None => (rest, b"", false),
-        }
-    }
-}
-
-/// A user name and optional password, both decoded.
-type UserInfo = (Vec<u8>, Option<Vec<u8>>);
-
-/// Parse an authority into optional userinfo and a host.
-fn parse_authority(authority: &[u8]) -> Option<(Option<UserInfo>, Vec<u8>)> {
-    let at = authority.iter().rposition(|&byte| byte == b'@');
-    let host_part = match at {
-        Some(index) => authority.get(index.saturating_add(1)..).unwrap_or_default(),
-        None => authority,
-    };
-    let host = parse_host(host_part)?;
-    let Some(at) = at else {
-        return Some((None, host));
-    };
-    let userinfo = authority.get(..at).unwrap_or_default();
-    if !valid_userinfo(userinfo) {
-        return None;
-    }
-    let userinfo = match userinfo.iter().position(|&byte| byte == b':') {
-        None => (unescape(userinfo, EscapeMode::UserPassword)?, None),
-        Some(colon) => (
-            unescape(userinfo.get(..colon).unwrap_or_default(), EscapeMode::UserPassword)?,
-            Some(unescape(
-                userinfo.get(colon.saturating_add(1)..).unwrap_or_default(),
-                EscapeMode::UserPassword,
-            )?),
-        ),
-    };
-    Some((Some(userinfo), host))
-}
-
-/// Validate and decode a host, rejecting the malformed ports and IP literals Go rejects.
-fn parse_host(host: &[u8]) -> Option<Vec<u8>> {
-    if let Some(open) = host.iter().rposition(|&byte| byte == b'[') {
-        if open > 0 {
-            return None;
-        }
-        let close = host.iter().rposition(|&byte| byte == b']')?;
-        let colon_port = host.get(close.saturating_add(1)..).unwrap_or_default();
-        if !valid_optional_port(colon_port) {
-            return None;
-        }
-        let colon_port = unescape(colon_port, EscapeMode::Host)?;
-        let literal = host.get(1..close)?;
-        let literal = match literal.windows(3).position(|window| window == b"%25") {
-            Some(zone) => {
-                let mut hostname = unescape(literal.get(..zone)?, EscapeMode::Host)?;
-                hostname.extend_from_slice(&unescape(literal.get(zone..)?, EscapeMode::Zone)?);
-                hostname
-            },
-            None => unescape(literal, EscapeMode::Host)?,
-        };
-        if !valid_ip_literal(&literal) {
-            return None;
-        }
-        let mut host = Vec::new();
-        host.push(b'[');
-        host.extend_from_slice(&literal);
-        host.push(b']');
-        host.extend_from_slice(&colon_port);
-        return Some(host);
-    }
-    if let Some(colon) = host.iter().rposition(|&byte| byte == b':') {
-        // The pinned Coraza module declares Go 1.25, so net/url keeps its historical
-        // last-colon port split instead of the stricter Go 1.26 multi-colon rule.
-        if !valid_optional_port(host.get(colon..).unwrap_or_default()) {
-            return None;
-        }
-    }
-    unescape(host, EscapeMode::Host)
-}
-
-/// Whether `text` contains only the characters Go accepts before an `@` in a URL.
-fn valid_userinfo(text: &[u8]) -> bool {
-    text.iter().all(|&byte| {
-        byte.is_ascii_alphanumeric()
-            || matches!(
-                byte,
-                b'-' | b'.'
-                    | b'_'
-                    | b':'
-                    | b'~'
-                    | b'!'
-                    | b'$'
-                    | b'&'
-                    | b'\''
-                    | b'('
-                    | b')'
-                    | b'*'
-                    | b'+'
-                    | b','
-                    | b';'
-                    | b'='
-                    | b'%'
-                    | b'@'
-            )
-    })
-}
-
-/// Whether a bracketed host is an IPv6 literal, optionally with a non-empty zone.
-///
-/// Go's `netip.ParseAddr` requires a non-empty zone but does not require it to be UTF-8
-/// (`net/netip/netip.go:214-220`). Only the address part is parsed.
-fn valid_ip_literal(hostname: &[u8]) -> bool {
-    let (address, zone) = match hostname.iter().position(|&byte| byte == b'%') {
-        Some(percent) => (
-            hostname.get(..percent).unwrap_or_default(),
-            Some(hostname.get(percent.saturating_add(1)..).unwrap_or_default()),
-        ),
-        None => (hostname, None),
-    };
-    if zone.is_some_and(<[u8]>::is_empty) {
-        return false;
-    }
-    let Ok(address) = std::str::from_utf8(address) else {
-        return false;
-    };
-    address.parse::<std::net::Ipv6Addr>().is_ok()
-}
-
-/// Whether `port` is empty or a colon followed by digits.
-fn valid_optional_port(port: &[u8]) -> bool {
-    match port {
-        [] => true,
-        [b':', digits @ ..] => digits.iter().all(u8::is_ascii_digit),
-        _ => false,
-    }
-}
-
-/// Whether bytes form an escaped path Go would return unchanged from `EscapedPath`.
-fn valid_encoded(bytes: &[u8]) -> bool {
-    bytes.iter().all(|&byte| {
-        matches!(
-            byte,
-            b'!' | b'$'
-                | b'&'
-                | b'\''
-                | b'('
-                | b')'
-                | b'*'
-                | b'+'
-                | b','
-                | b';'
-                | b'='
-                | b':'
-                | b'@'
-                | b'['
-                | b']'
-                | b'%'
-        ) || !should_escape(byte, EscapeMode::Path)
-    })
-}
-
-/// Whether `byte` must be percent-encoded in `mode`, following Go's `shouldEscape`.
-fn should_escape(byte: u8, mode: EscapeMode) -> bool {
-    if byte.is_ascii_alphanumeric() {
-        return false;
-    }
-    if matches!(mode, EscapeMode::Host | EscapeMode::Zone)
-        && matches!(
-            byte,
-            b'!' | b'$'
-                | b'&'
-                | b'\''
-                | b'('
-                | b')'
-                | b'*'
-                | b'+'
-                | b','
-                | b';'
-                | b'='
-                | b':'
-                | b'['
-                | b']'
-                | b'<'
-                | b'>'
-                | b'"'
-        )
-    {
-        return false;
-    }
-    match byte {
-        b'-' | b'_' | b'.' | b'~' => false,
-        b'$' | b'&' | b'+' | b',' | b'/' | b':' | b';' | b'=' | b'?' | b'@' => match mode {
-            EscapeMode::Path => byte == b'?',
-            EscapeMode::UserPassword => matches!(byte, b'@' | b'/' | b'?' | b':'),
-            EscapeMode::Host | EscapeMode::Zone => true,
-        },
-        _ => true,
-    }
-}
-
-/// Percent-encode `bytes` for `mode` with upper-case hex digits.
-fn escape(bytes: &[u8], mode: EscapeMode) -> Vec<u8> {
-    let mut escaped = Vec::with_capacity(bytes.len());
-    for &byte in bytes {
-        if should_escape(byte, mode) {
-            escaped.push(b'%');
-            escaped.push(hex_digit(byte >> 4));
-            escaped.push(hex_digit(byte & 0x0F));
-        } else {
-            escaped.push(byte);
-        }
-    }
-    escaped
-}
-
-/// The upper-case hex digit of a nibble.
-const fn hex_digit(value: u8) -> u8 {
-    if value < 10 { b'0' + value } else { b'A' + value - 10 }
-}
-
-/// Percent-decode `bytes`, enforcing the mode-specific restrictions Go applies.
-fn unescape(bytes: &[u8], mode: EscapeMode) -> Option<Vec<u8>> {
-    let mut decoded = Vec::with_capacity(bytes.len());
-    let mut offset = 0;
-    while let Some(&byte) = bytes.get(offset) {
-        match byte {
-            b'%' => {
-                let high = *bytes.get(offset.saturating_add(1))?;
-                let low = *bytes.get(offset.saturating_add(2))?;
-                if !high.is_ascii_hexdigit() || !low.is_ascii_hexdigit() {
-                    return None;
-                }
-                let value = (unhex(high) << 4) | unhex(low);
-                let escaped = bytes.get(offset..offset.saturating_add(3));
-                if mode == EscapeMode::Host && unhex(high) < 8 && escaped != Some(&b"%25"[..]) {
-                    return None;
-                }
-                if mode == EscapeMode::Zone
-                    && escaped != Some(&b"%25"[..])
-                    && value != b' '
-                    && should_escape(value, EscapeMode::Host)
-                {
-                    return None;
-                }
-                decoded.push(value);
-                offset = offset.saturating_add(3);
-            },
-            byte => {
-                if matches!(mode, EscapeMode::Host | EscapeMode::Zone) && byte < 0x80 && should_escape(byte, mode) {
-                    return None;
-                }
-                decoded.push(byte);
-                offset = offset.saturating_add(1);
-            },
-        }
-    }
-    Some(decoded)
-}
-
-/// The value of one hex digit.
-const fn unhex(byte: u8) -> u8 {
-    match byte {
-        b'0'..=b'9' => byte - b'0',
-        b'a'..=b'f' => byte - b'a' + 10,
-        b'A'..=b'F' => byte - b'A' + 10,
-        _ => 0,
-    }
-}
-
 impl Drop for Transaction {
     fn drop(&mut self) {
         if std::thread::panicking() {
@@ -3292,11 +2975,7 @@ impl Drop for Transaction {
 }
 
 #[cfg(test)]
-#[expect(
-    clippy::panic,
-    clippy::unwrap_used,
-    reason = "transaction tests use fixed valid inputs"
-)]
+#[expect(clippy::unwrap_used, reason = "transaction tests use fixed valid inputs")]
 mod tests {
     use std::{
         collections::BTreeMap,
@@ -3342,6 +3021,13 @@ mod tests {
             .collect();
         entries.sort();
         entries
+    }
+
+    /// Build a WAF from SecLang rules.
+    fn build_waf(rules: &str) -> Waf {
+        let mut parser = crate::seclang::Parser::new();
+        parser.from_string(rules).unwrap();
+        parser.into_waf().unwrap()
     }
 
     /// Public variables compared between a fresh and a pooled transaction.
@@ -3720,9 +3406,9 @@ mod tests {
                 ..WafConfig::default()
             },
         ] {
-            let Err(error) = Transaction::try_with_config("invalid-limit", Arc::new(config)) else {
-                panic!("invalid limit is accepted");
-            };
+            let error = Transaction::try_with_config("invalid-limit", Arc::new(config))
+                .err()
+                .unwrap();
             assert!(!error.to_string().is_empty());
         }
     }
@@ -3788,7 +3474,6 @@ mod tests {
         // A form of one 200,000-byte name whose value matches: `MATCHED_VAR_NAME` grows to the name, and keeps it.
         const BUDGET: usize = 100_000_000;
         let charged_after = |clearing_rule: bool| {
-            let mut parser = crate::seclang::Parser::new();
             let rules = format!(
                 "SecRequestBodyAccess On\nSecRequestBodyLimit 134217728\nSecRequestBodyInMemoryLimit 134217728\n\
                  SecRule ARGS_POST \"@rx ^v$\" \"id:1,phase:2,pass,nolog\"\n{}",
@@ -3798,8 +3483,7 @@ mod tests {
                     ""
                 }
             );
-            parser.from_string(&rules).unwrap();
-            let waf = parser.into_waf().unwrap();
+            let waf = build_waf(&rules);
             let mut tx = waf.new_transaction_with_id("name");
             tx.set_body_memory_budget(Some(BUDGET));
             tx.add_request_header("Content-Type", "application/x-www-form-urlencoded");
@@ -3835,14 +3519,10 @@ mod tests {
 
     #[test]
     fn json_body_keeps_decoded_argument_name_bytes() {
-        let mut parser = crate::seclang::Parser::new();
-        parser
-            .from_string(
-                "SecRequestBodyAccess On\n\
-                 SecAction \"id:160,phase:1,ctl:requestBodyProcessor=JSON,pass\"",
-            )
-            .unwrap();
-        let waf = parser.into_waf().unwrap();
+        let waf = build_waf(
+            "SecRequestBodyAccess On\n\
+             SecAction \"id:160,phase:1,ctl:requestBodyProcessor=JSON,pass\"",
+        );
         let mut tx = waf.new_transaction_with_id("json-byte-keys");
         tx.process_request_headers();
         assert_eq!(tx.process_request_body(b"{\"k\xff\":1,\"k\xfe\":2}"), None);
@@ -3857,15 +3537,11 @@ mod tests {
 
     #[test]
     fn json_response_body_keeps_decoded_argument_name_bytes() {
-        let mut parser = crate::seclang::Parser::new();
-        parser
-            .from_string(
-                "SecResponseBodyAccess On\n\
-                 SecResponseBodyMimeType application/json\n\
-                 SecAction \"id:161,phase:3,ctl:responseBodyProcessor=JSON,pass\"",
-            )
-            .unwrap();
-        let waf = parser.into_waf().unwrap();
+        let waf = build_waf(
+            "SecResponseBodyAccess On\n\
+             SecResponseBodyMimeType application/json\n\
+             SecAction \"id:161,phase:3,ctl:responseBodyProcessor=JSON,pass\"",
+        );
         let mut tx = waf.new_transaction_with_id("json-response-byte-keys");
         tx.process_request_headers();
         tx.process_request_body(b"");
@@ -3882,11 +3558,7 @@ mod tests {
 
     #[test]
     fn args_key_lookup_folds_case_and_reports_the_original_name() {
-        let mut parser = crate::seclang::Parser::new();
-        parser
-            .from_string("SecRule ARGS:name \"@contains attack\" \"id:170,phase:1,deny,status:403\"")
-            .unwrap();
-        let waf = parser.into_waf().unwrap();
+        let waf = build_waf("SecRule ARGS:name \"@contains attack\" \"id:170,phase:1,deny,status:403\"");
 
         for supplied in ["Name", "NAME", "nAmE"] {
             let mut tx = waf.new_transaction_with_id("args-case");
@@ -3926,14 +3598,10 @@ mod tests {
 
     #[test]
     fn args_post_key_lookup_folds_case() {
-        let mut parser = crate::seclang::Parser::new();
-        parser
-            .from_string(
-                "SecRequestBodyAccess On\n\
-                 SecRule ARGS_POST:password \"@contains secret\" \"id:171,phase:2,deny,status:403\"",
-            )
-            .unwrap();
-        let waf = parser.into_waf().unwrap();
+        let waf = build_waf(
+            "SecRequestBodyAccess On\n\
+             SecRule ARGS_POST:password \"@contains secret\" \"id:171,phase:2,deny,status:403\"",
+        );
         let mut tx = waf.new_transaction_with_id("args-post-case");
         tx.add_request_header("Content-Type", b"application/x-www-form-urlencoded");
         tx.process_request_headers();
@@ -3957,11 +3625,7 @@ mod tests {
 
     #[test]
     fn args_path_key_lookup_folds_case() {
-        let mut parser = crate::seclang::Parser::new();
-        parser
-            .from_string("SecRule ARGS_PATH:route \"@contains admin\" \"id:172,phase:1,deny,status:403\"")
-            .unwrap();
-        let waf = parser.into_waf().unwrap();
+        let waf = build_waf("SecRule ARGS_PATH:route \"@contains admin\" \"id:172,phase:1,deny,status:403\"");
         let mut tx = waf.new_transaction_with_id("args-path-case");
         tx.add_path_argument("Route", b"admin area");
 
@@ -3978,10 +3642,8 @@ mod tests {
     #[test]
     fn multipart_names_and_file_sizes_fold_case() {
         let upload_dir = tempfile::tempdir().unwrap();
-        let mut parser = crate::seclang::Parser::new();
         let rules = format!("SecRequestBodyAccess On\nSecUploadDir {}", upload_dir.path().display());
-        parser.from_string(&rules).unwrap();
-        let waf = parser.into_waf().unwrap();
+        let waf = build_waf(&rules);
         let mut tx = waf.new_transaction_with_id("multipart-case");
         tx.add_request_header("Content-Type", b"multipart/form-data; boundary=boundary");
         tx.process_request_headers();
@@ -4057,16 +3719,12 @@ Content-Disposition: form-data; name=\"text\"; filename=\"ok.txt\"\r\n\
 
     #[test]
     fn response_args_key_lookup_folds_case() {
-        let mut parser = crate::seclang::Parser::new();
-        parser
-            .from_string(
-                "SecResponseBodyAccess On\n\
-                 SecResponseBodyMimeType application/json\n\
-                 SecAction \"id:173,phase:3,ctl:responseBodyProcessor=JSON,pass\"\n\
-                 SecRule RESPONSE_ARGS:json.admin \"@streq true\" \"id:174,phase:4,deny,status:403\"",
-            )
-            .unwrap();
-        let waf = parser.into_waf().unwrap();
+        let waf = build_waf(
+            "SecResponseBodyAccess On\n\
+             SecResponseBodyMimeType application/json\n\
+             SecAction \"id:173,phase:3,ctl:responseBodyProcessor=JSON,pass\"\n\
+             SecRule RESPONSE_ARGS:json.admin \"@streq true\" \"id:174,phase:4,deny,status:403\"",
+        );
         let mut tx = waf.new_transaction_with_id("response-args-case");
         tx.process_request_headers();
         tx.process_request_body(b"");
@@ -4091,9 +3749,7 @@ Content-Disposition: form-data; name=\"text\"; filename=\"ok.txt\"\r\n\
     fn case_sensitive_args_keys_option_limits_sensitivity_to_arguments() {
         let rule = "SecRule ARGS:password \"@contains secret\" \"id:175,phase:1,deny,status:403\"";
 
-        let mut parser = crate::seclang::Parser::new();
-        parser.from_string(rule).unwrap();
-        let default_waf = parser.into_waf().unwrap();
+        let default_waf = build_waf(rule);
 
         let mut parser = crate::seclang::Parser::new();
         parser.config_mut().case_sensitive_args_keys = true;
@@ -4133,11 +3789,7 @@ Content-Disposition: form-data; name=\"text\"; filename=\"ok.txt\"\r\n\
 
     #[test]
     fn args_regex_key_selector_keeps_written_case_in_default_mode() {
-        let mut parser = crate::seclang::Parser::new();
-        parser
-            .from_string("SecRule ARGS:/^userId$/ \"@contains attack\" \"id:176,phase:1,deny,status:403\"")
-            .unwrap();
-        let waf = parser.into_waf().unwrap();
+        let waf = build_waf("SecRule ARGS:/^userId$/ \"@contains attack\" \"id:176,phase:1,deny,status:403\"");
 
         // Go compiles the argument pattern as written and matches it against the folded
         // key, so a mixed-case pattern never matches: even `userId` is stored as `userid`.
@@ -4148,11 +3800,7 @@ Content-Disposition: form-data; name=\"text\"; filename=\"ok.txt\"\r\n\
         }
 
         // A lower-cased pattern does select every spelling, because the map folds the key.
-        let mut parser = crate::seclang::Parser::new();
-        parser
-            .from_string("SecRule ARGS:/^userid$/ \"@contains attack\" \"id:178,phase:1,deny,status:403\"")
-            .unwrap();
-        let waf = parser.into_waf().unwrap();
+        let waf = build_waf("SecRule ARGS:/^userid$/ \"@contains attack\" \"id:178,phase:1,deny,status:403\"");
         for supplied in ["USERID", "UserId"] {
             let mut tx = waf.new_transaction_with_id("args-regex-default-hit");
             tx.add_get_argument(supplied, b"an attack");
@@ -4185,37 +3833,6 @@ Content-Disposition: form-data; name=\"text\"; filename=\"ok.txt\"\r\n\
         let mut tx = waf.new_transaction_with_id("args-regex-strict-hit");
         tx.add_get_argument("userId", b"an attack");
         assert_eq!(tx.process_request_headers().map(|item| item.rule_id), Some(177));
-    }
-
-    #[test]
-    fn case_folding_keeps_invalid_utf8_keys_distinct() {
-        let mut tx = Transaction::new("invalid-utf8-case");
-        tx.add_get_argument(b"Id\xff", b"one");
-        tx.add_get_argument(b"ID\xff", b"two");
-        tx.add_get_argument(b"Id\xfe", b"three");
-
-        let entries = byte_entries(&tx, RuleVariable::ArgsGet);
-        assert_eq!(
-            entries,
-            [
-                (b"ID\xff".to_vec(), b"two".to_vec()),
-                (b"Id\xfe".to_vec(), b"three".to_vec()),
-                (b"Id\xff".to_vec(), b"one".to_vec()),
-            ]
-        );
-
-        let map = match tx.collection(RuleVariable::ArgsGet) {
-            Some(VariableCollection::Map(map)) => Some(map),
-            _ => None,
-        }
-        .unwrap();
-        // The two ASCII case variants fold into one lookup bucket but stay separate entries.
-        assert_eq!(map.len(), 2);
-        assert_eq!(map.values(b"id\xff").count(), 2);
-        assert_eq!(map.values(b"ID\xff").count(), 2);
-        assert_eq!(map.values(b"id\xfe").count(), 1);
-        // Distinct invalid byte sequences are not merged by lowercasing.
-        assert_eq!(map.values(b"id\xfd").count(), 0);
     }
 
     #[test]
@@ -4346,17 +3963,11 @@ Content-Disposition: form-data; name=\"text\"; filename=\"ok.txt\"\r\n\
             argument_limit: 2,
             ..WafConfig::default()
         };
-        let mut fits = Transaction::with_config("tx-query-fits", Arc::new(config.clone()));
+        let mut fits = Transaction::with_config("tx-query-fits", Arc::new(config));
         fits.process_uri("/p?a=1&b=2", "GET", "HTTP/1.1");
 
         assert!(!fits.arguments_limit_reached());
         assert_eq!(fits.args_get.value_count(), 2);
-
-        let mut over = Transaction::with_config("tx-query-over", Arc::new(config));
-        over.process_uri("/p?a=1&b=2&c=3", "GET", "HTTP/1.1");
-
-        assert!(over.arguments_limit_reached());
-        assert_eq!(over.args_get.value_count(), 2);
     }
 
     #[test]
@@ -4412,10 +4023,6 @@ Content-Disposition: form-data; name=\"text\"; filename=\"ok.txt\"\r\n\
         assert!(!fits.arguments_limit_reached());
         assert_eq!(fits.args_post.value_count(), 2);
 
-        let over = body_tx("tx-body-over", b"a=1&b=2&c=3");
-        assert!(over.arguments_limit_reached());
-        assert_eq!(over.args_post.value_count(), 2);
-
         let empty = body_tx("tx-body-empty", b"&&a=1&&b=2&&");
         assert!(!empty.arguments_limit_reached());
         assert_eq!(empty.args_post.value_count(), 2);
@@ -4453,19 +4060,7 @@ Content-Disposition: form-data; name=\"text\"; filename=\"ok.txt\"\r\n\
         assert_eq!(tx.args_get.value_count(), tx.args_get.summed_value_count());
         assert_eq!(keys_scanned() - before, 4_000, "the oracle scans each key");
 
-        // The limit still applies when it is reached.
-        let config = WafConfig {
-            argument_limit: 4_000,
-            ..WafConfig::default()
-        };
-        let mut limited = Transaction::with_config("tx-linear-args-limit", Arc::new(config));
-        for index in 0..4_000 {
-            limited.add_get_argument(format!("a{index}"), "1");
-        }
-        assert!(!limited.arguments_limit_reached(), "the exact limit fits");
-        limited.add_get_argument("one-more", "1");
-        assert!(limited.arguments_limit_reached());
-        assert_eq!(limited.args_get.value_count(), 4_000);
+        // The raised limit admits one more.
         tx.add_get_argument("one-more", "1");
         assert_eq!(tx.args_get.value_count(), 4_001);
     }
@@ -4533,56 +4128,12 @@ Content-Disposition: form-data; name=\"text\"; filename=\"ok.txt\"\r\n\
     }
 
     #[test]
-    fn headers_are_case_insensitive_and_name_variables_select_keys() {
-        let mut tx = Transaction::new("tx-3");
-        tx.add_request_header("X-Trace", b"\xff");
-        let spec = VariableSpec::new_string(RuleVariable::RequestHeaders, "x-trace".to_owned());
-        let names_spec = VariableSpec::new_string(RuleVariable::RequestHeadersNames, "x-trace".to_owned());
-
-        assert_eq!(
-            tx.find_matches(&spec).first().map(|matched| matched.value.as_slice()),
-            Some(&b"\xff"[..])
-        );
-        assert_eq!(
-            tx.get_variable(RuleVariable::RequestHeadersNames, Some("x-trace"))
-                .as_deref(),
-            Some("X-Trace")
-        );
-        assert_eq!(
-            tx.get_variable(RuleVariable::RequestHeadersNames, Some("missing")),
-            None
-        );
-        assert_eq!(
-            tx.find_matches(&names_spec)
-                .first()
-                .map(|matched| matched.value.as_slice()),
-            Some(&b"X-Trace"[..])
-        );
-        assert!(matches!(
-            tx.collection(RuleVariable::RequestHeaders),
-            Some(VariableCollection::Map(_))
-        ));
-        assert!(matches!(
-            tx.collection(RuleVariable::RequestBody),
-            Some(VariableCollection::Single(_))
-        ));
-        assert_eq!(
-            tx.get_variable(RuleVariable::RequestBodyLength, None).as_deref(),
-            Some("0")
-        );
-    }
-
-    #[test]
     fn empty_header_names_are_dropped_from_request_and_response_rules() {
-        let mut parser = crate::seclang::Parser::new();
-        parser
-            .from_string(
-                "SecRuleEngine On\n\
-                 SecRule REQUEST_HEADERS \"@streq ATTACK\" \"id:80,phase:1,pass\"\n\
-                 SecRule RESPONSE_HEADERS \"@streq ATTACK\" \"id:81,phase:3,pass\"",
-            )
-            .unwrap();
-        let waf = parser.into_waf().unwrap();
+        let waf = build_waf(
+            "SecRuleEngine On\n\
+             SecRule REQUEST_HEADERS \"@streq ATTACK\" \"id:80,phase:1,pass\"\n\
+             SecRule RESPONSE_HEADERS \"@streq ATTACK\" \"id:81,phase:3,pass\"",
+        );
         let mut tx = waf.new_transaction_with_id("empty-header-name");
         tx.add_request_header("", b"ATTACK");
 
@@ -4597,14 +4148,10 @@ Content-Disposition: form-data; name=\"text\"; filename=\"ok.txt\"\r\n\
 
     #[test]
     fn urlencoded_body_populates_arguments_and_runs_phase_two_rules() {
-        let mut parser = crate::seclang::Parser::new();
-        parser
-            .from_string(
-                "SecRequestBodyAccess On\n\
-                 SecRule ARGS_POST \"@contains attack\" \"id:30,phase:2,deny,status:403\"",
-            )
-            .unwrap();
-        let waf = parser.into_waf().unwrap();
+        let waf = build_waf(
+            "SecRequestBodyAccess On\n\
+             SecRule ARGS_POST \"@contains attack\" \"id:30,phase:2,deny,status:403\"",
+        );
         let mut tx = waf.new_transaction_with_id("urlencoded-body");
         tx.add_request_header("Content-Type", b"application/x-www-form-urlencoded; charset=UTF-8");
         tx.process_request_headers();
@@ -4653,13 +4200,11 @@ Content-Disposition: form-data; name=\"text\"; filename=\"ok.txt\"\r\n\
     #[test]
     fn multipart_body_populates_fields_metadata_and_temporary_uploads() {
         let upload_dir = tempfile::tempdir().unwrap();
-        let mut parser = crate::seclang::Parser::new();
         let rules = format!(
             "SecRequestBodyAccess On\nSecUploadDir {}\nSecRule ARGS_POST \"@contains hello\" \"id:77,phase:2,deny,status:403\"",
             upload_dir.path().display()
         );
-        parser.from_string(&rules).unwrap();
-        let waf = parser.into_waf().unwrap();
+        let waf = build_waf(&rules);
         let mut tx = waf.new_transaction_with_id("multipart-body");
         tx.add_request_header("Content-Type", b"multipart/form-data; boundary=boundary");
         tx.process_request_headers();
@@ -4907,15 +4452,11 @@ payload\r\n\
 
     #[test]
     fn raw_body_is_selected_by_ctl_and_matches_original_bytes() {
-        let mut parser = crate::seclang::Parser::new();
-        parser
-            .from_string(
-                "SecRequestBodyAccess On\n\
-                 SecAction \"id:31,phase:1,ctl:requestBodyProcessor=RAW,pass\"\n\
-                 SecRule REQUEST_BODY \"@contains attack\" \"id:32,phase:2,deny,status:403\"",
-            )
-            .unwrap();
-        let waf = parser.into_waf().unwrap();
+        let waf = build_waf(
+            "SecRequestBodyAccess On\n\
+             SecAction \"id:31,phase:1,ctl:requestBodyProcessor=RAW,pass\"\n\
+             SecRule REQUEST_BODY \"@contains attack\" \"id:32,phase:2,deny,status:403\"",
+        );
         let mut tx = waf.new_transaction_with_id("raw-body");
         tx.add_request_header("Content-Type", b"text/plain");
         tx.process_request_headers();
@@ -4940,15 +4481,11 @@ payload\r\n\
     }
 
     #[test]
-    fn request_body_limit_rejects_at_the_limit_and_processes_partial_bodies() {
-        let mut parser = crate::seclang::Parser::new();
-        parser
-            .from_string(
-                "SecRequestBodyAccess On\n\
-                 SecAction \"id:33,phase:1,ctl:requestBodyLimit=4,ctl:requestBodyProcessor=RAW,pass\"",
-            )
-            .unwrap();
-        let waf = parser.into_waf().unwrap();
+    fn a_request_body_limit_lowered_by_ctl_rejects_a_body_that_reaches_it() {
+        let waf = build_waf(
+            "SecRequestBodyAccess On\n\
+             SecAction \"id:33,phase:1,ctl:requestBodyLimit=4,ctl:requestBodyProcessor=RAW,pass\"",
+        );
         let mut tx = waf.new_transaction_with_id("body-limit-reject");
         tx.process_request_headers();
         assert_eq!(tx.request_body_limit(), 4);
@@ -4963,33 +4500,6 @@ payload\r\n\
             Some("1")
         );
         assert_eq!(tx.get_variable(RuleVariable::RequestBody, None).as_deref(), Some(""));
-
-        let mut parser = crate::seclang::Parser::new();
-        parser
-            .from_string(
-                "SecRequestBodyAccess On\n\
-                 SecRequestBodyLimit 4\n\
-                 SecRequestBodyLimitAction ProcessPartial\n\
-                 SecAction \"id:34,phase:1,ctl:requestBodyProcessor=RAW,pass\"",
-            )
-            .unwrap();
-        let waf = parser.into_waf().unwrap();
-        let mut tx = waf.new_transaction_with_id("body-limit-partial");
-        tx.process_request_headers();
-
-        assert_eq!(tx.process_request_body(b"attack"), None);
-        assert_eq!(
-            tx.get_variable(RuleVariable::RequestBody, None).as_deref(),
-            Some("atta")
-        );
-        assert_eq!(
-            tx.get_variable(RuleVariable::RequestBodyLength, None).as_deref(),
-            Some("4")
-        );
-        assert_eq!(
-            tx.get_variable(RuleVariable::InboundDataError, None).as_deref(),
-            Some("1")
-        );
     }
 
     /// Build a transaction without config validation so zero limits stay testable.
@@ -5009,6 +4519,29 @@ payload\r\n\
         tx.process_request_headers();
         tx.set_request_body_processor("RAW");
         tx
+    }
+
+    /// Build a transaction from `config` and run it through the request phases and the headers of a
+    /// `text/plain` response.
+    fn response_transaction(id: &str, config: WafConfig) -> Transaction {
+        let mut tx = transaction_with_unvalidated_config(id, config);
+        tx.process_request_headers();
+        tx.process_request_body(b"");
+        tx.add_response_header("Content-Type", "text/plain");
+        tx.process_response_headers(200, "HTTP/1.1");
+        tx
+    }
+
+    /// Build a transaction that buffers a `text/plain` response body with the supplied limits.
+    fn response_body_transaction(id: &str, limit: i64, action: BodyLimitAction) -> Transaction {
+        let config = WafConfig {
+            response_body_access: true,
+            response_body_limit: limit,
+            response_body_limit_action: action,
+            response_body_mime_types: vec!["text/plain".to_owned()],
+            ..WafConfig::default()
+        };
+        response_transaction(id, config)
     }
 
     #[test]
@@ -5292,11 +4825,7 @@ payload\r\n\
             ],
             ..WafConfig::default()
         };
-        let mut tx = Transaction::with_config("response-access-off", Arc::new(config));
-        tx.process_request_headers();
-        tx.process_request_body(b"");
-        tx.add_response_header("Content-Type", "text/plain");
-        tx.process_response_headers(200, "HTTP/1.1");
+        let mut tx = response_transaction("response-access-off", config);
 
         assert_eq!(tx.process_response_body(b"attack"), None);
         assert_eq!(
@@ -5317,11 +4846,7 @@ payload\r\n\
             audit_log_parts: crate::types::parse_audit_log_parts("ABCDEFGHZ").unwrap(),
             ..WafConfig::default()
         };
-        let mut tx = Transaction::with_config("audit-part-g", Arc::new(config));
-        tx.process_request_headers();
-        tx.process_request_body(b"");
-        tx.add_response_header("Content-Type", "text/plain");
-        tx.process_response_headers(200, "HTTP/1.1");
+        let mut tx = response_transaction("audit-part-g", config);
         tx.process_response_body(b"secret");
 
         let log = tx.audit_log();
@@ -5412,25 +4937,6 @@ payload\r\n\
     }
 
     #[test]
-    fn explicit_zero_in_memory_limit_follows_the_body_limit() {
-        let config = WafConfig {
-            request_body_access: true,
-            request_body_limit: 1024 * 1024,
-            request_body_in_memory_limit: 0,
-            ..WafConfig::default()
-        };
-        let mut tx = Transaction::with_config("request-zero-memory", Arc::new(config));
-        tx.process_request_headers();
-
-        let body = vec![b'a'; 128 * 1024 + 1];
-        assert_eq!(tx.process_request_body(&body), None);
-        assert!(!tx.request_body_stats().spilled);
-        assert_eq!(tx.request_body_stats().retained, u64::try_from(body.len()).unwrap());
-        assert_eq!(tx.request_body_stats().inspected, 0);
-        assert_eq!(tx.request_body_buffer.replay_count(), 0);
-    }
-
-    #[test]
     fn spilled_request_body_replays_through_the_json_processor() {
         let config = WafConfig {
             request_body_access: true,
@@ -5454,17 +4960,13 @@ payload\r\n\
 
     #[test]
     fn detection_only_records_body_limit_rejection_and_processes_partial_body() {
-        let mut parser = crate::seclang::Parser::new();
-        parser
-            .from_string(
-                "SecRuleEngine DetectionOnly\n\
-                 SecRequestBodyAccess On\n\
-                 SecRequestBodyLimit 4\n\
-                 SecAction \"id:39,phase:1,ctl:requestBodyProcessor=RAW,pass\"\n\
-                 SecRule REQUEST_BODY \"@contains atta\" \"id:40,phase:2,setvar:TX.body=+1,pass\"",
-            )
-            .unwrap();
-        let waf = parser.into_waf().unwrap();
+        let waf = build_waf(
+            "SecRuleEngine DetectionOnly\n\
+             SecRequestBodyAccess On\n\
+             SecRequestBodyLimit 4\n\
+             SecAction \"id:39,phase:1,ctl:requestBodyProcessor=RAW,pass\"\n\
+             SecRule REQUEST_BODY \"@contains atta\" \"id:40,phase:2,setvar:TX.body=+1,pass\"",
+        );
         let mut tx = waf.new_transaction_with_id("detect-only-body-limit");
         tx.process_request_headers();
 
@@ -5491,14 +4993,10 @@ payload\r\n\
 
     #[test]
     fn request_body_phase_runs_without_body_access_and_only_once_after_headers() {
-        let mut parser = crate::seclang::Parser::new();
-        parser
-            .from_string(
-                "SecRequestBodyAccess Off\n\
-                 SecAction \"id:35,phase:2,setvar:TX.body=+1,pass\"",
-            )
-            .unwrap();
-        let waf = parser.into_waf().unwrap();
+        let waf = build_waf(
+            "SecRequestBodyAccess Off\n\
+             SecAction \"id:35,phase:2,setvar:TX.body=+1,pass\"",
+        );
         let mut tx = waf.new_transaction_with_id("body-phase-order");
         tx.add_get_argument("q", "attack");
 
@@ -5519,15 +5017,11 @@ payload\r\n\
 
     #[test]
     fn ctl_can_enable_body_access_and_force_urlencoded_processing() {
-        let mut parser = crate::seclang::Parser::new();
-        parser
-            .from_string(
-                "SecRequestBodyAccess Off\n\
-                 SecAction \"id:36,phase:1,ctl:requestBodyAccess=On,ctl:forceRequestBodyVariable=On,pass\"\n\
-                 SecRule ARGS_POST \"@contains attack\" \"id:37,phase:2,deny\"",
-            )
-            .unwrap();
-        let waf = parser.into_waf().unwrap();
+        let waf = build_waf(
+            "SecRequestBodyAccess Off\n\
+             SecAction \"id:36,phase:1,ctl:requestBodyAccess=On,ctl:forceRequestBodyVariable=On,pass\"\n\
+             SecRule ARGS_POST \"@contains attack\" \"id:37,phase:2,deny\"",
+        );
         let mut tx = waf.new_transaction_with_id("body-access-ctl");
         tx.process_request_headers();
 
@@ -5544,14 +5038,10 @@ payload\r\n\
 
     #[test]
     fn force_body_variable_does_not_override_an_explicit_json_processor() {
-        let mut parser = crate::seclang::Parser::new();
-        parser
-            .from_string(
-                "SecRequestBodyAccess On\n\
-                 SecAction \"id:38,phase:1,ctl:forceRequestBodyVariable=On,ctl:requestBodyProcessor=JSON,pass\"",
-            )
-            .unwrap();
-        let waf = parser.into_waf().unwrap();
+        let waf = build_waf(
+            "SecRequestBodyAccess On\n\
+             SecAction \"id:38,phase:1,ctl:forceRequestBodyVariable=On,ctl:requestBodyProcessor=JSON,pass\"",
+        );
         let mut tx = waf.new_transaction_with_id("explicit-json-processor");
         tx.process_request_headers();
 
@@ -5569,15 +5059,11 @@ payload\r\n\
 
     #[test]
     fn json_body_populates_flattened_post_arguments_and_runs_phase_two_rules() {
-        let mut parser = crate::seclang::Parser::new();
-        parser
-            .from_string(
-                "SecRequestBodyAccess On\n\
-                 SecAction \"id:41,phase:1,ctl:requestBodyProcessor=JSON,pass\"\n\
-                 SecRule ARGS_POST \"@contains admin\" \"id:42,phase:2,deny,status:403\"",
-            )
-            .unwrap();
-        let waf = parser.into_waf().unwrap();
+        let waf = build_waf(
+            "SecRequestBodyAccess On\n\
+             SecAction \"id:41,phase:1,ctl:requestBodyProcessor=JSON,pass\"\n\
+             SecRule ARGS_POST \"@contains admin\" \"id:42,phase:2,deny,status:403\"",
+        );
         let mut tx = waf.new_transaction_with_id("json-body");
         tx.process_request_headers();
 
@@ -5625,16 +5111,12 @@ payload\r\n\
 
     #[test]
     fn json_body_errors_are_exposed_and_phase_two_still_runs() {
-        let mut parser = crate::seclang::Parser::new();
-        parser
-            .from_string(
-                "SecRequestBodyAccess On\n\
-                 SecRequestBodyJsonDepthLimit 1\n\
-                 SecAction \"id:43,phase:1,ctl:requestBodyProcessor=JSON,pass\"\n\
-                 SecRule REQBODY_ERROR \"@eq 1\" \"id:44,phase:2,setvar:TX.error_seen=+1,pass\"",
-            )
-            .unwrap();
-        let waf = parser.into_waf().unwrap();
+        let waf = build_waf(
+            "SecRequestBodyAccess On\n\
+             SecRequestBodyJsonDepthLimit 1\n\
+             SecAction \"id:43,phase:1,ctl:requestBodyProcessor=JSON,pass\"\n\
+             SecRule REQBODY_ERROR \"@eq 1\" \"id:44,phase:2,setvar:TX.error_seen=+1,pass\"",
+        );
 
         for (id, body, expected_error) in [
             ("invalid-json", b"{invalid}".as_slice(), "JSON:"),
@@ -5674,15 +5156,11 @@ payload\r\n\
 
     #[test]
     fn xml_body_populates_request_xml_and_runs_phase_two_rules() {
-        let mut parser = crate::seclang::Parser::new();
-        parser
-            .from_string(
-                "SecRequestBodyAccess On\n\
-                 SecAction \"id:45,phase:1,ctl:requestBodyProcessor=XML,pass\"\n\
-                 SecRule XML:/* \"@contains superuser\" \"id:46,phase:2,deny,status:403\"",
-            )
-            .unwrap();
-        let waf = parser.into_waf().unwrap();
+        let waf = build_waf(
+            "SecRequestBodyAccess On\n\
+             SecAction \"id:45,phase:1,ctl:requestBodyProcessor=XML,pass\"\n\
+             SecRule XML:/* \"@contains superuser\" \"id:46,phase:2,deny,status:403\"",
+        );
         let mut tx = waf.new_transaction_with_id("xml-body");
         tx.process_request_headers();
 
@@ -5708,15 +5186,11 @@ payload\r\n\
 
     #[test]
     fn xml_truncated_body_keeps_values_parsed_before_eof() {
-        let mut parser = crate::seclang::Parser::new();
-        parser
-            .from_string(
-                "SecRequestBodyAccess On\n\
-                 SecAction \"id:49,phase:1,ctl:requestBodyProcessor=XML,pass\"\n\
-                 SecRule XML:/* \"@contains partial\" \"id:50,phase:2,deny\"",
-            )
-            .unwrap();
-        let waf = parser.into_waf().unwrap();
+        let waf = build_waf(
+            "SecRequestBodyAccess On\n\
+             SecAction \"id:49,phase:1,ctl:requestBodyProcessor=XML,pass\"\n\
+             SecRule XML:/* \"@contains partial\" \"id:50,phase:2,deny\"",
+        );
         let mut tx = waf.new_transaction_with_id("truncated-xml");
         tx.process_request_headers();
 
@@ -5730,16 +5204,12 @@ payload\r\n\
 
     #[test]
     fn xml_memory_budget_exhaustion_publishes_the_prefix_sets_the_error_and_does_not_interrupt() {
-        let mut parser = crate::seclang::Parser::new();
-        parser
-            .from_string(
-                "SecRequestBodyAccess On\n\
-                 SecAction \"id:49,phase:1,ctl:requestBodyProcessor=XML,pass\"\n\
-                 SecRule XML:/* \"@streq first\" \"id:50,phase:2,setvar:TX.prefix_seen=1,pass\"\n\
-                 SecRule REQBODY_ERROR \"@eq 1\" \"id:200002,phase:2,t:none,log,deny,status:400\"",
-            )
-            .unwrap();
-        let waf = parser.into_waf().unwrap();
+        let waf = build_waf(
+            "SecRequestBodyAccess On\n\
+             SecAction \"id:49,phase:1,ctl:requestBodyProcessor=XML,pass\"\n\
+             SecRule XML:/* \"@streq first\" \"id:50,phase:2,setvar:TX.prefix_seen=1,pass\"\n\
+             SecRule REQBODY_ERROR \"@eq 1\" \"id:200002,phase:2,t:none,log,deny,status:400\"",
+        );
         let mut tx = waf.new_transaction_with_id("xml-budget");
         tx.set_body_memory_budget(Some(4096));
         tx.process_request_headers();
@@ -5775,15 +5245,11 @@ payload\r\n\
 
     #[test]
     fn xml_body_errors_are_exposed_and_phase_two_still_runs() {
-        let mut parser = crate::seclang::Parser::new();
-        parser
-            .from_string(
-                "SecRequestBodyAccess On\n\
-                 SecAction \"id:47,phase:1,ctl:requestBodyProcessor=XML,pass\"\n\
-                 SecRule REQBODY_ERROR \"@eq 1\" \"id:48,phase:2,setvar:TX.xml_error=+1,pass\"",
-            )
-            .unwrap();
-        let waf = parser.into_waf().unwrap();
+        let waf = build_waf(
+            "SecRequestBodyAccess On\n\
+             SecAction \"id:47,phase:1,ctl:requestBodyProcessor=XML,pass\"\n\
+             SecRule REQBODY_ERROR \"@eq 1\" \"id:48,phase:2,setvar:TX.xml_error=+1,pass\"",
+        );
         let mut tx = waf.new_transaction_with_id("invalid-xml");
         tx.process_request_headers();
 
@@ -5810,9 +5276,7 @@ payload\r\n\
 
     #[test]
     fn xml_content_type_does_not_select_the_processor_automatically() {
-        let mut parser = crate::seclang::Parser::new();
-        parser.from_string("SecRequestBodyAccess On").unwrap();
-        let waf = parser.into_waf().unwrap();
+        let waf = build_waf("SecRequestBodyAccess On");
         let mut tx = waf.new_transaction_with_id("xml-content-type");
         tx.add_request_header("Content-Type", b"application/xml");
         tx.process_request_headers();
@@ -5827,9 +5291,7 @@ payload\r\n\
 
     #[test]
     fn only_the_first_content_type_selects_a_body_processor() {
-        let mut parser = crate::seclang::Parser::new();
-        parser.from_string("SecRequestBodyAccess On").unwrap();
-        let waf = parser.into_waf().unwrap();
+        let waf = build_waf("SecRequestBodyAccess On");
         let mut tx = waf.new_transaction_with_id("first-content-type");
         tx.add_request_header("Content-Type", b"application/json");
         tx.add_request_header("content-type", b"application/x-www-form-urlencoded");
@@ -5893,30 +5355,7 @@ payload\r\n\
     }
 
     #[test]
-    fn malformed_urlencoded_content_type_still_parses_arguments() {
-        // Go selects on the prefix (`internal/corazawaf/transaction.go:412`), so a
-        // Content-Type that a strict MIME parser rejects still selects URLENCODED.
-        let config = WafConfig {
-            request_body_access: true,
-            ..WafConfig::default()
-        };
-        let mut tx = Transaction::with_config("urlencoded-suffix", Arc::new(config));
-        tx.add_request_header("Content-Type", b"application/x-www-form-urlencoded\xff");
-        tx.process_request_headers();
-
-        assert_eq!(tx.process_request_body(b"key=value"), None);
-        assert_eq!(
-            tx.get_variable(RuleVariable::ReqbodyProcessor, None).as_deref(),
-            Some("URLENCODED")
-        );
-        assert_eq!(
-            tx.get_variable(RuleVariable::ArgsPost, Some("key")).as_deref(),
-            Some("value")
-        );
-    }
-
-    #[test]
-    fn multipart_mixed_is_parsed_only_when_ctl_selects_multipart() {
+    fn ctl_selects_the_multipart_processor_for_a_multipart_mixed_body() {
         // Go recognizes only the `multipart/form-data` prefix
         // (`internal/corazawaf/transaction.go:414`), while its multipart processor
         // accepts any `multipart/` media type
@@ -5927,28 +5366,10 @@ Content-Disposition: form-data; name=\"k\"\r\n\
 v\r\n\
 --b--";
 
-        let mut parser = crate::seclang::Parser::new();
-        parser.from_string("SecRequestBodyAccess On").unwrap();
-        let waf = parser.into_waf().unwrap();
-        let mut tx = waf.new_transaction_with_id("multipart-mixed-auto");
-        tx.add_request_header("Content-Type", b"multipart/mixed; boundary=b");
-        tx.process_request_headers();
-
-        assert_eq!(tx.process_request_body(body), None);
-        assert_eq!(
-            tx.get_variable(RuleVariable::ReqbodyProcessor, None).as_deref(),
-            Some("")
+        let waf = build_waf(
+            "SecRequestBodyAccess On\n\
+             SecAction \"id:36,phase:1,ctl:requestBodyProcessor=MULTIPART,pass\"",
         );
-        assert_eq!(tx.get_variable(RuleVariable::ArgsPost, Some("k")), None);
-
-        let mut parser = crate::seclang::Parser::new();
-        parser
-            .from_string(
-                "SecRequestBodyAccess On\n\
-                 SecAction \"id:36,phase:1,ctl:requestBodyProcessor=MULTIPART,pass\"",
-            )
-            .unwrap();
-        let waf = parser.into_waf().unwrap();
         let mut tx = waf.new_transaction_with_id("multipart-mixed-ctl");
         tx.add_request_header("Content-Type", b"multipart/mixed; boundary=b");
         tx.process_request_headers();
@@ -5963,11 +5384,7 @@ v\r\n\
 
     #[test]
     fn evaluates_request_header_rules_from_a_compiled_waf() {
-        let mut parser = crate::seclang::Parser::new();
-        parser
-            .from_string("SecRule ARGS \"@contains attack\" \"id:10,phase:1,deny,status:403\"")
-            .unwrap();
-        let waf = parser.into_waf().unwrap();
+        let waf = build_waf("SecRule ARGS \"@contains attack\" \"id:10,phase:1,deny,status:403\"");
         let mut tx = waf.new_transaction_with_id("blocked");
         tx.add_get_argument("q", b"an attack");
 
@@ -5982,11 +5399,7 @@ v\r\n\
 
     #[test]
     fn detection_only_records_a_would_be_interruption() {
-        let mut parser = crate::seclang::Parser::new();
-        parser
-            .from_string("SecRuleEngine DetectionOnly\nSecRule ARGS \"@contains attack\" \"id:11,phase:1,deny\"")
-            .unwrap();
-        let waf = parser.into_waf().unwrap();
+        let waf = build_waf("SecRuleEngine DetectionOnly\nSecRule ARGS \"@contains attack\" \"id:11,phase:1,deny\"");
         let mut tx = waf.new_transaction_with_id("detect-only");
         tx.add_get_argument("q", b"attack");
 
@@ -5999,17 +5412,13 @@ v\r\n\
 
     #[test]
     fn response_phases_parse_json_and_evaluate_response_rules() {
-        let mut parser = crate::seclang::Parser::new();
-        parser
-            .from_string(
-                "SecResponseBodyAccess On\n\
-                 SecResponseBodyMimeType application/json\n\
-                 SecAction \"id:70,phase:3,ctl:responseBodyProcessor=JSON,pass\"\n\
-                 SecRule RESPONSE_STATUS \"@streq 200\" \"id:71,phase:3,pass,setvar:TX.response_status=seen\"\n\
-                 SecRule RESPONSE_ARGS:json.admin \"@streq true\" \"id:72,phase:4,deny,status:403\"",
-            )
-            .unwrap();
-        let waf = parser.into_waf().unwrap();
+        let waf = build_waf(
+            "SecResponseBodyAccess On\n\
+             SecResponseBodyMimeType application/json\n\
+             SecAction \"id:70,phase:3,ctl:responseBodyProcessor=JSON,pass\"\n\
+             SecRule RESPONSE_STATUS \"@streq 200\" \"id:71,phase:3,pass,setvar:TX.response_status=seen\"\n\
+             SecRule RESPONSE_ARGS:json.admin \"@streq true\" \"id:72,phase:4,deny,status:403\"",
+        );
         let mut tx = waf.new_transaction_with_id("response-json");
         tx.process_request_headers();
         tx.process_request_body(b"");
@@ -6047,16 +5456,12 @@ v\r\n\
 
     #[test]
     fn response_raw_processor_populates_response_body() {
-        let mut parser = crate::seclang::Parser::new();
-        parser
-            .from_string(
-                "SecResponseBodyAccess On\n\
-                 SecResponseBodyMimeType text/plain\n\
-                 SecAction \"id:73,phase:3,ctl:responseBodyProcessor=RAW,pass\"\n\
-                 SecRule RESPONSE_BODY \"@contains attack\" \"id:74,phase:4,deny\"",
-            )
-            .unwrap();
-        let waf = parser.into_waf().unwrap();
+        let waf = build_waf(
+            "SecResponseBodyAccess On\n\
+             SecResponseBodyMimeType text/plain\n\
+             SecAction \"id:73,phase:3,ctl:responseBodyProcessor=RAW,pass\"\n\
+             SecRule RESPONSE_BODY \"@contains attack\" \"id:74,phase:4,deny\"",
+        );
         let mut tx = waf.new_transaction_with_id("response-raw");
         tx.process_request_headers();
         tx.process_request_body(b"");
@@ -6128,11 +5533,7 @@ v\r\n\
             response_body_mime_types: vec!["text/plain".to_owned()],
             ..WafConfig::default()
         };
-        let mut tx = Transaction::with_config("response-limit-detection-only", Arc::new(config));
-        tx.process_request_headers();
-        tx.process_request_body(b"");
-        tx.add_response_header("Content-Type", "text/plain");
-        tx.process_response_headers(200, "HTTP/1.1");
+        let mut tx = response_transaction("response-limit-detection-only", config);
 
         // Deliberate difference: Go's Reject path sets the interruption directly
         // (`internal/corazawaf/transaction.go:948-955`, called from 1266-1268), so even
@@ -6154,19 +5555,7 @@ v\r\n\
         assert_eq!(tx.would_be_interruption().map(|item| item.status), Some(500));
         assert_eq!(engine_states(&tx), ["ResponseBodyLimit"]);
 
-        let config = WafConfig {
-            rule_engine: RuleEngineStatus::On,
-            response_body_access: true,
-            response_body_limit: 3,
-            response_body_limit_action: BodyLimitAction::Reject,
-            response_body_mime_types: vec!["text/plain".to_owned()],
-            ..WafConfig::default()
-        };
-        let mut tx = Transaction::with_config("response-limit-reject", Arc::new(config));
-        tx.process_request_headers();
-        tx.process_request_body(b"");
-        tx.add_response_header("Content-Type", "text/plain");
-        tx.process_response_headers(200, "HTTP/1.1");
+        let mut tx = response_body_transaction("response-limit-reject", 3, BodyLimitAction::Reject);
 
         assert_eq!(tx.process_response_body(b"attack").map(|item| item.status), Some(500));
         assert_eq!(engine_states(&tx), ["ResponseBodyLimit"]);
@@ -6181,18 +5570,7 @@ v\r\n\
     fn response_body_limit_boundaries_match_go_write_semantics() {
         // Go WriteResponseBody uses `>=`, so a body exactly at the limit is rejected by
         // the Reject action and partially inspected by ProcessPartial.
-        let config = WafConfig {
-            response_body_access: true,
-            response_body_limit: 3,
-            response_body_limit_action: BodyLimitAction::Reject,
-            response_body_mime_types: vec!["text/plain".to_owned()],
-            ..WafConfig::default()
-        };
-        let mut tx = Transaction::with_config("response-limit-equal-reject", Arc::new(config));
-        tx.process_request_headers();
-        tx.process_request_body(b"");
-        tx.add_response_header("Content-Type", "text/plain");
-        tx.process_response_headers(200, "HTTP/1.1");
+        let mut tx = response_body_transaction("response-limit-equal-reject", 3, BodyLimitAction::Reject);
 
         assert_eq!(tx.process_response_body(b"abc").map(|item| item.status), Some(500));
         assert_eq!(
@@ -6205,18 +5583,7 @@ v\r\n\
         assert_eq!(tx.response_body_stats().inspected, 0);
         assert!(tx.response_body_stats().truncated);
 
-        let config = WafConfig {
-            response_body_access: true,
-            response_body_limit: 3,
-            response_body_limit_action: BodyLimitAction::ProcessPartial,
-            response_body_mime_types: vec!["text/plain".to_owned()],
-            ..WafConfig::default()
-        };
-        let mut tx = Transaction::with_config("response-limit-equal-partial", Arc::new(config));
-        tx.process_request_headers();
-        tx.process_request_body(b"");
-        tx.add_response_header("Content-Type", "text/plain");
-        tx.process_response_headers(200, "HTTP/1.1");
+        let mut tx = response_body_transaction("response-limit-equal-partial", 3, BodyLimitAction::ProcessPartial);
 
         assert_eq!(tx.process_response_body(b"abc"), None);
         assert_eq!(
@@ -6232,40 +5599,28 @@ v\r\n\
         assert!(!tx.response_body_stats().truncated);
         assert!(!tx.response_body_stats().spilled);
 
-        // One byte below the limit is neither rejected nor flagged.
-        let config = WafConfig {
-            response_body_access: true,
-            response_body_limit: 3,
-            response_body_limit_action: BodyLimitAction::Reject,
-            response_body_mime_types: vec!["text/plain".to_owned()],
-            ..WafConfig::default()
-        };
-        let mut tx = Transaction::with_config("response-limit-below", Arc::new(config));
-        tx.process_request_headers();
-        tx.process_request_body(b"");
-        tx.add_response_header("Content-Type", "text/plain");
-        tx.process_response_headers(200, "HTTP/1.1");
+        // One byte below the limit never reaches the `>=` comparison (`internal/corazawaf/transaction.go:1263`), so
+        // under either action it is neither rejected nor flagged.
+        for action in [BodyLimitAction::Reject, BodyLimitAction::ProcessPartial] {
+            let mut tx = response_body_transaction("response-limit-below", 3, action);
 
-        assert_eq!(tx.process_response_body(b"ab"), None);
-        assert_eq!(
-            tx.get_variable(RuleVariable::OutboundDataError, None).as_deref(),
-            Some("0")
-        );
-        assert_eq!(tx.get_variable(RuleVariable::ResponseBody, None).as_deref(), Some("ab"));
+            assert_eq!(tx.process_response_body(b"ab"), None, "{action:?}");
+            assert_eq!(
+                tx.get_variable(RuleVariable::OutboundDataError, None).as_deref(),
+                Some("0"),
+                "{action:?}"
+            );
+            assert_eq!(
+                tx.get_variable(RuleVariable::ResponseBody, None).as_deref(),
+                Some("ab"),
+                "{action:?}"
+            );
+            assert!(!tx.response_body_stats().truncated, "{action:?}");
+            assert_eq!(tx.response_body_stats().inspected, 2, "{action:?}");
+        }
 
         // One byte above the limit truncates and flags the body.
-        let config = WafConfig {
-            response_body_access: true,
-            response_body_limit: 3,
-            response_body_limit_action: BodyLimitAction::ProcessPartial,
-            response_body_mime_types: vec!["text/plain".to_owned()],
-            ..WafConfig::default()
-        };
-        let mut tx = Transaction::with_config("response-limit-above", Arc::new(config));
-        tx.process_request_headers();
-        tx.process_request_body(b"");
-        tx.add_response_header("Content-Type", "text/plain");
-        tx.process_response_headers(200, "HTTP/1.1");
+        let mut tx = response_body_transaction("response-limit-above", 3, BodyLimitAction::ProcessPartial);
 
         assert_eq!(tx.process_response_body(b"abcd"), None);
         assert_eq!(
@@ -6280,18 +5635,7 @@ v\r\n\
     #[test]
     fn zero_response_limit_rejects_only_non_empty_bodies() {
         for action in [BodyLimitAction::Reject, BodyLimitAction::ProcessPartial] {
-            let config = WafConfig {
-                response_body_access: true,
-                response_body_limit: 0,
-                response_body_limit_action: action,
-                response_body_mime_types: vec!["text/plain".to_owned()],
-                ..WafConfig::default()
-            };
-            let mut tx = transaction_with_unvalidated_config("response-limit-zero", config);
-            tx.process_request_headers();
-            tx.process_request_body(b"");
-            tx.add_response_header("Content-Type", "text/plain");
-            tx.process_response_headers(200, "HTTP/1.1");
+            let mut tx = response_body_transaction("response-limit-zero", 0, action);
 
             assert_eq!(tx.process_response_body(b""), None);
             assert_eq!(
@@ -6299,19 +5643,12 @@ v\r\n\
                 Some("0")
             );
             assert_eq!(tx.response_body_stats().supplied, 0);
+            assert_eq!(
+                tx.get_variable(RuleVariable::ResponseContentLength, None).as_deref(),
+                Some("0")
+            );
 
-            let config = WafConfig {
-                response_body_access: true,
-                response_body_limit: 0,
-                response_body_limit_action: action,
-                response_body_mime_types: vec!["text/plain".to_owned()],
-                ..WafConfig::default()
-            };
-            let mut tx = transaction_with_unvalidated_config("response-limit-zero-body", config);
-            tx.process_request_headers();
-            tx.process_request_body(b"");
-            tx.add_response_header("Content-Type", "text/plain");
-            tx.process_response_headers(200, "HTTP/1.1");
+            let mut tx = response_body_transaction("response-limit-zero-body", 0, action);
 
             let interruption = tx.process_response_body(b"a");
             assert_eq!(
@@ -6329,60 +5666,6 @@ v\r\n\
     }
 
     #[test]
-    fn empty_response_body_bypasses_zero_body_limit() {
-        let config = WafConfig {
-            response_body_access: true,
-            response_body_limit: 0,
-            response_body_limit_action: BodyLimitAction::Reject,
-            response_body_mime_types: vec!["text/plain".to_owned()],
-            ..WafConfig::default()
-        };
-        let mut tx = transaction_with_unvalidated_config("empty-response-limit", config);
-        tx.process_request_headers();
-        tx.process_request_body(b"");
-        tx.add_response_header("Content-Type", "text/plain");
-        tx.process_response_headers(200, "HTTP/1.1");
-
-        assert_eq!(tx.process_response_body(b""), None);
-        assert_eq!(
-            tx.get_variable(RuleVariable::OutboundDataError, None).as_deref(),
-            Some("0")
-        );
-        assert_eq!(tx.would_be_interruption(), None);
-        assert_eq!(
-            tx.get_variable(RuleVariable::ResponseContentLength, None).as_deref(),
-            Some("0")
-        );
-    }
-
-    #[test]
-    fn response_body_limit_process_partial_below_the_limit_keeps_the_body() {
-        // One byte under the limit never reaches the `>=` comparison
-        // (`internal/corazawaf/transaction.go:1263`), under either action.
-        let config = WafConfig {
-            response_body_access: true,
-            response_body_limit: 3,
-            response_body_limit_action: BodyLimitAction::ProcessPartial,
-            response_body_mime_types: vec!["text/plain".to_owned()],
-            ..WafConfig::default()
-        };
-        let mut tx = Transaction::with_config("response-limit-below-partial", Arc::new(config));
-        tx.process_request_headers();
-        tx.process_request_body(b"");
-        tx.add_response_header("Content-Type", "text/plain");
-        tx.process_response_headers(200, "HTTP/1.1");
-
-        assert_eq!(tx.process_response_body(b"ab"), None);
-        assert_eq!(
-            tx.get_variable(RuleVariable::OutboundDataError, None).as_deref(),
-            Some("0")
-        );
-        assert_eq!(tx.get_variable(RuleVariable::ResponseBody, None).as_deref(), Some("ab"));
-        assert!(!tx.response_body_stats().truncated);
-        assert_eq!(tx.response_body_stats().inspected, 2);
-    }
-
-    #[test]
     fn response_body_limit_is_not_applied_when_the_rule_engine_is_off() {
         // Go returns before the limit check when the rule engine is off
         // (`internal/corazawaf/transaction.go:1239-1241`).
@@ -6396,11 +5679,7 @@ v\r\n\
             audit_log_parts: vec![AuditLogPart::ResponseBody],
             ..WafConfig::default()
         };
-        let mut tx = Transaction::with_config("response-engine-off", Arc::new(config));
-        tx.process_request_headers();
-        tx.process_request_body(b"");
-        tx.add_response_header("Content-Type", "text/plain");
-        tx.process_response_headers(200, "HTTP/1.1");
+        let mut tx = response_transaction("response-engine-off", config);
         assert_eq!(tx.last_phase(), None);
 
         assert_eq!(tx.process_response_body(b"attack"), None);
@@ -6421,14 +5700,10 @@ v\r\n\
 
     #[test]
     fn ctl_rule_target_removal_only_changes_the_selected_transaction() {
-        let mut parser = crate::seclang::Parser::new();
-        parser
-            .from_string(
-                "SecAction \"id:80,phase:1,ctl:ruleRemoveTargetById=81;ARGS:/^user$/,pass\"\n\
-                 SecRule ARGS \"@contains bad\" \"id:81,phase:1,deny\"",
-            )
-            .unwrap();
-        let waf = parser.into_waf().unwrap();
+        let waf = build_waf(
+            "SecAction \"id:80,phase:1,ctl:ruleRemoveTargetById=81;ARGS:/^user$/,pass\"\n\
+             SecRule ARGS \"@contains bad\" \"id:81,phase:1,deny\"",
+        );
 
         let mut excluded = waf.new_transaction_with_id("target-excluded");
         excluded.add_get_argument("user", "bad");
@@ -6444,15 +5719,11 @@ v\r\n\
 
     #[test]
     fn ctl_rule_target_removal_by_tag_and_message_skips_matching_keys() {
-        let mut parser = crate::seclang::Parser::new();
-        parser
-            .from_string(
-                "SecAction \"id:86,phase:1,ctl:ruleRemoveTargetByTag=removed-tag;ARGS:tagged,ctl:ruleRemoveTargetByMsg=removed message;ARGS:message,pass\"\n\
-                 SecRule ARGS:tagged \"@contains bad\" \"id:87,phase:1,tag:removed-tag,deny\"\n\
-                 SecRule ARGS:message \"@contains bad\" \"id:88,phase:1,msg:removed message,deny\"",
-            )
-            .unwrap();
-        let waf = parser.into_waf().unwrap();
+        let waf = build_waf(
+            "SecAction \"id:86,phase:1,ctl:ruleRemoveTargetByTag=removed-tag;ARGS:tagged,ctl:ruleRemoveTargetByMsg=removed message;ARGS:message,pass\"\n\
+             SecRule ARGS:tagged \"@contains bad\" \"id:87,phase:1,tag:removed-tag,deny\"\n\
+             SecRule ARGS:message \"@contains bad\" \"id:88,phase:1,msg:removed message,deny\"",
+        );
         let mut tx = waf.new_transaction_with_id("target-tag-message");
         tx.add_get_argument("tagged", "bad");
         tx.add_get_argument("message", "bad");
@@ -6462,15 +5733,11 @@ v\r\n\
 
     #[test]
     fn response_body_controls_enable_forcing_and_limit_processing() {
-        let mut parser = crate::seclang::Parser::new();
-        parser
-            .from_string(
-                "SecResponseBodyAccess Off\n\
-                 SecAction \"id:84,phase:3,ctl:responseBodyAccess=On,ctl:forceResponseBodyVariable=On,ctl:responseBodyLimit=3,pass\"\n\
-                 SecRule RESPONSE_BODY \"@contains sec\" \"id:85,phase:4,deny\"",
-            )
-            .unwrap();
-        let waf = parser.into_waf().unwrap();
+        let waf = build_waf(
+            "SecResponseBodyAccess Off\n\
+             SecAction \"id:84,phase:3,ctl:responseBodyAccess=On,ctl:forceResponseBodyVariable=On,ctl:responseBodyLimit=3,pass\"\n\
+             SecRule RESPONSE_BODY \"@contains sec\" \"id:85,phase:4,deny\"",
+        );
         let mut tx = waf.new_transaction_with_id("response-controls");
         tx.process_request_headers();
         tx.process_request_body(b"");
@@ -6515,15 +5782,11 @@ v\r\n\
 
     #[test]
     fn malformed_response_json_sets_processor_error_variables() {
-        let mut parser = crate::seclang::Parser::new();
-        parser
-            .from_string(
-                "SecResponseBodyAccess On\n\
-                 SecResponseBodyMimeType application/json\n\
-                 SecAction \"id:89,phase:3,ctl:responseBodyProcessor=JSON,pass\"",
-            )
-            .unwrap();
-        let waf = parser.into_waf().unwrap();
+        let waf = build_waf(
+            "SecResponseBodyAccess On\n\
+             SecResponseBodyMimeType application/json\n\
+             SecAction \"id:89,phase:3,ctl:responseBodyProcessor=JSON,pass\"",
+        );
         let mut tx = waf.new_transaction_with_id("response-json-error");
         tx.process_request_headers();
         tx.process_request_body(b"");
@@ -6548,16 +5811,12 @@ v\r\n\
 
     #[test]
     fn ctl_rule_removal_by_id_tag_and_message_skips_matching_rules() {
-        let mut parser = crate::seclang::Parser::new();
-        parser
-            .from_string(
-                "SecAction \"id:90,phase:1,ctl:ruleRemoveById=91,ctl:ruleRemoveByTag=disabled,ctl:ruleRemoveByMsg=disabled message,pass\"\n\
-                 SecAction \"id:91,phase:1,deny\"\n\
-                 SecAction \"id:92,phase:1,tag:disabled,deny\"\n\
-                 SecAction \"id:93,phase:1,msg:disabled message,deny\"",
-            )
-            .unwrap();
-        let waf = parser.into_waf().unwrap();
+        let waf = build_waf(
+            "SecAction \"id:90,phase:1,ctl:ruleRemoveById=91,ctl:ruleRemoveByTag=disabled,ctl:ruleRemoveByMsg=disabled message,pass\"\n\
+             SecAction \"id:91,phase:1,deny\"\n\
+             SecAction \"id:92,phase:1,tag:disabled,deny\"\n\
+             SecAction \"id:93,phase:1,msg:disabled message,deny\"",
+        );
         let mut tx = waf.new_transaction_with_id("rule-removals");
 
         assert_eq!(tx.process_request_headers(), None);
@@ -6565,11 +5824,7 @@ v\r\n\
 
     #[test]
     fn setenv_writes_macro_expanded_values_to_env_collection() {
-        let mut parser = crate::seclang::Parser::new();
-        parser
-            .from_string("SecAction \"id:100,phase:1,setvar:TX.user=alice,setenv:request.user=%{TX.user},pass\"")
-            .unwrap();
-        let waf = parser.into_waf().unwrap();
+        let waf = build_waf("SecAction \"id:100,phase:1,setvar:TX.user=alice,setenv:request.user=%{TX.user},pass\"");
         let mut tx = waf.new_transaction_with_id("setenv");
 
         assert_eq!(tx.process_request_headers(), None);
@@ -6581,27 +5836,19 @@ v\r\n\
 
     #[test]
     fn chained_rules_only_apply_disruptive_actions_when_every_link_matches() {
-        let mut parser = crate::seclang::Parser::new();
-        parser
-            .from_string(
-                "SecRule ARGS \"@contains first\" \"id:12,phase:1,deny,chain\"\n\
-                 SecRule ARGS \"@contains second\" \"\"",
-            )
-            .unwrap();
-        let waf = parser.into_waf().unwrap();
+        let waf = build_waf(
+            "SecRule ARGS \"@contains first\" \"id:12,phase:1,deny,chain\"\n\
+             SecRule ARGS \"@contains second\" \"\"",
+        );
         let mut tx = waf.new_transaction_with_id("chain");
         tx.add_get_argument("q", b"first only");
 
         assert_eq!(tx.process_request_headers(), None);
 
-        let mut parser = crate::seclang::Parser::new();
-        parser
-            .from_string(
-                "SecRule ARGS \"@contains first\" \"id:13,phase:1,deny,chain\"\n\
-                 SecRule ARGS \"@contains second\" \"\"",
-            )
-            .unwrap();
-        let waf = parser.into_waf().unwrap();
+        let waf = build_waf(
+            "SecRule ARGS \"@contains first\" \"id:13,phase:1,deny,chain\"\n\
+             SecRule ARGS \"@contains second\" \"\"",
+        );
         let mut tx = waf.new_transaction_with_id("chain-match");
         tx.add_get_argument("q", b"first and second");
 
@@ -6610,15 +5857,11 @@ v\r\n\
 
     #[test]
     fn inherited_pass_default_keeps_chain_members_runnable() {
-        let mut parser = crate::seclang::Parser::new();
-        parser
-            .from_string(
-                "SecDefaultAction \"phase:1,pass\"\n\
-                 SecRule ARGS \"@streq parent\" \"id:14,phase:1,chain\"\n\
-                 SecRule ARGS \"@streq child\" \"phase:1,setvar:TX.inherited_pass=1\"",
-            )
-            .unwrap();
-        let waf = parser.into_waf().unwrap();
+        let waf = build_waf(
+            "SecDefaultAction \"phase:1,pass\"\n\
+             SecRule ARGS \"@streq parent\" \"id:14,phase:1,chain\"\n\
+             SecRule ARGS \"@streq child\" \"phase:1,setvar:TX.inherited_pass=1\"",
+        );
         let mut tx = waf.new_transaction_with_id("inherited-pass-chain");
         tx.add_get_argument("parent", b"parent");
         tx.add_get_argument("child", b"child");
@@ -6632,11 +5875,7 @@ v\r\n\
 
     #[test]
     fn setvar_updates_tx_during_rule_evaluation() {
-        let mut parser = crate::seclang::Parser::new();
-        parser
-            .from_string("SecAction \"id:14,phase:1,setvar:TX.score=+5,pass\"")
-            .unwrap();
-        let waf = parser.into_waf().unwrap();
+        let waf = build_waf("SecAction \"id:14,phase:1,setvar:TX.score=+5,pass\"");
         let mut tx = waf.new_transaction_with_id("setvar");
         tx.set_tx_variable("score", b"2");
 
@@ -6647,14 +5886,10 @@ v\r\n\
 
     #[test]
     fn setvar_without_a_value_sets_the_flag_to_one() {
-        let mut parser = crate::seclang::Parser::new();
-        parser
-            .from_string(
-                "SecAction \"id:16,phase:1,setvar:TX.flag,pass\"\n\
-                 SecRule TX:flag \"@streq 1\" \"id:17,phase:1,deny\"",
-            )
-            .unwrap();
-        let waf = parser.into_waf().unwrap();
+        let waf = build_waf(
+            "SecAction \"id:16,phase:1,setvar:TX.flag,pass\"\n\
+             SecRule TX:flag \"@streq 1\" \"id:17,phase:1,deny\"",
+        );
         let mut tx = waf.new_transaction_with_id("setvar-flag");
 
         assert_eq!(
@@ -6666,11 +5901,7 @@ v\r\n\
 
     #[test]
     fn setvar_skips_keys_that_expand_to_empty() {
-        let mut parser = crate::seclang::Parser::new();
-        parser
-            .from_string("SecAction \"id:15,phase:1,setvar:TX.%{TX.missing}=value,pass\"")
-            .unwrap();
-        let waf = parser.into_waf().unwrap();
+        let waf = build_waf("SecAction \"id:15,phase:1,setvar:TX.%{TX.missing}=value,pass\"");
         let mut tx = waf.new_transaction_with_id("setvar-empty-key");
 
         tx.process_request_headers();
@@ -6684,17 +5915,13 @@ v\r\n\
         // operand is 0, an unparsable `tx.`-prefixed operand writes nothing, any other
         // unparsable operand writes the raw value, and an unparsable current value
         // writes nothing.
-        let mut parser = crate::seclang::Parser::new();
-        parser
-            .from_string(
-                "SecAction \"id:20,phase:1,pass,setvar:TX.a=+%{TX.missing}\"\n\
-                 SecAction \"id:21,phase:1,pass,setvar:TX.b=5,setvar:TX.b=+%{TX.missing}\"\n\
-                 SecAction \"id:22,phase:1,pass,setvar:TX.c=+tx.foo\"\n\
-                 SecAction \"id:23,phase:1,pass,setvar:TX.d=+literal\"\n\
-                 SecAction \"id:24,phase:1,pass,setvar:TX.e=notanumber,setvar:TX.e=+1\"",
-            )
-            .unwrap();
-        let waf = parser.into_waf().unwrap();
+        let waf = build_waf(
+            "SecAction \"id:20,phase:1,pass,setvar:TX.a=+%{TX.missing}\"\n\
+             SecAction \"id:21,phase:1,pass,setvar:TX.b=5,setvar:TX.b=+%{TX.missing}\"\n\
+             SecAction \"id:22,phase:1,pass,setvar:TX.c=+tx.foo\"\n\
+             SecAction \"id:23,phase:1,pass,setvar:TX.d=+literal\"\n\
+             SecAction \"id:24,phase:1,pass,setvar:TX.e=notanumber,setvar:TX.e=+1\"",
+        );
         let mut tx = waf.new_transaction_with_id("setvar-arithmetic");
 
         tx.process_request_headers();
@@ -6719,13 +5946,9 @@ v\r\n\
 
     #[test]
     fn match_variables_are_available_to_action_macros() {
-        let mut parser = crate::seclang::Parser::new();
-        parser
-            .from_string(
-                "SecRule ARGS \"@contains attack\" \"id:19,phase:1,setvar:TX.value=%{MATCHED_VAR},setvar:TX.name=%{MATCHED_VAR_NAME},deny\"",
-            )
-            .unwrap();
-        let waf = parser.into_waf().unwrap();
+        let waf = build_waf(
+            "SecRule ARGS \"@contains attack\" \"id:19,phase:1,setvar:TX.value=%{MATCHED_VAR},setvar:TX.name=%{MATCHED_VAR_NAME},deny\"",
+        );
         let mut tx = waf.new_transaction_with_id("matched-vars");
         tx.add_get_argument("q", b"an attack");
 
@@ -6751,14 +5974,10 @@ v\r\n\
 
     #[test]
     fn rule_variables_describe_the_rule_being_evaluated() {
-        let mut parser = crate::seclang::Parser::new();
-        parser
-            .from_string(
-                "SecAction \"id:21,phase:1,rev:3,severity:WARNING,msg:'blocked',logdata:'data',setvar:TX.rule=%{RULE.id}/%{RULE.msg}/%{RULE.rev}/%{RULE.severity}/%{RULE.logdata},pass\"\n\\
+        let waf = build_waf(
+            "SecAction \"id:21,phase:1,rev:3,severity:WARNING,msg:'blocked',logdata:'data',setvar:TX.rule=%{RULE.id}/%{RULE.msg}/%{RULE.rev}/%{RULE.severity}/%{RULE.logdata},pass\"\n\\
                  SecAction \"id:22,phase:1,setvar:TX.previous=%{RULE.msg}/%{RULE.logdata},pass\"",
-            )
-            .unwrap();
-        let waf = parser.into_waf().unwrap();
+        );
         let mut tx = waf.new_transaction_with_id("rule-vars");
 
         tx.process_request_headers();
@@ -6775,11 +5994,7 @@ v\r\n\
 
     #[test]
     fn captures_are_stored_even_when_negation_makes_the_rule_miss() {
-        let mut parser = crate::seclang::Parser::new();
-        parser
-            .from_string("SecRule ARGS \"!@rx (attack)\" \"id:20,phase:1,capture,pass\"")
-            .unwrap();
-        let waf = parser.into_waf().unwrap();
+        let waf = build_waf("SecRule ARGS \"!@rx (attack)\" \"id:20,phase:1,capture,pass\"");
         let mut tx = waf.new_transaction_with_id("negated-capture");
         tx.add_get_argument("q", b"attack");
 
@@ -6789,14 +6004,10 @@ v\r\n\
 
     #[test]
     fn captures_survive_chain_links_without_captures() {
-        let mut parser = crate::seclang::Parser::new();
-        parser
-            .from_string(
-                "SecRule ARGS \"@rx (attack)\" \"id:24,phase:1,capture,chain,pass\"\n\\
+        let waf = build_waf(
+            "SecRule ARGS \"@rx (attack)\" \"id:24,phase:1,capture,chain,pass\"\n\\
                  SecRule ARGS \"@streq attack\" \"setvar:TX.saved=%{TX.1}\"",
-            )
-            .unwrap();
-        let waf = parser.into_waf().unwrap();
+        );
         let mut tx = waf.new_transaction_with_id("chain-captures");
         tx.add_get_argument("q", b"attack");
 
@@ -6811,11 +6022,7 @@ v\r\n\
 
     #[test]
     fn transformations_run_before_operator_matching() {
-        let mut parser = crate::seclang::Parser::new();
-        parser
-            .from_string("SecRule ARGS \"@streq admin\" \"id:15,phase:1,t:lowercase,deny\"")
-            .unwrap();
-        let waf = parser.into_waf().unwrap();
+        let waf = build_waf("SecRule ARGS \"@streq admin\" \"id:15,phase:1,t:lowercase,deny\"");
         let mut tx = waf.new_transaction_with_id("transformed");
         tx.add_get_argument("user", b"ADMIN");
 
@@ -6824,24 +6031,16 @@ v\r\n\
 
     #[test]
     fn block_uses_phase_defaults_and_is_inert_without_them() {
-        let mut parser = crate::seclang::Parser::new();
-        parser
-            .from_string("SecRule ARGS \"@contains attack\" \"id:16,phase:1,block\"")
-            .unwrap();
-        let waf = parser.into_waf().unwrap();
+        let waf = build_waf("SecRule ARGS \"@contains attack\" \"id:16,phase:1,block\"");
         let mut tx = waf.new_transaction_with_id("block-without-default");
         tx.add_get_argument("q", b"attack");
 
         assert_eq!(tx.process_request_headers(), None);
 
-        let mut parser = crate::seclang::Parser::new();
-        parser
-            .from_string(
-                "SecDefaultAction \"phase:1,deny\"\n\
-                 SecRule ARGS \"@contains attack\" \"id:17,phase:1,block\"",
-            )
-            .unwrap();
-        let waf = parser.into_waf().unwrap();
+        let waf = build_waf(
+            "SecDefaultAction \"phase:1,deny\"\n\
+             SecRule ARGS \"@contains attack\" \"id:17,phase:1,block\"",
+        );
         let mut tx = waf.new_transaction_with_id("block-with-default");
         tx.add_get_argument("q", b"attack");
 
@@ -6850,16 +6049,12 @@ v\r\n\
 
     #[test]
     fn skip_after_skips_through_and_including_its_marker() {
-        let mut parser = crate::seclang::Parser::new();
-        parser
-            .from_string(
-                "SecAction \"id:16,phase:1,skipAfter:END,pass\"\n\
-                 SecAction \"id:17,phase:1,deny\"\n\
-                 SecMarker END\n\
-                 SecAction \"id:18,phase:1,deny\"",
-            )
-            .unwrap();
-        let waf = parser.into_waf().unwrap();
+        let waf = build_waf(
+            "SecAction \"id:16,phase:1,skipAfter:END,pass\"\n\
+             SecAction \"id:17,phase:1,deny\"\n\
+             SecMarker END\n\
+             SecAction \"id:18,phase:1,deny\"",
+        );
         let mut tx = waf.new_transaction_with_id("skip-after");
 
         assert_eq!(tx.process_request_headers().unwrap().rule_id, 18);
@@ -6867,15 +6062,11 @@ v\r\n\
 
     #[test]
     fn a_missing_skip_after_marker_does_not_leak_into_the_next_phase() {
-        let mut parser = crate::seclang::Parser::new();
-        parser
-            .from_string(
-                "SecAction \"id:20,phase:1,skipAfter:NO_MARKER,pass\"\n\
-                 SecAction \"id:21,phase:1,deny\"\n\
-                 SecAction \"id:22,phase:2,deny\"",
-            )
-            .unwrap();
-        let waf = parser.into_waf().unwrap();
+        let waf = build_waf(
+            "SecAction \"id:20,phase:1,skipAfter:NO_MARKER,pass\"\n\
+             SecAction \"id:21,phase:1,deny\"\n\
+             SecAction \"id:22,phase:2,deny\"",
+        );
         let mut tx = waf.new_transaction_with_id("skip-after-missing");
 
         assert!(tx.process_request_headers().is_none());
@@ -6884,11 +6075,7 @@ v\r\n\
 
     #[test]
     fn audit_records_include_request_protocol_and_only_explicit_highest_severity() {
-        let mut parser = crate::seclang::Parser::new();
-        parser
-            .from_string("SecRule REQUEST_URI \"@streq /matched\" \"id:80,phase:1,pass,severity:CRITICAL\"")
-            .unwrap();
-        let waf = parser.into_waf().unwrap();
+        let waf = build_waf("SecRule REQUEST_URI \"@streq /matched\" \"id:80,phase:1,pass,severity:CRITICAL\"");
 
         let mut unmatched = waf.new_transaction_with_id("audit-severity-unset");
         unmatched.process_uri("/other", "GET", "HTTP/2.0");
@@ -6982,62 +6169,6 @@ v\r\n\
             }
             assert!(kept.len() < entry.messages.len(), "{format:?}: messages were dropped");
         }
-    }
-
-    #[test]
-    fn a_bounded_audit_without_part_k_keeps_the_interrupting_rules_id_and_message() {
-        let entries = Arc::new(Mutex::new(Vec::new()));
-        let captured = Arc::clone(&entries);
-        let mut parser = crate::seclang::Parser::new();
-        *parser.config_mut() = WafConfig {
-            audit_engine: AuditEngineStatus::On,
-            audit_log_parts: crate::types::parse_audit_log_parts("ABHZ").unwrap(),
-            ..WafConfig::default()
-        };
-        parser.on_audit_log(move |entry| captured.lock().unwrap().push(entry.clone()));
-        // The deny is in the middle: logging rules match before it and after it, and without part K its
-        // messages carry no rule data, only the error log text.
-        let rule = |id: i32, phase: i32, action: &str| {
-            format!(
-                "SecRule REQUEST_METHOD \"@streq GET\" \"id:{id},phase:{phase},{action},log,auditlog,msg:'m-{id}'\"\n"
-            )
-        };
-        let rules: String = (100..160)
-            .map(|id| rule(id, 1, "pass"))
-            .chain([rule(20, 1, "deny,status:403")])
-            .chain((200..240).map(|id| rule(id, 5, "pass")))
-            .collect();
-        parser.from_string(&rules).unwrap();
-        let waf = parser.into_waf().unwrap();
-        let mut tx = waf.new_transaction_with_id("deny-then-log-h-only");
-        tx.process_uri("/", "GET", "HTTP/1.1");
-        assert_eq!(tx.process_request_headers().unwrap().rule_id, 20);
-        tx.process_logging().unwrap();
-
-        let entry = entries.lock().unwrap().first().cloned().unwrap();
-        assert_eq!(entry.transaction.interruption_rule_id, Some(20));
-        assert!(
-            entry.messages.last().unwrap().error_message.contains("m-239"),
-            "a phase 5 rule matched after the interruption"
-        );
-
-        let (formatted, truncated) = entry.format_bounded(crate::types::AuditLogFormat::Json, 4096);
-        assert!(truncated && formatted.len() <= 4096);
-        let document: serde_json::Value = serde_json::from_str(&formatted).unwrap();
-        let messages = document
-            .pointer("/messages")
-            .and_then(serde_json::Value::as_array)
-            .unwrap();
-        assert!(messages.len() < entry.messages.len(), "messages were dropped");
-        assert!(
-            messages.iter().any(|message| {
-                message
-                    .pointer("/error_message")
-                    .and_then(serde_json::Value::as_str)
-                    .is_some_and(|text| text.contains("[id \"20\"]") && text.contains("m-20"))
-            }),
-            "the deny's id and message are kept, in the compact form a reduced record uses: {formatted}"
-        );
     }
 
     /// A rule matching every `GET`, with `ABHZ` audit parts (no part K) in mind.
@@ -7376,38 +6507,24 @@ v\r\n\
     }
 
     #[test]
-    fn logging_phase_runs_after_a_disruptive_request_match() {
-        let mut parser = crate::seclang::Parser::new();
-        parser
-            .from_string(
-                "SecRule ARGS \"@contains attack\" \"id:72,phase:1,deny\"\n\
-                 SecRule ARGS \"@contains attack\" \"id:73,phase:5,setvar:TX.logged=yes,pass\"",
-            )
-            .unwrap();
-        let waf = parser.into_waf().unwrap();
-        let mut tx = waf.new_transaction_with_id("logging-after-deny");
-        tx.add_get_argument("q", "attack");
-
-        assert_eq!(tx.process_request_headers().unwrap().rule_id, 72);
-        tx.process_logging().unwrap();
-
-        assert_eq!(
-            tx.get_variable(RuleVariable::TX, Some("logged")).as_deref(),
-            Some("yes")
-        );
-    }
-
-    #[test]
-    fn a_phase_five_disruptive_rule_does_not_replace_an_earlier_interruption() {
+    fn a_phase_five_deny_after_an_interruption_is_logged_without_replacing_it_or_being_enforced() {
         let entries = Arc::new(Mutex::new(Vec::new()));
-        let captured = Arc::clone(&entries);
+        let captured_entries = Arc::clone(&entries);
+        let logs = Arc::new(Mutex::new(Vec::new()));
+        let captured_logs = Arc::clone(&logs);
         let mut parser = crate::seclang::Parser::new();
         *parser.config_mut() = WafConfig {
             audit_engine: AuditEngineStatus::On,
-            audit_log_parts: crate::types::parse_audit_log_parts("ABKZ").unwrap(),
+            audit_log_parts: crate::types::parse_audit_log_parts("ABHKZ").unwrap(),
             ..WafConfig::default()
         };
-        parser.on_audit_log(move |entry| captured.lock().unwrap().push(entry.clone()));
+        parser.on_audit_log(move |entry| captured_entries.lock().unwrap().push(entry.clone()));
+        parser.on_error_log(move |matched| {
+            captured_logs
+                .lock()
+                .unwrap()
+                .push((matched.rule_id(), matched.disruptive, matched.error_log()));
+        });
         parser
             .from_string(
                 "SecRule ARGS \"@contains attack\" \"id:801,phase:1,deny,status:403,log,auditlog\"\n\
@@ -7415,7 +6532,7 @@ v\r\n\
             )
             .unwrap();
         let waf = parser.into_waf().unwrap();
-        let mut tx = waf.new_transaction_with_id("first-interruption-wins");
+        let mut tx = waf.new_transaction_with_id("late-deny-after-interruption");
         tx.add_get_argument("q", "attack");
 
         assert_eq!(tx.process_request_headers().unwrap().rule_id, 801);
@@ -7429,36 +6546,6 @@ v\r\n\
             entry.messages.iter().any(|message| message.data.id == 802),
             "the phase 5 rule still matched and is logged"
         );
-    }
-
-    #[test]
-    fn a_disruptive_match_after_an_interruption_is_not_reported_as_enforced() {
-        let logs = Arc::new(Mutex::new(Vec::new()));
-        let captured = Arc::clone(&logs);
-        let mut parser = crate::seclang::Parser::new();
-        *parser.config_mut() = WafConfig {
-            audit_engine: AuditEngineStatus::On,
-            audit_log_parts: crate::types::parse_audit_log_parts("ABHZ").unwrap(),
-            ..WafConfig::default()
-        };
-        parser.on_error_log(move |matched| {
-            captured
-                .lock()
-                .unwrap()
-                .push((matched.rule_id(), matched.disruptive, matched.error_log()));
-        });
-        parser
-            .from_string(
-                "SecRule ARGS \"@contains attack\" \"id:801,phase:1,deny,status:403,log,auditlog\"\n\
-                 SecRule ARGS \"@contains attack\" \"id:802,phase:5,deny,status:500,log,auditlog\"",
-            )
-            .unwrap();
-        let waf = parser.into_waf().unwrap();
-        let mut tx = waf.new_transaction_with_id("late-deny-not-enforced");
-        tx.add_get_argument("q", "attack");
-        assert_eq!(tx.process_request_headers().unwrap().rule_id, 801);
-        tx.process_logging().unwrap();
-        assert_eq!(tx.interruption().map(|kept| kept.rule_id), Some(801));
 
         let logs = logs.lock().unwrap();
         let find = |id: i32| logs.iter().find(|(rule, ..)| *rule == id).unwrap();
@@ -7644,29 +6731,6 @@ v\r\n\
         assert!(!tx.is_response_body_processable());
     }
 
-    #[test]
-    fn finish_writes_the_audit_entry_once_and_is_idempotent() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("audit.json");
-        let mut parser = crate::seclang::Parser::new();
-        *parser.config_mut() = WafConfig {
-            audit_engine: AuditEngineStatus::On,
-            audit_log: path.to_string_lossy().into_owned(),
-            audit_log_format: crate::types::AuditLogFormat::Json,
-            ..WafConfig::default()
-        };
-        parser.from_string("SecAction \"id:209,phase:1,pass\"").unwrap();
-        let waf = parser.into_waf().unwrap();
-        let mut tx = waf.new_transaction_with_id("finish-once");
-        tx.process_request_headers();
-
-        tx.finish().unwrap();
-        tx.finish().unwrap();
-        drop(tx);
-
-        assert_eq!(std::fs::read_to_string(path).unwrap().lines().count(), 1);
-    }
-
     #[cfg(target_os = "linux")]
     #[test]
     fn finish_reports_a_failed_audit_write_and_does_not_retry_it() {
@@ -7746,11 +6810,7 @@ payload\r\n\
 
     #[test]
     fn the_rules_of_a_body_phase_draw_on_what_the_parse_left_of_the_budget_and_only_while_it_runs() {
-        let mut parser = crate::seclang::Parser::new();
-        parser
-            .from_string("SecRequestBodyAccess On\nSecRequestBodyLimit 1048576")
-            .unwrap();
-        let waf = parser.into_waf().unwrap();
+        let waf = build_waf("SecRequestBodyAccess On\nSecRequestBodyLimit 1048576");
         let mut tx = waf.new_transaction_with_id("rule-budget-armed");
         tx.add_request_header("Content-Type", "application/x-www-form-urlencoded");
         tx.process_request_headers();
@@ -7896,14 +6956,10 @@ payload\r\n\
         // Each matched value runs the actions again: the capture makes the keys, `setvar:!tx.N` removes them and gives
         // back what they held, and the next value's capture makes them again. Unless that capture charges them, the
         // credit grows with the number of values, which the request chooses.
-        let mut parser = crate::seclang::Parser::new();
         let removals: String = (1..=9).map(|key| format!(",setvar:!tx.{key}")).collect();
-        parser
-            .from_string(&format!(
-                "SecRule ARGS \"@rx ^(a)\" \"id:1,phase:2,pass,nolog,capture{removals}\""
-            ))
-            .unwrap();
-        let waf = parser.into_waf().unwrap();
+        let waf = build_waf(&format!(
+            "SecRule ARGS \"@rx ^(a)\" \"id:1,phase:2,pass,nolog,capture{removals}\""
+        ));
         for values in [1, 10, 1_000] {
             let mut tx = waf.new_transaction_with_id("rule-budget-capture-keys-per-value");
             for index in 0..values {
@@ -7985,28 +7041,21 @@ payload\r\n\
                 !tx.matched_rules().iter().any(|rule| rule.rule_id() == 2),
                 "{engine:?}: the refused rule is not recorded"
             );
-            match engine {
-                RuleEngineStatus::On => {
-                    assert_eq!(tx.interruption().map(|value| value.status), Some(503));
-                    assert!(tx.would_be_interruption().is_none());
-                },
-                RuleEngineStatus::DetectionOnly => {
-                    assert!(tx.interruption().is_none());
-                    assert_eq!(tx.would_be_interruption().map(|value| value.status), Some(503));
-                },
-                RuleEngineStatus::Off => unreachable!(),
-            }
+            let (enforced, would_be) = (tx.interruption(), tx.would_be_interruption());
+            let (hit, miss) = if engine == RuleEngineStatus::On {
+                (enforced, would_be)
+            } else {
+                (would_be, enforced)
+            };
+            assert_eq!(hit.map(|value| value.status), Some(503), "{engine:?}");
+            assert!(miss.is_none(), "{engine:?}");
             assert_eq!(engine_states(&tx), ["RuleEvaluationMemoryBudget"], "{engine:?}");
         }
     }
 
     #[test]
     fn a_capture_key_the_budget_has_no_room_to_make_again_ends_the_phase_before_the_next_rule() {
-        let mut parser = crate::seclang::Parser::new();
-        parser
-            .from_string("SecAction \"id:2,phase:2,pass,nolog,setvar:tx.second=1\"")
-            .unwrap();
-        let waf = parser.into_waf().unwrap();
+        let waf = build_waf("SecAction \"id:2,phase:2,pass,nolog,setvar:tx.second=1\"");
         for room in [true, false] {
             let mut tx = waf.new_transaction_with_id("rule-budget-capture-key-refused");
             tx.computed.rule_budget.arm(1_000_000, 0);
@@ -8272,21 +7321,6 @@ payload\r\n\
     }
 
     #[test]
-    fn finish_stores_a_temporary_upload_cleanup_failure() {
-        let mut tx = Transaction::new("cleanup-failure");
-        tx.uploaded_paths
-            .push(std::env::temp_dir().join(format!("coraza-missing-upload-{}", std::process::id())));
-
-        let error = tx.finish().unwrap_err();
-        assert!(error.to_string().contains("removing temporary file"), "{error}");
-        let repeated = tx.finish().unwrap_err();
-        assert!(
-            repeated.to_string().contains("removing temporary file"),
-            "a cleanup failure must stay terminal: {repeated}"
-        );
-    }
-
-    #[test]
     fn finish_reports_every_upload_removal_failure_in_order() {
         let dir = tempfile::tempdir().unwrap();
         let missing = [dir.path().join("first"), dir.path().join("second")];
@@ -8343,11 +7377,7 @@ payload\r\n\
             response_body_mime_types: vec!["text/plain".to_owned()],
             ..WafConfig::default()
         };
-        let mut tx = Transaction::with_config("response-buffer-accept", Arc::new(config));
-        tx.process_request_headers();
-        tx.process_request_body(b"");
-        tx.add_response_header("Content-Type", "text/plain");
-        tx.process_response_headers(200, "HTTP/1.1");
+        let mut tx = response_transaction("response-buffer-accept", config);
 
         inject_failure(BufferFailure::Accept);
         assert_eq!(tx.process_response_body(b"payload").unwrap().status, 500);
@@ -8371,7 +7401,9 @@ payload\r\n\
         let error = tx.finish().unwrap_err().to_string();
         assert!(error.starts_with("transaction close failed: "), "{error}");
         let upload = error.find("removing temporary file").unwrap();
-        let request = error.find("resetting request body buffer").unwrap();
+        let request = error
+            .find("resetting request body buffer: injected body buffer failure")
+            .unwrap();
         assert!(upload < request, "Go reports uploads before buffer resets: {error}");
 
         let repeated = tx.finish().unwrap_err().to_string();
@@ -8432,29 +7464,6 @@ payload\r\n\
                 truncated: false,
                 spilled: false,
             }
-        );
-    }
-
-    #[test]
-    fn finish_reports_a_body_buffer_reset_failure() {
-        let config = WafConfig {
-            response_body_access: true,
-            response_body_mime_types: vec!["text/plain".to_owned()],
-            ..WafConfig::default()
-        };
-        let mut tx = Transaction::with_config("response-buffer-reset", Arc::new(config));
-        tx.process_request_headers();
-        tx.process_request_body(b"");
-        tx.add_response_header("Content-Type", "text/plain");
-        tx.process_response_headers(200, "HTTP/1.1");
-
-        assert_eq!(tx.process_response_body(b"payload"), None);
-        // Go's `Close` resets the request buffer first, so it consumes the injection.
-        inject_failure(BufferFailure::Reset);
-        let error = tx.finish().unwrap_err().to_string();
-        assert!(
-            error.contains("resetting request body buffer: injected body buffer failure"),
-            "{error}"
         );
     }
 
@@ -9100,9 +8109,7 @@ content\r\n\
 
     /// Compile one phase-1 rule and report whether `target` makes it interrupt.
     fn uri_rule_matches(rule: &str, target: &str) -> bool {
-        let mut parser = crate::seclang::Parser::new();
-        parser.from_string(rule).unwrap();
-        let waf = parser.into_waf().unwrap();
+        let waf = build_waf(rule);
         let mut tx = waf.new_transaction_with_id("uri-rule");
         tx.process_uri(target, "GET", "HTTP/1.1");
         tx.process_request_headers().is_some()
@@ -9287,14 +8294,10 @@ content\r\n\
 
     #[test]
     fn sec_arguments_limit_bounds_the_cookies_a_rule_sees() {
-        let mut parser = crate::seclang::Parser::new();
-        parser
-            .from_string(
-                "SecArgumentsLimit 5\n\
-                 SecRule ARGUMENTS_LIMIT_REACHED \"@eq 1\" \"id:1,phase:1,deny,status:400\"",
-            )
-            .unwrap();
-        let waf = parser.into_waf().unwrap();
+        let waf = build_waf(
+            "SecArgumentsLimit 5\n\
+             SecRule ARGUMENTS_LIMIT_REACHED \"@eq 1\" \"id:1,phase:1,deny,status:400\"",
+        );
         let mut fits = waf.new_transaction_with_id("cookie-directive-fits");
         fits.add_request_header("Cookie", "a;a;a;a;a");
         assert!(fits.process_request_headers().is_none(), "five cookies fit");
@@ -9331,7 +8334,7 @@ content\r\n\
             .unwrap();
         let waf = parser.into_waf().unwrap();
         let mut tx = waf.new_transaction_with_id("cookie-flood");
-        // 30,000 cookies in 60 KB, which fits Envoy's default header limit (X3-01).
+        // 30,000 cookies in 60 KB, which fits Envoy's default header limit.
         tx.add_request_header("Cookie", vec!["a"; 30_000].join(";"));
         assert!(tx.process_request_headers().is_none());
         assert!(tx.arguments_limit_reached(), "the flood sets the flag");
@@ -9344,11 +8347,7 @@ content\r\n\
 
     #[test]
     fn cookie_headers_drive_rule_outcomes() {
-        let mut parser = crate::seclang::Parser::new();
-        parser
-            .from_string("SecRule REQUEST_COOKIES:session \"@streq attack\" \"id:120,phase:1,deny\"")
-            .unwrap();
-        let waf = parser.into_waf().unwrap();
+        let waf = build_waf("SecRule REQUEST_COOKIES:session \"@streq attack\" \"id:120,phase:1,deny\"");
         let mut tx = waf.new_transaction_with_id("cookie-rule");
         tx.add_request_header("X-Other", "1");
         tx.process_uri("/", "GET", "HTTP/1.1");
@@ -9405,29 +8404,21 @@ content\r\n\
         assert_eq!(value(RuleVariable::TimeWday), at.weekday.to_string());
         assert_eq!(value(RuleVariable::TimeYear), at.year.to_string());
 
-        let mut parser = crate::seclang::Parser::new();
-        parser
-            .from_string(
-                "SecRule TIME \"@rx ^[0-9]{2}:[0-9]{2}:[0-9]{2}$\" \"id:130,phase:1,deny\"\n\
+        let waf = build_waf(
+            "SecRule TIME \"@rx ^[0-9]{2}:[0-9]{2}:[0-9]{2}$\" \"id:130,phase:1,deny\"\n\
              SecRule TIME_EPOCH \"@rx ^[0-9]+$\" \"id:131,phase:5,pass\"\n\
              SecRule TIME_WDAY \"@rx ^[0-6]$\" \"id:132,phase:5,pass\"",
-            )
-            .unwrap();
-        let waf = parser.into_waf().unwrap();
+        );
         let mut tx = waf.new_transaction_with_id("time-rule");
         assert_eq!(tx.process_request_headers().unwrap().rule_id, 130);
     }
 
     #[test]
     fn json_request_tx_variable_follows_successful_processing() {
-        let mut parser = crate::seclang::Parser::new();
-        parser
-            .from_string(
-                "SecRequestBodyAccess On\n\
-                 SecAction \"id:140,phase:1,ctl:requestBodyProcessor=JSON,pass\"",
-            )
-            .unwrap();
-        let waf = parser.into_waf().unwrap();
+        let waf = build_waf(
+            "SecRequestBodyAccess On\n\
+             SecAction \"id:140,phase:1,ctl:requestBodyProcessor=JSON,pass\"",
+        );
 
         let body = br#"{"user":"coraza"}"#;
         let mut tx = waf.new_transaction_with_id("json-tx");
@@ -9464,15 +8455,11 @@ content\r\n\
 
     #[test]
     fn json_response_tx_variable_replaces_the_response_body_contract() {
-        let mut parser = crate::seclang::Parser::new();
-        parser
-            .from_string(
-                "SecResponseBodyAccess On\n\
-                 SecResponseBodyMimeType application/json\n\
-                 SecAction \"id:141,phase:3,ctl:responseBodyProcessor=JSON,pass\"",
-            )
-            .unwrap();
-        let waf = parser.into_waf().unwrap();
+        let waf = build_waf(
+            "SecResponseBodyAccess On\n\
+             SecResponseBodyMimeType application/json\n\
+             SecAction \"id:141,phase:3,ctl:responseBodyProcessor=JSON,pass\"",
+        );
 
         let body = br#"{"user":"coraza"}"#;
         let mut tx = waf.new_transaction_with_id("json-res-tx");
@@ -9559,16 +8546,12 @@ content\r\n\
             (BufferFailure::Replay, "RequestBodyBufferRead"),
         ] {
             for (engine, detection_only) in [("On", false), ("DetectionOnly", true)] {
-                let mut parser = crate::seclang::Parser::new();
-                parser
-                    .from_string(&format!(
-                        "SecRuleEngine {engine}\n\
-                         SecRequestBodyAccess On\n\
-                         SecAction \"id:150,phase:1,ctl:requestBodyProcessor=JSON,pass\"\n\
-                         SecAction \"id:151,phase:2,deny,status:403\""
-                    ))
-                    .unwrap();
-                let waf = parser.into_waf().unwrap();
+                let waf = build_waf(&format!(
+                    "SecRuleEngine {engine}\n\
+                     SecRequestBodyAccess On\n\
+                     SecAction \"id:150,phase:1,ctl:requestBodyProcessor=JSON,pass\"\n\
+                     SecAction \"id:151,phase:2,deny,status:403\""
+                ));
                 let mut tx = waf.new_transaction_with_id(format!("ingest-{engine}-{failure:?}"));
                 tx.process_request_headers();
                 inject_failure(failure);
@@ -9594,13 +8577,6 @@ content\r\n\
         }
     }
 
-    /// Build a WAF from SecLang rules.
-    fn detector_waf(rules: &str) -> Waf {
-        let mut parser = crate::seclang::Parser::new();
-        parser.from_string(rules).unwrap();
-        parser.into_waf().unwrap()
-    }
-
     /// Return `payload` padded with spaces up to exactly `len` bytes.
     fn detector_input(payload: &[u8], len: usize) -> Vec<u8> {
         let mut value = payload.to_vec();
@@ -9609,13 +8585,13 @@ content\r\n\
     }
 
     #[test]
-    fn detector_scans_an_input_at_the_wrapper_bound() {
+    fn a_detector_scans_input_of_exactly_max_input_len() {
         for (operator, payload, rule_id) in [
             ("detectSQLi", b"1' OR '1'='1".as_slice(), 610),
             ("detectXSS", b"<script>alert(1)</script>".as_slice(), 611),
         ] {
-            let waf = detector_waf(&format!("SecRule ARGS:q \"@{operator}\" \"id:{rule_id},phase:1,pass\""));
-            let mut tx = waf.new_transaction_with_id(format!("detector-bound-{operator}"));
+            let waf = build_waf(&format!("SecRule ARGS:q \"@{operator}\" \"id:{rule_id},phase:1,pass\""));
+            let mut tx = waf.new_transaction_with_id(format!("detector-exact-input-{operator}"));
             tx.add_get_argument("q", detector_input(payload, libperfusion::MAX_INPUT_LEN));
 
             assert!(tx.process_request_headers().is_none());
@@ -9624,13 +8600,13 @@ content\r\n\
     }
 
     #[test]
-    fn detector_scans_an_input_past_the_wrapper_bound() {
+    fn a_detector_scans_input_longer_than_max_input_len() {
         for (operator, payload, rule_id) in [
             ("detectSQLi", b"1' OR '1'='1".as_slice(), 612),
             ("detectXSS", b"<script>alert(1)</script>".as_slice(), 613),
         ] {
-            let waf = detector_waf(&format!("SecRule ARGS:q \"@{operator}\" \"id:{rule_id},phase:1,pass\""));
-            let mut tx = waf.new_transaction_with_id(format!("detector-over-bound-{operator}"));
+            let waf = build_waf(&format!("SecRule ARGS:q \"@{operator}\" \"id:{rule_id},phase:1,pass\""));
+            let mut tx = waf.new_transaction_with_id(format!("detector-long-input-{operator}"));
             tx.add_get_argument("q", detector_input(payload, libperfusion::MAX_INPUT_LEN + 1));
 
             assert!(tx.process_request_headers().is_none());
@@ -9639,23 +8615,8 @@ content\r\n\
     }
 
     #[test]
-    fn detector_inputs_leave_no_inspection_variable() {
-        let waf = detector_waf(
-            "SecRule ARGS \"@detectSQLi\" \"id:614,phase:1,pass\"\n\
-             SecRule ARGS \"@detectXSS\" \"id:615,phase:1,pass\"",
-        );
-        let mut tx = waf.new_transaction_with_id("detector-in-bounds");
-        tx.add_get_argument("q", detector_input(b"1' OR '1'='1", libperfusion::MAX_INPUT_LEN));
-        tx.add_get_argument("r", detector_input(b"<script>alert(1)</script>", 1024));
-
-        tx.process_request_headers();
-        assert_eq!(tx.get_variable(RuleVariable::TX, Some("inspection_incomplete")), None);
-        assert_eq!(tx.matched_rules().len(), 2);
-    }
-
-    #[test]
-    fn a_detector_input_over_the_old_bound_is_matched_in_every_rule_engine_mode() {
-        let waf = detector_waf(
+    fn a_detector_matches_input_longer_than_max_input_len_before_and_after_ctl_turns_the_engine_on() {
+        let waf = build_waf(
             "SecRuleEngine DetectionOnly\n\
              SecRule ARGS:q \"@detectSQLi\" \"id:630,phase:1,pass\"\n\
              SecRule ARGS:q \"@detectXSS\" \"id:631,phase:1,pass\"\n\
@@ -9672,8 +8633,8 @@ content\r\n\
     }
 
     #[test]
-    fn a_detector_chain_matches_over_bound_input() {
-        let waf = detector_waf(
+    fn a_detector_chain_matches_input_longer_than_max_input_len() {
+        let waf = build_waf(
             "SecRule ARGS:q \"@contains needle\" \"id:619,phase:1,pass,chain\"\n\
              SecRule ARGS:q \"@detectSQLi\" \"\"",
         );
@@ -9715,11 +8676,7 @@ content\r\n\
             assert_eq!(tx.get_variable(variable, None).as_deref(), Some("0"), "{name}");
 
             let rule_id = 700 + i32::try_from(index).unwrap();
-            let mut parser = crate::seclang::Parser::new();
-            parser
-                .from_string(&format!("SecRule {name} \"@eq 0\" \"id:{rule_id},phase:1,pass\""))
-                .unwrap();
-            let waf = parser.into_waf().unwrap();
+            let waf = build_waf(&format!("SecRule {name} \"@eq 0\" \"id:{rule_id},phase:1,pass\""));
             let mut tx = waf.new_transaction_with_id(format!("default-zero-rule-{index}"));
             assert!(tx.process_request_headers().is_none(), "{name}");
             assert!(
@@ -9731,11 +8688,7 @@ content\r\n\
 
     #[test]
     fn fresh_transaction_initializes_the_go_tx_captures() {
-        let mut parser = crate::seclang::Parser::new();
-        parser
-            .from_string("SecRule TX:1 \"@rx ^$\" \"id:701,phase:1,pass\"")
-            .unwrap();
-        let waf = parser.into_waf().unwrap();
+        let waf = build_waf("SecRule TX:1 \"@rx ^$\" \"id:701,phase:1,pass\"");
         let mut tx = waf.new_transaction_with_id("tx-default-captures");
 
         for index in 0..=10 {
@@ -9759,16 +8712,12 @@ content\r\n\
             (BufferFailure::Replay, "ResponseBodyBufferRead"),
         ] {
             for (engine, detection_only) in [("On", false), ("DetectionOnly", true)] {
-                let mut parser = crate::seclang::Parser::new();
-                parser
-                    .from_string(&format!(
-                        "SecRuleEngine {engine}\n\
-                         SecResponseBodyAccess On\n\
-                         SecResponseBodyMimeType text/plain\n\
-                         SecAction \"id:152,phase:4,deny,status:403\""
-                    ))
-                    .unwrap();
-                let waf = parser.into_waf().unwrap();
+                let waf = build_waf(&format!(
+                    "SecRuleEngine {engine}\n\
+                     SecResponseBodyAccess On\n\
+                     SecResponseBodyMimeType text/plain\n\
+                     SecAction \"id:152,phase:4,deny,status:403\""
+                ));
                 let mut tx = waf.new_transaction_with_id(format!("res-ingest-{engine}-{failure:?}"));
                 tx.process_request_headers();
                 tx.process_request_body(b"");

@@ -18,7 +18,6 @@
     clippy::expect_used,
     reason = "the generated differential harness reports protocol failures"
 )]
-#![expect(clippy::panic, reason = "failure includes a minimized reproducible case")]
 #![expect(clippy::print_stderr, reason = "failure details go to CI logs")]
 use std::{io::Write as _, path::Path, process::Command, time::Duration};
 
@@ -78,7 +77,7 @@ struct Case {
 struct PublicResult {
     sqli: bool,
     fingerprint: String,
-    xss: Option<bool>,
+    xss: bool,
 }
 
 #[test]
@@ -123,14 +122,6 @@ fn generated_raw_bytes_and_grammars_match_go_with_minimized_failures() {
     );
     let perfusion_exceptions = perfusion_exceptions.len();
 
-    if perfusion_failures.is_empty() {
-        eprintln!(
-            "generated differential passed: {} deterministic raw/grammar/regression cases, libperfusion_exceptions={perfusion_exceptions}, fingerprint_diagnostics={perfusion_fingerprint_diagnostics}, seed=0x{SEED:016x}",
-            cases.len(),
-        );
-        return;
-    }
-
     let mut details = Vec::new();
     for (case, expected, actual) in perfusion_failures {
         let minimized = minimize_mismatch(manifest_dir, &case.input);
@@ -152,16 +143,17 @@ fn generated_raw_bytes_and_grammars_match_go_with_minimized_failures() {
             hex(&minimized),
         ));
     }
-    panic!(
+    assert!(
+        details.is_empty(),
         "generated Go differential mismatches; seed=0x{SEED:016x}; add minimized bytes and the Go tool version/GOEXPERIMENT to tests/parity/mismatch-ledger.md:\n{}",
         details.join("\n")
     );
+    eprintln!(
+        "generated differential passed: {} deterministic raw/grammar/regression cases, libperfusion_exceptions={perfusion_exceptions}, fingerprint_diagnostics={perfusion_fingerprint_diagnostics}, seed=0x{SEED:016x}",
+        cases.len(),
+    );
 }
 
-/// The pinned Go module's strchr NUL semantics (upstream #140) now match the
-/// C parser this port retains, so the former `raw-0265` `0X<NUL>#` deviation
-/// agrees and was removed rather than kept as a dead entry.
-///
 /// Generated inputs where the narrowed `#` comment whitelist makes
 /// libperfusion report the `sc` fingerprint that Go main suppresses: the
 /// `generated` rows of `tests/parity/reviewed-differences.tsv`, and only
@@ -239,8 +231,7 @@ fn run_oracle(manifest_dir: &Path, cases: &[Case]) -> Vec<String> {
         writeln!(&mut request, "{}\t{}", case.id, hex(&case.input)).expect("write request");
     }
     let mut command = Command::new(oracle);
-    let output = run_with_timeout(&mut command, &request, ORACLE_TIMEOUT)
-        .unwrap_or_else(|error| panic!("run Go oracle within deadline: {error}"));
+    let output = run_with_timeout(&mut command, &request, ORACLE_TIMEOUT).expect("run Go oracle within deadline");
     assert!(
         output.status.success(),
         "Go oracle failed; version/platform diagnostics follow: {}",
@@ -260,50 +251,29 @@ fn parse_result(case: &Case, line: &str) -> PublicResult {
     let fields: Vec<&str> = line.split('\t').collect();
     assert_eq!(fields.len(), 22, "{}: malformed Go response: {line:?}", case.id);
     assert_eq!(response_field(&fields, 0), case.id, "case order/id mismatch");
-    let errored_fields = assert_known_oracle_errors(case, response_field(&fields, 1));
-    for &field in &errored_fields {
-        assert!(
-            response_field(&fields, field).is_empty(),
-            "{}: errored field {field} must be empty",
-            case.id
-        );
-    }
-    let fingerprint = response_field(&fields, 3).to_owned();
-    assert!(
-        response_field(&fields, 2) == "0" || response_field(&fields, 2) == "1",
-        "{}: invalid SQL boolean",
-        case.id
-    );
-    let xss = if errored_fields.contains(&21) {
-        assert!(
-            response_field(&fields, 21).is_empty(),
-            "{}: errored XSS field must be empty",
-            case.id
-        );
-        None
-    } else {
-        assert!(
-            response_field(&fields, 21) == "0" || response_field(&fields, 21) == "1",
-            "{}: invalid XSS boolean",
-            case.id
-        );
-        Some(response_field(&fields, 21) == "1")
-    };
-    PublicResult {
-        sqli: response_field(&fields, 2) == "1",
-        fingerprint,
-        xss,
-    }
-}
-
-fn assert_known_oracle_errors(case: &Case, errors: &str) -> Vec<usize> {
+    let errors = response_field(&fields, 1);
     assert!(
         errors.is_empty(),
         "{}: the pinned libinjection-go module returned an error {errors:?}; input_hex={}",
         case.id,
         hex(&case.input)
     );
-    Vec::new()
+    let fingerprint = response_field(&fields, 3).to_owned();
+    assert!(
+        response_field(&fields, 2) == "0" || response_field(&fields, 2) == "1",
+        "{}: invalid SQL boolean",
+        case.id
+    );
+    assert!(
+        response_field(&fields, 21) == "0" || response_field(&fields, 21) == "1",
+        "{}: invalid XSS boolean",
+        case.id
+    );
+    PublicResult {
+        sqli: response_field(&fields, 2) == "1",
+        fingerprint,
+        xss: response_field(&fields, 21) == "1",
+    }
 }
 
 fn perfusion_result(input: &[u8]) -> PublicResult {
@@ -314,42 +284,33 @@ fn perfusion_result(input: &[u8]) -> PublicResult {
             || ":0".to_owned(),
             |value| format!("{}:{:x}", hex(value.as_bytes()), value.as_bytes().len()),
         ),
-        xss: Some(libperfusion::xss(input)),
+        xss: libperfusion::xss(input),
     }
 }
 
 fn results_match(expected: &PublicResult, actual: &PublicResult) -> bool {
-    go_hits_are_rust_hits(expected, actual)
-        && expected.sqli == actual.sqli
-        && expected.xss.is_none_or(|xss| actual.xss == Some(xss))
-}
-
-fn go_hits_are_rust_hits(expected: &PublicResult, actual: &PublicResult) -> bool {
-    (!expected.sqli || actual.sqli) && expected.xss.is_none_or(|go_hit| !go_hit || actual.xss == Some(true))
+    expected.sqli == actual.sqli && expected.xss == actual.xss
 }
 
 #[test]
-fn public_verdict_contract_preserves_go_hits_and_keeps_fingerprints_diagnostic() {
-    let go_hit = PublicResult {
-        sqli: true,
-        fingerprint: "go-fingerprint".to_owned(),
-        xss: Some(false),
+fn a_match_needs_equal_sqli_and_xss_verdicts_and_ignores_the_fingerprint() {
+    let result = |sqli, fingerprint: &str, xss| PublicResult {
+        sqli,
+        fingerprint: fingerprint.to_owned(),
+        xss,
     };
-    let rust_superset = PublicResult {
-        sqli: true,
-        fingerprint: "different-diagnostic-fingerprint".to_owned(),
-        xss: Some(true),
-    };
-    assert!(go_hits_are_rust_hits(&go_hit, &rust_superset));
-    assert!(!results_match(&go_hit, &rust_superset));
-    assert_ne!(go_hit.fingerprint, rust_superset.fingerprint);
-
-    let rust_miss = PublicResult {
-        sqli: false,
-        fingerprint: ":0".to_owned(),
-        xss: Some(false),
-    };
-    assert!(!go_hits_are_rust_hits(&go_hit, &rust_miss));
+    for (row, expected, actual, matches) in [
+        ("xss differs", result(true, "a", false), result(true, "a", true), false),
+        ("sqli differs", result(true, "a", true), result(false, "a", true), false),
+        (
+            "only the fingerprint differs",
+            result(true, "a", true),
+            result(true, "b", true),
+            true,
+        ),
+    ] {
+        assert_eq!(results_match(&expected, &actual), matches, "{row}");
+    }
 }
 
 fn minimize_mismatch(manifest_dir: &Path, original: &[u8]) -> Vec<u8> {

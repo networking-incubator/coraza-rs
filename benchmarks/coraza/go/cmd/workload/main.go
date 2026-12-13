@@ -47,7 +47,7 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("resolve workload directory %s: %w", root, err)
 	}
-	cases, err := bench.LoadWorkload(absoluteRoot)
+	cases, _, err := bench.LoadWorkloadWithInfo(absoluteRoot)
 	if err != nil {
 		return err
 	}

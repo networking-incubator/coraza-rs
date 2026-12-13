@@ -21,7 +21,10 @@ clap = { version = "4.6.7", features = ["derive"] }
 glob = "=0.3.4"
 indexmap = "2.14.2"
 # Single Proxy-Wasm SDK source for both Envoy filters: the Kuadrant fork wraps
-# hostcall returns in Result so host failures can fail closed.
+# hostcall returns in Result so host failures can fail closed. Its dispatcher
+# logs a dispatch error, such as a callback for an unknown context id, and
+# returns Action::Continue for HTTP headers, bodies and trailers instead of
+# trapping, so Envoy's FAIL_CLOSED does not cover it.
 proxy-wasm = { git = "https://github.com/Kuadrant/proxy-wasm-rust-sdk", rev = "6ceedbbdd07a048a65d197c9bbb1f950884561fb" }
 toml = "=1.2.3"
 
@@ -41,6 +44,7 @@ unused_extern_crates = "deny"
 # Lifetime clarity
 elided_lifetimes_in_paths = "deny"
 single_use_lifetimes = "deny"
+redundant_lifetimes = "deny"
 # Qualification hygiene
 unused_qualifications = "deny"
 # Macro hygiene
@@ -53,11 +57,6 @@ keyword_idents_2024 = "deny"
 non_ascii_idents = "deny"
 # Method call correctness
 noop_method_call = "deny"
-# Lifetime clarity (extended)
-redundant_lifetimes = "deny"
-# Debug trait coverage
-# missing_debug_implementations: many types contain Box<dyn Trait> without Debug bounds
-missing_debug_implementations = "allow"
 
 [workspace.lints.clippy]
 # Async and concurrency safety
@@ -83,7 +82,6 @@ vec_init_then_push = "deny"
 return_self_not_must_use = "deny"
 # Documentation
 doc_markdown = "deny"
-# Docs on private should become a deny later once we finish porting the library
 missing_docs_in_private_items = "warn"
 # Allowed: blank line after attributes is intentional style
 empty_line_after_outer_attr = "allow"
@@ -105,6 +103,11 @@ set_contains_or_insert = "deny"
 try_err = "deny"
 unnecessary_get_then_check = "deny"
 unnested_or_patterns = "deny"
+inconsistent_struct_constructor = "deny"
+match_wildcard_for_single_variants = "deny"
+single_match_else = "deny"
+empty_drop = "deny"
+manual_clamp = "deny"
 # Borrow hygiene
 needless_borrow = "deny"
 # Code clarity
@@ -120,6 +123,20 @@ uninlined_format_args = "deny"
 unreadable_literal = "deny"
 unseparated_literal_suffix = "deny"
 unused_self = "deny"
+items_after_statements = "deny"
+macro_use_imports = "deny"
+multiple_inherent_impl = "deny"
+needless_continue = "deny"
+rest_pat_in_fully_bound_structs = "deny"
+same_functions_in_if_condition = "deny"
+same_name_method = "deny"
+stable_sort_primitive = "deny"
+string_add = "deny"
+string_lit_as_bytes = "deny"
+trait_duplication_in_bounds = "deny"
+type_repetition_in_bounds = "deny"
+verbose_bit_mask = "deny"
+zero_sized_map_values = "deny"
 # Import hygiene
 enum_glob_use = "deny"
 wildcard_imports = "deny"
@@ -153,21 +170,6 @@ option_option = "deny"
 ref_option_ref = "deny"
 default_trait_access = "deny"
 expl_impl_clone_on_copy = "deny"
-# Code clarity
-items_after_statements = "deny"
-macro_use_imports = "deny"
-multiple_inherent_impl = "deny"
-needless_continue = "deny"
-rest_pat_in_fully_bound_structs = "deny"
-same_functions_in_if_condition = "deny"
-same_name_method = "deny"
-stable_sort_primitive = "deny"
-string_add = "deny"
-string_lit_as_bytes = "deny"
-trait_duplication_in_bounds = "deny"
-type_repetition_in_bounds = "deny"
-verbose_bit_mask = "deny"
-zero_sized_map_values = "deny"
 # Boolean hygiene
 fn_params_excessive_bools = "deny"
 struct_excessive_bools = "deny"
@@ -194,54 +196,32 @@ significant_drop_tightening = "warn"
 # Diagnostic hygiene (deny: a WAF engine must not panic on attacker-controlled input)
 expect_used = "deny"
 panic = "deny"
-# Promoted to deny: remaining uses carry local #[expect] with safety justifications.
+# Each remaining use is annotated locally with a safety justification.
 indexing_slicing = "deny"
 # Redundancy
 redundant_type_annotations = "deny"
 needless_raw_strings = "deny"
 needless_raw_string_hashes = "deny"
-# Idiomatic Rust (extended)
-inconsistent_struct_constructor = "deny"
-match_wildcard_for_single_variants = "deny"
-single_match_else = "deny"
-empty_drop = "deny"
-manual_clamp = "deny"
 # Safety documentation
 undocumented_unsafe_blocks = "deny"
 missing_safety_doc = "deny"
-# Restriction: no placeholder macros in production
+# Restriction lints
 todo = "deny"
 unimplemented = "deny"
-# Restriction: don't silently discard errors
 unused_result_ok = "deny"
-# Restriction: graceful shutdown / no abrupt process exits from library code
 exit = "deny"
-# Restriction: prevent resource leaks
 mem_forget = "deny"
-# Restriction: trait import hygiene
 unused_trait_names = "deny"
-# Restriction: enforce descriptive error type names
 error_impl_error = "deny"
-# Restriction: unit structs use semicolons
 empty_structs_with_brackets = "deny"
-# Restriction: tests must live in #[cfg(test)] modules
 tests_outside_test_module = "deny"
-# Restriction: no SAFETY comments on safe code
 unnecessary_safety_comment = "deny"
-# Restriction: catch renamed trait method parameters
 renamed_function_params = "deny"
-# Restriction: prefer .then_some() / .then()
 if_then_some_else_none = "deny"
-# Restriction: avoid intermediate allocations
 format_push_string = "deny"
-# Restriction: use .as_slice() not &v[..]
 deref_by_slicing = "deny"
-# Restriction: catch inexact float literals
 lossy_float_literal = "deny"
-# Restriction: no semicolons in single-expression blocks
 semicolon_inside_block = "deny"
-# Restriction: enforce clippy.toml method blocklist
-disallowed_methods = "deny"
 
 # Wrapping arithmetic on attacker-controlled sizes and offsets would be silent; a
 # release build must trap instead. This is a security trade for speed, so the
@@ -268,4 +248,3 @@ unescaped_backticks = "deny"
 bare_urls = "deny"
 invalid_html_tags = "deny"
 missing_crate_level_docs = "deny"
-private_doc_tests = "allow"

@@ -235,23 +235,9 @@ func sha256Hex(data []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// isSHA256 reports whether text is a lower-case SHA-256 hex string.
-func isSHA256(text string) bool {
-	if len(text) != 64 {
-		return false
-	}
-	for i := 0; i < len(text); i++ {
-		character := text[i]
-		if (character < '0' || character > '9') && (character < 'a' || character > 'f') {
-			return false
-		}
-	}
-	return true
-}
-
-// isHex40 reports whether text is a 40-character lower-case hex commit.
-func isHex40(text string) bool {
-	if len(text) != 40 {
+// isLowerHex reports whether text is exactly n lower-case hexadecimal digits.
+func isLowerHex(text string, n int) bool {
+	if len(text) != n {
 		return false
 	}
 	for i := 0; i < len(text); i++ {

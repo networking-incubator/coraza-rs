@@ -315,8 +315,7 @@ const XML_LIMIT: &str = "SecArgumentsLimit 100000000";
 
 /// Peak growth the XML processor may reach without a budget, as a multiple of the body, in bytes asked for. Values
 /// are read straight into `REQUEST_XML`, so a value costs its text and one entry of the collection's list, which
-/// grows by a quarter at a time: the worst body, a dense one, peaks at about eight times its size, where it was
-/// twenty-three before.
+/// grows by a quarter at a time: the worst body, a dense one, peaks at about eight times its size.
 const XML_PEAK_FACTOR: usize = 10;
 
 /// The same, counting the allocator's chunks: a one-byte value is a 32-byte chunk, and a list being grown is held
@@ -597,7 +596,7 @@ fn a_budget_that_is_not_reached_changes_nothing() {
     }
 }
 
-/// Bodies of every processor and of the shapes that once hid a copy or a growth from the budget.
+/// Bodies of every processor and of the shapes that can hide a copy or a growth from the budget.
 #[expect(clippy::too_many_lines, reason = "one entry per body shape")]
 fn admitted_cases() -> Vec<Case> {
     let field = b"--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n--b--\r\n".to_vec();
@@ -1650,7 +1649,8 @@ fn what_the_rules_of_a_body_keep_stays_within_the_budget_the_parser_was_given_an
                 let (expected, unexpected) = match tx.rule_engine() {
                     RuleEngineStatus::On => (tx.interruption(), tx.would_be_interruption()),
                     RuleEngineStatus::DetectionOnly => (tx.would_be_interruption(), tx.interruption()),
-                    RuleEngineStatus::Off => unreachable!("{label}: no rule can exhaust the budget in Off mode"),
+                    // No rule runs in Off mode, so none can exhaust the budget: the assertion below rejects it.
+                    RuleEngineStatus::Off => (None, None),
                 };
                 assert!(
                     expected.is_some() && unexpected.is_none(),
@@ -1813,8 +1813,8 @@ fn msg_and_logdata_of_a_megabyte_that_is_not_utf8_copy_only_the_text_they_keep()
         let mut tx = prepared(&with, budget);
         let peak = measure_body(&mut tx, &with.body, false).peak;
         assert!(!tx.rule_evaluation_stopped_by_memory_budget());
-        // The texts, their records and `RULE`'s copies of them are a few kilobytes: the expansion's own copy of the
-        // megabyte was four.
+        // The texts, their records and `RULE`'s copies of them are a few kilobytes; a copy of the whole megabyte
+        // would take four megabytes.
         assert!(
             peak <= baseline + 64 * 1024,
             "{budget:?}: expanding msg and logdata holds {} bytes beyond a rule that has none",

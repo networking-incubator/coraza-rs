@@ -2,11 +2,10 @@
 
 Shared workload layer, Rust and Go drivers, a correctness-first parity runner
 and a local coordinator for the local Go-versus-Rust Coraza comparison. The
-workload, both drivers, cross-engine outcome comparison, the coordinator and
-both timing drivers are in place. The first recorded baseline run (2026-10-30) is in
-[`docs/performance.md`](../../docs/performance.md); `make coraza-bench` produces raw samples and derived
-statistics in `run.json`, and speed ratios are published only for cases that
-pass correctness parity.
+first recorded baseline run (2026-10-30) is in
+[`docs/performance.md`](../../docs/performance.md); `make coraza-bench` produces
+raw samples and derived statistics in `run.json`, and speed ratios are published
+only for cases that pass correctness parity.
 
 The existing conformance case schema at
 [`coraza/conformance/corpus-schema.json`](../../coraza/conformance/corpus-schema.json)
@@ -138,10 +137,15 @@ bytes; the effective interruption's rule, action, status and data; TX captures
 A mismatch or any malformed case fails the driver with a non-zero exit code;
 the outcome document is written only after every case validates.
 
+`make coraza-bench` cannot run a multiphase-on profile: the driver never sets
+`multiphase_evaluation`, and each case expects its matches in their
+default-profile phase, which multiphase evaluation can move earlier
+(`get-attack` expects rule 1001 in phase 2 and, with multiphase on, matches it
+in phase 1).
+
 Not compared by this driver, and therefore rejected or documented:
 
-- Audit entries: the common subset declares `required=false, entries=0`. Audit
-  sink behavior is a later work package.
+- Audit entries: the common subset declares `required=false, entries=0`.
 - `processor.config`: non-empty settings are rejected; use `SecLang`.
 - Non-`auto` body processors: rejected, because forcing one outside the policy
   would diverge from the `SecLang` directives in the case.
@@ -292,7 +296,7 @@ The six shipped cases are `get-benign`, `get-attack`, `form-benign`,
 `form-attack`, `json-benign` and `json-attack`. Each pair shares one policy and
 differs only in exact input bytes. Both drivers validate the expected block and
 the parity runner compares the two engines. Only cases that pass correctness
-parity are eligible for a later speed ratio; this wave makes no speed claim.
+parity are eligible for a speed ratio.
 
 ## Coordinator
 
@@ -321,12 +325,12 @@ GOWORK=off GOTOOLCHAIN=local go run . parity --workloads "$PWD/../workloads"
 GOWORK=off GOTOOLCHAIN=local go run . bench --workloads "$PWD/../workloads" --output "$PWD/../../../target/coraza-bench"
 ```
 
-`make coraza-parity` and `make coraza-bench` accept these overridable
-variables: `CORAZA_WORKLOADS`, `BENCH_OUT`, `CORAZA_REPETITIONS`,
-`CORAZA_ITERATIONS`, `CORAZA_GO_PROFILE`, `CORAZA_PARITY_CMD`,
-`CORAZA_RUST_DRIVER_CMD`, `CORAZA_GO_DRIVER_CMD`, `CORAZA_RUST_BUILD_CMD` and
-`CORAZA_GO_BUILD_CMD`. The coordinator also reads the matching environment
-variables listed by `go run . help`.
+`make coraza-parity` and `make coraza-bench` accept the overridable variables
+`CORAZA_WORKLOADS`, `BENCH_OUT`, `CORAZA_GO_PROFILE`, `CORAZA_CHECKRESOLVE_CMD`
+and `CORAZA_PARITY_CMD`; `make coraza-bench` also accepts `CORAZA_REPETITIONS`,
+`CORAZA_ITERATIONS`, `CORAZA_RUST_DRIVER_CMD`, `CORAZA_GO_DRIVER_CMD`,
+`CORAZA_RUST_BUILD_CMD` and `CORAZA_GO_BUILD_CMD`. The coordinator also reads the
+matching environment variables listed by `go run . help`.
 
 ### Identity gate
 
@@ -432,8 +436,7 @@ passed as shell-quoted arguments.
   `benchmarks/coraza/go`, run from that module directory. `go/cmd/bench` is
   the Go timing driver described above. `make coraza-bench` runs the
   correctness gate and the paired timing protocol for both drivers and writes
-  raw samples and derived statistics to `run.json`; `make coraza-parity` is
-  unaffected.
+  raw samples and derived statistics to `run.json`.
 - `CORAZA_RUST_DRIVER_CMD` and `CORAZA_GO_DRIVER_CMD` use a prebuilt driver
   command and skip the default build. Optionally pair them with
   `CORAZA_RUST_BUILD_CMD` and `CORAZA_GO_BUILD_CMD`, which run once before the
@@ -487,34 +490,14 @@ Every raw timing file and log is preserved and referenced from `run.json`. A
 failed run still writes `run.json` with `status: failed`, the error and every
 artifact produced so far.
 
-The first recorded baseline run is in [`docs/performance.md`](../../docs/performance.md). The coordinator,
-identity gate, collector and protocol are exercised with mock drivers and
-synthetic documents by `make coraza-coordinator-check`; the Go timing driver is
-covered by the Go tests, and the Rust timing mode by the `coraza_workload` Rust
-tests.
+### Tests
 
-## Running correctness parity locally
-
-```sh
-cargo test -p coraza --test coraza_workload
-cd benchmarks/coraza/go
-gofmt -l .
-GOWORK=off GOTOOLCHAIN=local go vet ./...
-GOWORK=off GOTOOLCHAIN=local go test ./...
-GOWORK=off GOTOOLCHAIN=local go run ./cmd/parity
-```
-
-From the repository root, the Makefile wraps the same parity runner with the
-identity gate:
-
-```sh
-make coraza-parity
-make coraza-coordinator-check
-```
-
-The Go tests cover the loader negatives (tampered hashes, traversal, invalid
-base64, chunk gaps, wrong schema version, fixture ranges), the six shipped
-cases through the Go lifecycle, the NDJSON round trip and a negative comparator
-test built from synthetic outcome documents. The coordinator tests cover the
+`make coraza-coordinator-check` runs the coordinator tests, which cover the
 identity gate, the parity gate record, workload validation, the timing protocol
-and the result document with mock commands.
+and the result document with mock drivers, mock commands and synthetic
+documents. The Go tests (`go test ./...` in `benchmarks/coraza/go`, which
+`make go-harness-check` runs) cover the loader negatives (tampered hashes,
+traversal, invalid base64, chunk gaps, wrong schema version, fixture ranges),
+the six shipped cases through the Go lifecycle, the NDJSON round trip, a
+negative comparator test built from synthetic outcome documents and the timing
+driver. The Rust timing mode is covered by the `coraza_workload` Rust tests.

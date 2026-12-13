@@ -19,25 +19,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Rule severity levels for the WAF.
-//!
-//! Severity levels range from Emergency (0, most severe) to Debug (7, least severe).
-//! These are used to categorize the importance of rule matches and determine logging behavior.
 
 use std::{fmt, str::FromStr};
 
 /// Represents the severity of a triggered rule.
 ///
-/// There are 8 levels of severity, from most to least severe:
-/// - Emergency (0) - System is unusable, should exit immediately
-/// - Alert (1) - Action must be taken immediately
-/// - Critical (2) - Critical conditions
-/// - Error (3) - Error conditions
-/// - Warning (4) - Warning conditions
-/// - Notice (5) - Normal but significant condition
-/// - Info (6) - Informational messages
-/// - Debug (7) - Debug-level messages
-///
-/// `RuleSeverity` is used by error callbacks to determine whether to log an error.
+/// Levels run from `Emergency` (0, the most severe) to `Debug` (7, the least severe).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
 pub enum RuleSeverity {
@@ -149,7 +136,6 @@ impl FromStr for RuleSeverity {
     /// assert!(RuleSeverity::from_str("8").is_err());
     /// ```
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        // Try parsing as a single digit number first
         if s.len() == 1
             && let Ok(n) = s.parse::<u8>()
         {
@@ -166,7 +152,6 @@ impl FromStr for RuleSeverity {
             };
         }
 
-        // Try parsing as a severity name (case-insensitive)
         match s.to_lowercase().as_str() {
             "emergency" => Ok(RuleSeverity::Emergency),
             "alert" => Ok(RuleSeverity::Alert),
@@ -187,34 +172,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_as_str() {
-        assert_eq!(RuleSeverity::Emergency.as_str(), "emergency");
-        assert_eq!(RuleSeverity::Alert.as_str(), "alert");
-        assert_eq!(RuleSeverity::Critical.as_str(), "critical");
-        assert_eq!(RuleSeverity::Error.as_str(), "error");
-        assert_eq!(RuleSeverity::Warning.as_str(), "warning");
-        assert_eq!(RuleSeverity::Notice.as_str(), "notice");
-        assert_eq!(RuleSeverity::Info.as_str(), "info");
-        assert_eq!(RuleSeverity::Debug.as_str(), "debug");
-    }
-
-    #[test]
-    fn test_as_int() {
-        assert_eq!(RuleSeverity::Emergency.as_int(), 0);
-        assert_eq!(RuleSeverity::Alert.as_int(), 1);
-        assert_eq!(RuleSeverity::Critical.as_int(), 2);
-        assert_eq!(RuleSeverity::Error.as_int(), 3);
-        assert_eq!(RuleSeverity::Warning.as_int(), 4);
-        assert_eq!(RuleSeverity::Notice.as_int(), 5);
-        assert_eq!(RuleSeverity::Info.as_int(), 6);
-        assert_eq!(RuleSeverity::Debug.as_int(), 7);
-    }
-
-    #[test]
-    fn test_display() {
-        assert_eq!(format!("{}", RuleSeverity::Emergency), "emergency");
-        assert_eq!(format!("{}", RuleSeverity::Warning), "warning");
-        assert_eq!(format!("{}", RuleSeverity::Debug), "debug");
+    fn each_severity_prints_its_name_and_has_its_number() {
+        for (severity, name, number) in [
+            (RuleSeverity::Emergency, "emergency", 0),
+            (RuleSeverity::Alert, "alert", 1),
+            (RuleSeverity::Critical, "critical", 2),
+            (RuleSeverity::Error, "error", 3),
+            (RuleSeverity::Warning, "warning", 4),
+            (RuleSeverity::Notice, "notice", 5),
+            (RuleSeverity::Info, "info", 6),
+            (RuleSeverity::Debug, "debug", 7),
+        ] {
+            assert_eq!(severity.as_str(), name, "as_str of {severity:?}");
+            assert_eq!(severity.to_string(), name, "Display of {severity:?}");
+            assert_eq!(severity.as_int(), number, "as_int of {severity:?}");
+        }
     }
 
     #[test]
@@ -256,12 +228,5 @@ mod tests {
         assert!("invalid".parse::<RuleSeverity>().is_err());
         assert!("unknown".parse::<RuleSeverity>().is_err());
         assert!("".parse::<RuleSeverity>().is_err());
-    }
-
-    #[test]
-    fn test_ordering() {
-        assert!(RuleSeverity::Emergency < RuleSeverity::Alert);
-        assert!(RuleSeverity::Warning < RuleSeverity::Debug);
-        assert!(RuleSeverity::Critical < RuleSeverity::Error);
     }
 }

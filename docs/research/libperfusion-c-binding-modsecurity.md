@@ -104,7 +104,7 @@ The pinned C reference is also behind. libperfusion pins `1b9f5f0`; ModSecurity 
 
 libperfusion is faster than both libraries it would replace, and the binding adds little.
 
-Against C, `docs/performance.md` records port/C time ratios of 0.54–0.59 for SQLi and 0.29–0.39 for XSS. Those runs used older C revisions (`d88a8f8`, `533a165`). The binding itself is a direct call, so its cost should be a pointer check and the `catch_unwind` frame. That cost has not been measured.
+Against C, earlier benchmark runs recorded port/C time ratios of 0.54–0.59 for SQLi and 0.29–0.39 for XSS; `cargo bench -p libperfusion --bench speed` repeats the comparison. Those runs used older C revisions (`d88a8f8`, `533a165`). The binding itself is a direct call, so its cost should be a pointer check and the `catch_unwind` frame. That cost has not been measured.
 
 Against Go, I ran the payload sets of `libinjection-go`'s `bench_crs_test.go` on both implementations, pinned to one CPU of an AMD Ryzen 7 PRO 7840HS.
 
@@ -183,4 +183,4 @@ Both reuse the phase 1 artifact, so neither needs new Rust code.
 - ModSecurity `v2/master`: `apache2/re_operators.c`
 - libinjection C checkout at `1b9f5f0` and `40946c5`; `libinjection-go` v0.3.7
 - [`coraza-wasilibs`](https://github.com/corazawaf/coraza-wasilibs), for the operator registration pattern
-- This repository: `libperfusion/tests/parity/mismatch-ledger.md`, `docs/performance.md`, `Cargo.toml`, `AGENTS.md`
+- This repository: `libperfusion/tests/parity/mismatch-ledger.md`, `Cargo.toml`, `AGENTS.md`

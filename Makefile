@@ -104,7 +104,6 @@ parity-manifest-check:
 
 parity-differential:
 	cargo test -p libperfusion --test upstream xss_samples -- --ignored
-	cargo test -p libperfusion --test oracle_differential pinned_c_oracle_matches_corpus_and_binary_cases -- --ignored --nocapture
 	cargo test -p libperfusion --test oracle_differential -- --ignored --nocapture
 	cargo test -p libperfusion --test generated_differential -- --ignored --nocapture
 

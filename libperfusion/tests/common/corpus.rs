@@ -32,7 +32,7 @@ pub(crate) struct CorpusCase {
 /// Failure while reading or interpreting a corpus file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ParseError {
-    /// Filesystem / UTF-8 read failure (message is enough for tests).
+    /// Filesystem / UTF-8 read failure.
     Io(String),
     /// A required section marker was missing or out of order.
     MissingSection {
@@ -50,7 +50,7 @@ pub(crate) enum DriverKind {
     Sqli,
     /// `test-folding-*.txt` - folded tokens.
     Folding,
-    /// `test-tokens-*.txt` - raw ANSI tokenize (incl. `tokens_mysql` if you fold that in later).
+    /// `test-tokens-*.txt` - raw ANSI tokenize.
     Tokens,
     /// `test-html5-*.txt` - HTML5 tokenizer dump.
     Html5,
@@ -73,7 +73,7 @@ impl DriverKind {
     }
 }
 
-/// Possible Sections of a corpus test file
+/// A section of a corpus test file, opened by its `--TEST--`, `--INPUT--` or `--EXPECTED--` marker line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Section {
     /// The fixture's descriptive text.
@@ -82,12 +82,6 @@ enum Section {
     Input,
     /// The expected detector result.
     Expected,
-}
-
-/// Trim surrounding whitespace when recognizing a Go fixture section marker.
-#[must_use]
-pub(crate) fn trim_marker(line: &str) -> &str {
-    line.trim()
 }
 
 /// Parse one corpus file's text into a [`CorpusCase`].
@@ -106,11 +100,12 @@ pub(crate) fn parse_corpus_str(name: &str, contents: &str) -> Result<CorpusCase,
     let mut expected = String::new();
 
     // Match Go's ReadLine: discard LF and a preceding CR, but preserve lone CRs.
+    // Go's `readTestData` recognizes a section marker after trimming surrounding whitespace.
     for line in contents.lines() {
         if markers
             .get(section_index)
             .copied()
-            .filter(|marker| trim_marker(line) == *marker)
+            .filter(|marker| line.trim() == *marker)
             .is_some()
         {
             current = Some(match section_index {

@@ -19,9 +19,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Variable identifiers for WAF rule matching.
-//!
-//! Variables identify specific pieces of information from an HTTP transaction
-//! that can be inspected by rules (e.g., ARGS, HEADERS, `REQUEST_URI`).
 
 use std::{fmt, str::FromStr};
 
@@ -166,7 +163,7 @@ pub enum RuleVariable {
     TX,
     /// `RULE` - Rule metadata (collection)
     Rule,
-    /// `JSON` - JSON data (collection, may be removed)
+    /// `JSON` - JSON data (collection)
     #[expect(clippy::upper_case_acronyms, reason = "matches the SecLang variable name")]
     JSON,
     /// `ENV` - Process environment variables (collection)
@@ -707,42 +704,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_name() {
-        assert_eq!(RuleVariable::Unknown.name(), "UNKNOWN");
-        assert_eq!(RuleVariable::RequestURI.name(), "REQUEST_URI");
-        assert_eq!(RuleVariable::Args.name(), "ARGS");
-        assert_eq!(RuleVariable::RequestMethod.name(), "REQUEST_METHOD");
-        assert_eq!(RuleVariable::TX.name(), "TX");
-    }
-
-    #[test]
-    fn test_as_u8() {
-        assert_eq!(RuleVariable::Unknown.as_u8(), 0);
-        assert_eq!(RuleVariable::ResponseContentType.as_u8(), 1);
-        // Verify they're sequential
-        assert_eq!(RuleVariable::UniqueID.as_u8(), 2);
-        assert_eq!(RuleVariable::ArgsCombinedSize.as_u8(), 3);
-    }
-
-    #[test]
-    fn test_display() {
-        assert_eq!(format!("{}", RuleVariable::Unknown), "UNKNOWN");
-        assert_eq!(format!("{}", RuleVariable::RequestURI), "REQUEST_URI");
-        assert_eq!(format!("{}", RuleVariable::Args), "ARGS");
-    }
-
-    #[test]
-    fn test_parse_exact() {
-        assert_eq!("REQUEST_URI".parse::<RuleVariable>().unwrap(), RuleVariable::RequestURI);
-        assert_eq!("ARGS".parse::<RuleVariable>().unwrap(), RuleVariable::Args);
-        assert_eq!(
-            "REQUEST_METHOD".parse::<RuleVariable>().unwrap(),
-            RuleVariable::RequestMethod
-        );
-        assert_eq!("TX".parse::<RuleVariable>().unwrap(), RuleVariable::TX);
-    }
-
-    #[test]
     fn test_parse_case_insensitive() {
         assert_eq!("request_uri".parse::<RuleVariable>().unwrap(), RuleVariable::RequestURI);
         assert_eq!("args".parse::<RuleVariable>().unwrap(), RuleVariable::Args);
@@ -759,48 +720,6 @@ mod tests {
         assert!("invalid".parse::<RuleVariable>().is_err());
         assert!("not_a_variable".parse::<RuleVariable>().is_err());
         assert!("".parse::<RuleVariable>().is_err());
-    }
-
-    #[test]
-    fn test_parse_all_variables() {
-        // Test a sampling of variables to ensure they all parse correctly
-        let variables = [
-            ("UNKNOWN", RuleVariable::Unknown),
-            ("RESPONSE_CONTENT_TYPE", RuleVariable::ResponseContentType),
-            ("UNIQUE_ID", RuleVariable::UniqueID),
-            ("QUERY_STRING", RuleVariable::QueryString),
-            ("REMOTE_ADDR", RuleVariable::RemoteAddr),
-            ("REQUEST_HEADERS", RuleVariable::RequestHeaders),
-            ("RESPONSE_HEADERS", RuleVariable::ResponseHeaders),
-            ("GEO", RuleVariable::Geo),
-            ("ENV", RuleVariable::Env),
-            ("TIME", RuleVariable::Time),
-            ("TIME_YEAR", RuleVariable::TimeYear),
-            ("ARGUMENTS_LIMIT_REACHED", RuleVariable::ArgumentsLimitReached),
-        ];
-
-        for (name, expected) in &variables {
-            assert_eq!(name.parse::<RuleVariable>().unwrap(), *expected);
-        }
-    }
-
-    #[test]
-    fn test_parse_coraza_canonical_names() {
-        let variables = [
-            ("RES_BODY_PROCESSOR", RuleVariable::ResBodyProcessor),
-            ("FILES_TMPNAMES", RuleVariable::FilesTmpNames),
-            ("RES_BODY_ERROR", RuleVariable::ResBodyError),
-            ("RES_BODY_ERROR_MSG", RuleVariable::ResBodyErrorMsg),
-            ("RES_BODY_PROCESSOR_ERROR", RuleVariable::ResBodyProcessorError),
-            ("RES_BODY_PROCESSOR_ERROR_MSG", RuleVariable::ResBodyProcessorErrorMsg),
-        ];
-
-        for (name, expected) in variables {
-            let parsed = name.parse::<RuleVariable>().unwrap();
-            assert_eq!(parsed, expected);
-            assert_eq!(parsed.name(), name);
-            assert_eq!(name.to_lowercase().parse::<RuleVariable>().unwrap(), expected);
-        }
     }
 
     #[test]
@@ -864,6 +783,7 @@ mod tests {
         for (index, (variant, name)) in VARIABLES.iter().enumerate() {
             assert_eq!(usize::from(variant.as_u8()), index);
             assert_eq!(variant.name(), *name);
+            assert_eq!(variant.to_string(), *name, "Display of {variant:?}");
             assert_eq!(
                 name.parse::<RuleVariable>().unwrap(),
                 *variant,

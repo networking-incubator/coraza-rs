@@ -20,17 +20,16 @@
 
 //! Executable replay of Go Coraza's operator corpus.
 //!
-//! `coraza/tests/go_operators` holds the 29 files Go Coraza v3.8.1 keeps in
-//! `internal/operators/testdata`, plus the `op/` data files they reference. Every `type == "op"`
+//! `coraza/tests/go_operators` holds the 29 files Go Coraza keeps in `internal/operators/testdata` at the version
+//! `tests/go_profiles/exporter/go.mod` pins, plus the `op/` data files they reference. Every `type == "op"`
 //! case names an operator, its argument, an input, and the verdict Go records for it. This
 //! harness builds the operator through the real factory and compares its verdict with the
 //! recorded one, so a difference between this port and Go shows up as a test failure instead of
 //! an assumption.
 //!
-//! A case whose operator needs something the fixture does not provide (the schema file) is
-//! skipped, and the skips are counted by reason with the total pinned. A case whose expected
-//! verdict depends on Go semantics the factory does not implement is skipped the same way: the
-//! point is to measure, not to paper over a difference.
+//! A case is skipped when its operator is not implemented by the factory or needs something the
+//! fixture does not provide (the schema file), and the skips are counted by reason with the total
+//! pinned: the point is to measure, not to paper over a difference.
 
 #![expect(clippy::tests_outside_test_module, reason = "integration test binary")]
 #![expect(
@@ -74,8 +73,6 @@ struct Case {
 /// Per-file tally of what the harness did with the cases.
 #[derive(Default)]
 struct Counts {
-    /// Cases the harness evaluated (passed plus failed).
-    executed: usize,
     /// Cases the harness did not evaluate.
     skipped: usize,
     /// Evaluated cases whose verdict matched Go's `ret`.
@@ -87,7 +84,6 @@ struct Counts {
 impl Counts {
     /// Fold `other` into this tally.
     fn absorb(&mut self, other: &Self) {
-        self.executed += other.executed;
         self.skipped += other.skipped;
         self.passed += other.passed;
         self.failed += other.failed;
@@ -134,12 +130,8 @@ fn go_corpus_matches_go_operator_expectations() {
         let mut counts = Counts::default();
         for case in &cases {
             match run_case(&waf, &context, case) {
-                CaseResult::Passed => {
-                    counts.executed += 1;
-                    counts.passed += 1;
-                },
+                CaseResult::Passed => counts.passed += 1,
                 CaseResult::Failed(message) => {
-                    counts.executed += 1;
                     counts.failed += 1;
                     failures.push(message);
                 },
@@ -164,12 +156,19 @@ fn go_corpus_matches_go_operator_expectations() {
     for (label, counts) in &rows {
         println!(
             "{label:<22}{:>9}{:>9}{:>8}{:>8}",
-            counts.executed, counts.skipped, counts.passed, counts.failed
+            counts.passed + counts.failed,
+            counts.skipped,
+            counts.passed,
+            counts.failed
         );
     }
     println!(
         "{:<22}{:>9}{:>9}{:>8}{:>8}",
-        "total", total.executed, total.skipped, total.passed, total.failed
+        "total",
+        total.passed + total.failed,
+        total.skipped,
+        total.passed,
+        total.failed
     );
 
     if !skips.is_empty() {

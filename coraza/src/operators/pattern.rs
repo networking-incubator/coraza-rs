@@ -18,7 +18,7 @@
 // Copyright 2022 Juan Pablo Tosso and the OWASP Coraza contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Regular expression matching.
+//! Pattern operators: `@rx`, `@pm` (inline, file and dataset), `@within`, `@strmatch` and `@restPath`.
 
 use std::{mem::size_of, path::Path};
 
@@ -734,7 +734,7 @@ impl Operator for PmFromDataset {
 /// # Errors
 ///
 /// Returns an error if the dataset is missing or cannot be compiled.
-pub fn pm_from_dataset(name: &str, datasets: &Datasets) -> Result<PmFromDataset, String> {
+pub(crate) fn pm_from_dataset(name: &str, datasets: &Datasets) -> Result<PmFromDataset, String> {
     let items = datasets
         .get(name)
         .ok_or_else(|| format!("dataset \"{name}\" not found"))?;
@@ -742,15 +742,6 @@ pub fn pm_from_dataset(name: &str, datasets: &Datasets) -> Result<PmFromDataset,
     Ok(PmFromDataset {
         phrases: Phrases::new(patterns)?,
     })
-}
-
-/// Create a phrase matcher from a file.
-///
-/// # Errors
-///
-/// Returns an error if the file cannot be read.
-pub fn pm_from_file(file_path: impl AsRef<Path>) -> Result<PmFromFile, String> {
-    PmFromFile::new(file_path)
 }
 
 /// Match when the input occurs within the macro-expanded parameter.
@@ -795,7 +786,7 @@ impl Operator for StrMatch {
 /// # Errors
 ///
 /// Returns an error for malformed macro syntax.
-pub fn strmatch(pattern: &str) -> Result<StrMatch, MacroError> {
+pub(crate) fn strmatch(pattern: &str) -> Result<StrMatch, MacroError> {
     Ok(StrMatch {
         macro_param: Macro::new(pattern)?,
     })
@@ -833,7 +824,7 @@ impl Operator for RestPath {
 /// # Errors
 ///
 /// Returns an error if a segment name or the resulting regular expression is invalid.
-pub fn rest_path(template: &str) -> Result<RestPath, String> {
+pub(crate) fn rest_path(template: &str) -> Result<RestPath, String> {
     let segment =
         regex::Regex::new(r"\{([^}]+)\}").map_err(|error| format!("invalid path segment matcher: {error}"))?;
     let pattern = segment.replace_all(template, "(?P<$1>[^?/]+)");
@@ -1266,7 +1257,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let phrase_file = directory.path().join("phrases.data");
         std::fs::write(&phrase_file, b"ab\nabc\n").unwrap();
-        let file_operator = super::pm_from_file(&phrase_file).unwrap();
+        let file_operator = super::PmFromFile::new(&phrase_file).unwrap();
         let datasets = super::Datasets::from([("phrases".to_owned(), vec!["ab".to_owned(), "abc".to_owned()])]);
         let dataset_operator = super::pm_from_dataset("phrases", &datasets).unwrap();
 
@@ -1285,16 +1276,14 @@ mod tests {
     #[test]
     fn phrase_operators_capture_overlapping_phrases_like_go() {
         // Go restarts matching after each match's start, so overlapping phrases after
-        // a match are still captured, including a suffix phrase that starts inside a
-        // match ending at the end of input: `@pm abc bcd` on `xabcyzabcde` captures
-        // abc, abc, bcd, and `@pm abc bc` on `abc` captures abc, bc.
+        // a match are still captured: `@pm abc bcd` on `xabcyzabcde` captures abc, abc, bcd.
         let mut tx = Transaction::new("operator-test");
         tx.set_tx_variable("phrases", b"abc bcd");
 
         let directory = tempfile::tempdir().unwrap();
         let phrase_file = directory.path().join("phrases.data");
         std::fs::write(&phrase_file, b"abc\nbcd\n").unwrap();
-        let file_operator = super::pm_from_file(&phrase_file).unwrap();
+        let file_operator = super::PmFromFile::new(&phrase_file).unwrap();
         let datasets = super::Datasets::from([("phrases".to_owned(), vec!["abc".to_owned(), "bcd".to_owned()])]);
         let dataset_operator = super::pm_from_dataset("phrases", &datasets).unwrap();
 
@@ -1334,7 +1323,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let phrase_file = directory.path().join("phrases.data");
         std::fs::write(&phrase_file, b"abc\nbc\n").unwrap();
-        let file_operator = super::pm_from_file(&phrase_file).unwrap();
+        let file_operator = super::PmFromFile::new(&phrase_file).unwrap();
         let mut out = Outputs::new(true);
         assert!(file_operator.evaluate(&tx, b"abc", &mut out));
         assert_eq!(
@@ -1372,12 +1361,12 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let phrases = directory.path().join("phrases.data");
         std::fs::write(&phrases, b"# comment\nBAD\xffWORD\nNeedle\n").unwrap();
-        let operator = super::pm_from_file(&phrases).unwrap();
+        let operator = super::PmFromFile::new(&phrases).unwrap();
         assert!(operator.evaluate(&tx, b"a NEEDLE here", &mut Outputs::default()));
 
         let empty = directory.path().join("empty.data");
         std::fs::write(&empty, b"# only comments\n\n").unwrap();
-        let operator = super::pm_from_file(&empty).unwrap();
+        let operator = super::PmFromFile::new(&empty).unwrap();
         assert!(!operator.evaluate(&tx, b"anything", &mut Outputs::default()));
     }
 

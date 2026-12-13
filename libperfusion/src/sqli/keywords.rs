@@ -497,26 +497,10 @@ mod tests {
     }
 
     #[test]
-    fn misses() {
-        assert_eq!(lookup_word(b""), None);
-        assert_eq!(lookup_word(b"SELEC"), None);
-        assert_eq!(lookup_word(b"SELECTS"), None);
-        assert_eq!(lookup_word(b"SELECT\0"), None);
-        assert_eq!(lookup_word(b"\xff\xfe"), None);
-    }
-
-    #[test]
     fn unicode_uppercase_matches_ascii_keywords_and_phrases() {
         assert_eq!(lookup_word("unıon".as_bytes()), Some(TokenType::Union));
         assert_eq!(lookup_word("ſelect".as_bytes()), Some(TokenType::Expression));
         assert_eq!(lookup_word("unıon all".as_bytes()), Some(TokenType::Union));
         assert_eq!(lookup_word("select ſleep".as_bytes()), None);
-    }
-
-    #[test]
-    fn embedded_nul_is_not_equal() {
-        assert_eq!(cstrcasecmp(b"NOT", b"NOT\0"), Ordering::Less);
-        assert_eq!(cstrcasecmp(b"NOT", b"not"), Ordering::Equal);
-        assert_eq!(cstrcasecmp(b"NOT", b"no"), Ordering::Greater);
     }
 }

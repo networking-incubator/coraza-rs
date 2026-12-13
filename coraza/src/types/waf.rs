@@ -19,9 +19,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! WAF engine configuration types.
-//!
-//! This module contains types for configuring the WAF engine behavior,
-//! audit logging, and rule processing.
 
 use std::{fmt, str::FromStr};
 
@@ -37,23 +34,6 @@ pub enum AuditEngineStatus {
     Off = 1,
     /// Audit only relevant events (events that trigger rules)
     RelevantOnly = 2,
-}
-
-impl AuditEngineStatus {
-    /// Returns the string representation of the audit engine status.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            AuditEngineStatus::On => "On",
-            AuditEngineStatus::Off => "Off",
-            AuditEngineStatus::RelevantOnly => "RelevantOnly",
-        }
-    }
-}
-
-impl fmt::Display for AuditEngineStatus {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
 }
 
 /// Error type for invalid audit engine status parsing.
@@ -285,27 +265,6 @@ pub enum BodyLimitAction {
     Reject = 1,
 }
 
-impl BodyLimitAction {
-    /// Returns the string representation of the body limit action.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            BodyLimitAction::ProcessPartial => "ProcessPartial",
-            BodyLimitAction::Reject => "Reject",
-        }
-    }
-
-    /// Returns the numeric value.
-    pub const fn as_u8(self) -> u8 {
-        self as u8
-    }
-}
-
-impl fmt::Display for BodyLimitAction {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
 /// Parts of an audit log entry.
 ///
 /// Audit logs are divided into sections identified by letters A-K and Z.
@@ -358,11 +317,6 @@ impl AuditLogPart {
         self as u8 as char
     }
 
-    /// Returns the byte representation of the audit log part.
-    pub const fn as_u8(self) -> u8 {
-        self as u8
-    }
-
     /// Creates an `AuditLogPart` from a character.
     ///
     /// Returns None if the character doesn't correspond to a valid part.
@@ -396,39 +350,11 @@ impl AuditLogPart {
             _ => None,
         }
     }
-
-    /// Returns true if this part is mandatory (A or Z).
-    pub const fn is_mandatory(self) -> bool {
-        matches!(self, AuditLogPart::Header | AuditLogPart::EndMarker)
-    }
 }
 
 impl fmt::Display for AuditLogPart {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.as_char())
-    }
-}
-
-/// Error type for invalid audit log part parsing.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ParseAuditLogPartError {
-    /// Original character that failed to parse.
-    input: char,
-}
-
-impl fmt::Display for ParseAuditLogPartError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "invalid audit log part: {}", self.input)
-    }
-}
-
-impl std::error::Error for ParseAuditLogPartError {}
-
-impl TryFrom<char> for AuditLogPart {
-    type Error = ParseAuditLogPartError;
-
-    fn try_from(c: char) -> Result<Self, Self::Error> {
-        Self::from_char(c).ok_or(ParseAuditLogPartError { input: c })
     }
 }
 
@@ -585,20 +511,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_audit_engine_status_as_str() {
-        assert_eq!(AuditEngineStatus::On.as_str(), "On");
-        assert_eq!(AuditEngineStatus::Off.as_str(), "Off");
-        assert_eq!(AuditEngineStatus::RelevantOnly.as_str(), "RelevantOnly");
-    }
-
-    #[test]
-    fn test_audit_engine_status_display() {
-        assert_eq!(format!("{}", AuditEngineStatus::On), "On");
-        assert_eq!(format!("{}", AuditEngineStatus::Off), "Off");
-        assert_eq!(format!("{}", AuditEngineStatus::RelevantOnly), "RelevantOnly");
-    }
-
-    #[test]
     fn test_audit_engine_status_parse() {
         assert_eq!("on".parse::<AuditEngineStatus>().unwrap(), AuditEngineStatus::On);
         assert_eq!("OFF".parse::<AuditEngineStatus>().unwrap(), AuditEngineStatus::Off);
@@ -646,20 +558,6 @@ mod tests {
     }
 
     #[test]
-    fn test_rule_engine_status_as_str() {
-        assert_eq!(RuleEngineStatus::On.as_str(), "On");
-        assert_eq!(RuleEngineStatus::DetectionOnly.as_str(), "DetectionOnly");
-        assert_eq!(RuleEngineStatus::Off.as_str(), "Off");
-    }
-
-    #[test]
-    fn test_rule_engine_status_display() {
-        assert_eq!(format!("{}", RuleEngineStatus::On), "On");
-        assert_eq!(format!("{}", RuleEngineStatus::DetectionOnly), "DetectionOnly");
-        assert_eq!(format!("{}", RuleEngineStatus::Off), "Off");
-    }
-
-    #[test]
     fn test_rule_engine_status_parse() {
         assert_eq!("on".parse::<RuleEngineStatus>().unwrap(), RuleEngineStatus::On);
         assert_eq!(
@@ -680,31 +578,15 @@ mod tests {
     }
 
     #[test]
-    fn test_body_limit_action_as_str() {
-        assert_eq!(BodyLimitAction::ProcessPartial.as_str(), "ProcessPartial");
-        assert_eq!(BodyLimitAction::Reject.as_str(), "Reject");
-    }
-
-    #[test]
-    fn test_body_limit_action_as_u8() {
-        assert_eq!(BodyLimitAction::ProcessPartial.as_u8(), 0);
-        assert_eq!(BodyLimitAction::Reject.as_u8(), 1);
-    }
-
-    #[test]
-    fn test_body_limit_action_display() {
-        assert_eq!(format!("{}", BodyLimitAction::ProcessPartial), "ProcessPartial");
-        assert_eq!(format!("{}", BodyLimitAction::Reject), "Reject");
-    }
-
-    #[test]
-    fn test_audit_log_part_as_char() {
-        assert_eq!(AuditLogPart::Header.as_char(), 'A');
-        assert_eq!(AuditLogPart::RequestHeaders.as_char(), 'B');
-        assert_eq!(AuditLogPart::RequestBody.as_char(), 'C');
-        assert_eq!(AuditLogPart::ResponseHeaders.as_char(), 'F');
-        assert_eq!(AuditLogPart::RulesMatched.as_char(), 'K');
-        assert_eq!(AuditLogPart::EndMarker.as_char(), 'Z');
+    fn each_rule_engine_status_prints_its_directive_value() {
+        for (status, name) in [
+            (RuleEngineStatus::On, "On"),
+            (RuleEngineStatus::DetectionOnly, "DetectionOnly"),
+            (RuleEngineStatus::Off, "Off"),
+        ] {
+            assert_eq!(status.as_str(), name, "as_str of {status:?}");
+            assert_eq!(status.to_string(), name, "Display of {status:?}");
+        }
     }
 
     #[test]
@@ -717,49 +599,24 @@ mod tests {
     }
 
     #[test]
-    fn test_audit_log_part_try_from() {
-        assert_eq!(AuditLogPart::try_from('A').unwrap(), AuditLogPart::Header);
-        assert_eq!(AuditLogPart::try_from('K').unwrap(), AuditLogPart::RulesMatched);
-        assert!(AuditLogPart::try_from('X').is_err());
-    }
-
-    #[test]
-    fn test_audit_log_part_is_mandatory() {
-        assert!(AuditLogPart::Header.is_mandatory());
-        assert!(AuditLogPart::EndMarker.is_mandatory());
-        assert!(!AuditLogPart::RequestHeaders.is_mandatory());
-        assert!(!AuditLogPart::RequestBody.is_mandatory());
-        assert!(!AuditLogPart::RulesMatched.is_mandatory());
-    }
-
-    #[test]
-    fn test_audit_log_part_display() {
-        assert_eq!(format!("{}", AuditLogPart::Header), "A");
-        assert_eq!(format!("{}", AuditLogPart::RequestHeaders), "B");
-        assert_eq!(format!("{}", AuditLogPart::EndMarker), "Z");
-    }
-
-    #[test]
-    fn test_audit_log_part_roundtrip() {
-        let parts = [
-            AuditLogPart::Header,
-            AuditLogPart::RequestHeaders,
-            AuditLogPart::RequestBody,
-            AuditLogPart::IntermediaryResponseHeaders,
-            AuditLogPart::IntermediaryResponseBody,
-            AuditLogPart::ResponseHeaders,
-            AuditLogPart::ResponseBody,
-            AuditLogPart::Trailer,
-            AuditLogPart::RequestBodyAlternative,
-            AuditLogPart::UploadedFiles,
-            AuditLogPart::RulesMatched,
-            AuditLogPart::EndMarker,
-        ];
-
-        for part in &parts {
-            let c = part.as_char();
-            let parsed = AuditLogPart::from_char(c).unwrap();
-            assert_eq!(parsed, *part);
+    fn each_audit_log_part_prints_its_letter_and_parses_back() {
+        for (part, letter) in [
+            (AuditLogPart::Header, 'A'),
+            (AuditLogPart::RequestHeaders, 'B'),
+            (AuditLogPart::RequestBody, 'C'),
+            (AuditLogPart::IntermediaryResponseHeaders, 'D'),
+            (AuditLogPart::IntermediaryResponseBody, 'E'),
+            (AuditLogPart::ResponseHeaders, 'F'),
+            (AuditLogPart::ResponseBody, 'G'),
+            (AuditLogPart::Trailer, 'H'),
+            (AuditLogPart::RequestBodyAlternative, 'I'),
+            (AuditLogPart::UploadedFiles, 'J'),
+            (AuditLogPart::RulesMatched, 'K'),
+            (AuditLogPart::EndMarker, 'Z'),
+        ] {
+            assert_eq!(part.as_char(), letter, "as_char of {part:?}");
+            assert_eq!(part.to_string(), letter.to_string(), "Display of {part:?}");
+            assert_eq!(AuditLogPart::from_char(letter), Some(part), "from_char of {letter}");
         }
     }
 

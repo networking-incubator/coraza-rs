@@ -258,15 +258,14 @@ fn refresh() -> Result<(), String> {
     let root = workspace_root();
     let crate_root = root.join("libperfusion");
     let tools_dir = root.join("xtask/tools");
-    let version = pinned_module_version(&tools_dir)?;
+    let (version, module_sum) = pinned_module(&root)?;
     let (source_root, downloaded_version, downloaded_sum) = download_module(&tools_dir, &version)?;
     if downloaded_version != version {
         return Err(format!(
             "downloaded libinjection-go {downloaded_version}, expected {version}"
         ));
     }
-    let (pinned_version, module_sum) = pinned_module(&root)?;
-    if pinned_version != version || module_sum != downloaded_sum {
+    if module_sum != downloaded_sum {
         return Err("downloaded Go module does not match go.mod and go.sum".into());
     }
     let temporary = temporary_directory()?;

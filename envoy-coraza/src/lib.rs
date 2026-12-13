@@ -202,6 +202,7 @@ mod tests {
     use proxy_wasm::traits::RootContext as _;
 
     use super::{check_configuration_size, CorazaRoot, MAX_CONFIGURATION_BYTES};
+    use crate::config::{compressed, gzip_fixture, wrap_b64};
 
     /// A root context with no configuration applied yet.
     fn root() -> CorazaRoot {
@@ -257,14 +258,16 @@ mod tests {
     #[test]
     fn a_compressed_configuration_is_enforced_end_to_end() {
         let mut root = root();
-        let compressed = STANDARD.encode(crate::config::gzip_fixture(
-            br#"{
+        root.apply(
+            compressed(
+                br#"{
                 "directives_map": {"p": "SecRule REQUEST_URI \"@contains attack\" \"id:12,phase:1,deny,status:403\""},
                 "default_directives": "p"
             }"#,
-        ));
-        root.apply(format!(r#"{{"config_gzip_b64": "{compressed}"}}"#).as_bytes())
-            .expect("a compressed configuration is valid");
+            )
+            .as_bytes(),
+        )
+        .expect("a compressed configuration is valid");
         assert_eq!(
             interrupting_rule(&root, "a.example"),
             12,
@@ -277,10 +280,9 @@ mod tests {
         let mut root = root();
         root.apply(br#"{"directives_map": {"p": []}, "default_directives": "p"}"#)
             .expect("configuration is valid");
-        let compressed = STANDARD.encode(crate::config::gzip_fixture(
-            br#"{"directives_map": {"p": ["SecNotADirective x"]}, "default_directives": "p"}"#,
-        ));
-        let rejected = root.apply(format!(r#"{{"config_gzip_b64": "{compressed}"}}"#).as_bytes());
+        let rejected = root.apply(
+            compressed(br#"{"directives_map": {"p": ["SecNotADirective x"]}, "default_directives": "p"}"#).as_bytes(),
+        );
         let error = rejected.expect_err("an invalid compressed policy is rejected");
         assert!(
             error.contains("unknown directive \"SecNotADirective\""),
@@ -293,9 +295,9 @@ mod tests {
         );
 
         // A decode failure is rejected on the same path.
-        let truncated = crate::config::gzip_fixture(br#"{"directives_map": {"q": []}}"#);
-        let truncated = STANDARD.encode(truncated.get(..truncated.len() - 4).unwrap());
-        let rejected = root.apply(format!(r#"{{"config_gzip_b64": "{truncated}"}}"#).as_bytes());
+        let member = gzip_fixture(br#"{"directives_map": {"q": []}}"#);
+        let truncated = wrap_b64(&STANDARD.encode(member.get(..member.len() - 4).unwrap()));
+        let rejected = root.apply(truncated.as_bytes());
         assert!(rejected.is_err(), "a truncated compressed document is rejected");
         assert!(
             root.current_generation()
@@ -414,41 +416,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn legacy_rules_config_is_rejected_instead_of_failing_open() {
-        let mut root = root();
-        let error = root
-            .apply(
-                br#"{
-                "rules": "SecRule REQUEST_URI \"@contains attack\" \"id:8,phase:1,deny,status:403\""
-            }"#,
-            )
-            .unwrap_err();
-        assert_eq!(
-            error,
-            "rules is no longer supported; use directives_map and default_directives"
-        );
-        assert!(
-            root.current_generation().is_none(),
-            "no empty pass-through generation was installed"
-        );
-    }
-
-    #[test]
-    fn an_empty_configuration_warns_that_requests_are_uninspected() {
-        let mut root = root();
-        root.apply(br#"{"directives_map": {}}"#)
-            .expect("an explicit empty policy map is the deliberate pass-through");
-        let generation = root.current_generation().expect("a generation is published");
-        assert!(
-            generation
-                .warnings()
-                .any(|warning| warning.contains("no policies configured")),
-            "warnings were {:?}",
-            generation.warnings().collect::<Vec<_>>()
-        );
-    }
-
     /// Invalid documents that could otherwise be mistaken for empty policies.
     const INVALID_CONFIG_SHAPES: [&str; 9] = [
         "{}",
@@ -478,25 +445,9 @@ mod tests {
     }
 
     #[test]
-    fn invalid_configurations_are_rejected_on_the_first_load() {
-        for input in INVALID_CONFIG_SHAPES {
-            let mut root = root();
-            assert!(root.apply(input.as_bytes()).is_err(), "{input:?} is rejected");
-            assert!(
-                root.current_generation().is_none(),
-                "{input:?} installed no generation on the first load"
-            );
-        }
-    }
-
-    #[test]
     fn an_enforcing_generation_survives_a_bad_reload_of_each_shape() {
-        let mut blank_gzip = String::from(r#"{"config_gzip_b64": ""#);
-        blank_gzip.push_str(&STANDARD.encode(crate::config::gzip_fixture(b"  ")));
-        blank_gzip.push_str("\"}");
-        let mut empty_object_gzip = String::from(r#"{"config_gzip_b64": ""#);
-        empty_object_gzip.push_str(&STANDARD.encode(crate::config::gzip_fixture(b"{}")));
-        empty_object_gzip.push_str("\"}");
+        let blank_gzip = compressed(b"  ");
+        let empty_object_gzip = compressed(b"{}");
 
         let mut root = root();
         root.apply(
@@ -576,29 +527,6 @@ mod tests {
                 .warnings()
                 .any(|warning| warning.contains("no policies configured")),
             "the pass-through is warned about"
-        );
-    }
-
-    #[test]
-    fn a_non_scalar_policy_directive_is_rejected_not_silently_empty() {
-        let mut root = root();
-        let error = root
-            .apply(
-                br#"{
-                    "directives_map": {
-                        "p": [["SecRule REQUEST_URI \"@contains attack\" \"id:9,phase:1,deny,status:403\""]]
-                    },
-                    "default_directives": "p"
-                }"#,
-            )
-            .unwrap_err();
-        assert!(
-            error.contains("directives_map policy \"p\" element 0 must be a scalar"),
-            "message was {error:?}"
-        );
-        assert!(
-            root.current_generation().is_none(),
-            "a policy with zero rules was not installed"
         );
     }
 

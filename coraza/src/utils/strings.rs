@@ -22,12 +22,6 @@
 
 use std::fmt::Write as _;
 
-/// Returns true if `byte` is an ASCII hexadecimal digit.
-#[inline]
-pub const fn valid_hex(byte: u8) -> bool {
-    byte.is_ascii_hexdigit()
-}
-
 /// Converts exactly two ASCII hexadecimal bytes to their value.
 pub fn x2c(input: &[u8]) -> Option<u8> {
     if input.len() != 2 {
@@ -37,42 +31,6 @@ pub fn x2c(input: &[u8]) -> Option<u8> {
     let high = hex_value(*input.first()?)?;
     let low = hex_value(*input.get(1)?)?;
     Some(high * 16 + low)
-}
-
-/// Removes matching single or double quotes from the ends of `input`.
-pub fn maybe_remove_quotes(input: &[u8]) -> &[u8] {
-    if input.len() < 2 {
-        return input;
-    }
-
-    let Some(quote @ (b'\'' | b'"')) = input.first().copied() else {
-        return input;
-    };
-    if input.last() != Some(&quote) {
-        return input;
-    }
-
-    input.get(1..input.len().saturating_sub(1)).unwrap_or(input)
-}
-
-/// Unescapes `\\"` to `"` and preserves all other input bytes.
-pub fn unescape_quoted_string(input: &[u8]) -> Vec<u8> {
-    if !input.windows(2).any(|window| window == b"\\\"") {
-        return input.to_vec();
-    }
-
-    let mut output = Vec::with_capacity(input.len());
-    let mut offset = 0;
-    while let Some(&byte) = input.get(offset) {
-        if input.get(offset..).is_some_and(|suffix| suffix.starts_with(b"\\\"")) {
-            output.push(b'"');
-            offset += 2;
-        } else {
-            output.push(byte);
-            offset += 1;
-        }
-    }
-    output
 }
 
 /// Converts one ASCII hexadecimal byte to its value.
@@ -154,17 +112,7 @@ pub(crate) fn push_go_quoted(quoted: &mut String, character: char) {
 
 #[cfg(test)]
 mod tests {
-    use super::{maybe_remove_quotes, unescape_quoted_string, valid_hex, x2c};
-
-    #[test]
-    fn valid_hex_accepts_ascii_hex_digits_only() {
-        for byte in b"0123456789abcdefABCDEF" {
-            assert!(valid_hex(*byte));
-        }
-        for byte in [b'g', b'G', b' ', 0x80, 0xFF] {
-            assert!(!valid_hex(byte));
-        }
-    }
+    use super::x2c;
 
     #[test]
     fn x2c_decodes_ascii_hex_pairs() {
@@ -179,23 +127,5 @@ mod tests {
         for input in [&b""[..], b"1", b"123", b"G1", b"\xff0"] {
             assert_eq!(x2c(input), None);
         }
-    }
-
-    #[test]
-    fn maybe_remove_quotes_preserves_bytes_and_only_matching_quotes() {
-        assert_eq!(maybe_remove_quotes(b"\"hello\""), b"hello");
-        assert_eq!(maybe_remove_quotes(b"'hello'"), b"hello");
-        assert_eq!(maybe_remove_quotes(b"\"hello'"), b"\"hello'");
-        assert_eq!(maybe_remove_quotes(b"\"hello"), b"\"hello");
-        assert_eq!(maybe_remove_quotes(b"\"\xff\""), b"\xff");
-        assert_eq!(maybe_remove_quotes(b""), b"");
-    }
-
-    #[test]
-    fn unescape_quoted_string_preserves_other_bytes() {
-        assert_eq!(unescape_quoted_string(b"hello \\\"world\\\""), b"hello \"world\"");
-        assert_eq!(unescape_quoted_string(b"\\n"), b"\\n");
-        assert_eq!(unescape_quoted_string(b"\xff\\\"\x80"), vec![0xFF, b'"', 0x80]);
-        assert_eq!(unescape_quoted_string(b"no escapes"), b"no escapes");
     }
 }

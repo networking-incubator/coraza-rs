@@ -5,13 +5,13 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // See the crate's LICENSE for the complete terms.
 //! A pure Rust port of [libinjection], which detects SQL injection and
-
 //! cross-site scripting in user input by tokenizing it rather than matching
 //! regular expressions.
 //!
-//! The port follows libinjection 4.0.1 (`1b9f5f0`) and aims to give the same
-//! verdict as the C library on every input. It uses `std` for accelerated byte
-//! searches and does not allocate while detecting.
+//! The port follows libinjection 4.0.1 (`1b9f5f0`); its deliberate deviations
+//! are listed in the repository's `libperfusion/tests/parity/mismatch-ledger.md`. The port
+//! uses `std` for accelerated byte searches and does not allocate while
+//! detecting.
 //!
 //! Inputs are bytes: decode them (URL-decoding, for instance) the way the
 //! application that will consume them does before checking them.

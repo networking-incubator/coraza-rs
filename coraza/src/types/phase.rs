@@ -19,26 +19,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Processing phases for WAF rules.
-//!
-//! Rules are evaluated at different phases of request/response processing.
-//! Each phase provides access to different parts of the HTTP transaction.
 
 use std::{fmt, str::FromStr};
 
 /// Represents the phase of rule execution.
 ///
-/// Rules are processed at different stages of the HTTP transaction lifecycle:
-/// - Phase 1: Request Headers - After receiving request headers
-/// - Phase 2: Request Body - After receiving request body
-/// - Phase 3: Response Headers - After receiving response headers
-/// - Phase 4: Response Body - After receiving response body
-/// - Phase 5: Logging - After the transaction completes (always runs)
-///
-/// Phase 0 (Unknown) is reserved for unrecognized or invalid phases.
+/// Phase 0 (`Unknown`) is the phase of a `SecMarker`, which is evaluated in every phase.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
 pub enum RulePhase {
-    /// Unknown or invalid phase (used for error cases)
+    /// Matches every phase: the phase of a `SecMarker`
     Unknown = 0,
     /// Request Headers phase - processes after request headers are received
     RequestHeaders = 1,
@@ -87,21 +77,6 @@ impl RulePhase {
     /// ```
     pub const fn as_int(self) -> u8 {
         self as u8
-    }
-
-    /// Returns true if this is a valid phase (not Unknown).
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use coraza::types::RulePhase;
-    ///
-    /// assert!(!RulePhase::Unknown.is_valid());
-    /// assert!(RulePhase::RequestHeaders.is_valid());
-    /// assert!(RulePhase::Logging.is_valid());
-    /// ```
-    pub const fn is_valid(self) -> bool {
-        !matches!(self, RulePhase::Unknown)
     }
 }
 
@@ -186,40 +161,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_as_str() {
-        assert_eq!(RulePhase::Unknown.as_str(), "unknown");
-        assert_eq!(RulePhase::RequestHeaders.as_str(), "request_headers");
-        assert_eq!(RulePhase::RequestBody.as_str(), "request_body");
-        assert_eq!(RulePhase::ResponseHeaders.as_str(), "response_headers");
-        assert_eq!(RulePhase::ResponseBody.as_str(), "response_body");
-        assert_eq!(RulePhase::Logging.as_str(), "logging");
-    }
-
-    #[test]
-    fn test_as_int() {
-        assert_eq!(RulePhase::Unknown.as_int(), 0);
-        assert_eq!(RulePhase::RequestHeaders.as_int(), 1);
-        assert_eq!(RulePhase::RequestBody.as_int(), 2);
-        assert_eq!(RulePhase::ResponseHeaders.as_int(), 3);
-        assert_eq!(RulePhase::ResponseBody.as_int(), 4);
-        assert_eq!(RulePhase::Logging.as_int(), 5);
-    }
-
-    #[test]
-    fn test_is_valid() {
-        assert!(!RulePhase::Unknown.is_valid());
-        assert!(RulePhase::RequestHeaders.is_valid());
-        assert!(RulePhase::RequestBody.is_valid());
-        assert!(RulePhase::ResponseHeaders.is_valid());
-        assert!(RulePhase::ResponseBody.is_valid());
-        assert!(RulePhase::Logging.is_valid());
-    }
-
-    #[test]
-    fn test_display() {
-        assert_eq!(format!("{}", RulePhase::Unknown), "unknown");
-        assert_eq!(format!("{}", RulePhase::RequestHeaders), "request_headers");
-        assert_eq!(format!("{}", RulePhase::Logging), "logging");
+    fn each_phase_prints_its_name_and_has_its_number() {
+        for (phase, name, number) in [
+            (RulePhase::Unknown, "unknown", 0),
+            (RulePhase::RequestHeaders, "request_headers", 1),
+            (RulePhase::RequestBody, "request_body", 2),
+            (RulePhase::ResponseHeaders, "response_headers", 3),
+            (RulePhase::ResponseBody, "response_body", 4),
+            (RulePhase::Logging, "logging", 5),
+        ] {
+            assert_eq!(phase.as_str(), name, "as_str of {phase:?}");
+            assert_eq!(phase.to_string(), name, "Display of {phase:?}");
+            assert_eq!(phase.as_int(), number, "as_int of {phase:?}");
+        }
     }
 
     #[test]
@@ -240,30 +194,17 @@ mod tests {
 
     #[test]
     fn test_parse_invalid() {
-        // Phase 0 (Unknown) cannot be parsed
         assert!("0".parse::<RulePhase>().is_err());
 
-        // Out of range
         assert!("6".parse::<RulePhase>().is_err());
         assert!("7".parse::<RulePhase>().is_err());
         assert!("-1".parse::<RulePhase>().is_err());
 
-        // Invalid strings
         assert!("invalid".parse::<RulePhase>().is_err());
         assert!("unknown".parse::<RulePhase>().is_err());
         assert!("".parse::<RulePhase>().is_err());
 
-        // These named phases don't exist
         assert!("request_headers".parse::<RulePhase>().is_err());
         assert!("request_body".parse::<RulePhase>().is_err());
-    }
-
-    #[test]
-    fn test_ordering() {
-        assert!(RulePhase::Unknown < RulePhase::RequestHeaders);
-        assert!(RulePhase::RequestHeaders < RulePhase::RequestBody);
-        assert!(RulePhase::RequestBody < RulePhase::ResponseHeaders);
-        assert!(RulePhase::ResponseHeaders < RulePhase::ResponseBody);
-        assert!(RulePhase::ResponseBody < RulePhase::Logging);
     }
 }

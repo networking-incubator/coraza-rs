@@ -37,17 +37,6 @@ jobs:
       - name: Set up Rust (stable + nightly fmt)
         uses: $/.github/actions/setup-rust-lint
 
-      - name: Cache cargo-machete
-        id: cache-machete
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cargo/bin/cargo-machete
-          key: cargo-machete-${{ runner.os }}-0.9.2
-
-      - name: Install cargo-machete
-        if: steps.cache-machete.outputs.cache-hit != 'true'
-        run: cargo install cargo-machete --version 0.9.2 --locked
-
       - name: Lint
         run: make lint
 
@@ -112,12 +101,6 @@ jobs:
         uses: $/.github/actions/setup-rust
         with:
           cache-suffix: envoy-wasm-crs
-
-      - name: Fetch the pinned CRS release
-        run: make crs-fetch
-
-      - name: Build Envoy filter with embedded CRS
-        run: make build-envoy-wasm-crs
 
       - name: Test the embedded CRS policy
         run: make test-envoy-wasm-crs

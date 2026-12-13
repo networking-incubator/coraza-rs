@@ -57,18 +57,11 @@ inverse of `log_contains`.
 
 ## Build profiles and inventories
 
-The default build registers 49 profiles (78 tests, 120 stages). With
-`coraza.rule.multiphase_evaluation` the Go package registers 52 profiles (81 tests,
-123 stages); 8 profiles are `!coraza.rule.multiphase_evaluation` only and 11 are
-tag-only, so the union of both builds is 60 profiles (89 tests, 138 stages).
-
-Tag-only profiles, absent from the default fixture but present in the multiphase
-fixture: `chains_multiphase.yaml`,
-`chains_multiphase_2.yaml`, `chains_multiphase_counter.yaml`,
-`chains_multiphase_crs.yaml`, `chains_multiphase_crs_920250.yaml`,
-`chains_multiphase_crs_931130.yaml`, `chains_multiphase_crs_933120.yaml`,
-`multiphase.yaml`, `multiphase_ruleRemoveTargetById.yaml`,
-`multiphase_ruleRemoveTargetById_args.yaml`, `multiphase_skipafter.yaml`.
+The default build and the `coraza.rule.multiphase_evaluation` build register
+different sets of profiles, so `profiles.json` and `profiles-multiphase.json`
+are replayed by separate tests. The `FIXTURE_*` constants in
+`../go_profiles_replay.rs` record the profile, test and stage counts of each
+file, and `cargo xtask go-fixtures-check` verifies the same inventories.
 
 ## Shape
 
@@ -111,38 +104,7 @@ than adding to it.
 cargo test -p coraza --test go_profiles_replay -- --nocapture
 ```
 
-The replay runs both build profiles by default. The default test asserts 49
-profiles, 78 tests, and 120 stages; the tagged test asserts 52 profiles, 81
-tests, and 123 stages. Each profile must compile, and every stage compares rule
-IDs, interruption details, and log text.
-
-## Parser tolerance (resolved)
-
-Two Go profiles needed this parser to match Go's leniency; both have unit tests and now
-replay clean.
-
-- `SecRuleUpdateTarget.yaml` — `SecRuleUpdateTargetById 13-15 16 18 "!ARGS:t2"` names
-  rule `18`, which the profile never defines. Go's
-  `directiveSecRuleUpdateTargetByID` (`internal/seclang/directives.go`) applies a range
-  to every rule it finds and returns from the loop at the first single ID, so `18` is
-  never resolved; a range that matches nothing is always a no-op. This parser now
-  applies the update to the rules that exist and ignores IDs and ranges that name none.
-- `multipart_error.yaml` — the last rule's action line opens `msg:'` and never closes
-  it (`msg:'Multipart request body failed strict validation.`). Go's `parseActions`
-  logs `unclosed quotes in action line` as a warning and lets the value run to the end
-  of the line, keeping the opening quote; `seclang/action_parser.rs` now does the same.
-  A rule whose action list itself is not double-quoted is still rejected, as in Go's
-  `parseActionOperator`.
-
-## Resolved differences
-
-The three default-build profiles that previously differed now pass every stage:
-
-- `disruptive_actions.yaml` stage 7: `redirect` uses Go's status allowlist
-  (301/302/303/307), so `status:401` still interrupts with 302.
-- `multipart_filename_star.yaml`: a rejected `Content-Disposition` (duplicate
-  parameter) yields no filename fields, as Go's `originFileName` does, so 933110
-  no longer matches.
-- `multipart_process_partial.yaml`: a truncated body follows Go's `ErrUnexpectedEOF`
-  path (`INBOUND_DATA_ERROR` suppresses `MULTIPART_STRICT_ERROR`), so the truncated
-  arguments are inspected and no interruption is raised.
+The replay runs both build profiles by default. Each of the two tests asserts
+the profile, test and stage counts of its fixture (the `FIXTURE_*` constants in
+`../go_profiles_replay.rs`). Each profile must compile, and every stage
+compares rule IDs, interruption details, and log text.

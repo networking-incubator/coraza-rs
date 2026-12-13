@@ -100,8 +100,8 @@ const RESTART_SPAN_MARGIN: usize = 1024;
 ///
 /// An upgrade the proxy has not negotiated is only a client proposal: Envoy
 /// forwards an unmatched `Upgrade` as an ordinary request, which the upstream
-/// then parses as ordinary HTTP. Treating any value as streaming let one
-/// header turn off body inspection entirely.
+/// then parses as ordinary HTTP. Treating any value as streaming would let
+/// one header turn off body inspection entirely.
 const STREAMING_UPGRADES: [&[u8]; 3] = [b"websocket", b"h2c", b"connect"];
 
 /// A reason a message could not be fully inspected.
@@ -260,11 +260,11 @@ fn has_xss_in_overlapping_windows(bytes: &[u8]) -> bool {
 ///
 /// Two sweeps, because one cannot do both jobs:
 ///
-/// * A **byte-spaced** sweep across the window. Spacing used to be by token *index* -- one restart per
-///   `tokens/MAX_RESTARTS` -- which let the sender widen the gap at will: 4 `KiB` of short benign tokens puts the ~60
-///   tokens apart, and a fingerprint is taken from the first five *folded* tokens of what the restart hands the
-///   detector, so a payload that far past one is folded away before the fingerprint forms. Byte spacing makes the gap a
-///   property of the window length, which `RESTART_MAX_BYTES` bounds, rather than of anything in the window.
+/// * A **byte-spaced** sweep across the window. Spacing by token *index* -- one restart per `tokens/MAX_RESTARTS` --
+///   would let the sender widen the gap at will: 4 `KiB` of short benign tokens puts the restarts ~60 tokens apart, and
+///   a fingerprint is taken from the first five *folded* tokens of what the restart hands the detector, so a payload
+///   that far past one is folded away before the fingerprint forms. Byte spacing makes the gap a property of the window
+///   length, which `RESTART_MAX_BYTES` bounds, rather than of anything in the window.
 /// * A **dense tail** sweep over the last `TAIL_RESTARTS` token starts. Byte spacing alone is not enough: a restart
 ///   only surfaces a payload it lands on, so what matters is landing on the payload's first token, and no bounded
 ///   spacing guarantees that. Padding-then-payload puts the payload at the end, so the end is swept token by token.
@@ -291,9 +291,9 @@ fn has_xss_in_overlapping_windows(bytes: &[u8]) -> bool {
 ///
 /// Each restart stops after `stride + RESTART_SPAN_MARGIN` bytes rather than
 /// running to the end of the window. That is what pays for the extra
-/// restarts: the total scanned is now bounded by roughly one window plus
-/// `(MAX_RESTARTS + TAIL_RESTARTS) * RESTART_SPAN_MARGIN`, where before it
-/// was `MAX_RESTARTS` whole tails.
+/// restarts: the total scanned is bounded by roughly one window plus
+/// `(MAX_RESTARTS + TAIL_RESTARTS) * RESTART_SPAN_MARGIN`, where restarts
+/// that run to the end of the window would scan `MAX_RESTARTS` whole tails.
 fn has_sqli_from_token_restart(window: &[u8]) -> bool {
     if window.len() > RESTART_MAX_BYTES {
         return false;
@@ -394,8 +394,8 @@ impl Inspection {
             } else if name.eq_ignore_ascii_case("upgrade") {
                 // RFC 9110 section 7.8 makes `Upgrade` a comma-separated
                 // list, so `websocket, h2c` is one header offering two
-                // protocols. Comparing the whole value made every list an
-                // unrecognised upgrade.
+                // protocols. Each element is compared, because comparing the
+                // whole value would make every list an unrecognised upgrade.
                 let mut tokens = 0_usize;
                 let mut unrecognized = false;
                 for token in value.split(|&byte| byte == b',').map(trim_ascii) {
@@ -448,8 +448,9 @@ impl Inspection {
     /// selected format.
     pub(crate) fn body(&mut self, bytes: Vec<u8>, format: &BodyFormat) {
         // Headers and body draw on separate field budgets. Sharing one
-        // counter let padding headers exhaust it before the body parser ran,
-        // which silently hid every structured field in the body.
+        // counter would let padding headers exhaust it before the body
+        // parser ran, which would silently hide every structured field in
+        // the body.
         self.fields = 0;
         self.scan_bytes(&bytes);
         self.scan_percent_encoded_views(&bytes);
@@ -558,7 +559,7 @@ impl Inspection {
             // A layer that reproduced its own input cannot reveal anything a
             // further layer would, so stop instead of rescanning it.
             //
-            // Note the escape *count* is deliberately not used as a progress
+            // The escape *count* is deliberately not used as a progress
             // signal: "%253C" decodes to "%3C", which is genuine progress
             // with the count unchanged, so requiring a strict decrease would
             // abandon ordinary double-encoded input one layer early.
@@ -603,13 +604,13 @@ impl Inspection {
     /// `;`. Which one the upstream does is not knowable from here, so both
     /// readings are scanned.
     ///
-    /// Only splitting on `;` was a coverage gap: under the `&`-only reading
-    /// `q=1;SHUTDOWN` is a single value holding a stacked statement, but
-    /// splitting first handed this pass `q=1` and `SHUTDOWN` separately and
-    /// neither is `SQLi` alone. Only *not* splitting loses per-field
-    /// attribution where `;` really does separate pairs. A literal `;`
-    /// inside a value has to be sent as `%3B` to survive either reading, so
-    /// nothing that was one field becomes unreadable.
+    /// Scanning only the `;`-split reading would be a coverage gap: under the
+    /// `&`-only reading `q=1;SHUTDOWN` is a single value holding a stacked
+    /// statement, but splitting first hands this pass `q=1` and `SHUTDOWN`
+    /// separately and neither is `SQLi` alone. Scanning only the unsplit
+    /// reading loses per-field attribution where `;` really does separate
+    /// pairs. A literal `;` inside a value has to be sent as `%3B` to survive
+    /// either reading, so nothing that is one field becomes unreadable.
     fn scan_form_fields(&mut self, bytes: &[u8]) {
         if !has_valid_percent_escapes(bytes) {
             self.mark_incomplete(Incomplete::MalformedEncoding);
@@ -776,7 +777,7 @@ impl Inspection {
                 }
                 let part_type = field.content_type();
                 // `filename` is attacker-controlled, so keying "do not parse
-                // this" on its presence alone let `; filename="x"` on an
+                // this" on its presence alone would let `; filename="x"` on an
                 // ordinary text field downgrade it to raw-only scanning.
                 // Skip the body only when the part also declares a type that
                 // is genuinely binary.
@@ -1033,14 +1034,6 @@ impl<'de> Visitor<'de> for JsonVisitor<'_> {
         Ok(())
     }
 
-    /// Scans an owned JSON string through the borrowed-string path.
-    fn visit_string<E>(self, v: String) -> Result<Self::Value, E>
-    where
-        E: serde::de::Error,
-    {
-        self.visit_str(&v)
-    }
-
     /// Ignores booleans because they contain no string payload.
     fn visit_bool<E>(self, _v: bool) -> Result<Self::Value, E>
     where
@@ -1148,7 +1141,7 @@ struct JsonKeyVisitor<'a> {
     inspection: &'a mut Inspection,
 }
 
-impl<'de> Visitor<'de> for JsonKeyVisitor<'_> {
+impl Visitor<'_> for JsonKeyVisitor<'_> {
     type Value = ();
 
     /// Describes the object key accepted by this visitor.
@@ -1163,22 +1156,6 @@ impl<'de> Visitor<'de> for JsonKeyVisitor<'_> {
     {
         self.inspection.scan_field(v.as_bytes());
         Ok(())
-    }
-
-    /// Scans a key borrowed directly from the JSON body.
-    fn visit_borrowed_str<E>(self, v: &'de str) -> Result<Self::Value, E>
-    where
-        E: serde::de::Error,
-    {
-        self.visit_str(v)
-    }
-
-    /// Scans an owned key when JSON escapes require decoding it.
-    fn visit_string<E>(self, v: String) -> Result<Self::Value, E>
-    where
-        E: serde::de::Error,
-    {
-        self.visit_str(&v)
     }
 }
 
@@ -1311,9 +1288,9 @@ mod tests {
 
     /// Payloads whose first byte is the string delimiter that opens the injection.
     ///
-    /// These are the canonical boolean-blind strings. An earlier token-anchored
-    /// scanner dropped the opening quote, because a string token's position is
-    /// its body, so none of them were detected.
+    /// These are the canonical boolean-blind strings. A token-anchored scanner
+    /// drops the opening quote, because a string token's position is its body,
+    /// so it would detect none of them.
     const LEADING_QUOTE_PAYLOADS: [&[u8]; 4] = [b"' OR ''='", b"' OR 'x'='x", b"\" OR \"\"=\"", b"'IS UNIONb<NULL"];
 
     /// Detects leading-delimiter `SQLi` in headers, raw bodies and multipart parts.
@@ -1643,21 +1620,49 @@ mod tests {
         assert!(!benign.has_xss(), "an inline image must not be flagged");
     }
 
-    /// Scans `SQLi` at the end of a raw body longer than libperfusion's input limit.
+    /// Scans `SQLi` and XSS behind space and NUL padding that fills libperfusion's input limit.
     #[test]
-    fn scans_sqli_at_end_of_large_raw_body() {
+    fn scans_findings_at_end_of_large_raw_body() {
         let config = Config::default();
-        let mut inspection = Inspection::new(&config);
-        let format = inspection.headers(&headers(&[("content-type", "text/plain")]));
-        let mut body = vec![b' '; libperfusion::MAX_INPUT_LEN];
-        body.extend_from_slice(b"1 UNION SELECT password FROM users");
 
-        scan_body(&mut inspection, &body, &format);
+        // (case, padding byte, content type header, payload, SQLi expected, XSS expected)
+        for (case, padding, content_type, payload, expect_sqli, expect_xss) in [
+            (
+                "space padding, SQLi payload",
+                b' ',
+                Some("text/plain"),
+                "1 UNION SELECT password FROM users",
+                true,
+                false,
+            ),
+            (
+                "space padding, XSS payload",
+                b' ',
+                Some("text/plain"),
+                "<script>alert(1)</script>",
+                false,
+                true,
+            ),
+            (
+                "NUL padding, SQLi and XSS payload",
+                0,
+                None,
+                "1 UNION SELECT password FROM users <script>alert(1)</script>",
+                true,
+                true,
+            ),
+        ] {
+            let mut inspection = Inspection::new(&config);
+            let request_headers = content_type.map(|value| ("content-type", value));
+            let format = inspection.headers(&headers(request_headers.as_slice()));
+            let mut body = vec![padding; libperfusion::MAX_INPUT_LEN];
+            body.extend_from_slice(payload.as_bytes());
 
-        assert!(
-            inspection.has_sqli(),
-            "SQLi at the end of a large body must be inspected"
-        );
+            scan_body(&mut inspection, &body, &format);
+
+            assert!(!expect_sqli || inspection.has_sqli(), "{case}: SQLi must be inspected");
+            assert!(!expect_xss || inspection.has_xss(), "{case}: XSS must be inspected");
+        }
     }
 
     /// Restarts raw-body `SQLi` scanning after benign SQL tokens.
@@ -1678,11 +1683,12 @@ mod tests {
 
     /// Finds `SQLi` behind benign padding of any length.
     ///
-    /// Restarts used to be spaced one every `tokens / MAX_RESTARTS`, so the
-    /// more tokens came first the further apart they sat. A fingerprint is
-    /// taken from the first five *folded* tokens of whatever a restart hands
-    /// the detector, so past a few hundred bytes of padding no restart
-    /// landed close enough and the payload went unseen.
+    /// Restarts are spaced by bytes, not one every `tokens / MAX_RESTARTS`,
+    /// which would put them further apart the more tokens come first. A
+    /// fingerprint is taken from the first five *folded* tokens of whatever a
+    /// restart hands the detector, so past a few hundred bytes of padding no
+    /// token-spaced restart would land close enough and the payload would go
+    /// unseen.
     ///
     /// The padding is ordinary words: benign on its own, and -- as the
     /// assertion below pins -- enough to hide this payload from a
@@ -1784,11 +1790,11 @@ mod tests {
 
     /// Reads a form body under both the `&`-only and the CGI `;` splits.
     ///
-    /// Splitting on `;` first took `q=1;SHUTDOWN` apart into `q=1` and
+    /// Splitting on `;` alone takes `q=1;SHUTDOWN` apart into `q=1` and
     /// `SHUTDOWN`, neither of which is `SQLi` alone. A framework that does not
     /// honour `;` as a separator sees one field holding a stacked statement,
     /// and this pass -- the one that applies the form decoding the raw body
-    /// scan does not, `+` to space among it -- never looked at it.
+    /// scan does not, `+` to space among it -- would never look at it.
     ///
     /// `scan_form_fields` is called directly. Through `body()` the
     /// unconditional raw and percent-decoded body scans reach these payloads
@@ -1827,35 +1833,6 @@ mod tests {
         let mut plain = Inspection::new(&config);
         plain.scan_form_fields(b"a=1&b=2&c=3");
         assert_eq!(plain.fields, 6, "one reading of a body with no `;` in it");
-    }
-
-    /// Scans XSS at the end of a raw body longer than libperfusion's input limit.
-    #[test]
-    fn scans_xss_at_end_of_large_raw_body() {
-        let config = Config::default();
-        let mut inspection = Inspection::new(&config);
-        let format = inspection.headers(&headers(&[("content-type", "text/plain")]));
-        let mut body = vec![b' '; libperfusion::MAX_INPUT_LEN];
-        body.extend_from_slice(b"<script>alert(1)</script>");
-
-        scan_body(&mut inspection, &body, &format);
-
-        assert!(inspection.has_xss(), "XSS at the end of a large body must be inspected");
-    }
-
-    /// Scans findings after NUL padding in a raw body.
-    #[test]
-    fn scans_findings_after_nul_padding() {
-        let config = Config::default();
-        let mut inspection = Inspection::new(&config);
-        let format = inspection.headers(&[]);
-        let mut body = vec![0; libperfusion::MAX_INPUT_LEN];
-        body.extend_from_slice(b"1 UNION SELECT password FROM users <script>alert(1)</script>");
-
-        scan_body(&mut inspection, &body, &format);
-
-        assert!(inspection.has_sqli(), "SQLi after NUL bytes must be inspected");
-        assert!(inspection.has_xss(), "XSS after NUL bytes must be inspected");
     }
 
     /// Checks JSON escapes and duplicate object members.
@@ -2021,11 +1998,11 @@ mod tests {
 
     /// Keeps parsing the parts that follow an oversized one.
     ///
-    /// A `per_field` multer constraint made an oversized part abort the whole
-    /// parse: multer does not reset the field size counter until the next
-    /// part starts, so `next_field` kept returning the same error and every
-    /// later part went unparsed. One oversized benign part in front of the
-    /// payload was enough to turn structured part parsing off.
+    /// A `per_field` multer constraint would make an oversized part abort the
+    /// whole parse: multer does not reset the field size counter until the
+    /// next part starts, so `next_field` keeps returning the same error and
+    /// every later part goes unparsed. One oversized benign part in front of
+    /// the payload would be enough to turn structured part parsing off.
     ///
     /// The payloads are JSON-escaped so only the per-part JSON pass can see
     /// them: the unconditional raw scan of the whole body reads `<` and

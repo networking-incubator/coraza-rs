@@ -13,16 +13,10 @@ per-run record. The only Go-specific test source is
 [`oracle_driver_test.go`](oracle_driver_test.go), which observes existing APIs
 and parser state. Go is never a Rust runtime dependency.
 
-`tests/parity/manifest.json` holds the Go module pin and the corpus inventory;
-`cargo xtask corpus-refresh` writes it and `cargo xtask corpus-check` checks it.
-`tests/parity/differential.json` holds the C reference pin, the Go module
-version and checksum its source hashes describe, the oracle toolchain, the SQL
-byte dispatch hash, the Go source hashes and the exceptions; only
-`check_manifest.py --update --go-source <dir>` writes it, and
-`make parity-manifest-check` fails while its module or C pin differs from
-`manifest.json` or `data/tables.json`. The table hashes and their C revision are
-in `data/tables.json`, written by `cargo xtask tables-refresh` and checked by
-`cargo xtask tables-check`.
+The pins in `tests/parity/manifest.json`, `tests/parity/differential.json` and
+`data/tables.json` each have one writer and one checker, listed in the pin table
+in [docs/ci.md](../../../docs/ci.md). `differential.json` also holds the
+exceptions.
 
 Send one line per case on stdin:
 

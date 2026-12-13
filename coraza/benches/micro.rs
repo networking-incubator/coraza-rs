@@ -182,7 +182,6 @@ fn crs_chain() -> TransformationChain {
     ];
     let mut chain = TransformationChain::new();
     for (name, function) in steps {
-        // Names are fixed non-empty literals; insertion cannot fail.
         if chain.add(name, function).is_err() {
             unreachable!("fixed transformation names are never empty");
         }
@@ -335,7 +334,7 @@ fn shared_prefix_rules(count: usize) -> String {
     sec_lang
 }
 
-/// The action-update load workload used by the earlier 668-rule measurement.
+/// Repeated `SecRuleUpdateActionById` over 668 rules.
 fn update_action_rules() -> String {
     let mut sec_lang = String::from("SecRuleEngine On\n");
     let message = "m".repeat(256);
@@ -369,7 +368,7 @@ fn configure_rules() -> String {
     sec_lang
 }
 
-/// Repeated ID-bearing action updates that previously cloned every compiled rule.
+/// Repeated ID-bearing action updates.
 fn update_id_action_rules() -> String {
     let mut sec_lang = String::from("SecRuleEngine On\n");
     for id in 1..=UPDATE_RULES {
@@ -687,7 +686,7 @@ fn bench_contains(args: &Args, rows: &mut Vec<(&'static str, Timings)>) -> Resul
 
     rows.push((
         "contains/args_macro_near_miss_128k",
-        // One timed call per sample keeps the quadratic pre-fix practical to measure.
+        // One timed call per sample keeps the 128 KiB near miss affordable.
         time_repetitions(1, args.repetitions, || {
             black_box(operator.evaluate(black_box(&tx), black_box(&haystack), &mut outputs));
         }),

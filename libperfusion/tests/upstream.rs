@@ -12,10 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 //! libinjection's own test suite, run against the port.
-
 //! The expected-output files of upstream's `tests/` are checked the way
 //! `src/testdriver.c` checks them, and the sample files of `data/` the way
-//! `src/reader.c` does. Both are vendored in `tests/upstream`.
+//! `src/reader.c` does. Both are read from the checkout `LIBINJECTION_DIR`
+//! points at.
 
 #![expect(
     clippy::tests_outside_test_module,
@@ -218,16 +218,10 @@ fn xss_samples() {
 }
 
 /// The checks of `src/test_error_handling.c` that carry over: the port has
-/// no error result to return, so what is left is not panicking.
+/// no error result to return, so what is left is not panicking. The file's
+/// normal-input checks are the crate-level doctest.
 #[test]
 fn edge_cases() {
-    assert!(libperfusion::sqli(b"hello world 123").is_none());
-    assert!(libperfusion::sqli(b"1' OR '1'='1").is_some());
-    assert!(libperfusion::xss(b"<script>alert('xss')</script>"));
-    assert!(!libperfusion::xss(b"<p>Hello World</p>"));
-    assert!(libperfusion::xss(b"<script>alert(1)</script>"));
-    assert!(!libperfusion::xss(b"hello world"));
-
     assert!(libperfusion::sqli(b"").is_none());
     assert!(libperfusion::sqli(&vec![b'A'; 99_999]).is_none());
     assert!(libperfusion::sqli(b"\0\0\0\0").is_none());

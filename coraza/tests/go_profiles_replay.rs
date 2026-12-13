@@ -192,13 +192,7 @@ fn replay_go_profiles(fixture_data: &str, inventory: FixtureInventory, multiphas
 
     assert!(
         mismatches.is_empty() && parse_failures.is_empty(),
-        "Go profile replay: {} profiles parsed, {} passed, {} of {} stages passed, {} parser rejections, {} mismatches (above)",
-        profiles.len() - parse_failures.len(),
-        passed_profiles,
-        passed_stages,
-        stages,
-        parse_failures.len(),
-        mismatches.len(),
+        "Go profile replay had parser rejections or mismatches; see the report above"
     );
 }
 
@@ -368,49 +362,19 @@ fn compare(stage: &Value, actual: &Actual) -> Vec<String> {
         }
     }
 
-    let expected_interruption = output.get("interruption");
-    match (expected_interruption, &actual.interruption) {
-        (None, None) => {},
-        (None, Some(interruption)) => differences.push(format!(
-            "expected no interruption, actual {} status {} rule {}",
-            interruption.1, interruption.2, interruption.0
-        )),
-        (Some(expected), None) => differences.push(format!(
-            "expected interruption {} status {} rule {}, actual none",
-            text(expected, "action"),
-            number(expected, "status"),
+    let expected_interruption = output.get("interruption").map(|expected| {
+        (
             number(expected, "rule_id"),
-        )),
-        (Some(expected), Some(interruption)) => {
-            if text(expected, "action") != interruption.1 {
-                differences.push(format!(
-                    "interruption action expected {:?}, actual {:?}",
-                    text(expected, "action"),
-                    interruption.1
-                ));
-            }
-            if number(expected, "status") != interruption.2 {
-                differences.push(format!(
-                    "interruption status expected {}, actual {}",
-                    number(expected, "status"),
-                    interruption.2
-                ));
-            }
-            if number(expected, "rule_id") != interruption.0 {
-                differences.push(format!(
-                    "interruption rule_id expected {}, actual {}",
-                    number(expected, "rule_id"),
-                    interruption.0
-                ));
-            }
-            if text(expected, "data") != interruption.3 {
-                differences.push(format!(
-                    "interruption data expected {:?}, actual {:?}",
-                    text(expected, "data"),
-                    interruption.3
-                ));
-            }
-        },
+            text(expected, "action").to_owned(),
+            number(expected, "status"),
+            text(expected, "data").to_owned(),
+        )
+    });
+    if expected_interruption != actual.interruption {
+        differences.push(format!(
+            "interruption (rule_id, action, status, data) expected {expected_interruption:?}, actual {:?}",
+            actual.interruption
+        ));
     }
 
     let log_contains = text(output, "log_contains");

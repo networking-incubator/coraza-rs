@@ -24,7 +24,7 @@ use super::{TransformationResult, unicode_bestfit::best_fit_ascii};
 use crate::utils::strings::x2c;
 
 /// Decodes C-style simple, octal, and hexadecimal escape sequences.
-pub fn escape_seq_decode(input: &[u8]) -> TransformationResult {
+pub(crate) fn escape_seq_decode(input: &[u8]) -> TransformationResult {
     let Some(start) = input.iter().position(|byte| *byte == b'\\') else {
         return (input.to_vec(), false, None);
     };
@@ -271,7 +271,7 @@ pub fn url_decode_uni(input: &[u8]) -> TransformationResult {
 }
 
 /// Encodes non-ASCII UTF-8 characters as IIS-style `%uHHHH` escapes.
-pub fn utf8_to_unicode(input: &[u8]) -> TransformationResult {
+pub(crate) fn utf8_to_unicode(input: &[u8]) -> TransformationResult {
     if input.is_ascii() {
         return (input.to_vec(), false, None);
     }

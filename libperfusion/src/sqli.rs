@@ -5,7 +5,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // See the crate's LICENSE for the complete terms.
 //! SQL injection detection: tokenize, fold, and match the resulting
-
 //! fingerprint against the known-bad list.
 
 #![cfg_attr(

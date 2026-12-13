@@ -1,7 +1,5 @@
 # CI Guide
 
-This repository uses GitHub Actions to block risky changes early.
-
 ## What CI checks
 
 ### `tests`
@@ -95,9 +93,9 @@ regression promotion.
 - `shellcheck` comes from the pinned `ubuntu-24.04` runner image, not from a
   download in this repository.
 - Rust tools (for example `cargo-audit`, `cargo-deny`, `cargo-llvm-cov`,
-  `cargo-nextest`, `cargo-hack`, `cargo-machete`, `cargo-fuzz`) are installed
-  with `cargo install --version <pinned> --locked`, so their dependency graphs
-  come from the locked crate manifests rather than from floating updates.
+  `cargo-nextest`, `cargo-hack`, `cargo-fuzz`) are installed with
+  `cargo install --version <pinned> --locked`, so their dependency graphs come
+  from the locked crate manifests rather than from floating updates.
 
 Local `make lint-extra` runs use the binaries already on `PATH`; the CI job is
 where downloaded tool integrity is enforced.
@@ -124,9 +122,9 @@ where downloaded tool integrity is enforced.
 - `tests` also replays Go Coraza's acceptance corpus against this crate:
   `coraza/tests/go_operators.rs` runs the 29-file operator corpus in
   `coraza/tests/go_operators`, and `coraza/tests/go_profiles_replay.rs` replays
-  the 49-profile default fixture and the 52-profile
-  `coraza.rule.multiphase_evaluation` fixture. The replay asserts each fixture's
-  Go version, build tags, profile/test/stage inventory before running.
+  the default fixture and the `coraza.rule.multiphase_evaluation` fixture. The
+  replay asserts each fixture's Go version, build tags, profile/test/stage
+  inventory before running.
   `coraza/tests/go_multipart.rs` replays what Go's multipart body processor
   publishes for the bodies in `coraza/tests/go_multipart/cases.json`.
 - The vendored Go Coraza fixtures are refreshed from the version pinned in
@@ -274,16 +272,6 @@ You can do both in one command:
 ```console
 git commit -S -s -m "type(scope): summary"
 ```
-
-## If CI fails
-
-- Read the failing job first, not all logs.
-- Reproduce locally with the matching `make` target.
-- Fix one class of failure at a time:
-  - format/lint
-  - tests
-  - supply-chain
-  - coverage
 
 ## Action pinning policy
 

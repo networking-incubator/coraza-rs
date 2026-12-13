@@ -150,7 +150,7 @@ func TestCompareOutcomesReportsMissingAndExtraCases(t *testing.T) {
 
 // TestOutcomeDocumentRoundTrip parses the documents the Go driver emits.
 func TestOutcomeDocumentRoundTrip(t *testing.T) {
-	cases, err := LoadWorkload(shippedWorkloadRoot(t))
+	cases, _, err := LoadWorkloadWithInfo(shippedWorkloadRoot(t))
 	if err != nil {
 		t.Fatal(err)
 	}

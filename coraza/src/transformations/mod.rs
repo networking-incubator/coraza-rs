@@ -30,17 +30,20 @@ mod html_entities;
 mod simple;
 mod unicode_bestfit;
 
-pub use complex::{html_entity_decode, normalise_path, normalise_path_win};
-pub use encoding::{
-    base64_decode, base64_decode_ext, base64_encode, hex_decode, hex_encode, length, md5_hash, none, remove_nulls,
-    replace_nulls, sha1_hash, url_encode,
+pub use complex::html_entity_decode;
+pub(crate) use complex::{normalise_path, normalise_path_win};
+pub use encoding::remove_nulls;
+pub(crate) use encoding::{
+    base64_decode, base64_decode_ext, base64_encode, hex_decode, hex_encode, length, md5_hash, none, replace_nulls,
+    sha1_hash, url_encode,
 };
-pub use escape::{css_decode, escape_seq_decode, js_decode, url_decode_uni, utf8_to_unicode};
-pub use simple::{
-    cmd_line, compress_whitespace, lowercase, remove_comments, remove_comments_char, remove_whitespace,
-    replace_comments, trim, trim_left, trim_right, uppercase, url_decode,
+pub use escape::{css_decode, js_decode, url_decode_uni};
+pub(crate) use escape::{escape_seq_decode, utf8_to_unicode};
+pub use simple::cmd_line;
+pub(crate) use simple::{
+    cmd_line_go, cmd_line_powershell, cmd_line_primary, compress_whitespace, lowercase, remove_comments,
+    remove_comments_char, remove_whitespace, replace_comments, trim, trim_left, trim_right, uppercase, url_decode,
 };
-pub(crate) use simple::{cmd_line_go, cmd_line_powershell, cmd_line_primary};
 
 /// Result returned by a transformation.
 ///
@@ -210,7 +213,6 @@ impl std::fmt::Display for TransformationError {
 impl std::error::Error for TransformationError {}
 
 #[cfg(test)]
-#[expect(clippy::panic, reason = "reachability test uses fixed rules")]
 mod tests {
     use super::{text_of, text_of_prefix};
     use crate::seclang::Parser;
@@ -261,9 +263,9 @@ mod tests {
         assert!(text_of_prefix("\u{e9}".repeat(1_000_000).as_bytes(), 4096).len() <= 4096 + 6);
     }
 
-    /// Proves each new transformation is reachable from a `SecRule` and affects detection.
+    /// Proves each listed transformation is reachable from a `SecRule` and affects detection.
     #[test]
-    fn new_transformations_are_reachable_from_seclang() {
+    fn comment_and_cmd_line_transformations_are_reachable_from_seclang() {
         for (name, argument, operator) in [
             ("cmdLine", b"C^OMMAND".as_slice(), "@streq command"),
             ("removeComments", b"at/**/tack", "@streq attack"),
@@ -271,16 +273,18 @@ mod tests {
             ("replaceComments", b"at/**/tack", "@streq at tack"),
         ] {
             let mut parser = Parser::new();
-            parser
-                .from_string(&format!("SecRule ARGS \"{operator}\" \"id:90,phase:1,t:{name},deny\""))
-                .unwrap_or_else(|error| panic!("{name}: {error:?}"));
-            let waf = parser.into_waf().unwrap_or_else(|error| panic!("{name}: {error:?}"));
-            let mut transaction = waf.new_transaction_with_id("transform-reachability");
-            transaction.add_get_argument("q", argument);
-            let interruption = transaction
-                .process_request_headers()
-                .unwrap_or_else(|| panic!("{name} did not interrupt"));
-            assert_eq!(interruption.rule_id, 90, "{name}");
+            let parsed = parser.from_string(&format!("SecRule ARGS \"{operator}\" \"id:90,phase:1,t:{name},deny\""));
+            assert!(parsed.is_ok(), "{name}: {:?}", parsed.as_ref().err());
+            let waf = parser.into_waf();
+            assert!(waf.is_ok(), "{name}: {:?}", waf.as_ref().err());
+            let interrupted_by = waf.ok().and_then(|waf| {
+                let mut transaction = waf.new_transaction_with_id("transform-reachability");
+                transaction.add_get_argument("q", argument);
+                transaction
+                    .process_request_headers()
+                    .map(|interruption| interruption.rule_id)
+            });
+            assert_eq!(interrupted_by, Some(90), "{name} must interrupt");
         }
     }
 }

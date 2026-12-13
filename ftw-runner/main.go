@@ -95,7 +95,6 @@ func main() {
 }
 
 func run() error {
-	// Parse command-line flags
 	rulesFile := flag.String("rules", "", "Path to CRS rules file (e.g., crs-test.conf)")
 	modeFlag := flag.String("mode", string(modeConformance), "Run mode: conformance or health-only")
 	maxTests := flag.Int("max-tests", 0, "Maximum number of test files to run (0 = all files)")
@@ -524,7 +523,6 @@ func executeConformance(opts options, server *Server, manifest *resultManifest) 
 		ForcedFailed: res.Stats.ForcedFail,
 	}
 
-	// Report results
 	fmt.Println("\n" + strings.Repeat("=", 60))
 	fmt.Println("Test results:")
 	fmt.Printf("   Run:     %d\n", res.Stats.Run)
@@ -557,21 +555,18 @@ func executeConformance(opts options, server *Server, manifest *resultManifest) 
 
 // runFTWTests executes the selected files using go-ftw.
 func runFTWTests(tests []*test.FTWTest, out *output.Output) (*runner.TestRunContext, error) {
-	// Set up logging
 	zerolog.SetGlobalLevel(zerolog.InfoLevel)
 
-	// Create configuration in memory (no file I/O)
 	cfg, err := config.NewConfigFromString(createFTWConfig())
 	if err != nil {
 		return nil, fmt.Errorf("failed to load config: %w", err)
 	}
 
-	// Run tests with increased timeouts for sync server
 	runnerConfig := config.NewRunnerConfiguration(cfg)
 	runnerConfig.ShowTime = true
-	runnerConfig.ConnectTimeout = 30 * time.Second // Increase connection timeout
-	runnerConfig.ReadTimeout = 30 * time.Second    // Increase read timeout for slow requests
-	runnerConfig.RateLimit = 1 * time.Millisecond  // Pace requests while keeping the run sequential
+	runnerConfig.ConnectTimeout = 30 * time.Second
+	runnerConfig.ReadTimeout = 30 * time.Second
+	runnerConfig.RateLimit = 1 * time.Millisecond // Pace requests while keeping the run sequential
 
 	fmt.Println("Test configuration:")
 	fmt.Printf("   Connect Timeout: %v\n", runnerConfig.ConnectTimeout)
@@ -692,10 +687,8 @@ func writeManifest(path string, manifest resultManifest) error {
 
 // serverInventory is the startup inventory written by the Rust server in strict mode.
 type serverInventory struct {
-	Mode              string   `json:"mode"`
-	RulesLoaded       int      `json:"rules_loaded"`
-	SkippedDirectives []string `json:"skipped_directives"`
-	ExpectedRules     *int     `json:"expected_rules"`
+	Mode        string `json:"mode"`
+	RulesLoaded int    `json:"rules_loaded"`
 }
 
 func readServerInventory(path string) (serverInventory, error) {

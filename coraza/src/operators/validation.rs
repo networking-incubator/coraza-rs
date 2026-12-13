@@ -30,16 +30,6 @@ use crate::{
 /// Unconditional match operator.
 ///
 /// Forces the rule to always return true, unconditionally matching and firing all associated actions.
-/// Useful for rules that should always execute their actions regardless of input, such as setting
-/// variables, logging, or performing initialization tasks.
-///
-/// # Arguments
-///
-/// None. This operator takes no arguments.
-///
-/// # Returns
-///
-/// `true` (always, unconditionally)
 #[derive(Debug, Clone, Copy)]
 pub struct UnconditionalMatch;
 
@@ -50,23 +40,13 @@ impl Operator for UnconditionalMatch {
 }
 
 /// Creates a new `unconditionalMatch` operator.
-pub fn unconditional_match() -> UnconditionalMatch {
+pub(crate) fn unconditional_match() -> UnconditionalMatch {
     UnconditionalMatch
 }
 
 /// No match operator.
 ///
 /// Forces the rule to always return false, effectively disabling rule matching unconditionally.
-/// Useful for temporarily disabling rules without removing them, or for rules that only execute
-/// actions without needing to match.
-///
-/// # Arguments
-///
-/// None. This operator takes no arguments.
-///
-/// # Returns
-///
-/// `false` (always, unconditionally)
 #[derive(Debug, Clone, Copy)]
 pub struct NoMatch;
 
@@ -77,24 +57,14 @@ impl Operator for NoMatch {
 }
 
 /// Creates a new `noMatch` operator.
-pub fn no_match() -> NoMatch {
+pub(crate) fn no_match() -> NoMatch {
     NoMatch
 }
 
 /// Byte range validation operator.
 ///
 /// Validates that the byte values used in input fall into the specified range(s).
-/// Returns true (violation) if any byte is found outside the allowed ranges. Useful for
-/// detecting binary data, control characters, or restricting character sets.
-///
-/// # Arguments
-///
-/// Comma-separated byte values or ranges (e.g., "10, 13, 32-126" for printable ASCII).
-/// Ranges are specified as "start-end" and individual bytes as single numbers (0-255).
-///
-/// # Returns
-///
-/// `true` if any byte is outside the allowed range (violation detected), `false` if all bytes are valid.
+/// Returns true (violation) if any byte is found outside the allowed ranges.
 #[derive(Debug, Clone)]
 pub struct ValidateByteRange {
     /// Bitmap of valid bytes (256 possible byte values).
@@ -106,14 +76,8 @@ pub struct ValidateByteRange {
 impl ValidateByteRange {
     /// Creates a new `ValidateByteRange` operator from a comma-separated list of bytes/ranges.
     ///
-    /// # Arguments
-    ///
-    /// * `ranges` - Comma-separated list like "10,13,32-126"; an empty list matches every input, as Go's
-    ///   `newValidateByteRange` returns `unconditionalMatch` for it.
-    ///
-    /// # Returns
-    ///
-    /// `Ok(ValidateByteRange)` if valid, `Err` if invalid byte values or ranges.
+    /// The list holds single bytes and `start-end` ranges, such as `10,13,32-126`. An empty list matches every
+    /// input, as Go's `newValidateByteRange` returns `unconditionalMatch` for it.
     ///
     /// # Errors
     ///
@@ -135,7 +99,6 @@ impl ValidateByteRange {
             }
 
             if let Some((start_str, end_str)) = range_spec.split_once('-') {
-                // Range: "32-126"
                 let start = start_str
                     .trim()
                     .parse::<u8>()
@@ -154,7 +117,6 @@ impl ValidateByteRange {
                     }
                 }
             } else {
-                // Single byte: "10"
                 let byte_val = range_spec
                     .parse::<u8>()
                     .map_err(|error| format!("invalid byte value {range_spec:?}: {error}"))?;
@@ -177,17 +139,16 @@ impl Operator for ValidateByteRange {
             return true;
         }
         if input.is_empty() {
-            return false; // Empty input is valid
+            return false;
         }
 
-        // Check each byte and return true if any byte is invalid.
         for &byte in input {
             if self.valid_bytes.get(usize::from(byte)).is_none_or(|allowed| !allowed) {
-                return true; // Violation detected
+                return true;
             }
         }
 
-        false // All bytes are valid
+        false
     }
 }
 
@@ -196,7 +157,7 @@ impl Operator for ValidateByteRange {
 /// # Errors
 ///
 /// Returns an error if a byte value or range endpoint is outside 0 to 255.
-pub fn validate_byte_range(ranges: &str) -> Result<ValidateByteRange, String> {
+pub(crate) fn validate_byte_range(ranges: &str) -> Result<ValidateByteRange, String> {
     ValidateByteRange::new(ranges)
 }
 
@@ -205,21 +166,13 @@ pub fn validate_byte_range(ranges: &str) -> Result<ValidateByteRange, String> {
 /// Validates URL-encoded characters in the input string. Checks that percent-encoding
 /// follows proper format (%XX where X is a hexadecimal digit). Returns true if invalid
 /// encoding is detected (non-hex characters or incomplete sequences).
-///
-/// # Arguments
-///
-/// None. Operates on the target variable specified in the rule.
-///
-/// # Returns
-///
-/// `true` if invalid URL encoding is found (violation), `false` if encoding is valid.
 #[derive(Debug, Clone, Copy)]
 pub struct ValidateUrlEncoding;
 
 impl Operator for ValidateUrlEncoding {
     fn evaluate(&self, _tx: &Transaction, input: &[u8], _out: &mut Outputs) -> bool {
         if input.is_empty() {
-            return false; // Empty input is valid
+            return false;
         }
 
         let mut i = 0;
@@ -231,37 +184,28 @@ impl Operator for ValidateUrlEncoding {
                     return true;
                 };
                 if !high.is_ascii_hexdigit() || !low.is_ascii_hexdigit() {
-                    return true; // Non-hexadecimal characters (violation)
+                    return true;
                 }
 
-                i = end; // Skip the %XX sequence
+                i = end;
             } else {
                 i += 1;
             }
         }
 
-        false // All percent encodings are valid
+        false
     }
 }
 
 /// Creates a new `validateUrlEncoding` operator.
-pub fn validate_url_encoding() -> ValidateUrlEncoding {
+pub(crate) fn validate_url_encoding() -> ValidateUrlEncoding {
     ValidateUrlEncoding
 }
 
 /// UTF-8 encoding validation operator.
 ///
 /// Checks whether the input is a valid UTF-8 encoded string. Detects encoding issues,
-/// malformed sequences, and overlong encodings. Useful for preventing UTF-8 validation
-/// attacks and ensuring proper character encoding.
-///
-/// # Arguments
-///
-/// None. Operates on the target variable specified in the rule.
-///
-/// # Returns
-///
-/// `true` if invalid UTF-8 encoding is found (violation), `false` if encoding is valid.
+/// malformed sequences, and overlong encodings.
 #[derive(Debug, Clone, Copy)]
 pub struct ValidateUtf8Encoding;
 
@@ -273,7 +217,7 @@ impl Operator for ValidateUtf8Encoding {
 }
 
 /// Creates a new `validateUtf8Encoding` operator.
-pub fn validate_utf8_encoding() -> ValidateUtf8Encoding {
+pub(crate) fn validate_utf8_encoding() -> ValidateUtf8Encoding {
     ValidateUtf8Encoding
 }
 
@@ -326,7 +270,7 @@ impl Operator for ValidateNid {
 /// # Errors
 ///
 /// If KIND is neither `cl` nor `us`, or REGEX isn't a valid regular expression.
-pub fn validate_nid(argument: &str) -> Result<ValidateNid, String> {
+pub(crate) fn validate_nid(argument: &str) -> Result<ValidateNid, String> {
     let invalid = || format!("invalid @validateNid argument: {argument:?}");
     let (kind, pattern) = argument.split_once(' ').ok_or_else(invalid)?;
     let kind = match kind {

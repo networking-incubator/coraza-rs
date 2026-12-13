@@ -69,14 +69,6 @@ impl fmt::Display for MacroError {
 impl std::error::Error for MacroError {}
 
 impl Macro {
-    /// Create an empty macro parameter.
-    pub fn empty() -> Self {
-        Self {
-            original: String::new(),
-            tokens: Vec::new(),
-        }
-    }
-
     /// Parse literal text and `%{VARIABLE.key}` references.
     ///
     /// # Errors
@@ -94,12 +86,8 @@ impl Macro {
         })
     }
 
-    /// Expand references from `tx`. An unset variable expands to an empty string.
-    pub fn expand(&self, tx: &Transaction) -> String {
-        self.expand_cow(tx).into_owned()
-    }
-
-    /// Expand references, borrowing the original text when the parameter is constant.
+    /// Expand references from `tx`, borrowing the original text when the parameter is constant. An unset variable
+    /// expands to an empty string.
     pub(crate) fn expand_cow(&self, tx: &Transaction) -> Cow<'_, str> {
         if !self.tokens.iter().any(|token| token.variable.is_some()) {
             return Cow::Borrowed(&self.original);
@@ -274,10 +262,10 @@ mod tests {
         let literal = Macro::new("caf\u{00e9} %").unwrap();
         assert!(matches!(empty.expand_cow(&tx), Cow::Borrowed("")));
         assert!(matches!(literal.expand_cow(&tx), Cow::Borrowed(_)));
-        assert_eq!(empty.expand(&tx), "");
-        assert_eq!(literal.expand(&tx), "caf\u{00e9} %");
+        assert_eq!(empty.expand_cow(&tx), "");
+        assert_eq!(literal.expand_cow(&tx), "caf\u{00e9} %");
         assert_eq!(
-            Macro::new("caf\u{00e9} %{TX.id}").unwrap().expand(&tx),
+            Macro::new("caf\u{00e9} %{TX.id}").unwrap().expand_cow(&tx),
             "caf\u{00e9} 42"
         );
     }
@@ -288,7 +276,7 @@ mod tests {
         tx.set_tx_variable("score", b"42");
         tx.set_request_method(b"POST");
 
-        assert_eq!(Macro::new("%{TX.SCORE}").unwrap().expand(&tx), "42");
+        assert_eq!(Macro::new("%{TX.SCORE}").unwrap().expand_cow(&tx), "42");
         assert_eq!(
             Macro::new("before%{TX.score}after").unwrap().expand_for_operator(&tx),
             "before42after"
@@ -296,7 +284,7 @@ mod tests {
         assert_eq!(
             Macro::new("method=%{REQUEST_METHOD} score=%{TX.score}")
                 .unwrap()
-                .expand(&tx),
+                .expand_cow(&tx),
             "method=POST score=42"
         );
     }
@@ -347,7 +335,7 @@ mod tests {
                 "[%{TX.v}%{TX.v}]%{TX.missing}",
             ] {
                 let parameter = Macro::new(text).unwrap();
-                let whole = parameter.expand(&tx);
+                let whole = parameter.expand_cow(&tx);
                 for max in 0..=whole.len() + 2 {
                     let kept = whole.get(..whole.floor_char_boundary(max)).unwrap_or_default();
                     assert_eq!(
@@ -363,9 +351,9 @@ mod tests {
     #[test]
     fn unset_variables_expand_to_empty_text() {
         let tx = Transaction::new("macro-test");
-        assert_eq!(Macro::new("%{TX.missing}").unwrap().expand(&tx), "");
+        assert_eq!(Macro::new("%{TX.missing}").unwrap().expand_cow(&tx), "");
         assert_eq!(
-            Macro::new("before%{TX.missing}after").unwrap().expand(&tx),
+            Macro::new("before%{TX.missing}after").unwrap().expand_cow(&tx),
             "beforeafter"
         );
     }

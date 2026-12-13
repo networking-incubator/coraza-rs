@@ -114,8 +114,6 @@ impl fmt::Display for DecodeError {
     }
 }
 
-impl std::error::Error for DecodeError {}
-
 /// Where [`Decoder::text`] stops
 #[derive(Clone, Copy, PartialEq)]
 enum TextEnd {
@@ -1202,7 +1200,7 @@ fn is_in_character_range(c: char) -> bool {
     matches!(c, '\u{09}' | '\u{0A}' | '\u{0D}' | '\u{20}'..='\u{D7FF}' | '\u{E000}'..='\u{FFFD}' | '\u{10000}'..)
 }
 
-/// Whether an ASCII byte cannot continue an XML name.
+/// Whether an ASCII byte can continue an XML name.
 fn is_name_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'_' | b':' | b'.' | b'-')
 }

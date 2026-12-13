@@ -20,14 +20,13 @@ const (
 	// defaultCheckResolveCommand reports the Go engine identity as JSON from
 	// the isolated Go benchmark module.
 	defaultCheckResolveCommand = "go run ./cmd/checkresolve"
-	// defaultParityCommand is the correctness parity runner added by the
-	// parity work package. The coordinator appends --workloads.
+	// defaultParityCommand is the correctness parity runner. The coordinator
+	// appends --workloads.
 	defaultParityCommand = "go run ./cmd/parity"
 	// defaultRustBuildCommand builds the Rust driver once and emits cargo
 	// artifact messages so the coordinator can find the executable.
 	defaultRustBuildCommand = "cargo build --locked --release -p coraza --bench coraza_workload --message-format=json"
-	// defaultGoDriverPackage is the Go timing driver package. The timing mode
-	// lands with the Go workload consumer.
+	// defaultGoDriverPackage is the Go timing driver package.
 	defaultGoDriverPackage = "./cmd/bench"
 	// defaultGoDriverBinary is the file name built under the run directory.
 	defaultGoDriverBinary = "coraza-go-driver"

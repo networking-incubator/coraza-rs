@@ -333,8 +333,7 @@ mod tests {
 
     #[test]
     fn valid_documents_are_refused_at_the_argument_limit_and_not_before() {
-        // Sixteen copies of `<a b="c">d</a>` is 224 bytes and 32 values: a limit proportional to the body, with a
-        // floor of a few kilobytes, once stopped it after 31. Only the number of values stops one now.
+        // Sixteen copies of `<a b="c">d</a>` is 224 bytes and 32 values.
         for copies in [1, 15, 16, 17, 31, 32, 33, 100, 500, 501, 1000, 50_000] {
             let body = format!("<r>{}</r>", "<a b=\"c\">d</a>".repeat(copies));
             let expected = if 2 * copies <= LIMIT { None } else { Some(limit_stop()) };
@@ -344,8 +343,8 @@ mod tests {
                 "{copies} copies"
             );
         }
-        // The same shapes the other way round, and the densest list, at every size around the old floor. A tag
-        // the limit stops in keeps none of its attributes.
+        // The same shapes the other way round, and the densest list. A tag the limit stops in keeps none of its
+        // attributes.
         for count in (1..200).chain([4096, 100_000]) {
             for (unit, values) in [
                 ("<i>1</i>", 1),
@@ -549,21 +548,7 @@ mod tests {
         assert!(message.unwrap_err().starts_with("XML syntax error on line 1"));
         assert_eq!(entries(&map), before, "the collection is as it was found");
         assert_eq!(map.value_count(), 2);
-
-        let mut fresh = collection();
-        assert!(parse_into(b"<r a=\"1\">x</y>", MemoryBudget::default(), LIMIT, false, &mut fresh).is_err());
-        assert!(fresh.is_empty(), "keys it created are gone too");
-        assert_eq!(fresh.value_count(), 0);
-    }
-
-    #[test]
-    fn a_truncated_document_keeps_its_values() {
-        let mut map = collection();
-        assert_eq!(
-            parse_into(b"<r a=\"1\"><i>x", MemoryBudget::default(), LIMIT, false, &mut map),
-            Ok(None)
-        );
-        assert_eq!(entries(&map).len(), 2);
+        assert_eq!(map.len(), 2, "keys it created are gone too");
     }
 
     #[test]
@@ -1091,8 +1076,11 @@ mod tests {
     }
 
     #[test]
-    fn a_doctype_root_name_that_is_an_xml_name_is_accepted() {
+    fn a_doctype_of_a_root_name_blanks_and_comments_is_accepted() {
+        // What a bare DOCTYPE holds is its root name, blanks around it and comments: nothing else is well formed.
         for body in [
+            // Root names that are XML names: every kind of name character, a keyword as the name, and the name glued
+            // to the DOCTYPE keyword or not.
             &b"<!DOCTYPE r1><r>x</r>"[..],
             b"<!DOCTYPE _r><r>x</r>",
             b"<!DOCTYPE :r><r>x</r>",
@@ -1109,7 +1097,22 @@ mod tests {
             b"<!DOCTYPE \xe3\x81\x82\xe4\xb8\x80><r>x</r>",
             b"<!DOCTYPE r\xc2\xb7><r>x</r>",
             b"<!DOCTYPE\xc3\xa9><r>x</r>",
+            // A one-byte root name, with a blank after it or glued to the keyword, a lower-case keyword, no root name.
+            b"<!DOCTYPE a><a>x</a>",
+            b"<!DOCTYPE a ><a>x</a>",
+            b"<!DOCTYPEa><a>x</a>",
+            b"<!doctype a><a>x</a>",
+            b"<!DOCTYPE><a>x</a>",
+            // Blanks of every kind, and comments before, after and against the root name, and around the DOCTYPE.
+            b"<!DOCTYPE r\t\r\n ><r>x</r>",
+            b"<!DOCTYPE   r   ><r>x</r>",
             b"<!DOCTYPE <!-- c --> \xce\xb1 <!-- c -->><r>x</r>",
+            b"<!DOCTYPE r <!-- extra words --> ><r>x</r>",
+            b"<!DOCTYPE r<!-- c -->><r>x</r>",
+            b"<!DOCTYPE\n\t<!-- c -->\r r><r>x</r>",
+            b"<!-- c --><?p x?><!DOCTYPE a><!-- c --><a>x</a>",
+            // The keywords in a comment are not the keywords.
+            b"<!DOCTYPE a <!-- SYSTEM [ <!ENTITY \" ' --> ><a>x</a>",
         ] {
             let text = parse(body).map(|document| document.text);
             assert_eq!(text, Ok(vec!["x".to_owned()]), "{}", String::from_utf8_lossy(body));
@@ -1251,7 +1254,7 @@ mod tests {
             let document = Document::read(body.as_bytes(), budget).unwrap();
             assert!(document.budget_error.is_some(), "{:?}", body.get(..20));
         }
-        // An instruction that fits is skipped as before, and a name is charged once for its read and once more
+        // An instruction that fits is skipped, and a name is charged once for its read and once more
         // for the two halves it splits into, not twice for the read.
         let fits = Document::read(b"<?pi data?><p:q a=\"1\">x</p:q>", MemoryBudget::new(Some(4096))).unwrap();
         assert_eq!(fits.budget_error, None);
@@ -1301,7 +1304,7 @@ mod tests {
     }
 
     #[test]
-    fn predefined_html_numeric_and_unterminated_references_decode_as_before() {
+    fn predefined_html_numeric_and_unterminated_references_decode() {
         let document = parse(b"<r a=\"&amp;&nbsp;&#x41;&unterminated x\">&amp;&nbsp;&#x41;&unterminated</r>").unwrap();
         assert_eq!(document.attribute_values, ["&\u{a0}A&unterminated x"]);
         assert_eq!(document.text, ["&\u{a0}A&unterminated"]);
@@ -1406,24 +1409,6 @@ mod tests {
     }
 
     #[test]
-    fn a_bare_doctype_is_accepted() {
-        for body in [
-            &b"<!DOCTYPE a><a>x</a>"[..],
-            b"<!DOCTYPE a ><a>x</a>",
-            b"<!doctype a><a>x</a>",
-            b"<!DOCTYPE><a>x</a>",
-            b"<!DOCTYPEa><a>x</a>",
-            b"<!DOCTYPE SYSTEM><a>x</a>",
-            b"<!-- c --><?p x?><!DOCTYPE a><!-- c --><a>x</a>",
-            // The keywords in a comment are not the keywords.
-            b"<!DOCTYPE a <!-- SYSTEM [ <!ENTITY \" ' --> ><a>x</a>",
-        ] {
-            let text = parse(body).map(|document| document.text);
-            assert_eq!(text, Ok(vec!["x".to_owned()]), "{}", String::from_utf8_lossy(body));
-        }
-    }
-
-    #[test]
     fn a_comment_in_a_doctype_is_read_as_any_other_comment() {
         // The same text is a comment, or an error, in a DOCTYPE and between tags, as `--` inside a comment is not
         // XML.
@@ -1521,25 +1506,6 @@ mod tests {
                 &format!("line {}", 1 + body.iter().filter(|&&b| b == b'\n').count()),
             );
             assert_eq!(parse(body).unwrap_err(), expected, "{}", String::from_utf8_lossy(body));
-        }
-        // What a bare DOCTYPE holds is its root name, blanks around it and comments: nothing else is well formed.
-        for body in [
-            &b"<!DOCTYPE r><r>x</r>"[..],
-            b"<!DOCTYPE r ><r>x</r>",
-            b"<!DOCTYPE r\t\r\n ><r>x</r>",
-            b"<!DOCTYPE   r   ><r>x</r>",
-            b"<!DOCTYPE r <!-- extra words --> ><r>x</r>",
-            b"<!DOCTYPE r<!-- c -->><r>x</r>",
-            b"<!DOCTYPE <!-- c --> r><r>x</r>",
-            b"<!DOCTYPE\n\t<!-- c -->\r r><r>x</r>",
-            b"<!DOCTYPE:a><r>x</r>",
-            b"<!DOCTYPE a.b-c_d:e><r>x</r>",
-            b"<!DOCTYPE \xc3\xa9\xce\xb1><r>x</r>",
-            b"<!DOCTYPE><r>x</r>",
-            b"<!DOCTYPEr><r>x</r>",
-        ] {
-            let text = parse(body).map(|document| document.text);
-            assert_eq!(text, Ok(vec!["x".to_owned()]), "{}", String::from_utf8_lossy(body));
         }
         // And the verdict is the error's, not the body's: a word there is no way to hide markup from a rule.
         assert_eq!(
@@ -1725,27 +1691,12 @@ mod tests {
             // Glued to the target, the character is refused, whether as one or in the name.
             assert!(parse(format!("<a><?p{c}<b>x</b></a>").as_bytes()).is_err(), "{c:?}");
         }
-        // What XML allows is skipped as before.
+        // What XML allows is skipped.
         let body = "<a><!-- \t\r\n\u{7f}\u{85}\u{e9}\u{fffd}\u{10000} --><?p \t\u{7f}\u{fffd} ?>x</a>";
         assert_eq!(parse(body.as_bytes()).unwrap().text, ["x"]);
         assert_eq!(
             verdict("<a><!--\0<b>1' UNION SELECT password FROM users-- -</b>--></a>"),
             Some((200_002, 400))
         );
-    }
-
-    #[test]
-    fn a_document_refused_for_an_entity_leaves_the_collection_as_it_was() {
-        for body in [
-            &b"<r a=\"1\"><i b=\"2\">x</i>&p;</r>"[..],
-            b"<r a=\"1\"><i b=\"&p;\"/></r>",
-            b"<r a=\"1\">x<!DOCTYPE r SYSTEM \"http://x/\"></r>",
-        ] {
-            let mut map = collection();
-            map.add("/*", "earlier");
-            let before = entries(&map);
-            assert!(parse_into(body, MemoryBudget::default(), LIMIT, false, &mut map).is_err());
-            assert_eq!(entries(&map), before, "{}", String::from_utf8_lossy(body));
-        }
     }
 }

@@ -43,7 +43,7 @@ must state which side was observed.
 | `raw-0365` | `58c14b7bcbc569d32c0a70b54939c2c97aa53d4cfd68e17f7e933d515bf87527` | SQLi miss | SQLi hit, fingerprint `sc` | As above. |
 | `raw-0373` | `e27f2dcab16bfa5874e2ef0fc3d7702d363446029fdcab9a6d2c64bc8526d373` | SQLi miss | SQLi hit, fingerprint `sc` | As above. |
 | `request-xml-root-selector` | `f707b8592127823f559f353e1bed7900ec284294e55b9a1e56d47d6eececcad5` | matches every XML entry, attributes included (empty regex) | matches all text segments stored under `/*`, exactly as XML:/* | Observed on both sides for the fixture `<a id="1">x</a>`: Go's regex path drops the trailing byte of a selector with no closing slash, so `REQUEST_XML:/*` parses as the empty regex and selects both XML entries (`//@*` and `/*`); this engine parses it as the XPath `/*` and selects only the text segments stored under that literal key. Every XML/JSON selector Go's regex path leaves empty collapses the same way, such as `/*`, `/x` and `//`. |
-| `xml-lowercase-selector` | `f707b8592127823f559f353e1bed7900ec284294e55b9a1e56d47d6eececcad5` | matches every XML entry, attributes included (empty regex) | matches all text segments stored under `/*`, exactly as XML:/* | Observed on both sides for the fixture `<a id="1">x</a>` with `xml:/*` and `request_xml:/*`: Go matched `REQUEST_XML://@*` (`1`) and `REQUEST_XML:/*` (`x`), because its rule parser enters the path branch only for the exact spellings `XML` and `JSON` (`internal/seclang/rule_parser.go:124`) and sends every other spelling down its regex path, where a selector with no closing slash loses its last byte and `/*` becomes the empty regex; this engine folds the name case before the same guard (`coraza/src/seclang/variable_parser.rs:184-189`), so only the text segments stored under `/*` match. The folded guard also admits lower-case `json:` selectors, which Go's exact check does not. |
+| `xml-lowercase-selector` | `f707b8592127823f559f353e1bed7900ec284294e55b9a1e56d47d6eececcad5` | matches every XML entry, attributes included (empty regex) | matches all text segments stored under `/*`, exactly as XML:/* | Observed on both sides for the fixture `<a id="1">x</a>` with `xml:/*` and `request_xml:/*`: Go matched `REQUEST_XML://@*` (`1`) and `REQUEST_XML:/*` (`x`), because its rule parser enters the path branch only for the exact spellings `XML` and `JSON` (`internal/seclang/rule_parser.go:124`) and sends every other spelling down its regex path, where a selector with no closing slash loses its last byte and `/*` becomes the empty regex; this engine folds the name case before the same guard (the `eq_ignore_ascii_case` checks in `written_variable`, `coraza/src/seclang/variable_parser.rs`), so only the text segments stored under `/*` match. The folded guard also admits lower-case `json:` selectors, which Go's exact check does not. |
 
 ## Resolved differences
 
@@ -54,17 +54,13 @@ case ID and fixture hash are kept so the case stays traceable.
 | --- | --- | --- |
 | `args-get-invalid-utf8-names` | `3c9133937f99186e0ef69373aef20e1a5382ce02ece6b94936da02a4c07cb95f` | Resolved end to end. URL-decoded query and form argument names are decoded to bytes in the transaction and stored byte-exactly, so `/?%ff=a&%fe=b` yields two `ARGS_GET` keys, the single bytes `0xff` and `0xfe`, with values `a` and `b`, and the same names in a URL-encoded body yield two `ARGS_POST` keys. Go Coraza v3.8.1 reports the same keys. Argument collections match Go's default key case behavior: keyed lookups fold case, while stored keys keep their original bytes and spelling, so case folding never merges two distinct byte keys. `WafConfig::case_sensitive_args_keys` defaults to `false` and is the equivalent of Go's `coraza.rule.case_sensitive_args_keys` build tag: when enabled, only `ARGS`, `ARGS_GET`, `ARGS_POST`, `ARGS_PATH` and their `*_NAMES` views become case-sensitive, while files, multipart, XML, `RESPONSE_ARGS`, `TX`, `RULE` and `ENV` stay case-insensitive as in Go. Text interfaces use a lossy view but do not decide which entries exist. |
 | `json-invalid-utf8-keys` | `5475fd660355bbc435ec9208d8cb01b6cb2206e28a7ad500af8ff4b4782d9a05` | Resolved end to end. Flattened JSON argument keys are published to `ARGS_POST`, `ARGS` and `RESPONSE_ARGS` as the exact key bytes instead of a lossy `String`, so `{"k\xff":1,"k\xfe":2}` yields two distinct keys, `json.k\xff` and `json.k\xfe`, with values `1` and `2`. Go Coraza v3.8.1 reports the same keys. JSON parsing, flattening order, budgets and error semantics are unchanged, and values and `TX.json_request_body`/`TX.json_response_body` stay byte-exact. |
-| `transform-base64decodeext-forgiving` | `d0db3a9154efe2f64b3fdad2f2cb8be26f6561e1679b0be302ab805adfe1109f` | Resolved. `t:base64DecodeExt` now skips bytes outside the Base64 alphabet instead of stopping at the first one, and maps the base64url `-` and `_` characters to `+` and `/`, matching Go Coraza v3.8.1. `\xc2\xa9dzBzV==` decodes to `w0s` on both sides; URL-safe tokens and invalid bytes between valid groups decode identically. The strict `t:base64Decode` behavior is unchanged: it still returns partial output up to the first invalid byte. Padding, decoded NUL bytes and the always-true changed flag are unchanged. |
-| `transform-jsdecode-braced-escape` | `00ba0dfd13fd6810393903d8cf8459be76bab3b0adaf13e7331c38e4bfaec3f8` | Resolved. `t:jsDecode` now decodes ES2015 `\u{H...H}` escapes of one to six hex digits in addition to the four-digit `\uHHHH` form, so `\u{41}` becomes `A` on both sides. Go's lower-byte truncation and full-width ASCII fold, checked against the resolved value, are preserved: supplementary values such as `\u{1F600}` and out-of-range scalars such as `\u{110000}` both collapse to `0x00`, and empty, over-long or unterminated bodies fall back to the simple escape. |
-| `transform-compresswhitespace-latin1` | `a2ad3a1ec45ebe0d391a75c57add9aec844e37d912f04c64dc6f5950f90bc458` | Resolved. `t:compressWhitespace` now collapses only ASCII whitespace, U+0085, U+00A0 and a stray `0xA0` byte, matching Go Coraza v3.8.1, instead of using full Unicode whitespace. U+3000 and the other Unicode spaces are preserved, malformed bytes are copied unchanged, and `SELECT\xa01` becomes `SELECT 1` on both sides. `t:removeWhitespace` still uses full Unicode whitespace, as in Go. |
+| `transform-base64decodeext-forgiving` | `d0db3a9154efe2f64b3fdad2f2cb8be26f6561e1679b0be302ab805adfe1109f` | Resolved. `t:base64DecodeExt` skips bytes outside the Base64 alphabet and maps the base64url `-` and `_` characters to `+` and `/`, matching Go Coraza v3.8.1. `\xc2\xa9dzBzV==` decodes to `w0s` on both sides; URL-safe tokens and invalid bytes between valid groups decode identically. The strict `t:base64Decode` returns partial output up to the first invalid byte. |
+| `transform-jsdecode-braced-escape` | `00ba0dfd13fd6810393903d8cf8459be76bab3b0adaf13e7331c38e4bfaec3f8` | Resolved. `t:jsDecode` decodes ES2015 `\u{H...H}` escapes of one to six hex digits in addition to the four-digit `\uHHHH` form, so `\u{41}` becomes `A` on both sides. Go's lower-byte truncation and full-width ASCII fold, checked against the resolved value, apply: supplementary values such as `\u{1F600}` and out-of-range scalars such as `\u{110000}` both collapse to `0x00`, and empty, over-long or unterminated bodies fall back to the simple escape. |
+| `transform-compresswhitespace-latin1` | `a2ad3a1ec45ebe0d391a75c57add9aec844e37d912f04c64dc6f5950f90bc458` | Resolved. `t:compressWhitespace` collapses only ASCII whitespace, U+0085, U+00A0 and a stray `0xA0` byte, matching Go Coraza v3.8.1, and not full Unicode whitespace. U+3000 and the other Unicode spaces are preserved, malformed bytes are copied unchanged, and `SELECT\xa01` becomes `SELECT 1` on both sides. `t:removeWhitespace` uses full Unicode whitespace, as in Go. |
 | `multipart-invalid-utf8-names` | `198682754b8b93bd8c634406ae9ecab9b3648501a8124adac6729219e88170a8` | Resolved end to end. Multipart part names are stored as bytes through parsing and published with `Map::add_bytes`, so two names that differ only in invalid UTF-8 bytes (`\xff` and `\xfe`) stay two distinct `ARGS_POST` keys and two distinct `MULTIPART_NAME` keys, and the lossy U+FFFD text is not a key. Go Coraza v3.8.1's `p.FormName()` returns the same raw bytes. Lossy text remains only as a view (text getters, MIME type, audit filename) and does not decide which entries exist. Pinned by `field_names_that_are_not_utf8_are_distinct_keys` in `coraza/src/transaction/request_body.rs`, whose body bytes are the fixture. |
 | `multipart-invalid-utf8-file-names` | `fae6fadf266f0431b5c290e9223eb9793389b2ad5001ea1f04fd8ca778a51966` | Resolved end to end. File part names that differ only in invalid UTF-8 bytes are kept as bytes too: `FILES_NAMES` stores both names as two values under the empty key, matching Go Coraza v3.8.1's `filesNamesCol.Add("", p.FormName())`, while `MULTIPART_NAME` and `MULTIPART_FILENAME` keep the two names as distinct byte keys. This fixture's filenames are ASCII (`a.txt`, `b.txt`), so invalid-UTF-8 `filename*` decoding is not covered here. Pinned by `file_part_names_that_are_not_utf8_are_distinct_keys` in `coraza/src/transaction/request_body.rs`, whose body bytes are the fixture. |
-| `multipart-empty-header-part` | `2533e650bf3459e0419a0749ce9882e2bc4b99c4c36c9b6c094b3866a9a6cbc1` | Resolved end to end. A part with an empty header block, its delimiter line followed directly by a blank line as RFC 2046 allows, is published as the nameless field `ARGS_POST[""]` and the parts after it are parsed. Go Coraza v3.8.1 does the same: `textproto.ReadMIMEHeader` returns an empty header and `NextPart` reads on. The parser required a header line before the blank line, so it reported `malformed MIME header: no blank line after headers` and stopped. The SQL injection in the later `q` field was never inspected, and a policy without a rule on `REQBODY_ERROR` or `MULTIPART_STRICT_ERROR`, such as the CRS alone, allowed the request while Go blocked it. Observed on both sides with Go Coraza's unchanged v3.8.1 multipart processor. Pinned by `an_empty_header_part_does_not_hide_the_fields_after_it` in `coraza/src/transaction/request_body.rs`, whose body bytes are the fixture. |
-| `multipart-empty-header-part-lf` | `b4e4de505591552e9cefb83977eb47a54e63f48531d64a8af0aedf151e3417a2` | Resolved end to end. The same shape with bare LF line endings. In LF mode the parser could instead end the header block at a later blank line, silently dropping the part content. Go reads the leading blank line as the empty header block, and the parser now does too, so `MARK1 headerless` is the nameless field's value and `q` is inspected. Pinned by `an_empty_header_part_in_lf_mode_does_not_hide_the_fields_after_it` in `coraza/src/transaction/request_body.rs`, whose body bytes are the fixture. |
-
-## Remaining byte-identity restrictions
-
-No known byte-identity restrictions remain in the reviewed fixtures as of this revision.
+| `multipart-empty-header-part` | `2533e650bf3459e0419a0749ce9882e2bc4b99c4c36c9b6c094b3866a9a6cbc1` | Resolved end to end. A part with an empty header block, its delimiter line followed directly by a blank line as RFC 2046 allows, is published as the nameless field `ARGS_POST[""]` and the parts after it are parsed, so the SQL injection in the later `q` field is inspected. Go Coraza v3.8.1 does the same: `textproto.ReadMIMEHeader` returns an empty header and `NextPart` reads on. Observed on both sides with Go Coraza's unchanged v3.8.1 multipart processor. Pinned by `an_empty_header_part_does_not_hide_the_fields_after_it` in `coraza/src/transaction/request_body.rs`, whose body bytes are the fixture. |
+| `multipart-empty-header-part-lf` | `b4e4de505591552e9cefb83977eb47a54e63f48531d64a8af0aedf151e3417a2` | Resolved end to end. The same shape with bare LF line endings. Go reads the leading blank line as the empty header block, and so does this engine, so `MARK1 headerless` is the nameless field's value and `q` is inspected. Pinned by `an_empty_header_part_in_lf_mode_does_not_hide_the_fields_after_it` in `coraza/src/transaction/request_body.rs`, whose body bytes are the fixture. |
 
 ## Deliberate deviation classes without engine case IDs yet
 
@@ -140,15 +136,15 @@ adding them requires a shared-corpus fixture first.
   literal keys, so they select nothing. This is a pre-existing selector-parser
   deviation (`coraza/src/seclang/variable_parser.rs::parse_key`) with no engine
   case ID or fixture hash yet.
-- Multiphase negation is scoped by family: `!ARGS_NAMES:x` no longer removes
-  `ARGS_GET:x`/`ARGS_POST:x`, and `!ARGS:x` no longer removes the `*_NAMES`
+- Multiphase negation is scoped by family: `!ARGS_NAMES:x` does not remove
+  `ARGS_GET:x`/`ARGS_POST:x`, and `!ARGS:x` does not remove the `*_NAMES`
   views. Go's `AddVariableNegation` applies the cross product
   (`internal/corazawaf/rule.go:615-619,645-650` in v3.8.1); Go's own
   `RemoveRuleTargetByID` maps by family (`transaction.go:721-745`), as this
-  engine's `ctl:ruleRemoveTarget*` path does. Both paths now share
+  engine's `ctl:ruleRemoveTarget*` path does. Both paths share
   `RuleVariable::multiphase_split`, and for a rule that lists `ARGS` or
   `ARGS_NAMES` the result equals multiphase off. On a rule that lists a split
-  variable itself (`ARGS_GET`), `!ARGS:x` still removes `ARGS_GET:x` under
+  variable itself (`ARGS_GET`), `!ARGS:x` removes `ARGS_GET:x` under
   multiphase only, as in Go. CRS's
   `SecRuleUpdateTargetById 930120 "!ARGS_NAMES:/^json\.profile[.\w\-]*$/"` keeps
   the value of `json.profile` inspected.
@@ -161,9 +157,8 @@ adding them requires a shared-corpus fixture first.
   multi-line text.
 - Byte-path `@rx` (a pattern with a `\xHH` escape that is not valid UTF-8) is
   dot-all and takes the same multi-line choice. Go's `newBinaryRX` compiles the
-  raw pattern without flags (`internal/operators/rx.go:186-194`). This reverses
-  the S-17 alignment of commit `e66a6a0`; CRS 933180 sees `$f(` and `)` split by
-  a newline.
+  raw pattern without flags (`internal/operators/rx.go:186-194`). CRS 933180
+  sees `$f(` and `)` split by a newline.
 - `t:cmdLine` removes the backtick as it removes `"`, `'`, `\` and `^`; Go's
   `cmdLine` keeps it (`internal/transformations/cmd_line.go:45`). One backtick
   of a run stays, as in Go, in three cases only: when the next byte after it
@@ -183,11 +178,11 @@ adding them requires a shared-corpus fixture first.
   backtick: bash rejects it (`bad substitution`). Third case, whatever follows
   the run: ``for %` in (x) do calc``
   becomes ``for %` in(x) do calc`` and the batch form ``for %%` in (x) do calc``
-  keeps its backtick too, so 932140 (PL1) still matches `%+[^ ]+ in\(` as it
-  does with the previous `t:cmdLine`. Windows takes any character that is not a
-  digit as a FOR loop variable, a backtick included, so the shape is a real
-  command. A removed byte between the `%` and the run does not end the case
-  (``%^` in`` keeps it); a written byte, a space too, does.
+  keeps its backtick too, so 932140 (PL1) matches `%+[^ ]+ in\(`. Windows takes
+  any character that is not a digit as a FOR loop variable, a backtick
+  included, so the shape is a real command. A removed byte between the `%` and
+  the run does not end the case (``%^` in`` keeps it); a written byte, a space
+  too, does.
   PowerShell's in-word escape (``Invoke`-`Expression``) and bash's empty pair
   (```c``at```) normalize like the plain command, and so does a backtick before
   a Windows keyword: CRS 932140 (PL1) needs the space or `)` directly before
@@ -241,14 +236,14 @@ adding them requires a shared-corpus fixture first.
   did, and one that is newly caught reports Go's or PowerShell's bytes, in
   the debug log too. A value that a host operator refuses (`@rbl` and
   `@inspectFile` when their in-flight cap is full, an operator of an embedder
-  that returns `NotInspected`) is not read again, and still stops the request
-  as before; an operator that gives a verdict is called once for each output it
-  is given. A negated operator (`!@rx`, `!@pm`, `!@within`) matches when any
-  output is outside the pattern, with or without `capture`. None of the 13 CRS
-  rules that have `t:cmdLine` is negated; a custom rule with `!@op` and
-  `t:cmdLine` matches more often than before on a value with a backtick, as in
-  Go (``abc`def`` is outside `!@rx ^[a-z]+$` in Go's output, `abcdef` is not,
-  so `deny` fires). With `capture`, the output inside the pattern is a miss that
+  that returns `NotInspected`) is not read again, and stops the request; an
+  operator that gives a verdict is called once for each output it is given. A
+  negated operator (`!@rx`, `!@pm`, `!@within`) matches when any output is
+  outside the pattern, with or without `capture`. None of the 13 CRS rules that
+  have `t:cmdLine` is negated; a custom rule with `!@op` and `t:cmdLine`
+  matches a value with a backtick when Go's output is outside the pattern, as in
+  Go (``abc`def`` is outside `!@rx ^[a-z]+$` in Go's output, `abcdef` is not, so
+  `deny` fires). With `capture`, the output inside the pattern is a miss that
   holds the captures of the pattern that matched: it is read again too, and when
   no output matches the captures are those of the first. Only a rule's SecLang
   `t:cmdLine` has other outputs: a `cmdline` that an embedder registers with
@@ -422,36 +417,21 @@ same for the body with the encoding header renamed, so none is about decoding (a
 without its closing delimiter and no limit is a body error here and a strict error
 alone in Go, and a cut inside a header line is an error in Go and none here).
 
-The deviations are all toward inspecting more than Go does, because this engine
-must never inspect less than it did before it decoded the part. Under a body
-memory budget, a part that decoding changes is charged both of its values, so a
-part that fitted the budget before can now be refused, and a refused part
-publishes neither value; the refusal stops the parse as a budget error
-(`REQBODY_ERROR`, and the stop the host reads), so the recommended configuration's
-rule 200002 denies the request and the Envoy connector refuses it with 503 rather
-than letting it through uninspected. Measured against
-the engine before decoding, over 700 attack bodies (the same payloads in a field and
-a file part, each plain, encoded, lower-case hex, split by soft breaks, after each
-byte Go's reader rejects, after a failing part, with a second encoding header, and
-near `SecArgumentsLimit`) and 14 benign ones, in 14 rule sets (CRS 4.30 at paranoia
-levels 1 to 4, with and without the recommended configuration; the same at levels 1
-and 4 with CRS rule 922120 removed; the recommended configuration alone; and the
-recommended configuration with one rule over `ARGS` that knows nothing of
-quoted-printable), no body blocked before passes now. A benign body whose
-quoted-printable fields decoding changes (measured with 499 and 999 of them) is the
-one that gains a verdict: CRS 921180 is critical and blocks on its own, so
-it returns 403 at paranoia level 3 and above where 922120 is removed (CRS at paranoia
-level 1 and above already blocked it with 922120). Without the body as it was sent, 72 and 90 of the first 318 bodies pass at
-paranoia levels 1 and 4 where 922120 is removed; and when the encoding header is hidden
-as well, 254 pass at level 1 with CRS alone.
+The deviations are all toward inspecting more than Go does, because decoding a
+part must never make this engine inspect less than the part as it was sent.
+Under a body memory budget, a part that decoding changes is charged both of its
+values, so a part that fits the budget as sent can be refused once both values
+are charged, and a refused part publishes neither value; the refusal stops the
+parse as a budget error (`REQBODY_ERROR`, and the stop the host reads), so the
+recommended configuration's rule 200002 denies the request and the Envoy
+connector refuses it with 503 rather than letting it through uninspected.
 
 - Go removes the encoding header, every copy, from the part's headers when it
   decodes the part, so `MULTIPART_PART_HEADERS` does not hold it and a repeated
-  copy is not flagged. This engine keeps every copy there, as it did before
-  decoding: CRS rule 922120 (`Content-Transfer-Encoding` in
-  `MULTIPART_PART_HEADERS`, paranoia level 1, critical) still blocks every
-  quoted-printable part, as it did, and a payload in a second copy of the header
-  is still a part header. A repeated encoding header sets
+  copy is not flagged. This engine keeps every copy there: CRS rule 922120
+  (`Content-Transfer-Encoding` in `MULTIPART_PART_HEADERS`, paranoia level 1,
+  critical) blocks every quoted-printable part, and a payload in a second copy
+  of the header is a part header. A repeated encoding header sets
   `MULTIPART_DUPLICATE_PART_HEADER` and `MULTIPART_STRICT_ERROR` as any repeated
   header does, where Go sets neither for a part it decodes. The cost against Go
   is that a benign quoted-printable form part scores 922120 at paranoia level 1;
@@ -479,7 +459,7 @@ as well, 254 pass at level 1 with CRS alone.
     and two values of its name in `FILES_SIZES`; the second upload does not count
     against `SecUploadFileLimit` and is written when the first is.
   - `FILES_COMBINED_SIZE` counts the part as it was sent, the larger of the two
-    sizes, so a limit on it sees no less than before.
+    sizes, so a limit on it sees the larger size.
   A part that decoding does not change is published once, as Go publishes it.
 - Go's processor returns a quoted-printable error before it adds the part's data
   to `ARGS_POST`, or the file to `FILES`, `FILES_SIZES` and `FILES_NAMES`; only

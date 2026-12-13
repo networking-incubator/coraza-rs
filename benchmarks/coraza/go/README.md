@@ -4,10 +4,6 @@ Isolated Go side of the local Go-versus-Rust Coraza comparison. This is a
 self-contained Go module with its own `go.mod` and `go.sum`, separate from
 `ftw-runner` and from the Cargo workspace.
 
-This wave provides resolution checks, the lifecycle, the shared workload
-consumer, the correctness parity runner and the timing driver. It makes no
-speed claim.
-
 ## Inputs
 
 | Input | Value |
@@ -42,10 +38,11 @@ module root.
 
 Go 1.26 test binaries omit dependency build info: `go version -m` records only
 `path` and `mod`, with no `dep` lines, so `debug.ReadBuildInfo` in a `go test`
-binary cannot see the linked engine. Tests therefore check module resolution
-only. `cmd/checkresolve` is a command binary, whose build info does record
-dependencies, and it checks the linked engine. `make go-harness-check` runs both
-checks.
+binary cannot see the linked engine. `TestBuildInfoMatchesResolution` checks the
+linked engine when build info lists dependencies and otherwise skips with a
+message, so the tests check module resolution only. `cmd/checkresolve` is a
+command binary, whose build info does record dependencies, and it checks the
+linked engine. `make go-harness-check` runs both checks.
 
 To assess a local checkout, a coordinator generates an alternate module file
 with the directory replace and runs with `GOFLAGS=-modfile=local.mod`. The
@@ -72,17 +69,10 @@ A binary without the stamps, one built from a different directory or revision,
 or one built from a dirty checkout fails the local profile. The run-time check
 also rejects a checkout with modified tracked files.
 
-`TestBuildInfoMatchesResolution` also inspects `debug.ReadBuildInfo`, so it
-checks the engine actually linked into the test binary rather than only what
-the module file declares. When build info has no dependencies, as with Go 1.26
-test binaries, the test skips with a message: module resolution is still
-covered by the other tests, and `cmd/checkresolve` covers the linked-engine
-check for that toolchain.
-
 ## Layout
 
-- `lifecycle.go`: `Engine` and `Run`, the single lifecycle used by validation
-  and timing modes.
+- `lifecycle.go`: `Engine`, one compiled policy, and `drive`, the lifecycle
+  that `RunCase` (validation) and `RunTimed` (timing) both run.
 - `workload.go`: shared workload loader and validator.
 - `outcome.go`: outcome document types, observation, comparison and NDJSON I/O.
 - `resolve.go`: profile detection, pinned revision for the local profile,
@@ -105,8 +95,9 @@ check for that toolchain.
 ## Lifecycle contract
 
 `bench.New(directives)` compiles the policy once, outside any timed section.
-`(*Engine).Run` then creates one transaction, drives phases 1 to 5 in the same
-order as Coraza's HTTP middleware, calls `ProcessLogging`, and closes the
+`RunCase` (validation and parity) and `RunTimed` (timing) then each create one
+transaction, drive phases 1 to 4 through the shared `drive` in the same order as
+Coraza's HTTP middleware, call `ProcessLogging` for phase 5, and close the
 transaction. An interruption ends that unit of work, matching server behavior.
 `(*Engine).Close` releases cached compiled patterns.
 

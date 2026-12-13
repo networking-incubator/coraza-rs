@@ -1,9 +1,8 @@
 # Go Coraza operator corpus
 
-These 29 JSON files are the operator test corpus of Go Coraza v3.8.1, copied
-verbatim from
-`internal/operators/testdata` in
-`github.com/corazawaf/coraza/v3@v3.8.1`.
+These 29 JSON files are the operator test corpus of Go Coraza, copied verbatim
+from `internal/operators/testdata` in `github.com/corazawaf/coraza/v3` at the
+version `../go_profiles/exporter/go.mod` pins.
 
 They are unmodified: every file is byte-identical to the upstream copy. They are
 hand-written test data, not generated output. To refresh them for a new Go

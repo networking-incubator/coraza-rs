@@ -17,7 +17,6 @@
 #![expect(clippy::tests_outside_test_module, reason = "integration test binary")]
 #![expect(
     clippy::expect_used,
-    clippy::panic,
     reason = "test assertions fail the test with the invalid fixture context"
 )]
 #![expect(clippy::indexing_slicing, reason = "test fixtures are checked before indexing")]
@@ -44,7 +43,8 @@ fn workload_root() -> PathBuf {
 /// Reads one shipped case as raw bytes.
 fn shipped_case(name: &str) -> Vec<u8> {
     let path = workload_root().join("cases").join(name);
-    fs::read(&path).unwrap_or_else(|error| panic!("read {}: {error}", path.display()))
+    assert!(path.is_file(), "shipped case {} is missing", path.display());
+    fs::read(&path).expect("read the shipped case")
 }
 
 /// Returns a minimal case that satisfies the canonical lifecycle.
@@ -137,8 +137,8 @@ fn driver_matches_every_expected_outcome() {
     let workload = load_workload(&workload_root()).expect("shipped workload must load");
     for prepared in &workload.cases {
         let outcome = run_case(prepared).expect("case must run");
-        compare_expected(&prepared.case, &outcome)
-            .unwrap_or_else(|error| panic!("case {}: {error}", prepared.case.case_id));
+        let compared = compare_expected(&prepared.case, &outcome);
+        assert!(compared.is_ok(), "case {}: {compared:?}", prepared.case.case_id);
     }
 }
 
@@ -173,41 +173,43 @@ fn outcome_documents_are_emitted_as_ndjson() {
     }
 }
 
+/// Writes a manifest listing `cases` into `dir` and returns the text of the error `load_workload` rejects it with.
+fn load_manifest(dir: &Path, cases: &Value) -> String {
+    let manifest = json!({
+        "schema_version": 1,
+        "workload_id": "rejected",
+        "description": "rejected manifest",
+        "case_schema": "coraza/conformance/corpus-schema.json",
+        "cases": cases
+    });
+    fs::write(dir.join("manifest.json"), manifest.to_string()).expect("write manifest");
+    load_workload(dir)
+        .expect_err("the manifest must be rejected")
+        .to_string()
+}
+
 #[test]
 fn tampered_manifest_hash_is_rejected() {
     let temporary = tempfile::tempdir().expect("create temporary directory");
     let case_name = "cases/get-benign.json";
     fs::create_dir_all(temporary.path().join("cases")).expect("create cases directory");
     fs::write(temporary.path().join(case_name), shipped_case("get-benign.json")).expect("copy case");
-    let manifest = json!({
-        "schema_version": 1,
-        "workload_id": "tampered",
-        "description": "tampered manifest",
-        "case_schema": "coraza/conformance/corpus-schema.json",
-        "cases": [{"path": case_name, "sha256": "0".repeat(64)}]
-    });
-    fs::write(temporary.path().join("manifest.json"), manifest.to_string()).expect("write manifest");
-    let error = load_workload(temporary.path()).expect_err("tampered hash must fail");
-    assert!(
-        error.to_string().contains("SHA-256"),
-        "error must name the hash mismatch: {error}"
+    let error = load_manifest(
+        temporary.path(),
+        &json!([{"path": case_name, "sha256": "0".repeat(64)}]),
     );
+    assert!(error.contains("SHA-256"), "error must name the hash mismatch: {error}");
 }
 
 #[test]
 fn case_path_traversal_is_rejected() {
     let temporary = tempfile::tempdir().expect("create temporary directory");
-    let manifest = json!({
-        "schema_version": 1,
-        "workload_id": "traversal",
-        "description": "traversal manifest",
-        "case_schema": "coraza/conformance/corpus-schema.json",
-        "cases": [{"path": "../get-benign.json", "sha256": "0".repeat(64)}]
-    });
-    fs::write(temporary.path().join("manifest.json"), manifest.to_string()).expect("write manifest");
-    let error = load_workload(temporary.path()).expect_err("parent traversal must fail");
+    let error = load_manifest(
+        temporary.path(),
+        &json!([{"path": "../get-benign.json", "sha256": "0".repeat(64)}]),
+    );
     assert!(
-        error.to_string().contains(".. components"),
+        error.contains(".. components"),
         "error must reject parent traversal: {error}"
     );
 }
@@ -222,19 +224,13 @@ fn duplicate_case_ids_are_rejected() {
     let second_bytes = second.to_string();
     fs::write(temporary.path().join("first.json"), &first_bytes).expect("write first case");
     fs::write(temporary.path().join("second.json"), &second_bytes).expect("write second case");
-    let manifest = json!({
-        "schema_version": 1,
-        "workload_id": "duplicate-ids",
-        "description": "duplicate case id manifest",
-        "case_schema": "coraza/conformance/corpus-schema.json",
-        "cases": [
+    let text = load_manifest(
+        temporary.path(),
+        &json!([
             {"path": "first.json", "sha256": sha256_hex(first_bytes.as_bytes())},
             {"path": "second.json", "sha256": sha256_hex(second_bytes.as_bytes())}
-        ]
-    });
-    fs::write(temporary.path().join("manifest.json"), manifest.to_string()).expect("write manifest");
-    let error = load_workload(temporary.path()).expect_err("a duplicate case id must fail");
-    let text = error.to_string();
+        ]),
+    );
     assert!(
         text.contains("duplicate case id \"minimal\""),
         "error must name the duplicate case id: {text}"
@@ -244,49 +240,29 @@ fn duplicate_case_ids_are_rejected() {
 }
 
 #[test]
-fn an_empty_expected_capture_is_rejected() {
-    let mut case = minimal_case();
-    case["expected"]["captures"] = json!([{"index": 0, "value": {"base64": ""}}]);
-    let error = parse_case_bytes(case.to_string().as_bytes(), Path::new("."))
-        .expect_err("an empty capture cannot be observed, so it must not be expected");
-    assert!(
-        error.to_string().contains("empty capture"),
-        "error must name the unsupported empty capture: {error}"
-    );
-}
-
-#[test]
-fn invalid_base64_is_rejected() {
-    let mut case = minimal_case();
-    case["request"]["body"] = json!({"base64": "not base64!"});
-    let error = parse_case_bytes(case.to_string().as_bytes(), Path::new(".")).expect_err("invalid base64 must fail");
-    assert!(
-        error.to_string().contains("invalid base64"),
-        "error must name invalid base64: {error}"
-    );
-}
-
-#[test]
-fn chunk_gap_is_rejected() {
-    let mut case = minimal_case();
-    case["response"]["chunks"] = json!([{"offset": 0, "length": 1}]);
-    let error = parse_case_bytes(case.to_string().as_bytes(), Path::new(".")).expect_err("a chunk gap must fail");
-    assert!(
-        error.to_string().contains("chunks cover"),
-        "error must name coverage: {error}"
-    );
-}
-
-#[test]
-fn wrong_schema_version_is_rejected() {
-    let mut case = minimal_case();
-    case["schema_version"] = json!(2);
-    let error =
-        parse_case_bytes(case.to_string().as_bytes(), Path::new(".")).expect_err("an unknown schema version must fail");
-    assert!(
-        error.to_string().contains("schema_version"),
-        "error must name the schema version: {error}"
-    );
+fn case_validation_errors_are_named() {
+    let rows = [
+        // An empty capture cannot be observed, so it must not be expected.
+        (
+            "/expected/captures",
+            json!([{"index": 0, "value": {"base64": ""}}]),
+            "empty capture",
+        ),
+        ("/request/body", json!({"base64": "not base64!"}), "invalid base64"),
+        ("/response/chunks", json!([{"offset": 0, "length": 1}]), "chunks cover"),
+        ("/schema_version", json!(2), "schema_version"),
+    ];
+    for (pointer, value, needle) in rows {
+        let mut case = minimal_case();
+        *case
+            .pointer_mut(pointer)
+            .expect("the minimal case holds every mutated member") = value;
+        let error = parse_case_bytes(case.to_string().as_bytes(), Path::new(".")).err();
+        assert!(
+            error.as_ref().is_some_and(|error| error.to_string().contains(needle)),
+            "{pointer}: expected an error containing {needle:?}, got {error:?}"
+        );
+    }
 }
 
 #[test]

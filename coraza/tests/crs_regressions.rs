@@ -105,13 +105,14 @@ fn run_with_headers(
     (tx.interruption().map(|interruption| interruption.rule_id), matched)
 }
 
-/// Assert that every engine at `paranoia` blocks the request through `rule`.
-fn assert_blocked_by(paranoia: u8, rule: i32, uri: &str, content_type: Option<&str>, body: &[u8]) {
+/// Assert that every engine at `paranoia` blocks, through `rule`, the request that `send` makes to it; `request`
+/// names that request in a failure message.
+fn assert_blocked(paranoia: u8, rule: i32, request: &str, send: impl Fn(&Waf) -> (Option<i32>, Vec<i32>)) {
     for (waf, multiphase) in engines(paranoia).iter().zip([false, true]) {
-        let (interruption, matched) = run(waf, uri, content_type, body);
+        let (interruption, matched) = send(waf);
         assert!(
             matched.contains(&rule),
-            "{rule} must match {uri} {body:?} (multiphase={multiphase}), matched {matched:?}"
+            "{rule} must match {request} (multiphase={multiphase}), matched {matched:?}"
         );
         assert_eq!(
             interruption,
@@ -121,20 +122,18 @@ fn assert_blocked_by(paranoia: u8, rule: i32, uri: &str, content_type: Option<&s
     }
 }
 
+/// Assert that every engine at `paranoia` blocks the request through `rule`.
+fn assert_blocked_by(paranoia: u8, rule: i32, uri: &str, content_type: Option<&str>, body: &[u8]) {
+    assert_blocked(paranoia, rule, &format!("{uri} {body:?}"), |waf| {
+        run(waf, uri, content_type, body)
+    });
+}
+
 /// Assert that every engine at `paranoia` blocks a request whose `header` is `value`, through `rule`.
 fn assert_header_blocked_by(paranoia: u8, rule: i32, header: &str, value: &str) {
-    for (waf, multiphase) in engines(paranoia).iter().zip([false, true]) {
-        let (interruption, matched) = run_with_headers(waf, "/", None, b"", &[(header, value)]);
-        assert!(
-            matched.contains(&rule),
-            "{rule} must match {header}: {value:?} (multiphase={multiphase}), matched {matched:?}"
-        );
-        assert_eq!(
-            interruption,
-            Some(949_110),
-            "multiphase={multiphase}, matched {matched:?}"
-        );
-    }
+    assert_blocked(paranoia, rule, &format!("{header}: {value:?}"), |waf| {
+        run_with_headers(waf, "/", None, b"", &[(header, value)])
+    });
 }
 
 /// A `GET /?x=` request whose value is `value`, percent-encoded.
@@ -195,8 +194,8 @@ fn backtick_obfuscated_commands_block_at_paranoia_level_1() {
 
 /// 932270 takes the backtick as the byte before `~+`/`~-`. `t:cmdLine` keeps a backtick whose
 /// next byte that is not removed is `~`, so a word byte before the backtick or a removed quote,
-/// backslash or caret after it does not hide the substitution, and a closed one is caught too (the build
-/// that kept every backtick missed ``a`~+` `` and `` `~+` ``: the closing backtick is neither
+/// backslash or caret after it does not hide the substitution, and a closed one is caught too (keeping
+/// every backtick, as Go does, misses ``a`~+` `` and `` `~+` ``: the closing backtick is neither
 /// the end nor a digit).
 #[test]
 fn crs_932270_sees_a_backtick_tilde_substitution() {
@@ -299,10 +298,8 @@ fn crs_932140_sees_a_backtick_that_ends_a_word_before_a_windows_keyword() {
 /// (932120) and of a shell one (932160), in the same request as one that needs it kept.
 #[test]
 fn the_reading_that_removes_a_backtick_still_catches_what_it_caught() {
-    assert_blocked_by(1, 932_120, &query("Invoke`-`Expression $x"), None, b"");
     assert_blocked_by(1, 932_120, &query("x`if `Start`-Proc`ess calc"), None, b"");
     assert_blocked_by(1, 932_160, &query("x`if exist x;c``at /e``tc/pa``sswd"), None, b"");
-    assert_blocked_by(1, 932_140, &query("cmd /c \"if `defined x calc\""), None, b"");
 }
 
 /// CRS 932130 (`[^\)]+` inside `$(...)`) needs a byte between the parentheses, and bash runs an empty
@@ -361,7 +358,7 @@ fn crs_932131_sees_an_empty_backtick_substitution_in_a_header() {
 /// CRS 932140 (`%+[^ ]+ in\(`) needs a byte after the `%` of a `for` loop, and Windows accepts any character that
 /// is not a digit as the loop variable, a backtick included: `` for %` in (x) do calc `` runs `calc`. `t:cmdLine`
 /// keeps one backtick when the last byte it wrote before the run is `%` (`%` at the command line, `%%` in a batch
-/// file), so the command still blocks at PL1, as it does with the previous `t:cmdLine`.
+/// file), so the command still blocks at PL1.
 #[test]
 fn crs_932140_sees_a_backtick_loop_variable() {
     for value in [

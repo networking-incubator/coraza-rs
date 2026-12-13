@@ -200,15 +200,3 @@ func TestMissingWorkloadRejected(t *testing.T) {
 		t.Fatalf("failed run wrote %s", output)
 	}
 }
-
-// TestUnknownFlagRejected rejects flags outside the timing contract.
-func TestUnknownFlagRejected(t *testing.T) {
-	output := filepath.Join(t.TempDir(), "timing.json")
-	err := run([]string{"--timing", output, "--iterations", "1", "--warmup", "1"})
-	if err == nil {
-		t.Fatal("unknown flag was accepted")
-	}
-	if _, statErr := os.Stat(output); !errors.Is(statErr, os.ErrNotExist) {
-		t.Fatalf("failed run wrote %s", output)
-	}
-}

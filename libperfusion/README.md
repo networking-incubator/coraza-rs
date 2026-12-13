@@ -25,8 +25,8 @@ tokens, return fingerprints for a selected quote and dialect (including for
 benign input), classify fingerprints, and accept a custom `SqlLookup`.
 `HtmlTokenizer` exposes HTML tokens for a caller-selected starting context.
 
-The library uses `std`; its detection paths do not allocate. Development tools,
-tests, and benchmarks also use `std`.
+Allocation avoidance is a development goal, not a public allocation-budget
+promise.
 
 ## Compatibility and development
 
@@ -66,14 +66,10 @@ make test
 make parity-differential
 ```
 
-The Go oracle version is pinned in `xtask/tools/go.mod`; update it there, then
-review the refreshed corpus, manifest, tables, and parity results. Refresh Go
-fixtures with `cargo xtask corpus-refresh`, and tables from a libinjection C
-checkout with `cargo xtask tables-refresh --upstream /path/to/libinjection`.
-After a Go module bump, also run
-`python3 libperfusion/tools/parity/check_manifest.py --update --go-source <dir>`.
-A C revision bump also sets `C_REFERENCE` in that script to the new commit and
-reruns it. See the pin table in [docs/ci.md](../docs/ci.md).
+The Go oracle version is pinned in `xtask/tools/go.mod`. To bump it or the C
+revision, and to refresh the corpus, manifest, and tables, follow the pin table
+in [docs/ci.md](../docs/ci.md).
+
 The optional upstream C corpus and table checks use `LIBINJECTION_DIR`:
 
 ```sh
@@ -84,27 +80,11 @@ LIBINJECTION_DIR=/path/to/libinjection cargo test -p libperfusion --test tables 
 The `compare` and `scaling` benchmarks run on the retained implementation
 without an upstream checkout. The `speed` benchmark also times the C library
 and needs an upstream checkout and C compiler. The
-[performance report](../docs/performance.md) preserves the historical
-pairwise comparison and adds measurements for the current implementation.
+[performance records](../docs/performance.md) keep dated measurements of
+detector and Coraza engine changes.
 
 See the [CI guide](../docs/ci.md) and [fuzzing guide](docs/FUZZING.md) for
 workflow and local campaign details.
-
-## Deferred API ideas
-
-The retired analysis API is not part of this compatibility implementation.
-Revisit these only with a concrete consumer and explicit contracts:
-
-| Follow-up | Design constraint |
-| --- | --- |
-| Snapshots, construct flags, or verdict hints | Keep descriptive analysis separate from the compatibility verdict; define what each flag or confidence level means. |
-| Evidence spans and run metadata | Preserve original-input ranges, report actual quote/context passes, and make prefix truncation explicit. |
-| Optional normalization | Keep it outside raw compatibility detection and define how decoded bytes map back to the original input. |
-| Policy integration | Start from a real Coraza consumer and its enforcement rules. |
-| C ABI and headers | Define symbols, ownership, errors, and C integration tests when a C caller requires them. |
-
-Allocation avoidance is a development goal, not a public allocation-budget
-promise. A prefix-limited miss must not be treated as a whole-input verdict.
 
 ## License
 

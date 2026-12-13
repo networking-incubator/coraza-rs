@@ -15,7 +15,6 @@
 //! Smoke tests for the corpus file parser.
 #![expect(clippy::tests_outside_test_module, reason = "integration test binary")]
 #![expect(clippy::unwrap_used, reason = "tests")]
-#![expect(clippy::panic, reason = "tests")]
 #![expect(clippy::print_stderr, reason = "baseline pass/fail reporting")]
 
 mod common;
@@ -26,7 +25,7 @@ mod reviewed;
 use std::{fs, path::Path};
 
 use common::{
-    corpus::{CorpusCase, DriverKind, ParseError, parse_corpus_file, parse_corpus_str, trim_marker},
+    corpus::{DriverKind, ParseError, parse_corpus_file, parse_corpus_str},
     drivers::{
         actual_folding_output, actual_html5_output, actual_sqli_output, actual_tokens_output, actual_xss_output,
         run_baseline,
@@ -35,35 +34,9 @@ use common::{
 use libperfusion::sqli;
 
 #[test]
-fn corpus_case_can_be_constructed() {
-    let case = CorpusCase {
-        name: "test-folding-001".into(),
-        description: "strings are merged".into(),
-        input: "SELECT 1".into(),
-        expected: "E SELECT".into(),
-    };
-    assert_eq!(case.name, "test-folding-001");
-    assert!(case.expected.contains("SELECT"));
-}
-
-#[test]
-fn parse_error_can_be_constructed() {
-    assert_eq!(ParseError::Io("boom".into()), ParseError::Io("boom".into()));
-    assert_eq!(
-        ParseError::MissingSection { marker: "--INPUT--" },
-        ParseError::MissingSection { marker: "--INPUT--" }
-    );
-    assert_eq!(ParseError::Empty, ParseError::Empty);
-}
-
-#[test]
-fn section_marker_trims_surrounding_whitespace_like_go() {
-    assert_eq!(trim_marker(" \t--INPUT-- \r"), "--INPUT--");
-}
-
-#[test]
-fn payload_lines_match_go_crlf_handling_and_preserve_standalone_cr() {
-    let contents = "--TEST--\r\ndesc\r\n--INPUT--\r\nfirst  \r\nsecond\t\rcontinued\n \n--EXPECTED--\r\nvalue\r\n";
+fn go_line_handling_trims_markers_and_crlf_but_keeps_standalone_cr() {
+    let contents =
+        "--TEST--\r\ndesc\r\n \t--INPUT-- \t\r\nfirst  \r\nsecond\t\rcontinued\n \n--EXPECTED--\r\nvalue\r\n";
     let case = parse_corpus_str("test-sqli-space", contents).unwrap();
     assert_eq!(case.input, "first  \nsecond\t\rcontinued");
 }
@@ -114,16 +87,7 @@ only test
 }
 
 #[test]
-fn parse_real_folding_001() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/test-folding-001.txt");
-    let case = parse_corpus_file(&path).unwrap();
-    assert_eq!(case.name, "test-folding-001");
-    assert!(case.input.contains("SELECT"));
-    assert!(!case.expected.is_empty());
-}
-
-#[test]
-fn all_corpus_files_parse() {
+fn all_corpus_files_parse_and_have_a_driver_kind() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus");
     let mut count = 0_usize;
     for entry in fs::read_dir(&dir).unwrap() {
@@ -134,21 +98,17 @@ fn all_corpus_files_parse() {
         if !(name.starts_with("test-") && name.ends_with(".txt")) {
             continue;
         }
-        parse_corpus_file(&path).unwrap_or_else(|err| {
-            panic!("failed to parse {}: {err:?}", path.display());
-        });
+        let case = parse_corpus_file(&path);
+        assert!(case.is_ok(), "failed to parse {}: {case:?}", path.display());
+        let case = case.unwrap();
+        assert!(
+            DriverKind::from_name(&case.name).is_some(),
+            "no DriverKind for {}",
+            case.name
+        );
         count += 1;
     }
     assert!(count > 0, "no corpus fixtures found");
-}
-
-#[test]
-fn driver_kind_can_be_constructed() {
-    assert_eq!(DriverKind::Folding, DriverKind::Folding);
-    assert_eq!(DriverKind::Html5, DriverKind::Html5);
-    assert_eq!(DriverKind::Sqli, DriverKind::Sqli);
-    assert_eq!(DriverKind::Tokens, DriverKind::Tokens);
-    assert_eq!(DriverKind::Xss, DriverKind::Xss);
 }
 
 #[test]
@@ -160,44 +120,6 @@ fn driver_kind_from_name_examples() {
     assert_eq!(DriverKind::from_name("test-html5-012"), Some(DriverKind::Html5));
     assert_eq!(DriverKind::from_name("test-xss-001"), Some(DriverKind::Xss));
     assert_eq!(DriverKind::from_name("README"), None);
-}
-
-#[test]
-fn every_corpus_file_has_a_driver_kind() {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus");
-    for entry in fs::read_dir(&dir).unwrap() {
-        let path = entry.unwrap().path();
-        let Some(filename) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if !(filename.starts_with("test-") && filename.ends_with(".txt")) {
-            continue;
-        }
-        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-            panic!("corpus filename is not UTF-8: {}", path.display());
-        };
-        assert!(DriverKind::from_name(stem).is_some(), "no DriverKind for {stem}");
-    }
-}
-
-#[test]
-fn xss_driver_detects_script_fixture() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/test-xss-001.txt");
-    let case = parse_corpus_file(&path).unwrap();
-    assert_eq!(DriverKind::from_name(&case.name), Some(DriverKind::Xss));
-
-    let actual = actual_xss_output(&case.input);
-    assert_eq!(actual, "1");
-    assert_eq!(actual, case.expected);
-}
-
-#[test]
-fn sqli_driver_on_sqli_001() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/test-sqli-001.txt");
-    let case = parse_corpus_file(&path).unwrap();
-    assert_eq!(DriverKind::from_name(&case.name), Some(DriverKind::Sqli));
-    let actual = actual_sqli_output(&case.input);
-    assert_eq!(actual, case.expected);
 }
 
 #[test]
@@ -229,16 +151,19 @@ fn sqli_corpus_baseline() {
         let fields: Vec<&str> = line.split('\t').collect();
         assert_eq!(fields.len(), 4, "malformed SQL oracle row: {line:?}");
         let filename = fields.first().copied().unwrap();
-        let expected_detected = match fields.get(2).copied() {
-            Some("0") => false,
-            Some("1") => true,
-            other => panic!("invalid SQL oracle boolean for {filename}: {other:?}"),
-        };
+        let expected_detected = fields.get(2).copied();
+        assert!(
+            matches!(expected_detected, Some("0" | "1")),
+            "invalid SQL oracle boolean for {filename}: {expected_detected:?}"
+        );
+        let expected_detected = expected_detected == Some("1");
         let expected_fingerprint_hex = fields.get(3).copied().unwrap();
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/corpus")
             .join(filename);
-        let case = parse_corpus_file(&path).unwrap_or_else(|err| panic!("failed to parse {filename}: {err:?}"));
+        let case = parse_corpus_file(&path);
+        assert!(case.is_ok(), "failed to parse {filename}: {case:?}");
+        let case = case.unwrap();
         assert_eq!(DriverKind::from_name(&case.name), Some(DriverKind::Sqli));
         assert_eq!(
             hex_encode(case.expected.as_bytes()),
@@ -266,7 +191,7 @@ fn sqli_corpus_baseline() {
             case.input
         );
         assert_eq!(
-            actual.as_ref().map_or("", |fingerprint| fingerprint.as_str()),
+            actual_sqli_output(&case.input),
             case.expected,
             "SQL fingerprint mismatch for {filename}: input={:?}",
             case.input
@@ -301,39 +226,6 @@ fn xss_corpus_baseline() {
     eprintln!("xss baseline: {passed} passed, {failed} failed");
     assert!(passed + failed > 0, "no XSS fixtures found");
     assert_eq!(failed, 0);
-}
-
-#[test]
-fn html5_driver_on_ascii_word() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/test-html5-001.txt");
-    let case = parse_corpus_file(&path).unwrap();
-    assert_eq!(DriverKind::from_name(&case.name), Some(DriverKind::Html5));
-
-    let actual = actual_html5_output(&case.input);
-    assert_eq!(case.expected, "DATA_TEXT,3,foo");
-    assert_eq!(actual, case.expected);
-}
-
-#[test]
-fn folding_driver_on_folding_001() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/test-folding-001.txt");
-    let case = parse_corpus_file(&path).unwrap();
-    assert_eq!(DriverKind::from_name(&case.name), Some(DriverKind::Folding));
-
-    let actual = actual_folding_output(&case.input);
-    assert!(case.expected.contains("SELECT"));
-    assert_eq!(actual, case.expected);
-}
-
-#[test]
-fn tokens_driver_on_words_002() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/test-tokens-words-002.txt");
-    let case = parse_corpus_file(&path).unwrap();
-    assert_eq!(DriverKind::from_name(&case.name), Some(DriverKind::Tokens));
-
-    let actual = actual_tokens_output(&case.input);
-    assert!(case.expected.contains("SELECT"));
-    assert_eq!(actual, case.expected);
 }
 
 #[test]

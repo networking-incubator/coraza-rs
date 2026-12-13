@@ -635,8 +635,7 @@ impl Transaction {
         cost
     }
 
-    /// Select a request body processor, retaining its name even when this slice does not
-    /// implement that processor.
+    /// Select a request body processor, keeping its name in `REQBODY_PROCESSOR` even if it is not a built-in one.
     pub(super) fn set_request_body_processor(&mut self, name: &str) {
         self.request_body_processor = BodyProcessor::parse(name);
         if let Some(processors) = &mut self.computed.custom_body_processors {
@@ -2615,48 +2614,45 @@ mod multipart_tests {
         tx
     }
 
-    /// Process `body` as `multipart/form-data` under `rules` and return the transaction.
-    fn process_with_rules(body: &[u8], rules: &str) -> Transaction {
+    /// A transaction for `rules`, with `configure` applied to the WAF config after they are parsed, whose request
+    /// headers declare `multipart/form-data` with `boundary` and have been processed.
+    fn multipart_tx(rules: &str, boundary: &str, configure: impl FnOnce(&mut crate::config::WafConfig)) -> Transaction {
         let mut parser = crate::seclang::Parser::new();
         parser.from_string(rules).unwrap();
-        let waf = parser.into_waf().unwrap();
-        let mut tx = waf.new_transaction_with_id("multipart-byte-names");
-        tx.add_request_header("Content-Type", b"multipart/form-data; boundary=b");
+        configure(parser.config_mut());
+        let mut tx = parser.into_waf().unwrap().new_transaction_with_id("multipart");
+        tx.add_request_header("Content-Type", format!("multipart/form-data; boundary={boundary}"));
         tx.process_request_headers();
+        tx
+    }
+
+    /// Process `body` as `multipart/form-data` under `rules` and return the transaction.
+    fn process_with_rules(body: &[u8], rules: &str) -> Transaction {
+        let mut tx = multipart_tx(rules, "b", |_config| {});
         tx.process_request_body(body);
         tx
     }
 
     /// Process `body` under the profile's `ProcessPartial` limit and return the transaction.
     fn process_partial(body: &[u8]) -> Transaction {
-        let mut parser = crate::seclang::Parser::new();
-        parser
-            .from_string(
-                "SecRequestBodyAccess On\n\
-                 SecRequestBodyLimit 150\n\
-                 SecRequestBodyLimitAction ProcessPartial",
-            )
-            .unwrap();
-        let waf = parser.into_waf().unwrap();
-        let mut tx = waf.new_transaction_with_id("multipart-partial");
-        tx.add_request_header("Content-Type", b"multipart/form-data; boundary=a");
-        tx.process_request_headers();
+        let mut tx = multipart_tx(
+            "SecRequestBodyAccess On\n\
+             SecRequestBodyLimit 150\n\
+             SecRequestBodyLimitAction ProcessPartial",
+            "a",
+            |_config| {},
+        );
         assert_eq!(tx.process_request_body(body), None);
         tx
     }
 
     /// Process `body` under a `ProcessPartial` limit of `limit` bytes, with the boundary `b`.
     fn process_cut_at(body: &[u8], limit: usize) -> Transaction {
-        let mut parser = crate::seclang::Parser::new();
-        parser
-            .from_string(&format!(
-                "SecRequestBodyAccess On\nSecRequestBodyLimit {limit}\nSecRequestBodyLimitAction ProcessPartial"
-            ))
-            .unwrap();
-        let waf = parser.into_waf().unwrap();
-        let mut tx = waf.new_transaction_with_id("multipart-cut");
-        tx.add_request_header("Content-Type", b"multipart/form-data; boundary=b");
-        tx.process_request_headers();
+        let mut tx = multipart_tx(
+            &format!("SecRequestBodyAccess On\nSecRequestBodyLimit {limit}\nSecRequestBodyLimitAction ProcessPartial"),
+            "b",
+            |_config| {},
+        );
         assert_eq!(tx.process_request_body(body), None);
         tx
     }
@@ -2795,7 +2791,7 @@ mod multipart_tests {
         assert_eq!(
             part_headers(&tx, "f"),
             [r#"Content-Disposition: form-data; name="f""#, QP],
-            "the encoding header stays a part header, as before the body was decoded"
+            "the encoding header stays a part header"
         );
         assert_eq!(tx.interruption().map(|interruption| interruption.rule_id), Some(1));
         // Each rule alone denies: one reads the decoded text, the other what was sent.
@@ -3007,7 +3003,7 @@ mod multipart_tests {
         assert_eq!(tx.multipart_duplicate_part_header.get(), "1");
         assert_eq!(part_headers(&tx, "f").len(), 3);
 
-        // A payload in a second copy of the header is a part header, as before.
+        // A payload in a second copy of the header is a part header.
         let tx = process(&part_body(
             r#"name="f""#,
             &[QP, "Content-Transfer-Encoding: ;cat /etc/passwd"],
@@ -3261,12 +3257,7 @@ PAYLOAD\r\n\
 
     #[test]
     fn braces_in_content_type_boundary_select_the_multipart_processor() {
-        let mut parser = crate::seclang::Parser::new();
-        parser.from_string("SecRequestBodyAccess On").unwrap();
-        let waf = parser.into_waf().unwrap();
-        let mut tx = waf.new_transaction_with_id("multipart-brace-boundary");
-        tx.add_request_header("Content-Type", b"multipart/form-data; boundary=ab{c");
-        tx.process_request_headers();
+        let mut tx = multipart_tx("SecRequestBodyAccess On", "ab{c", |_config| {});
 
         assert_eq!(
             tx.process_request_body(
@@ -3302,12 +3293,7 @@ PAYLOAD\r\n\
     #[test]
     fn field_only_multipart_does_not_need_an_upload_directory() {
         // A field-only body must not touch `std::env::temp_dir()`, which aborts on WASI.
-        let mut parser = crate::seclang::Parser::new();
-        parser.from_string("SecRequestBodyAccess On").unwrap();
-        let waf = parser.into_waf().unwrap();
-        let mut tx = waf.new_transaction_with_id("multipart-field-only");
-        tx.add_request_header("Content-Type", b"multipart/form-data; boundary=X");
-        tx.process_request_headers();
+        let mut tx = multipart_tx("SecRequestBodyAccess On", "X", |_config| {});
 
         assert_eq!(
             tx.process_request_body(b"--X\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\nAlice\r\n--X--\r\n",),
@@ -3319,13 +3305,9 @@ PAYLOAD\r\n\
 
     #[test]
     fn host_policy_rejects_multipart_files_before_creating_a_temporary_upload() {
-        let mut parser = crate::seclang::Parser::new();
-        parser.from_string("SecRequestBodyAccess On").unwrap();
-        parser.config_mut().reject_multipart_file_uploads = true;
-        let waf = parser.into_waf().unwrap();
-        let mut tx = waf.new_transaction_with_id("multipart-file-rejected");
-        tx.add_request_header("Content-Type", b"multipart/form-data; boundary=b");
-        tx.process_request_headers();
+        let mut tx = multipart_tx("SecRequestBodyAccess On", "b", |config| {
+            config.reject_multipart_file_uploads = true;
+        });
 
         let interruption = tx
             .process_request_body(
@@ -3361,20 +3343,16 @@ Content-Disposition: form-data; name=\"after\"\r\n\
 \r\n\
 post-attack\r\n\
 --b--\r\n";
-        let mut parser = crate::seclang::Parser::new();
-        parser
-            .from_string(
-                "SecRequestBodyAccess On\n\
-                 SecRuleEngine DetectionOnly\n\
-                 SecRule ARGS_POST \"@contains attack\" \"id:2,phase:2,deny,status:403\"",
-            )
-            .unwrap();
-        parser.config_mut().reject_multipart_file_uploads = true;
-        parser.config_mut().upload_file_limit = 1;
-        let waf = parser.into_waf().unwrap();
-        let mut tx = waf.new_transaction_with_id("multipart-detection-only-host-policy");
-        tx.add_request_header("Content-Type", b"multipart/form-data; boundary=b");
-        tx.process_request_headers();
+        let mut tx = multipart_tx(
+            "SecRequestBodyAccess On\n\
+             SecRuleEngine DetectionOnly\n\
+             SecRule ARGS_POST \"@contains attack\" \"id:2,phase:2,deny,status:403\"",
+            "b",
+            |config| {
+                config.reject_multipart_file_uploads = true;
+                config.upload_file_limit = 1;
+            },
+        );
 
         assert_eq!(tx.process_request_body(body), None);
 
@@ -3421,13 +3399,7 @@ Content-Disposition: form-data; name=\"real\"; filename=\"shell.php\"\r\n\
 \r\n\
 <?php ?>\r\n\
 --b--\r\n";
-        let mut parser = crate::seclang::Parser::new();
-        parser.from_string("SecRequestBodyAccess On").unwrap();
-        parser.config_mut().upload_file_limit = 1;
-        let waf = parser.into_waf().unwrap();
-        let mut tx = waf.new_transaction_with_id("upload-limit-files");
-        tx.add_request_header("Content-Type", b"multipart/form-data; boundary=b");
-        tx.process_request_headers();
+        let mut tx = multipart_tx("SecRequestBodyAccess On", "b", |config| config.upload_file_limit = 1);
 
         assert_eq!(tx.process_request_body(body), None);
         assert_eq!(
@@ -3563,12 +3535,7 @@ Content-Disposition: form-data; name=\"upload\"; filename=\"safe.jpg\"; filename
 \n\
 file content\n\
 ----0000--\n";
-        let mut parser = crate::seclang::Parser::new();
-        parser.from_string("SecRequestBodyAccess On").unwrap();
-        let waf = parser.into_waf().unwrap();
-        let mut tx = waf.new_transaction_with_id("multipart-repeated-filename");
-        tx.add_request_header("Content-Type", b"multipart/form-data; boundary=--0000");
-        tx.process_request_headers();
+        let mut tx = multipart_tx("SecRequestBodyAccess On", "--0000", |_config| {});
         assert_eq!(tx.process_request_body(body), None);
 
         assert_eq!(tx.multipart_strict_error.get(), "1");
@@ -3718,12 +3685,7 @@ DATA\r\n\
         // INBOUND_DATA_ERROR also reports ingest and replay I/O failures, which do not
         // cut the body, so only the limit counters decide whether a body is partial.
         let body = b"--b\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\nv";
-        let mut parser = crate::seclang::Parser::new();
-        parser.from_string("SecRequestBodyAccess On").unwrap();
-        let waf = parser.into_waf().unwrap();
-        let mut tx = waf.new_transaction_with_id("multipart-io-error");
-        tx.add_request_header("Content-Type", b"multipart/form-data; boundary=b");
-        tx.process_request_headers();
+        let mut tx = multipart_tx("SecRequestBodyAccess On", "b", |_config| {});
         tx.inbound_data_error.set("1");
 
         tx.inspect_request_body(body, false, false);
@@ -3731,9 +3693,7 @@ DATA\r\n\
         assert_eq!(tx.multipart_strict_error.get(), "1");
 
         // The same body read as a partial one keeps the part and no error.
-        let mut tx = waf.new_transaction_with_id("multipart-partial");
-        tx.add_request_header("Content-Type", b"multipart/form-data; boundary=b");
-        tx.process_request_headers();
+        let mut tx = multipart_tx("SecRequestBodyAccess On", "b", |_config| {});
         tx.inspect_request_body(body, true, true);
         assert_eq!(tx.reqbody_error.get(), "0");
         assert_eq!(tx.multipart_strict_error.get(), "0");
@@ -3976,7 +3936,7 @@ mod json_tests {
     /// Ordered paths and values, for equivalence comparisons.
     type Snapshot = Vec<(Vec<u8>, Vec<Vec<u8>>)>;
 
-    /// Ordered paths and values, for equivalence comparisons.
+    /// The arguments of `parsed`, as a `Snapshot`.
     fn snapshot(parsed: &JsonBody) -> Snapshot {
         parsed
             .arguments
@@ -4120,19 +4080,25 @@ mod json_tests {
     #[test]
     fn best_effort_prefix_is_kept_before_the_error() {
         for (body, expected) in [
-            (br#"{"a": 1} trailing garbage"#.as_slice(), ("json.a", "1")),
-            (br#"{"a":1,"b":"#.as_slice(), ("json.a", "1")),
-            (br#"{"a":[1,2"#.as_slice(), ("json.a", "2")),
+            (br#"{"a": 1} trailing garbage"#.as_slice(), &[("json.a", "1")][..]),
+            (br#"{"a":1,"b":"#.as_slice(), &[("json.a", "1")][..]),
+            // Truncated array members are published before the parser error.
+            (
+                br#"{"a":[1,2"#.as_slice(),
+                &[("json.a", "2"), ("json.a.0", "1"), ("json.a.1", "2")][..],
+            ),
         ] {
             let parsed = flatten(body);
             assert_eq!(parsed.error.as_deref(), Some("invalid JSON"));
-            assert_eq!(text(&parsed, expected.0), [expected.1]);
+            for (key, value) in expected {
+                assert_eq!(
+                    text(&parsed, key),
+                    [*value],
+                    "{key} of {}",
+                    String::from_utf8_lossy(body)
+                );
+            }
         }
-
-        // Truncated array members are published before the parser error.
-        let parsed = flatten(br#"{"a":[1,2"#);
-        assert_eq!(text(&parsed, "json.a.0"), ["1"]);
-        assert_eq!(text(&parsed, "json.a.1"), ["2"]);
     }
 
     #[test]
@@ -4346,7 +4312,6 @@ mod json_tests {
         assert!(!json_nesting_exceeds_limit(br#"{"a":"\"[[[[[[[[[[["}"#, 10));
         assert!(json_nesting_exceeds_limit(&b"[".repeat(11), 10));
         assert!(!json_nesting_exceeds_limit(&b"[".repeat(10), 10));
-        assert!(json_nesting_exceeds_limit(&b"[".repeat(11), 10));
         // Unbalanced closers still move the signed depth, as in Go.
         assert!(!json_nesting_exceeds_limit(b"}[[[", 2));
     }
@@ -4849,23 +4814,31 @@ mod xml_limit_tests {
             ),
             ("text, which the cut never hid", "<r>PWNED x</r>".to_owned(), 8),
         ];
-        let mut missed = Vec::new();
-        for (what, body, limit) in bodies {
+        // The transaction that read `body` under a `ProcessPartial` limit of `limit` bytes, and what interrupted it,
+        // with rule 200002 refusing a body error and `extra_rules` after it.
+        let read_cut_at = |limit: usize, extra_rules: &str, body: &str| {
             let mut parser = crate::seclang::Parser::new();
             parser
                 .from_string(&format!(
                     "SecRuleEngine On\nSecRequestBodyAccess On\nSecRequestBodyLimit {limit}\n\
                      SecRequestBodyLimitAction ProcessPartial\n\
                      SecAction \"id:1,phase:1,pass,nolog,ctl:requestBodyProcessor=XML\"\n\
-                     SecRule REQBODY_ERROR \"!@eq 0\" \"id:200002,phase:2,deny,status:400\"\n\
-                     SecRule XML:/*|XML://@* \"@contains PWNED\" \"id:2,phase:2,deny,status:403\""
+                     SecRule REQBODY_ERROR \"!@eq 0\" \"id:200002,phase:2,deny,status:400\"{extra_rules}"
                 ))
                 .unwrap();
-            let waf = parser.into_waf().unwrap();
-            let mut tx = waf.new_transaction();
+            let mut tx = parser.into_waf().unwrap().new_transaction();
             tx.add_request_header("Content-Type", "application/xml");
             tx.process_request_headers();
             let interruption = tx.process_request_body(body.as_bytes());
+            (tx, interruption)
+        };
+        let mut missed = Vec::new();
+        for (what, body, limit) in bodies {
+            let (tx, interruption) = read_cut_at(
+                limit,
+                "\nSecRule XML:/*|XML://@* \"@contains PWNED\" \"id:2,phase:2,deny,status:403\"",
+                &body,
+            );
             if interruption.map(|i| (i.rule_id, i.status)) != Some((2, 403))
                 || !raised(&tx, RuleVariable::InboundDataError)
                 || raised(&tx, RuleVariable::ReqbodyError)
@@ -4880,20 +4853,7 @@ mod xml_limit_tests {
             ("UTF-8 in text", "<r>PWNED \u{e9}</r>".to_owned(), 10),
             ("UTF-8 in an attribute", "<r a=\"PWNED \u{e9}\"/>".to_owned(), 13),
         ] {
-            let mut parser = crate::seclang::Parser::new();
-            parser
-                .from_string(&format!(
-                    "SecRuleEngine On\nSecRequestBodyAccess On\nSecRequestBodyLimit {limit}\n\
-                     SecRequestBodyLimitAction ProcessPartial\n\
-                     SecAction \"id:1,phase:1,pass,nolog,ctl:requestBodyProcessor=XML\"\n\
-                     SecRule REQBODY_ERROR \"!@eq 0\" \"id:200002,phase:2,deny,status:400\""
-                ))
-                .unwrap();
-            let waf = parser.into_waf().unwrap();
-            let mut tx = waf.new_transaction();
-            tx.add_request_header("Content-Type", "application/xml");
-            tx.process_request_headers();
-            let interruption = tx.process_request_body(body.as_bytes());
+            let (_, interruption) = read_cut_at(limit, "", &body);
             assert_eq!(
                 interruption.map(|i| (i.rule_id, i.status)),
                 Some((200_002, 400)),

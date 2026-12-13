@@ -64,10 +64,8 @@ pub(crate) fn matched_chain_depth(matched_values: &[MatchData]) -> usize {
 ///
 /// Go compares the Cartesian products of the per-level matches, but the levels are
 /// independent: a candidate chain repeats an earlier record exactly when each of its
-/// levels holds a variable and value recorded at that level. Rescanning the collected
-/// matches for the depth and comparing every candidate with every recorded match made
-/// a link with N matches cost N squared, times M recorded matches. The counts
-/// kept here give the same answer with one hash lookup per match and earlier record.
+/// levels holds a variable and value recorded at that level. The counts kept here give
+/// the same answer with one hash lookup per match and earlier record.
 #[derive(Default)]
 pub(crate) struct CollectiveMatches {
     /// Every match collected so far, in order.
@@ -679,7 +677,7 @@ mod tests {
             "doubling the link matches took the duplicate-check work from {base} to {doubled}"
         );
 
-        // M values recorded in phase 1, then N new link matches in phase 2: N squared x M before.
+        // M values recorded in phase 1, then N new link matches in phase 2.
         // Doubling N and M together catches N x M work, which grows only 2x per dimension.
         let across = "SecRule ARGS_GET|ARGS_POST \"@rx x\" \"id:3,phase:2,pass,nolog,chain\"\n\
                       SecRule MATCHED_VARS \"@rx x\" \"t:none\"";
@@ -697,8 +695,7 @@ mod tests {
     #[test]
     fn flood_is_blocked_in_both_modes() {
         // CRS 944120 and the 949110 threshold, reduced: cookies and XML values that match the parent
-        // and its MATCHED_VARS link, the flood that made the quadratic duplicate check take seconds.
-        // The verdict does not depend on the mode.
+        // and its MATCHED_VARS link. The verdict does not depend on the mode.
         let rules = "SecRuleEngine On\nSecRequestBodyAccess On\n\
             SecAction \"id:1,phase:1,pass,nolog,ctl:requestBodyProcessor=XML\"\n\
             SecRule ARGS|ARGS_NAMES|REQUEST_COOKIES|REQUEST_COOKIES_NAMES|REQUEST_BODY|REQUEST_HEADERS|\

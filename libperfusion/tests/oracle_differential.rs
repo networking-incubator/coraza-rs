@@ -20,7 +20,6 @@
 )]
 #![expect(clippy::unwrap_used, reason = "differential test fixtures are trusted")]
 #![expect(clippy::expect_used, reason = "differential test fixtures are trusted")]
-#![expect(clippy::panic, reason = "mismatch report is the test output")]
 #![expect(clippy::print_stderr, reason = "mismatch report is the test output")]
 #![expect(
     clippy::indexing_slicing,
@@ -133,8 +132,8 @@ fn pinned_go_oracle_matches_corpus_and_binary_cases() {
     }
 
     let mut command = Command::new(oracle);
-    let output = run_with_timeout(&mut command, &request, ORACLE_TIMEOUT)
-        .unwrap_or_else(|error| panic!("run Go module oracle within deadline: {error}"));
+    let output =
+        run_with_timeout(&mut command, &request, ORACLE_TIMEOUT).expect("run Go module oracle within deadline");
     let oracle_stderr = String::from_utf8_lossy(&output.stderr);
     if !oracle_stderr.is_empty() {
         eprint!("{oracle_stderr}");
@@ -194,8 +193,8 @@ fn pinned_c_oracle_matches_corpus_and_binary_cases() {
 
     let driver = upstream_common::build_with_libinjection("tests/c_oracle_driver.c", "-O2");
     let mut command = Command::new(driver);
-    let output = run_with_timeout(&mut command, &request, ORACLE_TIMEOUT)
-        .unwrap_or_else(|error| panic!("run C libinjection oracle within deadline: {error}"));
+    let output =
+        run_with_timeout(&mut command, &request, ORACLE_TIMEOUT).expect("run C libinjection oracle within deadline");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "C oracle failed: {stderr}");
 
@@ -306,7 +305,9 @@ fn load_cases(manifest_dir: &Path) -> Vec<(String, Vec<u8>)> {
 
     let mut cases = Vec::with_capacity(paths.len() + 48);
     for path in paths {
-        let case = parse_corpus_file(&path).unwrap_or_else(|error| panic!("parse {}: {error:?}", path.display()));
+        let case = parse_corpus_file(&path);
+        assert!(case.is_ok(), "parse {}: {case:?}", path.display());
+        let case = case.unwrap();
         assert!(
             DriverKind::from_name(&case.name).is_some(),
             "unknown fixture family: {}",

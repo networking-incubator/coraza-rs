@@ -58,9 +58,7 @@
 //! detached instead: it holds one descriptor and never more than the cap, and it
 //! ends when the last write end closes. A killed program is reaped within a short
 //! grace; one stuck in uninterruptible sleep stays a zombie until the process exits
-//! rather than parking the caller past its deadline. A saturated in-flight cap is
-//! reported as an uninspected value, so the rule engine fails closed with a 500
-//! interruption.
+//! rather than parking the caller past its deadline.
 
 use std::{
     borrow::Cow,
@@ -224,7 +222,7 @@ impl Operator for InspectFile {
 /// # Errors
 ///
 /// Returns an error for an empty program; see [`InspectFile::new`].
-pub fn inspect_file(path: &str) -> Result<InspectFile, String> {
+pub(crate) fn inspect_file(path: &str) -> Result<InspectFile, String> {
     InspectFile::new(path)
 }
 
@@ -588,11 +586,7 @@ fn kill_and_reap(child: &mut Child) {
 }
 
 #[cfg(test)]
-#[expect(
-    clippy::unwrap_used,
-    clippy::panic,
-    reason = "inspectFile tests use fixed scripts they create"
-)]
+#[expect(clippy::unwrap_used, reason = "inspectFile tests use fixed scripts they create")]
 mod tests {
     use std::io::Read as _;
     #[cfg(unix)]
@@ -643,6 +637,7 @@ mod tests {
         path.to_str().unwrap().to_owned()
     }
 
+    #[cfg(unix)]
     fn evaluates(program: &str, input: &[u8]) -> bool {
         let operator = InspectFile::new(program).unwrap();
         operator.evaluate(&Transaction::new("inspect-file"), input, &mut Outputs::default())
@@ -679,12 +674,8 @@ mod tests {
     }
 
     #[test]
-    fn command_not_found_is_no_match() {
-        assert!(!evaluates("/nonexistent/coraza-inspect-file-test", b"value"));
-    }
-
-    #[test]
     fn a_spawn_failure_is_no_match() {
+        // Go's `Evaluate` returns false for every error, so a negated rule matches.
         assert_eq!(
             outcome("/nonexistent/coraza-inspect-file-test", b"value"),
             OperatorOutcome::NotMatched
@@ -817,7 +808,6 @@ mod tests {
         if !shell_available() {
             return skip("/bin/sh or /bin/echo");
         }
-        assert!(!evaluates_script("printf '0'\nexit 3"));
         let dir = tempfile::tempdir().unwrap();
         let path = script(dir.path(), "printf '0'\nexit 3");
         assert!(
@@ -829,9 +819,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_program_that_overruns_the_deadline_is_killed() {
-        if !sh_available() {
-            return skip("/bin/sh");
-        }
         if !shell_available() {
             return skip("/bin/sh or /bin/echo");
         }
@@ -1009,12 +996,6 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_run_is_no_match() {
-        // Go's `Evaluate` returns false for every error, so a negated rule matches.
-        assert_eq!(verdict(Run::Failed), OperatorOutcome::NotMatched);
-    }
-
-    #[test]
     fn the_output_cap_keeps_the_prefix() {
         let stop = super::Stop::default();
         let collected = read_capped(std::io::repeat(b'0').take(OUTPUT_CAP as u64), &stop).unwrap();
@@ -1076,7 +1057,6 @@ mod tests {
         assert!(!marker.exists(), "a refused run must not spawn the program");
     }
 
-    #[cfg(feature = "inspect-file")]
     #[test]
     fn an_exhausted_in_flight_cap_fails_closed() {
         use super::TEST_CAP;
@@ -1101,7 +1081,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "inspect-file")]
     #[test]
     fn an_exhausted_in_flight_cap_fails_closed_for_a_plain_rule() {
         use super::TEST_CAP;
@@ -1121,20 +1100,13 @@ mod tests {
         let interruption = tx.process_request_headers();
         TEST_CAP.with(|cap| cap.set(None));
 
-        let Some(interruption) = interruption else {
-            panic!("a refused inspection must interrupt")
-        };
         assert_eq!(
-            interruption.status, 500,
-            "the refusal uses the engine's fail-closed status"
-        );
-        assert_eq!(
-            interruption.action, "deny",
-            "the refusal uses the engine's fail-closed action"
+            interruption.map(|value| (value.status, value.action)),
+            Some((500, "deny".to_owned())),
+            "a refused inspection must interrupt with the engine's fail-closed status and action"
         );
     }
 
-    #[cfg(feature = "inspect-file")]
     #[test]
     fn an_exhausted_in_flight_cap_records_a_would_be_interruption_under_detection_only() {
         use super::TEST_CAP;
@@ -1269,11 +1241,11 @@ mod tests {
                 );
 
                 if engine == "On" {
-                    let Some(interruption) = interruption else {
-                        panic!("a refused inspection must interrupt")
-                    };
-                    assert_eq!(interruption.status, 500);
-                    assert_eq!(interruption.rule_id, 967);
+                    assert_eq!(
+                        interruption.map(|value| (value.status, value.rule_id)),
+                        Some((500, 967)),
+                        "a refused inspection must interrupt after {allowed} allowed"
+                    );
                 } else {
                     assert!(interruption.is_none());
                     assert_eq!(tx.would_be_interruption().map(|value| value.status), Some(500));

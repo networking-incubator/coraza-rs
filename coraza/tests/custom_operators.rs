@@ -44,27 +44,33 @@ impl Operator for Uninspected {
     }
 }
 
-#[test]
-fn custom_operator_without_a_verdict_is_a_miss_even_when_negated() {
+/// Processes one request whose `q` is `value` against `rules` with `@uninspected` registered, and returns how many
+/// times the operator ran, with the transaction.
+fn uninspected_calls(rules: &str, value: &str) -> (usize, Transaction) {
     let calls = Arc::new(AtomicUsize::new(0));
     let mut parser = Parser::new();
     parser.register_operator("uninspected", {
         let calls = Arc::clone(&calls);
         Arc::new(move |_| Ok(Box::new(Uninspected(Arc::clone(&calls)))))
     });
-    parser
-        .from_string(
-            "SecRule ARGS:q \"@uninspected\" \"id:1,phase:1,pass\"\n\
-             SecRule ARGS:q \"!@uninspected\" \"id:2,phase:1,pass\"\n\
-             SecRule ARGS:q \"@streq value\" \"id:3,phase:1,pass\"",
-        )
-        .unwrap();
+    parser.from_string(rules).unwrap();
     let waf = parser.compile().unwrap();
-    let mut tx = waf.new_transaction_with_id("uninspected-custom-operator");
-    tx.add_get_argument("q", "value");
+    let mut tx = waf.new_transaction_with_id("uninspected-operator");
+    tx.add_get_argument("q", value);
+    assert!(tx.process_request_headers().is_none(), "{value:?} must not interrupt");
+    (calls.load(Ordering::Relaxed), tx)
+}
 
-    assert!(tx.process_request_headers().is_none());
-    assert_eq!(calls.load(Ordering::Relaxed), 2);
+#[test]
+fn custom_operator_without_a_verdict_is_a_miss_even_when_negated() {
+    let (calls, tx) = uninspected_calls(
+        "SecRule ARGS:q \"@uninspected\" \"id:1,phase:1,pass\"\n\
+         SecRule ARGS:q \"!@uninspected\" \"id:2,phase:1,pass\"\n\
+         SecRule ARGS:q \"@streq value\" \"id:3,phase:1,pass\"",
+        "value",
+    );
+
+    assert_eq!(calls, 2);
     assert_eq!(tx.matched_rules().len(), 1);
     assert_eq!(tx.matched_rules().first().map(|matched| matched.rule.id()), Some(3));
     assert!(
@@ -121,11 +127,12 @@ impl Operator for ContainsHit {
     }
 }
 
-/// How many times `operator` ran on one request whose `q` is `value`, and whether the rule matched.
-fn calls_for(rule: &str, value: &str, operator: &Arc<AtomicUsize>, name: &str) -> (usize, bool) {
+/// How many times `@contains` ran on one request whose `q` is `value`, and whether the rule matched.
+fn calls_for(rule: &str, value: &str) -> (usize, bool) {
+    let calls = Arc::new(AtomicUsize::new(0));
     let mut parser = Parser::new();
-    parser.register_operator(name, {
-        let calls = Arc::clone(operator);
+    parser.register_operator("contains", {
+        let calls = Arc::clone(&calls);
         Arc::new(move |_| Ok(Box::new(ContainsHit(Arc::clone(&calls)))))
     });
     parser.from_string(rule).unwrap();
@@ -133,7 +140,7 @@ fn calls_for(rule: &str, value: &str, operator: &Arc<AtomicUsize>, name: &str) -
     let mut tx = waf.new_transaction_with_id("cmd-line-calls");
     tx.add_get_argument("q", value);
     assert!(tx.process_request_headers().is_none(), "{value:?} must not interrupt");
-    (operator.load(Ordering::Relaxed), !tx.matched_rules().is_empty())
+    (calls.load(Ordering::Relaxed), !tx.matched_rules().is_empty())
 }
 
 /// A value is read again only when the first reading missed and `t:cmdLine` found a backtick, and each reading that
@@ -156,9 +163,7 @@ fn a_cmd_line_rule_calls_its_operator_once_per_reading_that_differs() {
         ("A`hit", 1, true),
         ("hit`nb", 1, true),
     ] {
-        let counter = Arc::new(AtomicUsize::new(0));
-        let (observed, rule_matched) = calls_for(rule, value, &counter, "contains");
-        assert_eq!((observed, rule_matched), (calls, matched), "{value:?}");
+        assert_eq!(calls_for(rule, value), (calls, matched), "{value:?}");
     }
 }
 
@@ -166,41 +171,23 @@ fn a_cmd_line_rule_calls_its_operator_once_per_reading_that_differs() {
 /// fail-closed one must still stop the request.
 #[test]
 fn an_uninspected_value_is_not_read_again() {
-    let calls = Arc::new(AtomicUsize::new(0));
-    let mut parser = Parser::new();
-    parser.register_operator("uninspected", {
-        let calls = Arc::clone(&calls);
-        Arc::new(move |_| Ok(Box::new(Uninspected(Arc::clone(&calls)))))
-    });
-    parser
-        .from_string("SecRule ARGS:q \"@uninspected\" \"id:1,phase:1,pass,t:none,t:cmdLine\"")
-        .unwrap();
-    let waf = parser.compile().unwrap();
-    let mut tx = waf.new_transaction_with_id("uninspected-cmd-line");
-    tx.add_get_argument("q", "A`nb");
+    let (calls, _) = uninspected_calls(
+        "SecRule ARGS:q \"@uninspected\" \"id:1,phase:1,pass,t:none,t:cmdLine\"",
+        "A`nb",
+    );
 
-    assert!(tx.process_request_headers().is_none());
-    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert_eq!(calls, 1);
 }
 
 /// The same on a `multiMatch` rule, which gives each step its readings up front: a step the operator did not inspect is
 /// not read again, and no step is skipped.
 #[test]
 fn an_uninspected_step_of_a_multi_match_rule_is_not_read_again() {
-    let calls = Arc::new(AtomicUsize::new(0));
-    let mut parser = Parser::new();
-    parser.register_operator("uninspected", {
-        let calls = Arc::clone(&calls);
-        Arc::new(move |_| Ok(Box::new(Uninspected(Arc::clone(&calls)))))
-    });
-    parser
-        .from_string("SecRule ARGS:q \"@uninspected\" \"id:1,phase:1,pass,multiMatch,t:none,t:cmdLine\"")
-        .unwrap();
-    let waf = parser.compile().unwrap();
-    let mut tx = waf.new_transaction_with_id("uninspected-multi-match");
-    tx.add_get_argument("q", "A`nb");
+    let (calls, _) = uninspected_calls(
+        "SecRule ARGS:q \"@uninspected\" \"id:1,phase:1,pass,multiMatch,t:none,t:cmdLine\"",
+        "A`nb",
+    );
 
-    assert!(tx.process_request_headers().is_none());
     // The original value and the step of `t:cmdLine`: two values, one call each.
-    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    assert_eq!(calls, 2);
 }

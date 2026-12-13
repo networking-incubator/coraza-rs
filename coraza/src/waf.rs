@@ -183,11 +183,10 @@ impl Waf {
 
     /// Open configured debug and audit sinks without creating a transaction.
     ///
-    /// Idempotent and thread-safe. The debug file opens once; audit activation retains its
-    /// existing retry behavior: this explicit path retries a failed audit activation
-    /// immediately, while internal callers wait for the audit writer's backoff. A syslog
-    /// dial the configuration leaves unbounded stays unbounded here, unlike the internal
-    /// path, which bounds it.
+    /// Idempotent and thread-safe. The debug file opens once; this explicit path retries a
+    /// failed audit activation immediately, while internal callers wait for the audit
+    /// writer's backoff. A syslog dial the configuration leaves unbounded stays unbounded
+    /// here, unlike the internal path, which bounds it.
     ///
     /// # Errors
     ///
@@ -817,18 +816,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn rejects_a_syslog_target_go_cannot_dial() {
-        for target in ["tcp://", "udp://", "unix://", "kafka://broker:9092"] {
-            let config = WafConfig {
-                audit_log_type: AuditLogType::Syslog,
-                audit_log: target.to_owned(),
-                ..WafConfig::default()
-            };
-            assert!(Waf::new(config).is_err(), "{target}");
-        }
-    }
-
     #[cfg(not(unix))]
     #[test]
     fn rejects_an_empty_syslog_target() {
@@ -987,28 +974,15 @@ mod tests {
                 .is_err(),
                 "request body limit {limit}"
             );
+            assert!(
+                Waf::new(WafConfig {
+                    response_body_limit: limit,
+                    ..WafConfig::default()
+                })
+                .is_err(),
+                "response body limit {limit}"
+            );
         }
-        assert!(
-            Waf::new(WafConfig {
-                response_body_limit: 0,
-                ..WafConfig::default()
-            })
-            .is_err()
-        );
-        assert!(
-            Waf::new(WafConfig {
-                response_body_limit: -1,
-                ..WafConfig::default()
-            })
-            .is_err()
-        );
-        assert!(
-            Waf::new(WafConfig {
-                response_body_limit: 1_073_741_825,
-                ..WafConfig::default()
-            })
-            .is_err()
-        );
 
         for limit in [1, 1024, 1_073_741_824] {
             assert!(

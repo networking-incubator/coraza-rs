@@ -17,8 +17,8 @@
 //! Compiling `SecLang` can read files: `Include` follows a configuration file,
 //! `@pmFromFile`/`@pmf` and `@ipMatchFromFile`/`@ipMatchF` load data lists, and
 //! `@validateSchema` loads a JSON Schema. [`FileSystem`] reads those files from
-//! the process filesystem and is the default, so a parser built with
-//! [`Parser::new`](crate::seclang::Parser::new) behaves as it always has.
+//! the process filesystem and is the default for a parser built with
+//! [`Parser::new`](crate::seclang::Parser::new).
 //!
 //! An embedder without a usable filesystem, such as an Envoy Proxy-Wasm filter
 //! on WASI where `path_open` and `fd_read` return `ENOTSUP`, can implement
@@ -149,11 +149,6 @@ pub struct Memory {
 
 impl Memory {
     /// Build a source from `name`/`contents` pairs.
-    ///
-    /// Names are normalized by dropping `.` components and repeated separators.
-    /// When two names normalize to the same value, the later pair wins. A name
-    /// that is absolute, contains `..`, or has more than 64 components is kept
-    /// as given and rejected when it is read.
     pub fn new(files: impl IntoIterator<Item = (String, Vec<u8>)>) -> Self {
         Self {
             files: files
@@ -163,12 +158,8 @@ impl Memory {
         }
     }
 
-    /// Build the tree the glob walk searches.
-    ///
-    /// A stored name that [`read`](RuleData::read) rejects, or that is longer
-    /// than [`MAX_PATH_BYTES`], is left out, so no pattern can produce a name
-    /// the same source cannot read; the name stays readable by its exact name
-    /// when `read` accepts it.
+    /// Build the tree the glob walk searches, without names [`read`](RuleData::read) rejects or longer than
+    /// [`MAX_PATH_BYTES`].
     fn tree(&self) -> Dir<'_> {
         let mut root = Dir::default();
         for name in self.files.keys() {
@@ -542,20 +533,6 @@ mod tests {
         assert!(data.glob("rules/*.xml").unwrap().is_empty());
     }
 
-    #[test]
-    fn glob_order_is_deterministic() {
-        let data = Memory::new([
-            ("rules/c.conf".to_owned(), Vec::new()),
-            ("rules/a.conf".to_owned(), Vec::new()),
-            ("rules/b.conf".to_owned(), Vec::new()),
-        ]);
-
-        let first = names(data.glob("rules/*.conf").unwrap());
-        let second = names(data.glob("rules/*.conf").unwrap());
-        assert_eq!(first, ["rules/a.conf", "rules/b.conf", "rules/c.conf"]);
-        assert_eq!(first, second, "repeated globs must keep the same order");
-    }
-
     /// A tree where `rules/a` (directory) shares a prefix with `rules/a.conf`.
     const PREFIX_TREE: [&str; 4] = ["rules/Z/z.conf", "rules/a/b.conf", "rules/a.conf", "rules/b.conf"];
 
@@ -609,47 +586,18 @@ mod tests {
         let dir = disk_tree();
         let data = memory_tree();
 
-        let disk = disk_glob(dir.path(), "rules/*");
-        assert_eq!(names(data.glob("rules/*").unwrap()), disk);
-        assert_eq!(disk, ["rules/Z", "rules/a", "rules/a.conf", "rules/b.conf"]);
+        // Only `rules/*` also matches the files; a trailing `**` or `/` keeps the directories.
+        for (pattern, expected) in [
+            ("rules/*", &["rules/Z", "rules/a", "rules/a.conf", "rules/b.conf"][..]),
+            ("rules/**", &["rules/Z", "rules/a"]),
+            ("rules/*/", &["rules/Z", "rules/a"]),
+        ] {
+            let disk = disk_glob(dir.path(), pattern);
+            assert_eq!(disk, expected, "disk {pattern}");
+            assert_eq!(names(data.glob(pattern).unwrap()), disk, "memory {pattern}");
+        }
 
         for name in ["rules/Z", "rules/a"] {
-            assert!(
-                FileSystem.read(&dir.path().join(name)).is_err(),
-                "a directory must not read as a file on disk: {name}"
-            );
-            assert!(
-                data.read(Path::new(name)).is_err(),
-                "a directory must not read as a file in memory: {name}"
-            );
-        }
-    }
-
-    #[test]
-    fn trailing_recursive_glob_matches_directories_in_walk_order() {
-        let dir = disk_tree();
-        let data = memory_tree();
-
-        let disk = disk_glob(dir.path(), "rules/**");
-        assert_eq!(disk, ["rules/Z", "rules/a"]);
-        assert_eq!(names(data.glob("rules/**").unwrap()), disk);
-
-        for name in &disk {
-            assert!(FileSystem.read(&dir.path().join(name)).is_err(), "{name}");
-            assert!(data.read(Path::new(name)).is_err(), "{name}");
-        }
-    }
-
-    #[test]
-    fn trailing_separator_matches_only_directories() {
-        let dir = disk_tree();
-        let data = memory_tree();
-
-        let disk = disk_glob(dir.path(), "rules/*/");
-        assert_eq!(disk, ["rules/Z", "rules/a"], "disk matches directories only");
-        assert_eq!(names(data.glob("rules/*/").unwrap()), disk);
-
-        for name in &disk {
             assert!(
                 FileSystem.read(&dir.path().join(name)).is_err(),
                 "a directory must not read as a file on disk: {name}"

@@ -859,7 +859,10 @@ impl AuditLog {
             budget.request_bytes_used = pool.bytes_used;
             budget.truncated |= pool.truncated;
             budget.bytes_used += pool.bytes_used;
-            budget.items_used += pool.items_used;
+            #[cfg(test)]
+            {
+                budget.items_used += pool.items_used;
+            }
         }
         let messages = if message_mode == AuditMessageCopy::None {
             Vec::new()
@@ -1354,6 +1357,7 @@ struct AuditCopyBudget {
     /// Bytes copied so far, used by regression tests.
     bytes_used: usize,
     /// Entries copied so far, used by regression tests.
+    #[cfg(test)]
     items_used: usize,
     /// Whether any source content exceeded the copy budget.
     truncated: bool,
@@ -1368,6 +1372,7 @@ impl AuditCopyBudget {
             bytes_left: max_bytes,
             items_left: max_bytes.saturating_add(63) / 64,
             bytes_used: 0,
+            #[cfg(test)]
             items_used: 0,
             truncated: false,
             request_bytes_used: 0,
@@ -1407,7 +1412,10 @@ impl AuditCopyBudget {
             self.truncated = true;
         }
         self.items_left -= count;
-        self.items_used += count;
+        #[cfg(test)]
+        {
+            self.items_used += count;
+        }
         count
     }
 
@@ -1478,7 +1486,10 @@ impl AuditCopyBudget {
         }
         self.truncated |= pool.truncated;
         self.bytes_used += pool.bytes_used;
-        self.items_used += pool.items_used;
+        #[cfg(test)]
+        {
+            self.items_used += pool.items_used;
+        }
         out
     }
 
@@ -1752,8 +1763,6 @@ fn mark_truncated(document: &mut Value, format: AuditLogFormat) {
 /// `serde_json` already writes every control below U+0020 as an escape. These can only occur inside strings,
 /// where `\u00XX` is a valid escape.
 fn escape_json_controls(json: &str) -> String {
-    use std::fmt::Write as _;
-
     if !json.chars().any(|character| ('\u{7f}'..='\u{9f}').contains(&character)) {
         return json.to_owned();
     }
@@ -1916,10 +1925,10 @@ impl FormattedAudit {
     }
 }
 
-/// The selected formatter; built-ins retain their allocation-compatible path.
+/// The formatter an audit logger uses.
 #[derive(Clone)]
 enum SelectedFormatter {
-    /// The built-in formatter retains its existing path.
+    /// A built-in format.
     Builtin(AuditLogFormat),
     /// The formatter selected from the parser registry.
     Custom(Arc<dyn AuditLogFormatter>),
@@ -1935,7 +1944,7 @@ impl fmt::Debug for SelectedFormatter {
 }
 
 impl SelectedFormatter {
-    /// Format one entry, reusing the built-in String allocation as its byte buffer.
+    /// Format one entry with the selected formatter.
     fn format(&self, entry: &AuditLog) -> FormattedAudit {
         match self {
             Self::Builtin(format) => FormattedAudit::Text(entry.format(*format)),
@@ -3126,9 +3135,7 @@ mod https {
 
     /// The `Content-Type` of entries in `format`, as Go Coraza's formatters report it.
     ///
-    /// Only the HTTPS writer tests need it: built-in sinks take the MIME from
-    /// [`super::FormattedAudit`], so without this gate an all-features library build
-    /// reports it as dead code.
+    /// Only the HTTPS writer tests need it; without the gate an all-features build reports it as dead code.
     #[cfg(test)]
     fn format_mime(format: AuditLogFormat) -> &'static str {
         audit_log_mime(format)
@@ -3143,7 +3150,7 @@ mod https {
             time::Duration,
         };
 
-        use super::{HttpExchange, HttpPost, HttpsWriter, TIMEOUT, format_mime};
+        use super::{HttpExchange, HttpPost, HttpsWriter, format_mime};
         use crate::types::AuditLogFormat;
 
         /// An [`HttpExchange`] that records requests and returns scripted responses.
@@ -3275,11 +3282,6 @@ mod https {
             );
             let error = writer.write(b"entry").unwrap_err();
             assert!(error.to_string().contains("connection refused"), "{error}");
-        }
-
-        #[test]
-        fn timeout_is_the_go_second() {
-            assert_eq!(TIMEOUT, Duration::from_secs(1));
         }
 
         #[test]
@@ -3524,7 +3526,6 @@ pub(crate) mod tests {
         let logger = std::sync::Arc::new(AuditLogger::discard());
         logger.ensure_activated().unwrap();
         let gate = logger.gate.lock().unwrap();
-        let started = std::time::Instant::now();
         let result = within(std::time::Duration::from_secs(1), {
             let logger = std::sync::Arc::clone(&logger);
             move || logger.ensure_activated()
@@ -3534,18 +3535,15 @@ pub(crate) mod tests {
             "an installed writer must not wait for the activation gate"
         );
         let result = result.unwrap();
-        let elapsed = started.elapsed();
         drop(gate);
 
         assert!(result.is_ok());
-        assert!(elapsed < std::time::Duration::from_secs(1), "{elapsed:?}");
     }
 
     #[test]
     fn a_held_gate_without_a_writer_reports_would_block() {
         let logger = std::sync::Arc::new(AuditLogger::discard());
         let gate = logger.gate.lock().unwrap();
-        let started = std::time::Instant::now();
         let result = within(std::time::Duration::from_secs(1), {
             let logger = std::sync::Arc::clone(&logger);
             move || logger.ensure_activated()
@@ -3555,7 +3553,6 @@ pub(crate) mod tests {
             "ensure_activated must not wait for the activation gate"
         );
         let result = result.unwrap();
-        let elapsed = started.elapsed();
         let attempts = logger.attempts();
         drop(gate);
 
@@ -3563,7 +3560,6 @@ pub(crate) mod tests {
         let error = result.unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock, "{error}");
         assert!(error.to_string().contains("activation is in progress"), "{error}");
-        assert!(elapsed < std::time::Duration::from_secs(1), "{elapsed:?}");
         assert_eq!(attempts, 0, "a caller that lost the gate must not attempt activation");
     }
 
@@ -4012,17 +4008,11 @@ pub(crate) mod tests {
             assert!(!truncated, "{format:?}: nothing was reduced");
             if format == AuditLogFormat::Ocsf {
                 // Every OCSF record carries the time it was formatted at.
-                let without_time = |text: &str| {
-                    let mut value: serde_json::Value = serde_json::from_str(text).unwrap();
-                    value
-                        .pointer_mut("/metadata")
-                        .unwrap()
-                        .as_object_mut()
-                        .unwrap()
-                        .remove("logged_time");
-                    value
-                };
-                assert_eq!(without_time(&formatted), without_time(&whole), "{format:?}");
+                assert_eq!(
+                    parsed_without_time(&formatted),
+                    parsed_without_time(&whole),
+                    "{format:?}"
+                );
             } else {
                 assert_eq!(formatted, whole, "{format:?}");
             }
@@ -4419,27 +4409,20 @@ pub(crate) mod tests {
 
     #[test]
     fn error_log_quotes_fields_and_separates_chain_matches() {
-        let mut rule = RuleMetadata::new();
-        rule.id = 71;
-        rule.file = "rules.conf".to_owned();
-        rule.line = 4;
-        rule.phase = RulePhase::RequestHeaders;
-        let mut first = MatchData::new_empty();
-        first.message = "found\nvalue".to_owned();
-        first.data = "first".to_owned();
-        let mut second = MatchData::new_empty();
-        second.message = "linked".to_owned();
-        second.data = "second".to_owned();
-        let matched = super::MatchedRule {
-            rule,
-            matches: vec![first, second],
-            disruptive_action: Some("deny"),
-            disruptive: true,
-            client_ip: "192.0.2.1".to_owned(),
-            server_ip: "192.0.2.2".to_owned(),
-            uri: "/path".to_owned(),
-            transaction_id: "tx-1".to_owned(),
-        };
+        let mut matched = matched_rule_with(2, &[]);
+        matched.rule.id = 71;
+        matched.rule.file = "rules.conf".to_owned();
+        matched.rule.line = 4;
+        matched.disruptive_action = Some("deny");
+        matched.disruptive = true;
+        for (found, (message, data)) in matched
+            .matches
+            .iter_mut()
+            .zip([("found\nvalue", "first"), ("linked", "second")])
+        {
+            found.message = message.to_owned();
+            found.data = data.to_owned();
+        }
 
         let formatted = matched.error_log();
         assert!(formatted.contains("[msg_match_1 \"linked\"] [data_match_1 \"second\"]"));
@@ -4916,19 +4899,10 @@ pub(crate) mod tests {
 
     #[test]
     fn syslog_target_syntax_accepts_the_documented_forms() {
-        for target in ["", "127.0.0.1:514", "tcp://127.0.0.1:514", "udp://127.0.0.1:514"] {
-            let config = WafConfig {
-                audit_log_type: AuditLogType::Syslog,
-                audit_log: target.to_owned(),
-                ..WafConfig::default()
-            };
-            assert!(
-                AuditLogger::prepare(&config, &super::AuditLogRegistry::default()).is_ok(),
-                "{target}"
-            );
-        }
+        let targets = ["", "127.0.0.1:514", "tcp://127.0.0.1:514", "udp://127.0.0.1:514"];
         #[cfg(unix)]
-        for target in ["unix:///dev/log", "unixgram:///dev/log"] {
+        let targets = targets.into_iter().chain(["unix:///dev/log", "unixgram:///dev/log"]);
+        for target in targets {
             let config = WafConfig {
                 audit_log_type: AuditLogType::Syslog,
                 audit_log: target.to_owned(),

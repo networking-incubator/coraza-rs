@@ -12,18 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 //! Helpers shared by the integration tests and the benchmark: access to
+//! the libinjection checkout `LIBINJECTION_DIR` points at, read the way its
+//! own test programs read them, and a way to build the C library to run
+//! alongside the port.
 
-//! the files vendored from libinjection, read the way its own test programs
-//! read them, and a way to build the C library to run alongside the port.
-
-// Each test binary uses its own subset of these.
 #![expect(
     dead_code,
     reason = "Each test and benchmark target uses a different subset of this shared harness."
 )]
 #![expect(
     clippy::unwrap_used,
-    clippy::panic,
     clippy::indexing_slicing,
     reason = "The shared harness fails fast when required pinned fixtures or tools are unavailable."
 )]
@@ -34,21 +32,27 @@ use std::{
     process::Command,
 };
 
-/// The libinjection files the tests run against: the copy vendored in
-/// `tests/upstream`, or the checkout `LIBINJECTION_DIR` points at.
+/// The libinjection checkout the tests run against: the directory
+/// `LIBINJECTION_DIR` points at.
 pub(crate) fn upstream() -> PathBuf {
     let dir = env::var_os("LIBINJECTION_DIR").map_or_else(
         || Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/upstream"),
         PathBuf::from,
     );
-    assert!(dir.join("tests").is_dir(), "no libinjection files at {}", dir.display());
+    assert!(
+        dir.join("tests").is_dir(),
+        "no libinjection files at {}: set LIBINJECTION_DIR to a libinjection checkout",
+        dir.display()
+    );
     dir
 }
 
 /// Reads one of upstream's source files.
 pub(crate) fn upstream_source(path: &str) -> String {
     let path = upstream().join(path);
-    fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+    let source = fs::read_to_string(&path);
+    assert!(source.is_ok(), "{}: {source:?}", path.display());
+    source.unwrap()
 }
 
 /// The files of `upstream()/<dir>` whose name starts with `prefix`, sorted.
@@ -106,9 +110,9 @@ pub(crate) fn build_with_libinjection(program: &str, default_flags: &str) -> Pat
         .args(["libinjection_sqli.c", "libinjection_html5.c", "libinjection_xss.c"].map(|source| sources.join(source)))
         .arg("-o")
         .arg(&building)
-        .status()
-        .unwrap_or_else(|e| panic!("cannot run the C compiler `{cc}` (set CC): {e}"));
-    assert!(status.success(), "`{cc}` failed to build {name}");
+        .status();
+    assert!(status.is_ok(), "cannot run the C compiler `{cc}` (set CC): {status:?}");
+    assert!(status.unwrap().success(), "`{cc}` failed to build {name}");
     fs::rename(&building, &binary).unwrap();
     binary
 }
@@ -140,8 +144,10 @@ fn parse_case(name: String, content: &[u8]) -> Case {
     for line in content.split_inclusive(|&b| b == b'\n') {
         match (seen, line) {
             (0, b"--TEST--\n") | (1, b"--INPUT--\n") | (2, b"--EXPECTED--\n") => seen += 1,
-            (0, _) => panic!("{name}: text before --TEST--"),
-            _ => sections[seen - 1].extend_from_slice(line),
+            _ => {
+                assert!(seen > 0, "{name}: text before --TEST--");
+                sections[seen - 1].extend_from_slice(line);
+            },
         }
     }
     assert_eq!(seen, 3, "{name}: missing section");
@@ -197,18 +203,4 @@ pub(crate) fn sample_lines(prefix: &str) -> Vec<Vec<u8>> {
         );
     }
     lines
-}
-
-/// Every input upstream ships, once each: the samples of `data/`, both
-/// URL-encoded and decoded, and the inputs of the cases in `tests/`.
-pub(crate) fn corpus() -> Vec<Vec<u8>> {
-    let mut corpus = Vec::new();
-    for line in sample_lines("") {
-        corpus.push(url_decode(&line));
-        corpus.push(line);
-    }
-    corpus.extend(cases("test-").into_iter().map(|case| case.input));
-    corpus.sort_unstable();
-    corpus.dedup();
-    corpus
 }

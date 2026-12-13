@@ -12,12 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 //! `cargo bench`: how fast the port is, next to libinjection itself.
-
 //! Both are run over the same inputs and timed the same way: the port
 //! here, and the C library by `benches/speed.c`, which is built from the
-//! sources vendored in `tests/upstream/src`. That needs a C compiler:
-//! `CC` (default `cc`) with `CFLAGS` (default `-O3`, what upstream's
-//! `--enable-optimize` builds with).
+//! `src/` of the checkout `LIBINJECTION_DIR` points at. That needs a C
+//! compiler: `CC` (default `cc`) with `CFLAGS` (default `-O3`, what
+//! upstream's `--enable-optimize` builds with).
 //!
 //! The workloads are the inputs of upstream's two speed tests,
 //! `src/test_speed_sqli.c` and `src/test_speed_xss.c`, and its sample
@@ -33,7 +32,6 @@
     clippy::missing_docs_in_private_items,
     clippy::expect_used,
     clippy::unwrap_used,
-    clippy::panic,
     clippy::string_slice,
     clippy::cast_precision_loss,
     clippy::print_stdout,
@@ -111,9 +109,13 @@ fn speed_test_inputs(path: &str) -> Vec<Vec<u8>> {
                 loop {
                     match bytes.next().expect("unterminated string") {
                         b'"' => break,
-                        b'\\' => match bytes.next() {
-                            Some(escaped @ (b'"' | b'\'' | b'\\')) => string.push(escaped),
-                            other => panic!("unsupported escape {other:?} in {path}"),
+                        b'\\' => {
+                            let escaped = bytes.next();
+                            assert!(
+                                matches!(escaped, Some(b'"' | b'\'' | b'\\')),
+                                "unsupported escape {escaped:?} in {path}"
+                            );
+                            string.extend(escaped);
                         },
                         other => string.push(other),
                     }
@@ -203,14 +205,13 @@ fn time_libinjection(driver: &Path, workload: &Workload, budget: Duration) -> Ti
     let mut field = || fields.next().expect("output has three fields");
     let nanos_per_input = field().parse().expect("a time");
     let hits: usize = field().parse().expect("a count");
-    let verdicts: Vec<bool> = field()
-        .bytes()
-        .map(|byte| match byte {
-            b'1' => true,
-            b'0' => false,
-            other => panic!("the C benchmark emitted {other:?} as a verdict"),
-        })
-        .collect();
+    let verdicts = field();
+    assert_eq!(
+        verdicts.bytes().find(|byte| !matches!(byte, b'0' | b'1')),
+        None,
+        "the C benchmark emitted a verdict that is neither 0 nor 1"
+    );
+    let verdicts: Vec<bool> = verdicts.bytes().map(|byte| byte == b'1').collect();
     assert_eq!(
         verdicts.len(),
         workload.inputs.len(),

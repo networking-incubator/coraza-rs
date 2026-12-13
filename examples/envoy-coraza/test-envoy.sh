@@ -552,8 +552,8 @@ if grep --quiet --fixed-strings 'LEAK-MARKER' "$temp_dir/response"; then
     fail 'phase-4 denial with body access off leaked upstream response body bytes'
 fi
 
-# A response refused before its last body chunk is answered with a local reply at once. Envoy refused the in-place
-# rewrite earlier builds attempted there, and its idle timer ended the stream.
+# A response refused before its last body chunk is answered with a local reply at once, because Envoy refuses an
+# in-place rewrite there and its idle timer then ends the stream.
 check_refused_response 502 'HEAD of a response denied at its headers' --head http://127.0.0.1:10001/large-header-deny
 check_refused_response 502 'denied 204' 'http://127.0.0.1:10001/status/204?deny=1'
 check_refused_response 502 'denied 304' 'http://127.0.0.1:10001/status/304?deny=1'
@@ -569,7 +569,7 @@ check_status 200 "$status" 'inspected body of exactly 1 MiB in 64 KiB writes'
 
 # Envoy answers a local reply to a gRPC request (content-type application/grpc) with HTTP 200 and a grpc-status, here
 # 14 (UNAVAILABLE) for rule 104's 502, so a refused response keeps the status its rule chose only for plain HTTP.
-# Rule 104 denies at the response headers; earlier builds rewrote such a response in place, and kept 502. A
+# Rule 104 denies at the response headers with a local reply, not an in-place rewrite, which would keep 502. A
 # request-phase refusal also gives 200 with a grpc-status. The reply has no body, so neither carries a grpc-message.
 check_refused_response 502 'phase-4 header denial of a plain HTTP response' 'http://127.0.0.1:10001/text/20?deny=1'
 printf '\0\0\0\0\0' >"$temp_dir/grpc-message"
@@ -599,7 +599,7 @@ grep --quiet --fixed-strings $'location: /blocked?u=a%0D%0ASet-Cookie: x=1\r' "$
     || fail 'the response-side redirect target was not percent-encoded'
 
 # A part with an empty header block, then a SQL injection in the next field: the
-# multipart parser used to stop at the empty part, so no rule saw the injection.
+# multipart parser must read past the empty part, or no rule sees the injection.
 printf '%b' "--X\r\n\r\nx\r\n--X\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\n1' UNION SELECT password FROM users--\r\n--X--\r\n" \
     >"$temp_dir/empty-header-sqli"
 # A multipart body without its final delimiter, which the engine cannot parse.
@@ -675,8 +675,8 @@ if [[ $envoy_target == build-envoy-wasm-crs ]]; then
         http://127.0.0.1:10001/status/500
 fi
 
-# A field-only multipart body must not need a temporary upload directory. This used
-# to abort the WASI plugin in std::env::temp_dir() before the part was published.
+# A field-only multipart body must not need a temporary upload directory: asking for one
+# aborts the WASI plugin in std::env::temp_dir() before the part is published.
 printf '%b' '--X\r\nContent-Disposition: form-data; name="name"\r\n\r\nAlice\r\n--X--\r\n' \
     >"$temp_dir/multipart-field"
 # The default policy's 32-byte ProcessPartial limit would cut this body, and a cut multipart body is refused

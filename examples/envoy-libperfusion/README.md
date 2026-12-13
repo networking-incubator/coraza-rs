@@ -98,10 +98,13 @@ values and file names. Nested JSON and URL-encoded parts are parsed; other
 structured part types are marked incomplete. File payloads receive raw-body
 scanning only. SQLi and XSS are the only libperfusion detectors.
 
-Configured body limits can be at most 64 MiB; a field can be at most 1 MiB and
-cannot exceed the request body limit. Field count and JSON depth are capped at
-65,536 and 128. Envoy's own buffering limits should be set to match the plugin
-limits because the plugin cannot cap memory allocated before its callbacks.
+Configured body limits can be at most 8 MiB; a field can be at most 1 MiB and
+cannot exceed either body limit. Field count and JSON depth are capped at
+65,536 and 64. Unknown settings, zero limits and limits above these caps are
+rejected. Settings left out default to 1 MiB request and response bodies, 8,192
+fields of at most 64 KiB each, and JSON depth 32. Envoy's own buffering limits
+should be set to match the plugin limits because the plugin cannot cap memory
+allocated before its callbacks.
 
 Raw and percent-decoded values are both inspected, up to four decoding layers.
 Malformed path/form encodings and values still encoded beyond that bound are
@@ -124,6 +127,13 @@ checks large request acceptance and WAF outcomes but does not assert a
 byte-exact body round trip. The 8 MiB upload example does not unpack archives
 or inspect files according to their application-specific formats.
 
+A streaming response's headers and body are forwarded before its trailers
+arrive, so a finding in the trailers cannot replace it: the filter only clears
+the trailers. Where that is unacceptable, use
+`incomplete_inspection_policy: reject` with `response_mode: block`, which
+replaces such a response with a 502 instead. The harness sends its HTTP/2
+requests one at a time; concurrent HTTP/2 streams are untested.
+
 Detection is heuristic. Response HTML containing legitimate script can be
 flagged by XSS detection. Start in detect, review logs and incomplete
 coverage, then choose blocking modes and exceptions for actual application
@@ -131,9 +141,10 @@ traffic.
 
 ## Istio example
 
-The Docker build compiles the plugin in the official Rust 1.97.1 image, then
-packages only `/plugin.wasm` in a `scratch` image. The result is an artifact
-image for Istio to fetch, not a runnable service.
+The Docker build compiles the plugin in the official Rust image pinned in
+`envoy-libperfusion/Dockerfile`, then packages only `/plugin.wasm` in a
+`scratch` image. The result is an artifact image for Istio to fetch, not a
+runnable service.
 
 Build and push a versioned image to a registry reachable by the Istio agents:
 

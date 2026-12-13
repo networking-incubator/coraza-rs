@@ -3,8 +3,8 @@
 
 // Package bench provides the Go side of the local Go-versus-Rust Coraza
 // harness. It owns the lifecycle only: one policy is compiled when Engine is
-// created, and each Run creates, drives and releases exactly one transaction.
-// Timing and result collection are intentionally out of scope here.
+// created, and each RunCase or RunTimed call creates, drives and releases
+// exactly one transaction.
 package bench
 
 import (
@@ -18,7 +18,7 @@ import (
 	"github.com/corazawaf/coraza/v3/types"
 )
 
-// Request is one unit of work. Bodies are read, not retained, by Run.
+// Request is one unit of work. Bodies are read, not retained, by drive.
 type Request struct {
 	ClientIP         string
 	ClientPort       int
@@ -35,21 +35,11 @@ type Request struct {
 	ResponseBody     []byte
 }
 
-// Result is the observable outcome needed by validation. It is not a timing
-// structure and is deliberately independent of Coraza's types.
-type Result struct {
-	Interrupted    bool
-	Status         int
-	Action         string
-	MatchedRuleIDs []int
-}
-
-// Engine owns one compiled policy. It is safe for concurrent Run calls because
-// each Run uses a fresh transaction.
+// Engine owns one compiled policy. It is safe for concurrent use because every
+// run uses a fresh transaction.
 type Engine struct {
 	waf    coraza.WAF
 	closer io.Closer
-	rules  int
 }
 
 // New compiles directives once. Compilation is never part of a timed unit.
@@ -62,39 +52,14 @@ func New(directives string) (*Engine, error) {
 	if closer, ok := waf.(experimental.WAFCloser); ok {
 		e.closer = closer
 	}
-	if counter, ok := waf.(experimental.WAFWithRules); ok {
-		e.rules = counter.RulesCount()
-	}
 	return e, nil
 }
 
-// RulesCount reports the number of rules compiled into the policy.
-func (e *Engine) RulesCount() int {
-	return e.rules
-}
-
-// Run drives one transaction through phases 1 to 5 and releases it. The
-// sequence mirrors Coraza's HTTP middleware so validation and measurement use
-// the same path. An interruption ends the transaction immediately, as a server
-// would stop processing that request. Logging always runs, and the result is
-// built after it so phase-5 matches are visible.
-func (e *Engine) Run(req Request) (Result, error) {
-	tx := e.waf.NewTransaction()
-	defer func() {
-		_ = tx.Close()
-	}()
-
-	err := drive(tx, req)
-	tx.ProcessLogging()
-	res := result(tx)
-	if err != nil {
-		return Result{}, err
-	}
-	return res, nil
-}
-
-// drive runs the phases in Coraza HTTP middleware order. An interruption stops
-// further processing but is not an error; logging still runs in Run.
+// drive runs phases 1 to 4 in Coraza HTTP middleware order, so validation and
+// measurement use the same path. An interruption stops further processing,
+// as a server would stop handling that request, but is not an error. Callers
+// always run ProcessLogging afterwards and observe only after it, so phase-5
+// matches are visible.
 func drive(tx types.Transaction, req Request) error {
 	tx.ProcessConnection(req.ClientIP, req.ClientPort, req.ServerIP, req.ServerPort)
 	tx.ProcessURI(req.URI, req.Method, req.HTTPVersion)
@@ -163,17 +128,4 @@ func (e *Engine) Close() error {
 		return e.closer.Close()
 	}
 	return nil
-}
-
-func result(tx types.Transaction) Result {
-	r := Result{}
-	if it := tx.Interruption(); it != nil {
-		r.Interrupted = true
-		r.Status = it.Status
-		r.Action = it.Action
-	}
-	for _, m := range tx.MatchedRules() {
-		r.MatchedRuleIDs = append(r.MatchedRuleIDs, m.Rule().ID())
-	}
-	return r
 }

@@ -98,7 +98,6 @@ type phaseCall struct {
 // expectedMatch is one expected rule match.
 type expectedMatch struct {
 	ruleID   int64
-	phase    int
 	variable string
 	key      *string
 	value    []byte
@@ -144,7 +143,6 @@ type workloadCase struct {
 	request    caseRequest
 	response   caseResponse
 	secLang    string
-	phaseCalls []phaseCall
 	expected   expectedOutcome
 }
 
@@ -172,16 +170,9 @@ type WorkloadInfo struct {
 	ManifestSHA256 string
 }
 
-// LoadWorkload reads the manifest, verifies every case and fixture hash and
-// compiles every policy once.
-func LoadWorkload(root string) ([]*PreparedCase, error) {
-	cases, _, err := LoadWorkloadWithInfo(root)
-	return cases, err
-}
-
-// LoadWorkloadWithInfo is LoadWorkload plus the manifest identity the timing
-// document records. The manifest and every case are still read and validated
-// once.
+// LoadWorkloadWithInfo reads the manifest, verifies every case and fixture hash
+// and compiles every policy once. It also returns the manifest identity the
+// timing document records.
 func LoadWorkloadWithInfo(root string) ([]*PreparedCase, WorkloadInfo, error) {
 	manifestPath := filepath.Join(root, "manifest.json")
 	manifestBytes, err := readFileBounded(manifestPath)
@@ -249,7 +240,7 @@ func LoadWorkloadWithInfo(root string) ([]*PreparedCase, WorkloadInfo, error) {
 		if err != nil {
 			return nil, WorkloadInfo{}, err
 		}
-		if !isSHA256(declared) {
+		if !isLowerHex(declared, 64) {
 			return nil, WorkloadInfo{}, fmt.Errorf("%s sha256 is malformed", entryContext)
 		}
 		casePath := filepath.Join(root, filepath.FromSlash(path))
@@ -379,8 +370,7 @@ func parseCaseBytes(source []byte, corpusRoot string) (*workloadCase, error) {
 	if err != nil {
 		return nil, err
 	}
-	phaseCalls, err := parsePhaseCalls(object["phase_calls"], request, response, context)
-	if err != nil {
+	if err := parsePhaseCalls(object["phase_calls"], request, response, context); err != nil {
 		return nil, err
 	}
 	expected, err := parseExpected(object["expected"], corpusRoot, context)
@@ -399,7 +389,6 @@ func parseCaseBytes(source []byte, corpusRoot string) (*workloadCase, error) {
 		request:    request,
 		response:   response,
 		secLang:    secLang,
-		phaseCalls: phaseCalls,
 		expected:   expected,
 	}, nil
 }
@@ -422,7 +411,7 @@ func parseReference(raw json.RawMessage, context string) error {
 		if err != nil {
 			return err
 		}
-		if !isHex40(commit) {
+		if !isLowerHex(commit, 40) {
 			return fmt.Errorf("%s reference %s is not a 40-character hex commit", context, field)
 		}
 	}
@@ -706,47 +695,47 @@ func parseProcessor(raw json.RawMessage, corpusRoot, context string, tracker *fi
 	return secLang, nil
 }
 
-// parsePhaseCalls parses the ordered lifecycle and enforces the canonical
+// parsePhaseCalls validates the ordered lifecycle and enforces the canonical
 // phase-1 to phase-5 sequence.
-func parsePhaseCalls(raw json.RawMessage, request caseRequest, response caseResponse, context string) ([]phaseCall, error) {
+func parsePhaseCalls(raw json.RawMessage, request caseRequest, response caseResponse, context string) error {
 	items, err := asArray(raw, context+" phase_calls")
 	if err != nil {
-		return nil, err
+		return err
 	}
 	calls := make([]phaseCall, 0, len(items))
 	for index, item := range items {
 		itemContext := fmt.Sprintf("%s phase call %d", context, index)
 		object, err := asObject(item, itemContext, []string{"call", "phase"}, []string{"chunk_index"})
 		if err != nil {
-			return nil, err
+			return err
 		}
 		name, err := stringField(object["call"], itemContext+" call")
 		if err != nil {
-			return nil, err
+			return err
 		}
 		switch name {
 		case "process_connection", "process_uri", "process_request_headers",
 			"append_request_body", "process_request_body", "process_response_headers",
 			"append_response_body", "process_response_body", "process_logging":
 		default:
-			return nil, fmt.Errorf("%s has unknown call %s", itemContext, name)
+			return fmt.Errorf("%s has unknown call %s", itemContext, name)
 		}
 		phase, err := uintField(object["phase"], itemContext+" phase")
 		if err != nil {
-			return nil, err
+			return err
 		}
 		if phase < 1 || phase > 5 {
-			return nil, fmt.Errorf("%s phase is out of range", itemContext)
+			return fmt.Errorf("%s phase is out of range", itemContext)
 		}
 		chunkIndex := (*int)(nil)
 		if rawIndex, ok := object["chunk_index"]; ok {
 			value, err := optionalUintField(rawIndex, itemContext+" chunk_index")
 			if err != nil {
-				return nil, err
+				return err
 			}
 			if value != nil {
 				if *value > math.MaxInt {
-					return nil, fmt.Errorf("%s chunk_index is out of range", itemContext)
+					return fmt.Errorf("%s chunk_index is out of range", itemContext)
 				}
 				index := int(*value)
 				chunkIndex = &index
@@ -756,12 +745,12 @@ func parsePhaseCalls(raw json.RawMessage, request caseRequest, response caseResp
 	}
 	canonical := canonicalCalls(request.chunkCount, response.chunkCount)
 	if !sameCalls(calls, canonical) {
-		return nil, fmt.Errorf(
+		return fmt.Errorf(
 			"%s phase_calls do not match the canonical lifecycle; the common subset runs connection, URI, headers, one append per chunk, body, response headers, one append per response chunk, response body and logging",
 			context,
 		)
 	}
-	return calls, nil
+	return nil
 }
 
 // canonicalCalls builds the only lifecycle sequence this driver accepts.
@@ -907,6 +896,8 @@ func parseExpectedMatches(raw json.RawMessage, corpusRoot, context string) ([]ex
 		if ruleID < math.MinInt32 || ruleID > math.MaxInt32 {
 			return nil, fmt.Errorf("%s rule_id is out of range", itemContext)
 		}
+		// Validated but not stored: CheckExpected cannot compare the per-match
+		// phase because the Go public API does not expose it.
 		phase, err := uintField(object["phase"], itemContext+" phase")
 		if err != nil {
 			return nil, err
@@ -928,7 +919,6 @@ func parseExpectedMatches(raw json.RawMessage, corpusRoot, context string) ([]ex
 		}
 		matches = append(matches, expectedMatch{
 			ruleID:   ruleID,
-			phase:    int(phase),
 			variable: variable,
 			key:      key,
 			value:    value.data,
@@ -1130,7 +1120,7 @@ func checkFixtureSHA(
 	if err != nil {
 		return err
 	}
-	if !isSHA256(declared) {
+	if !isLowerHex(declared, 64) {
 		return fmt.Errorf("%s fixture_sha256 is malformed", context)
 	}
 	expected := ""
@@ -1173,13 +1163,6 @@ func resolveBytes(raw json.RawMessage, corpusRoot, context string) (resolvedByte
 		}
 		return resolvedBytes{data: data}, nil
 	case !inline && fixture:
-		for key := range object {
-			switch key {
-			case "fixture", "sha256", "offset", "length":
-			default:
-				return resolvedBytes{}, fmt.Errorf("%s has unknown field %s", context, key)
-			}
-		}
 		return resolveFixture(object, corpusRoot, context)
 	default:
 		return resolvedBytes{}, fmt.Errorf("%s must have exactly one of base64 or fixture", context)
@@ -1205,7 +1188,7 @@ func resolveFixture(object jsonObject, corpusRoot, context string) (resolvedByte
 	if err != nil {
 		return resolvedBytes{}, err
 	}
-	if !isSHA256(declared) {
+	if !isLowerHex(declared, 64) {
 		return resolvedBytes{}, fmt.Errorf("%s fixture hash is malformed", context)
 	}
 	actual := sha256Hex(data)

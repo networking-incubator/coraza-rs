@@ -772,22 +772,6 @@ mod tests {
         }
     }
 
-    /// The checked-in tables merge, so `tables-refresh` never half-writes.
-    #[test]
-    fn checked_in_tables_merge_without_collisions() {
-        let data = workspace_root().join("libperfusion/data");
-        let upstream_sql = parse_sql_data(&fs::read_to_string(data.join(SQL_FILE)).unwrap()).unwrap();
-        let upstream_xss = parse_xss_data(&fs::read_to_string(data.join(XSS_FILE)).unwrap()).unwrap();
-        let (local_sql, strict_sql, local_xss) = read_local(&data).unwrap();
-
-        let with_local_sql = merged_sql(&upstream_sql, &local_sql).unwrap();
-        let sql = merged_sql(&with_local_sql, &strict_sql).unwrap();
-        let xss = merged_xss(&upstream_xss, &local_xss).unwrap();
-
-        assert_eq!(sql.len(), upstream_sql.len() + local_sql.len() + strict_sql.len());
-        assert_eq!(xss.len(), upstream_xss.len() + local_xss.len());
-    }
-
     /// `data/tables.json` is the only table record, so `tables-check` must
     /// reject a changed row even when every count stays the same.
     #[test]

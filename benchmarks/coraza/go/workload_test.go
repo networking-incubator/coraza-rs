@@ -98,7 +98,7 @@ func parseCaseForTest(t *testing.T, value any, corpusRoot string) (*workloadCase
 
 // TestLoadShippedWorkload lists the common subset in manifest order.
 func TestLoadShippedWorkload(t *testing.T) {
-	cases, err := LoadWorkload(shippedWorkloadRoot(t))
+	cases, _, err := LoadWorkloadWithInfo(shippedWorkloadRoot(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -116,7 +116,7 @@ func TestLoadShippedWorkload(t *testing.T) {
 // TestRunShippedWorkloadMatchesExpected runs every shipped case through the Go
 // lifecycle and compares the observable outcome with its expected block.
 func TestRunShippedWorkloadMatchesExpected(t *testing.T) {
-	cases, err := LoadWorkload(shippedWorkloadRoot(t))
+	cases, _, err := LoadWorkloadWithInfo(shippedWorkloadRoot(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -166,7 +166,7 @@ func TestTamperedManifestHashRejected(t *testing.T) {
 		},
 	}
 	writeManifest(t, temporary, manifest)
-	_, err = LoadWorkload(temporary)
+	_, _, err = LoadWorkloadWithInfo(temporary)
 	if err == nil || !strings.Contains(err.Error(), "SHA-256") {
 		t.Fatalf("error = %v, want a hash mismatch", err)
 	}
@@ -201,7 +201,7 @@ func TestDuplicateCaseIDRejected(t *testing.T) {
 		"case_schema":    "coraza/conformance/corpus-schema.json",
 		"cases":          entries,
 	})
-	_, err = LoadWorkload(temporary)
+	_, _, err = LoadWorkloadWithInfo(temporary)
 	if err == nil || !strings.Contains(err.Error(), `duplicate case id "duplicate"`) {
 		t.Fatalf("error = %v, want duplicate case id rejection", err)
 	}
@@ -224,71 +224,88 @@ func TestCasePathTraversalRejected(t *testing.T) {
 			map[string]any{"path": "../get-benign.json", "sha256": strings.Repeat("0", 64)},
 		},
 	})
-	_, err := LoadWorkload(temporary)
+	_, _, err := LoadWorkloadWithInfo(temporary)
 	if err == nil || !strings.Contains(err.Error(), ".. components") {
 		t.Fatalf("error = %v, want parent traversal rejection", err)
 	}
 }
 
-// TestOptionalTLSVersionMayBeAbsent accepts a connection without tls_version.
-func TestOptionalTLSVersionMayBeAbsent(t *testing.T) {
-	value := minimalCase()
-	delete(value["connection"].(map[string]any), "tls_version")
-	if _, err := parseCaseForTest(t, value, "."); err != nil {
-		t.Fatalf("absent tls_version must be accepted: %v", err)
+// TestParseCaseValidation accepts a case without tls_version and rejects each
+// malformed or non-canonical case with its specific error.
+func TestParseCaseValidation(t *testing.T) {
+	tests := []struct {
+		name    string
+		mutate  func(value map[string]any)
+		wantErr string // empty when the case must be accepted
+	}{
+		{
+			name: "absent tls_version",
+			mutate: func(value map[string]any) {
+				delete(value["connection"].(map[string]any), "tls_version")
+			},
+		},
+		{
+			name: "invalid base64",
+			mutate: func(value map[string]any) {
+				value["request"].(map[string]any)["body"] = map[string]any{"base64": "not base64!"}
+			},
+			wantErr: "invalid base64",
+		},
+		{
+			// The observation side cannot distinguish an empty capture from an
+			// absent one.
+			name: "empty expected capture",
+			mutate: func(value map[string]any) {
+				value["expected"].(map[string]any)["captures"] = []any{
+					map[string]any{"index": 0, "value": map[string]any{"base64": ""}},
+				}
+			},
+			wantErr: "empty capture",
+		},
+		{
+			name: "chunks that do not cover the body",
+			mutate: func(value map[string]any) {
+				value["response"].(map[string]any)["chunks"] = []any{map[string]any{"offset": 0, "length": 1}}
+			},
+			wantErr: "chunks cover",
+		},
+		{
+			name:    "wrong schema version",
+			mutate:  func(value map[string]any) { value["schema_version"] = 2 },
+			wantErr: "schema_version",
+		},
+		{
+			name:    "unknown field",
+			mutate:  func(value map[string]any) { value["unexpected"] = true },
+			wantErr: "unknown field",
+		},
+		{
+			name: "reordered or incomplete lifecycle",
+			mutate: func(value map[string]any) {
+				value["phase_calls"] = []any{
+					map[string]any{"call": "process_connection", "phase": 1},
+					map[string]any{"call": "process_uri", "phase": 1},
+					map[string]any{"call": "process_logging", "phase": 5},
+				}
+			},
+			wantErr: "canonical lifecycle",
+		},
 	}
-}
-
-// TestInvalidBase64Rejected rejects malformed inline bytes.
-func TestInvalidBase64Rejected(t *testing.T) {
-	value := minimalCase()
-	value["request"].(map[string]any)["body"] = map[string]any{"base64": "not base64!"}
-	_, err := parseCaseForTest(t, value, ".")
-	if err == nil || !strings.Contains(err.Error(), "invalid base64") {
-		t.Fatalf("error = %v, want invalid base64", err)
-	}
-}
-
-// TestEmptyExpectedCaptureRejected rejects an expectation the observation side
-// cannot distinguish from an absent capture.
-func TestEmptyExpectedCaptureRejected(t *testing.T) {
-	value := minimalCase()
-	value["expected"].(map[string]any)["captures"] = []any{
-		map[string]any{"index": 0, "value": map[string]any{"base64": ""}},
-	}
-	_, err := parseCaseForTest(t, value, ".")
-	if err == nil || !strings.Contains(err.Error(), "empty capture") {
-		t.Fatalf("error = %v, want empty capture rejection", err)
-	}
-}
-
-// TestChunkGapRejected rejects chunks that do not cover the body.
-func TestChunkGapRejected(t *testing.T) {
-	value := minimalCase()
-	value["response"].(map[string]any)["chunks"] = []any{map[string]any{"offset": 0, "length": 1}}
-	_, err := parseCaseForTest(t, value, ".")
-	if err == nil || !strings.Contains(err.Error(), "chunks cover") {
-		t.Fatalf("error = %v, want chunk coverage rejection", err)
-	}
-}
-
-// TestWrongSchemaVersionRejected rejects unknown schema versions.
-func TestWrongSchemaVersionRejected(t *testing.T) {
-	value := minimalCase()
-	value["schema_version"] = 2
-	_, err := parseCaseForTest(t, value, ".")
-	if err == nil || !strings.Contains(err.Error(), "schema_version") {
-		t.Fatalf("error = %v, want schema version rejection", err)
-	}
-}
-
-// TestUnknownFieldRejected rejects fields the schema does not declare.
-func TestUnknownFieldRejected(t *testing.T) {
-	value := minimalCase()
-	value["unexpected"] = true
-	_, err := parseCaseForTest(t, value, ".")
-	if err == nil || !strings.Contains(err.Error(), "unknown field") {
-		t.Fatalf("error = %v, want unknown field rejection", err)
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			value := minimalCase()
+			test.mutate(value)
+			_, err := parseCaseForTest(t, value, ".")
+			if test.wantErr == "" {
+				if err != nil {
+					t.Fatalf("case was rejected: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), test.wantErr) {
+				t.Fatalf("error = %v, want %q", err, test.wantErr)
+			}
+		})
 	}
 }
 
@@ -357,20 +374,6 @@ func TestFixtureRangesAndHashesValidated(t *testing.T) {
 	_, err = parseCaseForTest(t, tampered, temporary)
 	if err == nil || !strings.Contains(err.Error(), "SHA-256") {
 		t.Fatalf("error = %v, want a fixture hash mismatch", err)
-	}
-}
-
-// TestCaseRequiresCanonicalLifecycle rejects a reordered or incomplete lifecycle.
-func TestCaseRequiresCanonicalLifecycle(t *testing.T) {
-	value := minimalCase()
-	value["phase_calls"] = []any{
-		map[string]any{"call": "process_connection", "phase": 1},
-		map[string]any{"call": "process_uri", "phase": 1},
-		map[string]any{"call": "process_logging", "phase": 5},
-	}
-	_, err := parseCaseForTest(t, value, ".")
-	if err == nil || !strings.Contains(err.Error(), "canonical lifecycle") {
-		t.Fatalf("error = %v, want canonical lifecycle rejection", err)
 	}
 }
 

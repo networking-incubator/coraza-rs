@@ -194,7 +194,7 @@ fn a_bigger_budget_admits_more_and_a_budget_that_covers_the_body_changes_nothing
 #[test]
 fn an_xml_document_stops_at_the_budget_with_its_values_before_it_and_the_same_key_order() {
     let waf = waf("");
-    // Text comes first, then attributes: the collection has always listed attribute values first.
+    // Text comes first, then attributes: the collection lists attribute values first.
     let mut document = String::from("<r>head");
     for index in 0..4_000 {
         write!(document, "<i a=\"{index}\">t{index}</i>").unwrap();
@@ -324,8 +324,8 @@ fn without_a_budget_a_valid_body_is_an_error_go_would_not_report_only_past_the_x
     let waf = waf("SecRule REQBODY_ERROR \"!@eq 0\" \"id:200002,phase:2,t:none,deny,status:400\"");
     let denied = |content_type: &str, body: &[u8]| request(&waf, content_type, None).process_request_body(body);
 
-    // Repeated attribute and text shapes at every size around the old 4096 byte floor of the XML output limit, up to
-    // the argument limit of 100,000 values. Past it the body is an error, which Go, with no limit, does not report.
+    // Repeated attribute and text shapes at many sizes, up to the argument limit of 100,000 values. Past it the body
+    // is an error, which Go, with no limit, does not report.
     for (unit, values) in [
         ("<a b=\"c\">d</a>", 2),
         ("<i>1</i>", 1),
@@ -600,7 +600,7 @@ fn a_repeated_value_is_charged_for_growing_a_value_list_that_is_already_full() {
     assert_eq!(admitted(1024, 1_000_000), (1025, false));
 }
 
-/// The engine with `rules`, as [`waf`] makes it, and the connector's policy of not accepting file uploads.
+/// An engine with `rules` that parses `text/plain` as multipart and refuses file uploads, as the connector does.
 fn waf_rejecting_uploads(rules: &str) -> Waf {
     let mut parser = Parser::new();
     parser
@@ -633,36 +633,25 @@ fn a_multipart_body_the_parser_stopped_in_cannot_carry_an_unchecked_upload_past_
     let waf = waf_rejecting_uploads("");
     let content_type = "multipart/form-data; boundary=b";
     let upload = "--b\r\nContent-Disposition: form-data; name=\"up\"; filename=\"x.txt\"\r\n\r\nPAYLOAD\r\n--b--\r\n";
-    let status = |body: &str, budget: Option<usize>| {
-        let mut tx = waf.new_transaction();
-        tx.set_body_memory_budget(budget);
-        tx.add_request_header("Content-Type", content_type);
-        tx.process_request_headers();
-        let interruption = tx.process_request_body(body.as_bytes());
-        (
-            interruption.map(|interruption| interruption.status),
-            request_body_errored(&tx),
-            tx.request_body_stopped_by_memory_budget(),
-        )
-    };
+    let status = |body: &str, budget: Option<usize>| status_of(&waf, content_type, body.as_bytes(), budget);
 
-    // The published prefix holds the upload: refused, as before.
-    assert_eq!(status(&fields_then(2, upload), None), (Some(413), false, false));
+    // The published prefix holds the upload: refused.
+    assert_eq!(status(&fields_then(2, upload), None), (Some(413), false, false, false));
     // No upload anywhere and nothing stopped the parser: passes.
-    assert_eq!(status(&fields_then(2, "--b--\r\n"), None), (None, false, false));
+    assert_eq!(status(&fields_then(2, "--b--\r\n"), None), (None, false, false, false));
 
     // The reading budget runs out before the last part, which is the upload: no rule reads REQBODY_ERROR here, and
     // the body still must not pass with a part nobody looked at.
     let body = fields_then(300, upload);
-    assert_eq!(status(&body, Some(60_000)), (Some(413), true, true));
-    assert_eq!(status(&body, None), (Some(413), false, false));
+    assert_eq!(status(&body, Some(60_000)), (Some(413), true, true, false));
+    assert_eq!(status(&body, None), (Some(413), false, false, false));
     // An upload read before the budget ran out is refused at once, and the stop is still reported.
     let first = format!("{}{}", upload.replace("--b--\r\n", ""), fields_then(300, "--b--\r\n"));
-    assert_eq!(status(&first, Some(60_000)), (Some(413), false, true));
+    assert_eq!(status(&first, Some(60_000)), (Some(413), false, true, false));
 
     // A malformed part stops the parser the same way, in front of an upload it never reads.
     let malformed = fields_then(1, &format!("--b\r\nBad Header\r\n\r\nx\r\n{upload}"));
-    assert_eq!(status(&malformed, None), (Some(413), true, false));
+    assert_eq!(status(&malformed, None), (Some(413), true, false, false));
     // That refusal comes after the body phase and is recorded as an engine event.
     let mut tx = waf.new_transaction();
     tx.add_request_header("Content-Type", content_type);
@@ -679,15 +668,18 @@ fn a_multipart_body_the_parser_stopped_in_cannot_carry_an_unchecked_upload_past_
     assert!(request_body_errored(&tx), "the forced processor still reports it");
 }
 
-/// What `body` does to a request under `waf`, as its status and whether the body was reported as in error.
-fn status_of(waf: &Waf, content_type: &str, body: &[u8]) -> (Option<u16>, bool, bool) {
+/// What `body` does to a request under `waf` and `budget`: its status, whether the body was reported as in error,
+/// whether the budget stopped the parse, and whether the body limit cut the body.
+fn status_of(waf: &Waf, content_type: &str, body: &[u8], budget: Option<usize>) -> (Option<u16>, bool, bool, bool) {
     let mut tx = waf.new_transaction();
+    tx.set_body_memory_budget(budget);
     tx.add_request_header("Content-Type", content_type);
     tx.process_request_headers();
     let interruption = tx.process_request_body(body);
     (
         interruption.map(|interruption| interruption.status),
         request_body_errored(&tx),
+        tx.request_body_stopped_by_memory_budget(),
         tx.request_body_stats().truncated,
     )
 }
@@ -703,8 +695,8 @@ fn a_multipart_body_cut_by_the_limit_is_refused_where_uploads_are_banned_whateve
     let hidden = fields_then(2, upload);
     assert!(hidden.len() > 120);
     assert_eq!(
-        status_of(&banned, content_type, hidden.as_bytes()),
-        (Some(413), false, true)
+        status_of(&banned, content_type, hidden.as_bytes(), None),
+        (Some(413), false, false, true)
     );
 
     // The same body, whatever the part the cut leaves: a body cut before its closing delimiter can always hide
@@ -712,22 +704,25 @@ fn a_multipart_body_cut_by_the_limit_is_refused_where_uploads_are_banned_whateve
     let fields_only = fields_then(8, "--b--\r\n");
     assert!(fields_only.len() > 120);
     assert_eq!(
-        status_of(&banned, content_type, fields_only.as_bytes()),
-        (Some(413), false, true)
+        status_of(&banned, content_type, fields_only.as_bytes(), None),
+        (Some(413), false, false, true)
     );
 
     // A body that is not cut passes, and one that ends exactly at the limit with its closing delimiter in place has
     // nothing hidden: the limit was reached and nothing was discarded.
     let closed = fields_then(1, "--b--\r\n");
     assert_eq!(
-        status_of(&banned, content_type, closed.as_bytes()),
-        (None, false, false)
+        status_of(&banned, content_type, closed.as_bytes(), None),
+        (None, false, false, false)
     );
     let exact = waf_rejecting_uploads(&format!(
         "SecRequestBodyLimit {}\nSecRequestBodyLimitAction ProcessPartial",
         closed.len()
     ));
-    assert_eq!(status_of(&exact, content_type, closed.as_bytes()), (None, false, false));
+    assert_eq!(
+        status_of(&exact, content_type, closed.as_bytes(), None),
+        (None, false, false, false)
+    );
 
     // Where uploads are not banned nothing changes: the cut body is inspected up to its last part and passes.
     let mut parser = Parser::new();
@@ -735,7 +730,10 @@ fn a_multipart_body_cut_by_the_limit_is_refused_where_uploads_are_banned_whateve
         .from_string(&format!("SecRequestBodyAccess On\nSecArgumentsLimit 100000\n{cut}"))
         .unwrap();
     let open = parser.into_waf().unwrap();
-    assert_eq!(status_of(&open, content_type, hidden.as_bytes()), (None, false, true));
+    assert_eq!(
+        status_of(&open, content_type, hidden.as_bytes(), None),
+        (None, false, false, true)
+    );
 }
 
 #[test]
@@ -947,13 +945,13 @@ fn a_body_that_ends_at_the_limit_after_a_delimiter_is_not_cut_and_one_byte_more_
     };
     // Nothing was discarded, so no part can be hiding past the end: the ban has nothing to refuse.
     assert_eq!(
-        status_of(&partial(body.len()), content_type, body.as_bytes()),
-        (None, false, false)
+        status_of(&partial(body.len()), content_type, body.as_bytes(), None),
+        (None, false, false, false)
     );
     // One byte over the limit is cut, and what was cut could be a file.
     assert_eq!(
-        status_of(&partial(body.len() - 1), content_type, body.as_bytes()),
-        (Some(413), false, true)
+        status_of(&partial(body.len() - 1), content_type, body.as_bytes(), None),
+        (Some(413), false, false, true)
     );
 }
 
@@ -1043,14 +1041,19 @@ fn form_after_rules(
     (tx, interruption)
 }
 
+/// The smallest budget that the parse of a form of one field of `size` bytes finishes in, with no rules to run.
+fn parse_budget(size: usize) -> usize {
+    let parse_only = waf("");
+    smallest_budget(1 << 30, |budget| {
+        !request_body_errored(&form_after_rules(&parse_only, size, Some(budget)).0)
+    })
+}
+
 #[test]
 fn rules_that_would_keep_more_than_the_budget_has_left_stop_the_phase_and_nothing_runs_after_the_stop() {
     const SIZE: usize = 20_000;
-    let parse_only = waf("");
-    let (reference, _) = form_after_rules(&parse_only, SIZE, None);
-    let parse = smallest_budget(1 << 30, |budget| {
-        !request_body_errored(&form_after_rules(&parse_only, SIZE, Some(budget)).0)
-    });
+    let (reference, _) = form_after_rules(&waf(""), SIZE, None);
+    let parse = parse_budget(SIZE);
 
     // What forty such rules retain, without a budget: all of them match, and each leaves a copy in TX.
     let with_rules = waf(&copying_rules(40, "On"));
@@ -1117,10 +1120,7 @@ fn rules_that_would_keep_more_than_the_budget_has_left_stop_the_phase_and_nothin
 #[test]
 fn in_detection_only_the_stop_is_a_recorded_would_be_interruption_and_the_phase_still_stops() {
     const SIZE: usize = 20_000;
-    let parse_only = waf("");
-    let parse = smallest_budget(1 << 30, |budget| {
-        !request_body_errored(&form_after_rules(&parse_only, SIZE, Some(budget)).0)
-    });
+    let parse = parse_budget(SIZE);
     let with_rules = waf(&copying_rules(40, "DetectionOnly"));
     let (stopped, interruption) = form_after_rules(&with_rules, SIZE, Some(parse + 100_000));
     assert!(interruption.is_none(), "DetectionOnly interrupts nothing");
@@ -1214,10 +1214,7 @@ fn a_budget_that_fits_changes_neither_what_matches_nor_the_scores_nor_the_verdic
 #[test]
 fn what_a_rule_held_and_did_not_record_is_given_back_when_it_is_done() {
     const SIZE: usize = 20_000;
-    let parse_only = waf("");
-    let parse = smallest_budget(1 << 30, |budget| {
-        !request_body_errored(&form_after_rules(&parse_only, SIZE, Some(budget)).0)
-    });
+    let parse = parse_budget(SIZE);
     // Room for the copies one match makes of the value (its record, its entry in `MATCHED_VARS`, `MATCHED_VAR`) and
     // not for a hundred of them.
     let budget = parse + 5 * SIZE;
@@ -1309,11 +1306,8 @@ fn a_parse_the_budget_stopped_leaves_the_rules_room_to_deny_on_the_body_error() 
     // The baseline's rule 200002, which answers a body error before the connector does.
     let rules = "SecRule REQBODY_ERROR \"!@eq 0\" \"id:200002,phase:2,t:none,deny,status:400,msg:'Failed to parse request body',\
                  logdata:'%{reqbody_error_msg}',setvar:tx.anomaly_score=+5\"\n";
-    let parse_only = waf("");
     let with_rules = waf(rules);
-    let parse = smallest_budget(1 << 30, |budget| {
-        !request_body_errored(&form_after_rules(&parse_only, SIZE, Some(budget)).0)
-    });
+    let parse = parse_budget(SIZE);
     // A budget the parse cannot finish in leaves the rules nothing of their own: the denial still gets through.
     let (tx, interruption) = form_after_rules(&with_rules, SIZE, Some(parse - 1));
     assert!(request_body_errored(&tx) && tx.request_body_stopped_by_memory_budget());
@@ -1361,10 +1355,7 @@ fn selection_policies() -> Vec<(&'static str, String)> {
 #[test]
 fn every_way_a_rule_holds_the_values_it_selects_is_charged_and_changes_nothing_below_the_budget() {
     const SIZE: usize = 5_000;
-    let parse_only = waf("");
-    let parse = smallest_budget(1 << 30, |budget| {
-        !request_body_errored(&form_after_rules(&parse_only, SIZE, Some(budget)).0)
-    });
+    let parse = parse_budget(SIZE);
     // `multiphase_evaluation` is what the connector compiles with: the duplicate check copies each match.
     for multiphase in [false, true] {
         for (label, rules) in selection_policies() {
@@ -1512,10 +1503,7 @@ fn a_selection_the_budget_cannot_hold_stops_the_phase_before_the_list_is_made_pl
 #[test]
 fn a_stopped_transaction_runs_no_rule_of_a_later_phase_and_still_writes_its_audit_entry() {
     const SIZE: usize = 20_000;
-    let parse_only = waf("");
-    let parse = smallest_budget(1 << 30, |budget| {
-        !request_body_errored(&form_after_rules(&parse_only, SIZE, Some(budget)).0)
-    });
+    let parse = parse_budget(SIZE);
     for mode in ["On", "DetectionOnly"] {
         let entries = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&entries);
@@ -1594,42 +1582,29 @@ fn a_stopped_transaction_runs_no_rule_of_a_later_phase_and_still_writes_its_audi
     }
 }
 
-/// An action that says it ran, without a charge of its own: `tx.set_tx_variable` is not a rule's write.
-struct Witness;
+/// An action that sets the `TX` variable it is named for to 1, without a charge of its own: `tx.set_tx_variable` is not
+/// a rule's write. `witness` says that an action ran; `marker` says that one was reached, to tell a rule the budget
+/// stopped before an action from one it stopped at that action.
+struct SetFlag(&'static str);
 
-impl CustomAction for Witness {
+impl CustomAction for SetFlag {
     fn action_type(&self) -> ActionType {
         ActionType::Nondisruptive
     }
 
     fn evaluate(&self, _rule: &RuleMetadata, tx: &mut Transaction) {
-        tx.set_tx_variable("witness", "1");
-    }
-}
-
-/// An action that says it was reached, as [`Witness`] says it ran, to tell a rule the budget stopped before an action
-/// from one it stopped at that action.
-struct Marker;
-
-impl CustomAction for Marker {
-    fn action_type(&self) -> ActionType {
-        ActionType::Nondisruptive
-    }
-
-    fn evaluate(&self, _rule: &RuleMetadata, tx: &mut Transaction) {
-        tx.set_tx_variable("marker", "1");
+        tx.set_tx_variable(self.0, "1");
     }
 }
 
 /// [`waf`] with the `witness` and `marker` actions.
 fn waf_with_witness(rules: &str) -> Waf {
     let mut parser = Parser::new();
-    parser
-        .register_action("witness", Arc::new(|_| Ok(Box::new(Witness))))
-        .unwrap();
-    parser
-        .register_action("marker", Arc::new(|_| Ok(Box::new(Marker))))
-        .unwrap();
+    for name in ["witness", "marker"] {
+        parser
+            .register_action(name, Arc::new(move |_| Ok(Box::new(SetFlag(name)))))
+            .unwrap();
+    }
     waf_in(parser, rules)
 }
 
@@ -1643,6 +1618,11 @@ fn rules_stopped(tx: &Transaction) -> bool {
 /// rules do not stop at lands on one that is too small for the parse unless it asks for both.
 fn within_budget(tx: &Transaction) -> bool {
     !tx.request_body_stopped_by_memory_budget() && !tx.rule_evaluation_stopped_by_memory_budget()
+}
+
+/// The smallest budget that `run` is [`within_budget`] at: what the parse and the rules of the phase need together.
+fn smallest_within(run: impl Fn(usize) -> Transaction) -> usize {
+    smallest_budget(1 << 30, |budget| within_budget(&run(budget)))
 }
 
 /// Whether the rule `id` was recorded, which is to say that it ran and matched.
@@ -1909,7 +1889,7 @@ fn the_path_arguments_a_rule_writes_are_charged_and_a_rewritten_one_is_charged_o
             tx.process_request_body(body);
             tx
         };
-        let budget = smallest_budget(1 << 30, |budget| within_budget(&run(budget)));
+        let budget = smallest_within(run);
         // The operator that writes the arguments always matches, so its rule is recorded where the search ends.
         assert!(
             operator.is_none() || rule_recorded(&run(budget), 60),
@@ -1961,7 +1941,7 @@ fn setenv_is_charged_like_setvar_and_a_rewritten_variable_is_charged_once() {
             tx.process_request_body(body.as_bytes());
             tx
         };
-        let budget = smallest_budget(1 << 30, |budget| within_budget(&run(budget)));
+        let budget = smallest_within(run);
         assert!(rule_recorded(&run(budget), 60), "the rule ran at {budget}");
         (budget, run(1 << 30))
     };
@@ -2030,7 +2010,7 @@ fn a_removed_tx_entry_gives_its_bytes_back_to_the_rules() {
             tx.process_request_body(body.as_bytes());
             tx
         };
-        let budget = smallest_budget(1 << 30, |budget| within_budget(&run(budget)));
+        let budget = smallest_within(run);
         let tx = run(budget);
         assert!(rule_recorded(&tx, 100), "the rule that sets the entry ran at {budget}");
         assert_eq!(tx.get_variable(RuleVariable::TX, Some("big")), None);
@@ -2070,10 +2050,7 @@ fn a_multiphase_duplicate_gives_back_the_copy_it_was_checked_by() {
             tx.process_request_body(b"p=1");
             tx
         };
-        let budget = smallest_budget(1 << 30, |budget| {
-            let tx = run(budget);
-            !tx.rule_evaluation_stopped_by_memory_budget() && !tx.request_body_stopped_by_memory_budget()
-        });
+        let budget = smallest_within(run);
         // The chain is recorded in both phases, the second time with the arguments that are not duplicates.
         let tx = run(budget);
         assert_eq!(tx.matched_rules().iter().filter(|rule| rule.rule.id() == 40).count(), 2);

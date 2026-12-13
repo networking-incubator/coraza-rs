@@ -5,7 +5,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // See the crate's LICENSE for the complete terms.
 //! A small HTML5 tokenizer, after the tokenization chapter of the HTML5 spec
-
 //! with the browser quirks upstream cares about (NULs in tag names,
 //! backtick-quoted attribute values, `<% %>` comments).
 //!
@@ -84,17 +83,18 @@ enum State {
     AfterAttributeValueQuoted,
 }
 
-/// What ends an attribute name: whitespace (see [`is_white`]), '/', '=' or '>'.
-///
-/// NUL stays inside the name: `black_attr` folds it away, so `<a on\0error=1>` is
-/// still an event handler. The second NUL-as-space detection pass in `xss` covers
-/// the separate `<a href=x\0onerror=...>` boundary.
+/// `byte_set` without the implicit NUL member.
 const fn html_byte_set(bytes: &[u8]) -> [bool; 256] {
     let mut set = byte_set(bytes);
     set[0] = false;
     set
 }
 
+/// What ends an attribute name: whitespace (see [`is_white`]), '/', '=' or '>'.
+///
+/// NUL stays inside the name: `black_attr` folds it away, so `<a on\0error=1>` is
+/// still an event handler. The second NUL-as-space detection pass in `xss` covers
+/// the separate `<a href=x\0onerror=...>` boundary.
 static ATTRIBUTE_NAME_END: [bool; 256] = html_byte_set(b" \t\n\x0b\x0c\r/=>");
 /// What ends an unquoted attribute value: whitespace or '>'.
 static UNQUOTED_VALUE_END: [bool; 256] = html_byte_set(b" \t\n\x0b\x0c\r>");
@@ -739,18 +739,19 @@ mod tests {
     #[test]
     fn accelerated_html_spans_return_the_earliest_of_multiple_delimiters() {
         let delimiters = [b' ', b'\t', b'\n', 0x0B, 0x0C, b'\r', b'/', b'=', b'>'];
-        for length in [2, 3, 7, 16, 31, 64, 65, 127] {
+        // Both delimiters lie past the scalar prefix, where the accelerated search runs.
+        for tail in [2, 3, 7, 16, 31, 64, 65, 127] {
             for first in delimiters {
                 for second in delimiters {
-                    let mut input = vec![b'a'; length];
-                    let early = length / 3;
-                    let late = length * 2 / 3;
+                    let mut input = vec![b'a'; HTML_SCALAR_PREFIX + tail];
+                    let early = HTML_SCALAR_PREFIX + tail / 3;
+                    let late = HTML_SCALAR_PREFIX + tail * 2 / 3;
                     input[early] = first;
                     input[late] = second;
                     assert_eq!(
                         attribute_name_cspan(&input),
                         cspan(&input, &ATTRIBUTE_NAME_END),
-                        "attribute-name delimiters {first:#04x}, {second:#04x} in {length} bytes"
+                        "attribute-name delimiters {first:#04x}, {second:#04x} in {tail} bytes past the scalar prefix"
                     );
                 }
             }

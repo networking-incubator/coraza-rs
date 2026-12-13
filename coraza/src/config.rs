@@ -81,8 +81,7 @@ pub struct WafConfig {
     /// Host policy ceiling, in bytes, on the request body limit a transaction may set
     /// with `ctl:requestBodyLimit` or make effective with `ctl:requestBodyAccess=On`.
     ///
-    /// `0`, the default, means no ceiling, so `ctl` behaves exactly as before. A positive
-    /// value also clamps the effective limit to a positive
+    /// `0`, the default, means no ceiling. A positive value also clamps the effective limit to a positive
     /// [`Self::request_body_in_memory_limit`], so a `ctl` cannot reintroduce spill. This
     /// is a host setting, not a `SecLang` directive.
     pub max_request_body_limit: i64,
@@ -116,8 +115,7 @@ pub struct WafConfig {
     /// Host policy ceiling, in bytes, on the response body limit a transaction may set
     /// with `ctl:responseBodyLimit` or make effective with `ctl:responseBodyAccess=On`.
     ///
-    /// `0`, the default, means no ceiling, so `ctl` behaves exactly as before. This is a
-    /// host setting, not a `SecLang` directive.
+    /// `0`, the default, means no ceiling. This is a host setting, not a `SecLang` directive.
     pub max_response_body_limit: i64,
 
     /// What happens when the response body exceeds its limit (`SecResponseBodyLimitAction`).
@@ -140,7 +138,7 @@ pub struct WafConfig {
 
     /// Host policy: whether `ctl:auditEngine` may change [`Self::audit_engine`].
     ///
-    /// `false`, the default, applies the action, as before. `true` ignores it, so an
+    /// `false`, the default, applies the action. `true` ignores it, so an
     /// embedder with no audit sink cannot be made to retain an audit copy of the request
     /// body at request time. This is a host setting, not a `SecLang` directive.
     pub audit_engine_locked: bool,
@@ -211,6 +209,9 @@ pub struct WafConfig {
     pub debug_log: String,
 
     /// Lifetime of persistent collection entries, in seconds (`SecCollectionTimeout`).
+    ///
+    /// Parsed and stored for compatibility. [`Waf::new`](crate::Waf::new) rejects a negative value, but the engine
+    /// uses it for nothing else: persistent collections are unsupported, so no entry has a lifetime.
     pub collection_timeout: i64,
 
     /// Debug log verbosity, 0 to 9 inclusive (`SecDebugLogLevel`).
@@ -236,19 +237,29 @@ pub struct WafConfig {
     /// transaction. There is no SecLang directive for this setting.
     pub multiphase_evaluation: bool,
 
-    /// Application id; apps sharing it share persistent collections (`SecWebAppId`).
+    /// Application id (`SecWebAppId`).
+    ///
+    /// Parsed and stored for compatibility; the engine does not use it. Apps with the same id do not share
+    /// collections, because persistent collections are unsupported.
     pub web_app_id: String,
 
-    /// Identifies this sensor in a cluster (`SecSensorId`).
+    /// Sensor id (`SecSensorId`).
+    ///
+    /// Parsed and stored for compatibility; the engine does not use it, so it names this WAF in no log or output.
     pub sensor_id: String,
 
-    /// Value for the `Server` response header; empty leaves it untouched (`SecServerSignature`).
+    /// Server signature (`SecServerSignature`).
+    ///
+    /// Parsed and stored for compatibility; the engine does not use it, and no `Server` response header is set.
     pub server_signature: String,
 
     /// Component signatures appended to the WAF signature (`SecComponentSignature`).
     pub component_names: Vec<String>,
 
     /// Directory for persistent data (`SecDataDir`).
+    ///
+    /// Parsed and stored for compatibility; the engine does not use it and writes nothing there, because persistent
+    /// collections are unsupported.
     pub data_dir: String,
 
     /// Directory where uploaded files are stored (`SecUploadDir`); empty for the system's
@@ -265,7 +276,7 @@ pub struct WafConfig {
     /// is written to a temporary file. A body the multipart parser stopped in before its end, because the
     /// body is malformed or a memory budget ran out, may hide a file part it did not read, so it is rejected too,
     /// after the rules of the request body phase had the chance to deny the failure first.
-    /// `false`, the default, preserves native behavior.
+    /// `false`, the default, does not reject a multipart request for its file parts.
     pub reject_multipart_file_uploads: bool,
 
     /// Whether uploaded files are kept after the transaction ends
@@ -334,13 +345,6 @@ impl Default for WafConfig {
     }
 }
 
-impl WafConfig {
-    /// Creates a configuration with default values; same as [`WafConfig::default`].
-    pub fn new() -> Self {
-        Self::default()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -378,23 +382,5 @@ mod tests {
                 AuditLogPart::EndMarker,
             ]
         );
-    }
-
-    #[test]
-    fn new_returns_default_configuration() {
-        assert_eq!(WafConfig::new(), WafConfig::default());
-    }
-
-    #[test]
-    fn custom_audit_names_keep_config_clone_and_equality() {
-        let config = WafConfig {
-            audit_log_custom_type: Some("capture".to_owned()),
-            audit_log_custom_format: Some("json-v2".to_owned()),
-            ..WafConfig::default()
-        };
-
-        // Equal config values do not imply equal parser-scoped audit implementations.
-        assert_eq!(config.clone(), config);
-        assert_ne!(config, WafConfig::default());
     }
 }

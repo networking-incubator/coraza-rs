@@ -93,8 +93,8 @@ type collectionAccessor interface {
 	Collection(variables.RuleVariable) collection.Collection
 }
 
-// RunCase drives one case through the same lifecycle Engine.Run uses and
-// observes the result before the transaction is closed.
+// RunCase drives one case through the same lifecycle RunTimed times and
+// observes the result after logging, before the transaction is closed.
 func RunCase(prepared *PreparedCase) (Outcome, error) {
 	tx := prepared.engine.waf.NewTransaction()
 	defer func() {

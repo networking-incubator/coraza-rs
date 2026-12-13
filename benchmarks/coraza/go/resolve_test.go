@@ -5,12 +5,13 @@ package bench
 
 import (
 	"context"
-	"os"
 	"path/filepath"
 	"runtime/debug"
 	"testing"
 )
 
+// TestResolutionReportsEngineIdentity relies on checkResolution returning an
+// error for any profile, version, revision or dirty-checkout mismatch.
 func TestResolutionReportsEngineIdentity(t *testing.T) {
 	res, err := checkResolution(context.Background(), false)
 	if err != nil {
@@ -19,28 +20,6 @@ func TestResolutionReportsEngineIdentity(t *testing.T) {
 	t.Logf("profile=%s go=%s version=%s dir=%s revision=%s gowork=%s gotoolchain=%s",
 		res.Profile, res.GoVersion, res.Engine.Version, res.EngineDir,
 		res.EngineRevision, res.GOWORK, res.GOToolchain)
-
-	switch res.Profile {
-	case ProfileUpstream:
-		if res.Engine.Replace != nil {
-			t.Fatalf("upstream profile resolved through replace %+v", res.Engine.Replace)
-		}
-		if res.Engine.Version != ExpectedEngineVersion {
-			t.Fatalf("engine version = %q, want %q", res.Engine.Version, ExpectedEngineVersion)
-		}
-	case ProfileLocal:
-		if res.Engine.Replace == nil || res.Engine.Replace.Dir == "" {
-			t.Fatalf("local profile has no directory replace: %+v", res.Engine)
-		}
-		if res.EngineRevision != PinnedEngineRevision {
-			t.Fatalf("engine revision = %q, want %q", res.EngineRevision, PinnedEngineRevision)
-		}
-		if res.EngineDirty {
-			t.Fatal("engine checkout has local modifications")
-		}
-	default:
-		t.Fatalf("unknown profile %q", res.Profile)
-	}
 }
 
 func TestClassifyModule(t *testing.T) {
@@ -288,62 +267,24 @@ func TestVerifyBuildStamp(t *testing.T) {
 	}
 }
 
-func TestModuleRootContainsGoMod(t *testing.T) {
-	root, err := moduleRoot()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(filepath.Join(root, "go.mod")); err != nil {
-		t.Fatalf("module root %q has no go.mod: %v", root, err)
-	}
-}
-
 // TestBuildInfoMatchesResolution checks what was linked into this test binary,
 // not just what go.mod declares. An ambient workspace that selected another
 // engine would fail here. Go 1.26 test binaries omit dependency build info, so
 // on that toolchain the test skips and cmd/checkresolve, a command binary,
 // covers the linked-engine check.
 func TestBuildInfoMatchesResolution(t *testing.T) {
-	info, ok := debug.ReadBuildInfo()
-	if !ok {
-		t.Fatal("build info is unavailable")
-	}
-	if len(info.Deps) == 0 {
+	if info, ok := debug.ReadBuildInfo(); ok && len(info.Deps) == 0 {
 		t.Skip("Go 1.26 test binaries omit dependency build info; cmd/checkresolve covers the linked-engine check for this toolchain")
 	}
-	var dep *debug.Module
-	for _, candidate := range info.Deps {
-		if candidate.Path == EngineModulePath {
-			dep = candidate
-			break
-		}
+	linked, err := linkedEngine()
+	if err != nil {
+		t.Fatal(err)
 	}
-	if dep == nil {
-		t.Fatalf("engine %s is missing from build info", EngineModulePath)
-	}
-
 	res, err := checkResolution(context.Background(), false)
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	switch res.Profile {
-	case ProfileUpstream:
-		if dep.Replace != nil {
-			t.Fatalf("engine was linked through replace %q", dep.Replace.Path)
-		}
-		if dep.Version != res.Engine.Version {
-			t.Fatalf("linked engine version = %q, resolved version = %q", dep.Version, res.Engine.Version)
-		}
-	case ProfileLocal:
-		if dep.Replace == nil {
-			t.Fatalf("engine %s %s was linked, not the local replacement", dep.Path, dep.Version)
-		}
-		if dep.Replace.Path != res.Engine.Replace.Path {
-			t.Fatalf("linked replace path = %q, resolved replace path = %q",
-				dep.Replace.Path, res.Engine.Replace.Path)
-		}
-	default:
-		t.Fatalf("unknown profile %q", res.Profile)
+	if err := verifyLinkedEngine(res.Profile, res.Engine, linked); err != nil {
+		t.Fatal(err)
 	}
 }

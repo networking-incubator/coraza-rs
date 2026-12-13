@@ -104,11 +104,17 @@ impl DebugLogger for CaptureLogger {
     }
 }
 
-#[test]
-fn transaction_ctl_level_override_does_not_leak() {
+/// A parser that logs to a new `CaptureLogger` and filters at `level`.
+fn capturing_parser(level: u8) -> (Arc<CaptureLogger>, Parser) {
     let logger = Arc::new(CaptureLogger::default());
     let mut parser = Parser::new().with_debug_logger(share_logger(&logger));
-    parser.config_mut().debug_log_level = 2;
+    parser.config_mut().debug_log_level = level;
+    (logger, parser)
+}
+
+#[test]
+fn transaction_ctl_level_override_does_not_leak() {
+    let (logger, mut parser) = capturing_parser(2);
     parser
         .from_string(
             "SecRule ARGS:enable \"@streq yes\" \"id:1,phase:1,pass,ctl:debugLogLevel=9\"\n\
@@ -152,9 +158,7 @@ fn transaction_ctl_level_override_does_not_leak() {
 
 #[test]
 fn invalid_ctl_level_compiles_and_warns_at_runtime() {
-    let logger = Arc::new(CaptureLogger::default());
-    let mut parser = Parser::new().with_debug_logger(share_logger(&logger));
-    parser.config_mut().debug_log_level = 2;
+    let (logger, mut parser) = capturing_parser(2);
     parser
         .from_string("SecAction \"id:1,phase:1,pass,ctl:debugLogLevel=invalid\"")
         .unwrap();
@@ -171,9 +175,7 @@ fn invalid_ctl_level_compiles_and_warns_at_runtime() {
 
 #[test]
 fn transformation_errors_are_aggregated_once_per_argument() {
-    let logger = Arc::new(CaptureLogger::default());
-    let mut parser = Parser::new().with_debug_logger(share_logger(&logger));
-    parser.config_mut().debug_log_level = 2;
+    let (logger, mut parser) = capturing_parser(2);
     parser
         .from_string("SecRule ARGS:q \"@streq foo\" \"id:3,phase:1,pass,t:hexDecode,t:hexDecode\"")
         .unwrap();
@@ -202,9 +204,7 @@ fn transformation_errors_are_aggregated_once_per_argument() {
 
 #[test]
 fn scanned_detector_inputs_log_a_no_match_verdict() {
-    let logger = Arc::new(CaptureLogger::default());
-    let mut parser = Parser::new().with_debug_logger(share_logger(&logger));
-    parser.config_mut().debug_log_level = 4;
+    let (logger, mut parser) = capturing_parser(4);
     parser
         .from_string(
             "SecRule ARGS:oversized \"@detectSQLi\" \"id:970,phase:1,pass\"\n\
@@ -231,9 +231,7 @@ fn scanned_detector_inputs_log_a_no_match_verdict() {
 
 #[test]
 fn chain_member_lifecycle_events_are_nested_inside_parent_events() {
-    let logger = Arc::new(CaptureLogger::default());
-    let mut parser = Parser::new().with_debug_logger(share_logger(&logger));
-    parser.config_mut().debug_log_level = 4;
+    let (logger, mut parser) = capturing_parser(4);
     parser
         .from_string(
             "SecRule ARGS:first \"@streq yes\" \"id:980,phase:1,chain,pass\"\n\
@@ -316,9 +314,7 @@ fn debug_sink_failure_is_reported_without_panicking() {
 
 #[test]
 fn body_processor_errors_are_logged_without_body_bytes_below_trace() {
-    let logger = Arc::new(CaptureLogger::default());
-    let mut parser = Parser::new().with_debug_logger(share_logger(&logger));
-    parser.config_mut().debug_log_level = 1;
+    let (logger, mut parser) = capturing_parser(1);
     parser.config_mut().request_body_access = true;
     parser
         .from_string("SecAction \"id:1,phase:1,pass,ctl:requestBodyProcessor=JSON\"")
@@ -444,9 +440,7 @@ impl coraza::transformations::CustomTransformation for AlwaysFails {
 /// transformation that ran before `t:cmdLine` is given once: not again for the other readings.
 #[test]
 fn the_readings_of_a_cmd_line_rule_are_logged_in_pairs_and_its_warnings_once() {
-    let logger = Arc::new(CaptureLogger::default());
-    let mut parser = Parser::new().with_debug_logger(share_logger(&logger));
-    parser.config_mut().debug_log_level = 9;
+    let (logger, mut parser) = capturing_parser(9);
     parser.register_transformation("failing", Arc::new(AlwaysFails));
     parser
         .from_string("SecRule ARGS:q \"@rx \\b(if exist)\\b\" \"id:990,phase:1,pass,t:none,t:failing,t:cmdLine\"")

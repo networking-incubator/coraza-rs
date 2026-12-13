@@ -20,13 +20,6 @@
 
 //! Collection types for storing and retrieving variable data.
 //!
-//! Collections are used to store transaction data such as request headers,
-//! query parameters, cookies, etc. They support:
-//! - Case-sensitive and case-insensitive key lookups
-//! - Multiple values per key
-//! - Regex-based key matching
-//! - Finding all values in the collection
-//!
 //! # Collection types
 //!
 //! - [`Single`] - a variable with one value
@@ -67,7 +60,6 @@ pub struct MatchData {
     /// The rule's `logdata`, as expanded for this match; empty when not expanded or unset
     pub data: String,
     /// Chain depth for this match (parent is 0), matching Go's `int` depth.
-    /// Added before 1.0 for multiphase suppression.
     pub chain_level: usize,
 }
 
@@ -155,11 +147,6 @@ impl MatchData {
             data: String::new(),
             chain_level: 0,
         }
-    }
-
-    /// Create a `MatchData` instance without a key.
-    pub(crate) fn without_key(variable: RuleVariable, value: impl Into<Vec<u8>>) -> Self {
-        Self::new(variable, String::new(), value)
     }
 
     /// The value as text, invalid UTF-8 replaced with U+FFFD.

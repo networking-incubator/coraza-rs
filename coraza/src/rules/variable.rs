@@ -595,37 +595,41 @@ mod tests {
 
     #[test]
     fn names_view_literal_selector_is_an_exact_lookup() {
-        // A folded map is keyed by the folded bytes, so the exact selector finds it while
-        // the original spelling does not. Nothing is allocated by the lookup.
-        let mut folded = Map::new(RuleVariable::RequestHeaders);
-        folded.add("X-Foo", "value");
-        let matches = VariableSpec::new_string(RuleVariable::RequestHeadersNames, "x-foo".to_owned())
-            .get_matches(Some(CollectionView::Names(RuleVariable::RequestHeadersNames, &folded)));
-        assert_eq!(matches.len(), 1);
-        assert_eq!(
-            matches.first().map(|matched| matched.value.as_slice()),
-            Some(&b"X-Foo"[..])
-        );
-        assert!(
-            VariableSpec::new_string(RuleVariable::RequestHeadersNames, "X-Foo".to_owned())
-                .get_matches(Some(CollectionView::Names(RuleVariable::RequestHeadersNames, &folded)))
-                .is_empty()
-        );
+        // A folded map is keyed by the folded bytes, so the exact selector finds it while the original spelling does
+        // not: `?Id=secret` stores the lookup key `id`, and Go's names view (`data[key]`,
+        // `internal/collections/named.go:129-131`) finds the written `Id` only after it is folded, which it never
+        // does. A case-sensitive map keeps the raw bytes, so the written spelling is the key. Nothing is allocated
+        // by the lookup.
+        let mut folded_header = Map::new(RuleVariable::RequestHeaders);
+        folded_header.add("X-Foo", "value");
+        let mut raw_arg = Map::new_case_sensitive(RuleVariable::Args);
+        raw_arg.add("Id", "value");
+        let mut folded_get = Map::new(RuleVariable::ArgsGet);
+        folded_get.add("Id", b"secret");
+        let mut raw_get = Map::new_case_sensitive(RuleVariable::ArgsGet);
+        raw_get.add("Id", b"secret");
 
-        // A case-sensitive map keeps the raw bytes, so the written spelling is the key.
-        let mut raw = Map::new_case_sensitive(RuleVariable::Args);
-        raw.add("Id", "value");
-        assert_eq!(
-            VariableSpec::new_string(RuleVariable::ArgsNames, "Id".to_owned())
-                .get_matches(Some(CollectionView::Names(RuleVariable::ArgsNames, &raw)))
-                .len(),
-            1
-        );
-        assert!(
-            VariableSpec::new_string(RuleVariable::ArgsNames, "id".to_owned())
-                .get_matches(Some(CollectionView::Names(RuleVariable::ArgsNames, &raw)))
-                .is_empty()
-        );
+        for (variable, map, selector, found) in [
+            (
+                RuleVariable::RequestHeadersNames,
+                &folded_header,
+                "x-foo",
+                Some("X-Foo"),
+            ),
+            (RuleVariable::RequestHeadersNames, &folded_header, "X-Foo", None),
+            (RuleVariable::ArgsNames, &raw_arg, "Id", Some("Id")),
+            (RuleVariable::ArgsNames, &raw_arg, "id", None),
+            (RuleVariable::ArgsGetNames, &folded_get, "Id", None),
+            (RuleVariable::ArgsGetNames, &folded_get, "id", Some("Id")),
+            (RuleVariable::ArgsGetNames, &raw_get, "Id", Some("Id")),
+            (RuleVariable::ArgsGetNames, &raw_get, "id", None),
+        ] {
+            let matches = VariableSpec::new_string(variable, selector.to_owned())
+                .get_matches(Some(CollectionView::Names(variable, map)));
+            let values: Vec<_> = matches.iter().map(|matched| matched.value.as_slice()).collect();
+            let expected: Vec<_> = found.map(str::as_bytes).into_iter().collect();
+            assert_eq!(values, expected, "{variable:?} with selector {selector:?}");
+        }
     }
 
     #[test]
@@ -699,52 +703,6 @@ mod tests {
         assert!(matches.iter().any(|matched| matched.value == b"\xff"));
         assert!(matches.iter().any(|matched| matched.value == b"\xfe"));
         assert!(matches.iter().any(|matched| matched.value == b"a\0b"));
-    }
-
-    #[test]
-    fn names_view_literal_selectors_are_exact_lookups() {
-        // `?Id=secret`: a folded map stores the lookup key `id`, so Go's names view
-        // (`data[key]`, `internal/collections/named.go:129-131`) finds the written `Id`
-        // only after it is folded, which it never does.
-        let mut folded = Map::new(RuleVariable::ArgsGet);
-        folded.add("Id", b"secret");
-        let names = |key: &str| {
-            VariableSpec::new_string(RuleVariable::ArgsGetNames, key.to_owned())
-                .get_matches(Some(CollectionView::Names(RuleVariable::ArgsGetNames, &folded)))
-        };
-        assert!(names("Id").is_empty());
-        assert_eq!(names("id").len(), 1);
-
-        // Under `case_sensitive_args_keys` the stored key keeps its spelling, so the
-        // written selector matches and the folded one does not.
-        let mut exact = Map::new_case_sensitive(RuleVariable::ArgsGet);
-        exact.add("Id", b"secret");
-        let names = |key: &str| {
-            VariableSpec::new_string(RuleVariable::ArgsGetNames, key.to_owned())
-                .get_matches(Some(CollectionView::Names(RuleVariable::ArgsGetNames, &exact)))
-        };
-        assert_eq!(names("Id").len(), 1);
-        assert!(names("id").is_empty());
-    }
-
-    #[test]
-    fn names_view_literal_selectors_still_find_lowered_header_names() {
-        // Non-argument selectors are lowered by the parser, so the exact lookup finds
-        // the folded header key; the written spelling is not a lookup key.
-        let mut headers = Map::new(RuleVariable::RequestHeaders);
-        headers.add("X-Foo", b"bar");
-
-        let lowered = VariableSpec::new_string(RuleVariable::RequestHeadersNames, "x-foo".to_owned())
-            .get_matches(Some(CollectionView::Names(RuleVariable::RequestHeadersNames, &headers)));
-        let written = VariableSpec::new_string(RuleVariable::RequestHeadersNames, "X-Foo".to_owned())
-            .get_matches(Some(CollectionView::Names(RuleVariable::RequestHeadersNames, &headers)));
-
-        assert_eq!(lowered.len(), 1);
-        assert_eq!(
-            lowered.first().map(|matched| matched.value.as_slice()),
-            Some(&b"X-Foo"[..])
-        );
-        assert!(written.is_empty());
     }
 
     #[test]

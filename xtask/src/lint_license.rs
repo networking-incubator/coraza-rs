@@ -24,10 +24,6 @@ use std::{
 use clap::Parser;
 use glob::glob;
 
-// -----------------------------------------------------------------------------
-// Constants
-// -----------------------------------------------------------------------------
-
 /// The copyright header every `.rs` file must start with.
 const LICENSE_HEADER: &str = r#"// Copyright Coraza Kubernetes Operator contributors.
 //
@@ -70,17 +66,9 @@ const GO_XML_SOURCE_HEADER: &str =
 /// Directory names skipped while walking the workspace for `.rs` files.
 const SKIPPED_DIRS: [&str; 3] = ["target", ".git", "coraza-rs"];
 
-// -----------------------------------------------------------------------------
-// CLI Arguments
-// -----------------------------------------------------------------------------
-
 /// CLI arguments for `cargo xtask lint-license`.
 #[derive(Parser)]
 pub(crate) struct Args;
-
-// -----------------------------------------------------------------------------
-// Errors
-// -----------------------------------------------------------------------------
 
 /// Errors surfaced while checking license headers.
 #[derive(Debug, PartialEq, Eq)]
@@ -100,10 +88,6 @@ enum LintLicenseError {
         message: String,
     },
 }
-
-// -----------------------------------------------------------------------------
-// Entry Point
-// -----------------------------------------------------------------------------
 
 /// Check every `.rs` file under workspace members for the required
 /// copyright header, exiting with an error if any are missing it.
@@ -222,10 +206,6 @@ fn is_go_xml_source(member_dirs: &[PathBuf], path: &Path) -> bool {
                 || path == member_dir.join("src/body_processors/xml/tables.rs"))
     })
 }
-
-// -----------------------------------------------------------------------------
-// Filesystem Walking
-// -----------------------------------------------------------------------------
 
 /// Recursively collect every `.rs` file under `root`, skipping
 /// [`SKIPPED_DIRS`] and other hidden directories.
@@ -389,10 +369,6 @@ fn extract_workspace_members(content: &str) -> Option<Vec<String>> {
     (!members.is_empty()).then_some(members.into_iter().map(str::to_owned).collect())
 }
 
-// -----------------------------------------------------------------------------
-// Tests
-// -----------------------------------------------------------------------------
-
 #[cfg(test)]
 #[expect(clippy::unwrap_used, reason = "tests")]
 mod tests {
@@ -403,12 +379,6 @@ mod tests {
     #[test]
     fn run_succeeds_on_current_workspace() {
         run(Args);
-    }
-
-    #[test]
-    fn workspace_root_points_at_workspace_directory() {
-        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        assert_eq!(workspace_root(), manifest_dir.parent().unwrap());
     }
 
     #[test]
@@ -445,25 +415,23 @@ mod tests {
     }
 
     #[test]
-    fn workspace_member_dirs_rejects_parent_dir_components() {
+    fn workspace_member_dirs_rejects_unsafe_members() {
         let root = tempfile_dir();
-        fs::write(root.join("Cargo.toml"), "[workspace]\nmembers = [\"../outside\"]\n").unwrap();
-        let err = workspace_member_dirs(&root).unwrap_err();
-        assert!(matches!(
-            err,
-            LintLicenseError::Workspace { message } if message.contains("invalid workspace member")
-        ));
-    }
-
-    #[test]
-    fn workspace_member_dirs_rejects_absolute_members() {
-        let root = tempfile_dir();
-        fs::write(root.join("Cargo.toml"), "[workspace]\nmembers = [\"/tmp/crate-a\"]\n").unwrap();
-        let err = workspace_member_dirs(&root).unwrap_err();
-        assert!(matches!(
-            err,
-            LintLicenseError::Workspace { message } if message.contains("invalid workspace member")
-        ));
+        for member in ["../outside", "/tmp/crate-a"] {
+            fs::write(
+                root.join("Cargo.toml"),
+                format!("[workspace]\nmembers = [\"{member}\"]\n"),
+            )
+            .unwrap();
+            let err = workspace_member_dirs(&root).unwrap_err();
+            assert!(
+                matches!(
+                    &err,
+                    LintLicenseError::Workspace { message } if message.contains("invalid workspace member")
+                ),
+                "member {member:?} must be rejected as an invalid workspace member, got {err:?}"
+            );
+        }
     }
 
     #[test]
@@ -525,8 +493,11 @@ mod tests {
     #[test]
     fn execute_lint_reports_violations_without_exiting() {
         let root = write_temp_workspace(&["crate-a"], &[("crate-a/src/lib.rs", "fn main() {}\n")]);
-        let err = execute_lint(&root).unwrap_err();
-        assert!(matches!(err, LintLicenseError::Violations(_)));
+        assert_eq!(
+            execute_lint(&root),
+            Err(LintLicenseError::Violations(vec![root.join("crate-a/src/lib.rs")])),
+            "a headerless file must come back as the only violation"
+        );
     }
 
     #[test]
@@ -537,7 +508,7 @@ mod tests {
     }
 
     #[test]
-    fn walk_returns_empty_for_missing_directory() {
+    fn walk_errors_for_missing_directory() {
         let dir = tempfile_dir().join("missing");
         assert!(matches!(find_rs_files(&dir), Err(LintLicenseError::Workspace { .. })));
     }
@@ -641,35 +612,6 @@ mod tests {
     }
 
     #[test]
-    fn lint_license_headers_errors_on_violations() {
-        let root = write_temp_workspace(&["crate-a"], &[("crate-a/src/lib.rs", "fn main() {}\n")]);
-        assert_eq!(
-            lint_license_headers(&root),
-            Err(LintLicenseError::Violations(vec![root.join("crate-a/src/lib.rs")]))
-        );
-    }
-
-    #[test]
-    fn file_with_header_passes() {
-        let dir = tempfile_dir();
-        fs::write(dir.join("good.rs"), format!("{LICENSE_HEADER}\nfn main() {{}}\n")).unwrap();
-        assert!(
-            find_rs_files(&dir)
-                .unwrap()
-                .iter()
-                .all(|f| fs::read_to_string(f).unwrap().starts_with(LICENSE_HEADER))
-        );
-    }
-
-    #[test]
-    fn file_missing_header_fails() {
-        let dir = tempfile_dir();
-        fs::write(dir.join("bad.rs"), "fn main() {}\n").unwrap();
-        let content = fs::read_to_string(dir.join("bad.rs")).unwrap();
-        assert!(!content.starts_with(LICENSE_HEADER));
-    }
-
-    #[test]
     fn skipped_dirs_are_not_walked() {
         let dir = tempfile_dir();
         let target_dir = dir.join("target");
@@ -715,30 +657,6 @@ mod tests {
         let dir = tempfile_dir();
         fs::write(dir.join("notes.txt"), "not rust\n").unwrap();
         assert!(find_rs_files(&dir).unwrap().is_empty());
-    }
-
-    #[test]
-    fn extract_workspace_members_parses_multiline_array() {
-        let cargo_toml = r#"
-[workspace]
-members = [
-    "libperfusion",
-    "xtask",
-]
-"#;
-        assert_eq!(
-            extract_workspace_members(cargo_toml),
-            Some(vec!["libperfusion".to_owned(), "xtask".to_owned(),])
-        );
-    }
-
-    #[test]
-    fn extract_workspace_members_parses_inline_array() {
-        let cargo_toml = "[workspace]\nmembers = [\"crate-a\", \"crate-b\"] # comment\n";
-        assert_eq!(
-            extract_workspace_members(cargo_toml),
-            Some(vec!["crate-a".to_owned(), "crate-b".to_owned()])
-        );
     }
 
     #[test]

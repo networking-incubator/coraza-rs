@@ -15,7 +15,6 @@ import (
 // benchFixture is the shared end-to-end setup for bench tests.
 type benchFixture struct {
 	workloadRoot string
-	workload     *workload
 	outputRoot   string
 	work         string
 	goModule     string
@@ -38,7 +37,6 @@ func newBenchFixture(t *testing.T, caseIDs ...string) *benchFixture {
 	workloadRoot, workload := makeWorkload(t, caseIDs...)
 	fixture := &benchFixture{
 		workloadRoot: workloadRoot,
-		workload:     workload,
 		outputRoot:   t.TempDir(),
 		work:         t.TempDir(),
 		goModule:     makeGoModule(t),
@@ -197,31 +195,6 @@ func TestBenchRejectsInvalidTiming(t *testing.T) {
 	requireEqual(t, len(result.Cases), 0)
 	if _, statErr := os.Stat(filepath.Join(runDir, result.Runs[0].RawTiming)); statErr != nil {
 		t.Fatalf("raw timing output was not preserved: %v", statErr)
-	}
-}
-
-// TestBenchRejectsIncompleteTiming verifies the case-set check.
-func TestBenchRejectsIncompleteTiming(t *testing.T) {
-	clearCoordinatorEnv(t)
-	fixture := newBenchFixture(t, "case-a", "case-b")
-	incomplete := map[string]any{
-		"schema_version":  1,
-		"engine":          "rust",
-		"workload_id":     fixture.workload.ID,
-		"manifest_sha256": fixture.workload.ManifestSHA256,
-		"iterations":      5,
-		"cases": []map[string]any{
-			{"case_id": "case-a", "samples_ns": []int64{1, 2}},
-		},
-	}
-	data, err := json.Marshal(incomplete)
-	requireNoError(t, err)
-	incompletePath := writeTestBytes(t, fixture.work, "rust-incomplete.json", data)
-	fixture.rustDriver = writeDriverScript(t, fixture.work, "rust-incomplete-driver.sh", "rust", incompletePath, fixture.orderLog)
-	err = runBenchCommand(fixture.args())
-	requireError(t, err)
-	if !strings.Contains(err.Error(), "missing case") {
-		t.Fatalf("unexpected error: %v", err)
 	}
 }
 

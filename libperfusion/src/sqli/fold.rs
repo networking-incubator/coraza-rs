@@ -5,7 +5,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // See the crate's LICENSE for the complete terms.
 //! Token folding: reduces the token stream to at most [`MAX_TOKENS`] tokens
-
 //! by merging and dropping the ones that do not change what a statement is.
 //!
 //! This follows upstream's `libinjection_sqli_fold` step for step. The rules

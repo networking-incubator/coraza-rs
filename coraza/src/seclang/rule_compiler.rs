@@ -75,22 +75,17 @@ pub(crate) fn compile_sec_rule_in(
         actions,
     } = RuleArguments::parse(input)?;
 
-    // Parse variables
     let variable_specs = parse_variables_in_mode(vars, multiphase)
         .map_err(|error| CompileError::new(format!("failed to parse variables '{vars}': {error}")))?;
 
-    // Parse operator
     let rule_operator = parse_operator_in(operator.as_ref(), context)
         .map_err(|error| CompileError::new(format!("failed to parse operator '{operator}': {error}")))?;
 
-    // Parse actions (none if empty)
     let parsed_actions = parse_actions(actions)
         .map_err(|error| CompileError::new(format!("failed to parse actions '{actions}': {error}")))?;
 
-    // Build rule
     let mut rule = Rule::new();
 
-    // Add variables
     for var_spec in variable_specs {
         rule = rule.add_variable(var_spec);
     }
@@ -114,14 +109,11 @@ pub(crate) fn compile_sec_action_in(
     defaults: &DefaultActions,
     action_context: ActionCompileContext<'_>,
 ) -> CompileResult<Rule> {
-    // Remove quotes from actions
     let actions = remove_matching_quotes(input.trim());
 
-    // Parse actions
     let parsed_actions = parse_actions(actions)
         .map_err(|error| CompileError::new(format!("failed to parse actions '{actions}': {error}")))?;
 
-    // Build rule (no operator, no variables)
     add_actions(Rule::new(), &parsed_actions, defaults, action_context)
 }
 
@@ -320,26 +312,17 @@ impl DefaultActions {
     }
 }
 
-/// Compiles a `SecMarker` directive into a rule.
-///
-/// Parses the format: `SecMarker LABEL`
-///
-/// `SecMarker` creates a flow control marker with no evaluation logic.
-///
-/// # Arguments
-///
-/// * `input` - Marker label
+/// A `SecMarker` rule: a skip target with label `input`, quotes removed.
 pub(crate) fn compile_sec_marker(input: &str) -> CompileResult<Rule> {
     let label = remove_matching_quotes(input.trim());
     if label.is_empty() {
         return Err(CompileError::new("SecMarker requires a label".to_owned()));
     }
 
-    // Create marker rule with ID 0 and phase Unknown (matches all phases)
     let mut rule = Rule::new();
 
-    // Set marker label in metadata
     rule.metadata_mut().sec_mark = Some(label.to_owned());
+    // Unknown matches all phases.
     rule.metadata_mut().phase = RulePhase::Unknown;
 
     Ok(rule)
@@ -427,8 +410,7 @@ pub(super) fn directive_chain_status(line: &str) -> Option<bool> {
     } else if directive.eq_ignore_ascii_case("SecAction") {
         // Go's MaybeRemoveQuotes strips one quote pair without trimming whitespace
         // (internal/strings/strings.go:63), so quoted content behind intervening
-        // spaces stays quoted and is not an action list. Trimming here re-exposed
-        // it after the wrapping-quote strip and invented a `chain` action.
+        // spaces stays quoted and is not an action list.
         remove_matching_quotes(options)
     } else {
         return None;

@@ -32,10 +32,6 @@ mod tables;
 
 use clap::{Parser, Subcommand};
 
-// -----------------------------------------------------------------------------
-// CLI Definition
-// -----------------------------------------------------------------------------
-
 /// Top-level CLI for xtask development commands.
 #[derive(Parser)]
 #[command(name = "xtask", about = "coraza-rs development tasks")]
@@ -68,10 +64,6 @@ enum Command {
     /// Regenerate the conformance capability manifest from source and overrides.
     ConformanceRefresh,
 }
-
-// -----------------------------------------------------------------------------
-// Main
-// -----------------------------------------------------------------------------
 
 /// Dispatch the CLI subcommand to its handler.
 fn main() {

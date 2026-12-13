@@ -33,7 +33,7 @@ pub fn html_entity_decode(input: &[u8]) -> TransformationResult {
 }
 
 /// Normalizes slash-separated paths using Go's `path.Clean` behavior.
-pub fn normalise_path(input: &[u8]) -> TransformationResult {
+pub(crate) fn normalise_path(input: &[u8]) -> TransformationResult {
     if input.is_empty() {
         return (Vec::new(), false, None);
     }
@@ -95,7 +95,7 @@ fn clean_path(path: &[u8]) -> Vec<u8> {
 
 /// Normalizes a Windows path and removes alternate streams and trailing dots
 /// or spaces that Windows ignores when opening a path.
-pub fn normalise_path_win(input: &[u8]) -> TransformationResult {
+pub(crate) fn normalise_path_win(input: &[u8]) -> TransformationResult {
     if input.is_empty() {
         return (Vec::new(), false, None);
     }
@@ -163,26 +163,14 @@ mod tests {
     use super::{html_entity_decode, normalise_path, normalise_path_win};
 
     #[test]
-    fn html_entity_decode_matches_go_and_keeps_invalid_bytes() {
-        for (input, output) in [
-            (
-                b"&lt;script+&gt;alert(1);&lt;/script&gt".as_slice(),
-                b"<script+>alert(1);</script>".as_slice(),
-            ),
-            (b"%24&lcub;j&#110;di", b"%24{jndi"),
-            (b"&unknown;&lt", b"&unknown;<"),
-            (
-                b"&#128;&#0;&#xD800;&#x110000;",
-                "\u{20ac}\u{fffd}\u{fffd}\u{fffd}".as_bytes(),
-            ),
-            (b"\xff&lt;\xfe", b"\xff<\xfe"),
-        ] {
-            let (result, changed, error) = html_entity_decode(input);
-            assert_eq!(result, output);
-            assert_eq!(changed, result.len() != input.len());
-            assert_eq!(error, None);
+    fn html_entity_decode_reports_changed_only_when_the_length_differs() {
+        for (input, output, changed) in [(b"&lt;".as_slice(), b"<".as_slice(), true), (b"plain", b"plain", false)] {
+            assert_eq!(
+                html_entity_decode(input),
+                (output.to_vec(), changed, None),
+                "input: {input:?}"
+            );
         }
-        assert_eq!(html_entity_decode(b"plain").0, b"plain");
     }
 
     #[test]

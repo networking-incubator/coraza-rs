@@ -66,30 +66,11 @@ impl ParsedAction {
     }
 }
 
-/// Parse actions from `SecRule` syntax.
+/// Parse the comma-separated actions of a `SecRule`, in order, as name/value pairs.
 ///
-/// Parses action specifications like:
-/// - `id:1,deny,log` - Multiple actions
-/// - `id:123` - Single action with value
-/// - `deny` - Bare action (no value)
-/// - `msg:'Attack detected'` - Quoted value with spaces
-/// - `msg:'O\'Reilly'` - Escaped quotes in value
-///
-/// # Arguments
-///
-/// * `input` - Action specification string (comma-separated)
-///
-/// # Returns
-///
-/// The actions in order, as name/value pairs; whether each name is a known action is
-/// checked when the rule is compiled.
-///
-/// # Special handling
-///
-/// - Keys are lowercased and trimmed
-/// - Values are trimmed and quotes removed
-/// - As in Go Coraza, which only warns about it, a quote left open runs to the end of the line; the value then keeps
-///   its opening quote, so a comma inside it doesn't separate
+/// Whether each name is a known action is checked when the rule is compiled. As in Go Coraza, which only warns about
+/// it, a quote left open runs to the end of the line; the value then keeps its opening quote, so a comma inside it
+/// doesn't separate.
 pub(crate) fn parse_actions(input: &str) -> ParseResult<Vec<ParsedAction>> {
     if input.trim().is_empty() {
         return Ok(Vec::new());
@@ -156,65 +137,27 @@ fn escaped<'i>(input: &mut &'i str) -> winnow::Result<&'i str, EmptyError> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_parse_single_bare_action() {
-        let actions = parse_actions("deny").unwrap();
-        assert_eq!(actions.len(), 1);
-        assert_eq!(actions[0].key, "deny");
-        assert_eq!(actions[0].value, "");
+    /// The action list as the `(key, value)` pairs the compiler sees.
+    fn pairs(actions: &[ParsedAction]) -> Vec<(&str, &str)> {
+        actions.iter().map(|a| (a.key.as_str(), a.value.as_str())).collect()
     }
 
     #[test]
-    fn test_parse_single_action_with_value() {
-        let actions = parse_actions("id:123").unwrap();
-        assert_eq!(actions.len(), 1);
-        assert_eq!(actions[0].key, "id");
-        assert_eq!(actions[0].value, "123");
-    }
-
-    #[test]
-    fn test_parse_multiple_actions() {
-        let actions = parse_actions("id:1,deny,log").unwrap();
-        assert_eq!(actions.len(), 3);
-        assert_eq!(actions[0].key, "id");
-        assert_eq!(actions[0].value, "1");
-        assert_eq!(actions[1].key, "deny");
-        assert_eq!(actions[1].value, "");
-        assert_eq!(actions[2].key, "log");
-        assert_eq!(actions[2].value, "");
-    }
-
-    #[test]
-    fn test_parse_action_with_quoted_value() {
-        let actions = parse_actions("msg:'Attack detected'").unwrap();
-        assert_eq!(actions.len(), 1);
-        assert_eq!(actions[0].key, "msg");
-        assert_eq!(actions[0].value, "Attack detected");
-    }
-
-    #[test]
-    fn test_parse_action_with_escaped_quote() {
-        let actions = parse_actions("msg:'O\\'Reilly'").unwrap();
-        assert_eq!(actions.len(), 1);
-        assert_eq!(actions[0].key, "msg");
-        // Note: Escaped quote remains in value (backslash preserved)
-        assert_eq!(actions[0].value, "O\\'Reilly");
-    }
-
-    #[test]
-    fn test_parse_action_with_comma_in_quotes() {
-        let actions = parse_actions("msg:'Hello, World'").unwrap();
-        assert_eq!(actions.len(), 1);
-        assert_eq!(actions[0].key, "msg");
-        assert_eq!(actions[0].value, "Hello, World");
-    }
-
-    #[test]
-    fn test_parse_action_with_colon_in_quotes() {
-        let actions = parse_actions("msg:'Error: Bad request'").unwrap();
-        assert_eq!(actions.len(), 1);
-        assert_eq!(actions[0].key, "msg");
-        assert_eq!(actions[0].value, "Error: Bad request");
+    fn actions_parse_into_trimmed_lowercase_keys_and_unquoted_values() {
+        for (input, expected) in [
+            ("deny", &[("deny", "")][..]),
+            ("id:123", &[("id", "123")]),
+            ("id:1,deny,log", &[("id", "1"), ("deny", ""), ("log", "")]),
+            ("msg:'Attack detected'", &[("msg", "Attack detected")]),
+            ("msg:'O\\'Reilly'", &[("msg", "O\\'Reilly")]),
+            ("msg:'Hello, World'", &[("msg", "Hello, World")]),
+            ("msg:'Error: Bad request'", &[("msg", "Error: Bad request")]),
+            ("DENY,Log,ID:1", &[("deny", ""), ("log", ""), ("id", "1")]),
+            ("id : 123 , deny , log", &[("id", "123"), ("deny", ""), ("log", "")]),
+            ("msg:\"Double quoted\"", &[("msg", "Double quoted")]),
+        ] {
+            assert_eq!(pairs(&parse_actions(input).unwrap()), expected, "{input}");
+        }
     }
 
     #[test]
@@ -230,27 +173,7 @@ mod tests {
     #[test]
     fn test_parse_unterminated_quote_keeps_commas() {
         let actions = parse_actions("id:1,msg:'a,b,deny").unwrap();
-        let pairs: Vec<_> = actions.iter().map(|a| (a.key.as_str(), a.value.as_str())).collect();
-        assert_eq!(pairs, [("id", "1"), ("msg", "'a,b,deny")]);
-    }
-
-    #[test]
-    fn test_parse_action_case_insensitive() {
-        let actions = parse_actions("DENY,Log,ID:1").unwrap();
-        assert_eq!(actions.len(), 3);
-        assert_eq!(actions[0].key, "deny");
-        assert_eq!(actions[1].key, "log");
-        assert_eq!(actions[2].key, "id");
-    }
-
-    #[test]
-    fn test_parse_action_with_whitespace() {
-        let actions = parse_actions("id : 123 , deny , log").unwrap();
-        assert_eq!(actions.len(), 3);
-        assert_eq!(actions[0].key, "id");
-        assert_eq!(actions[0].value, "123");
-        assert_eq!(actions[1].key, "deny");
-        assert_eq!(actions[2].key, "log");
+        assert_eq!(pairs(&actions), [("id", "1"), ("msg", "'a,b,deny")]);
     }
 
     #[test]
@@ -260,18 +183,12 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_action_with_double_quotes() {
-        let actions = parse_actions("msg:\"Double quoted\"").unwrap();
-        assert_eq!(actions.len(), 1);
-        assert_eq!(actions[0].key, "msg");
-        assert_eq!(actions[0].value, "Double quoted");
-    }
-
-    #[test]
     fn test_parse_separators_escaped_or_quoted() {
         let actions = parse_actions("msg:a\\,b,tag:'x:y,z',setvar:tx.a=b:c").unwrap();
-        let pairs: Vec<_> = actions.iter().map(|a| (a.key.as_str(), a.value.as_str())).collect();
-        assert_eq!(pairs, [("msg", "a\\,b"), ("tag", "x:y,z"), ("setvar", "tx.a=b:c")]);
+        assert_eq!(
+            pairs(&actions),
+            [("msg", "a\\,b"), ("tag", "x:y,z"), ("setvar", "tx.a=b:c")]
+        );
     }
 
     #[test]
@@ -279,8 +196,7 @@ mod tests {
         // As in Go Coraza, the quote after `\\` is escaped, so its value is left open and
         // runs to the end of the line, commas included
         let actions = parse_actions("msg:'a\\\\',deny").unwrap();
-        let pairs: Vec<_> = actions.iter().map(|a| (a.key.as_str(), a.value.as_str())).collect();
-        assert_eq!(pairs, [("msg", "'a\\\\',deny")]);
+        assert_eq!(pairs(&actions), [("msg", "'a\\\\',deny")]);
     }
 
     #[test]

@@ -132,17 +132,10 @@ impl From<MacroError> for ActionError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActionType {
     /// Runs for each matching variable value.
-    ///
-    /// Custom actions are not restricted to nondisruptive effects by the engine; the
-    /// host must keep their effects consistent with this scheduling class.
     Nondisruptive,
     /// Runs after the whole rule chain matches.
-    ///
-    /// This is a scheduling class, not an enforced capability boundary for custom actions.
     Flow,
     /// Runs after the whole rule chain matches and may interrupt processing.
-    ///
-    /// This is a scheduling class, not an enforced capability boundary for custom actions.
     Disruptive,
 }
 
