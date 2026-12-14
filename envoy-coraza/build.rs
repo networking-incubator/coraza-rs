@@ -67,10 +67,8 @@ const CRS_905_STUB: &str = "\
 ";
 /// The marker `make crs-fetch` writes after extracting a verified release.
 const MARKER: &str = ".version";
-/// Most marker bytes read; the marker is three short fields.
-const MAX_MARKER_BYTES: u64 = 256;
-/// Most pin bytes read; the pin is two short fields.
-const MAX_PIN_BYTES: u64 = 256;
+/// Most bytes read of the pin or the marker; the pin is two short fields, the marker three.
+const MAX_SMALL_FILE_BYTES: u64 = 256;
 /// The engine's recommended configuration, relative to this crate: the single
 /// source of the built-in `@recommended-conf`.
 const RECOMMENDED_SOURCE: &str = "../coraza/coraza.conf-recommended";
@@ -153,6 +151,17 @@ fn reject_control(value: &str, path: &Path) -> Result<(), Box<dyn std::error::Er
     Ok(())
 }
 
+/// The path as text, or the setup error for one that is not UTF-8.
+fn utf8(path: &Path) -> Result<&str, Box<dyn std::error::Error>> {
+    path.to_str().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("CRS path {} is not UTF-8", path.display()),
+        )
+        .into()
+    })
+}
+
 /// Whether a release tag can be embedded in a log line and a rustc env value.
 fn valid_version(version: &str) -> bool {
     !version.is_empty() && version.bytes().all(|byte| byte.is_ascii_graphic())
@@ -163,18 +172,27 @@ fn valid_sha256(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
+/// Reads a regular file of at most [`MAX_SMALL_FILE_BYTES`], turning every failure into `fail()`.
+fn read_small_file(
+    path: &Path,
+    fail: &dyn Fn() -> Box<dyn std::error::Error>,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let metadata = fs::symlink_metadata(path).map_err(|_error| fail())?;
+    if !metadata.is_file() || metadata.len() > MAX_SMALL_FILE_BYTES {
+        return Err(fail());
+    }
+    let file = fs::File::open(path).map_err(|_error| fail())?;
+    let mut text = String::new();
+    file.take(MAX_SMALL_FILE_BYTES)
+        .read_to_string(&mut text)
+        .map_err(|_error| fail())?;
+    Ok(text)
+}
+
 /// Reads the tracked pin as `(version, sha256)`, bounded and strict.
 fn pinned_release(manifest: &Path) -> Result<(String, String), Box<dyn std::error::Error>> {
     let path = manifest.join(PIN);
-    let metadata = fs::symlink_metadata(&path).map_err(|_error| pin_error(&path, "missing or unreadable"))?;
-    if !metadata.is_file() || metadata.len() > MAX_PIN_BYTES {
-        return Err(pin_error(&path, "missing or unreadable"));
-    }
-    let file = fs::File::open(&path).map_err(|_error| pin_error(&path, "missing or unreadable"))?;
-    let mut pin = String::new();
-    file.take(MAX_PIN_BYTES)
-        .read_to_string(&mut pin)
-        .map_err(|_error| pin_error(&path, "missing or unreadable"))?;
+    let pin = read_small_file(&path, &|| pin_error(&path, "missing or unreadable"))?;
     let mut fields = pin.split_whitespace();
     let (Some(version), Some(sha256)) = (fields.next(), fields.next()) else {
         return Err(pin_error(&path, "must contain `<version> <sha256>`"));
@@ -187,16 +205,7 @@ fn pinned_release(manifest: &Path) -> Result<(String, String), Box<dyn std::erro
 
 /// Reads the marker as `(version, sha256, file count)`, bounded and strict.
 fn marker_release(root: &Path) -> Result<(String, String, usize), Box<dyn std::error::Error>> {
-    let path = root.join(MARKER);
-    let metadata = fs::symlink_metadata(&path).map_err(|_error| stale_tree(root))?;
-    if !metadata.is_file() || metadata.len() > MAX_MARKER_BYTES {
-        return Err(stale_tree(root));
-    }
-    let file = fs::File::open(&path).map_err(|_error| stale_tree(root))?;
-    let mut marker = String::new();
-    file.take(MAX_MARKER_BYTES)
-        .read_to_string(&mut marker)
-        .map_err(|_error| stale_tree(root))?;
+    let marker = read_small_file(&root.join(MARKER), &|| stale_tree(root))?;
     let mut fields = marker.split_whitespace();
     let (Some(version), Some(sha256), Some(files)) = (fields.next(), fields.next(), fields.next()) else {
         return Err(stale_tree(root));
@@ -245,20 +254,8 @@ fn collect(
             )
             .into());
         }
-        let path_text = path.to_str().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("CRS path {} is not UTF-8", path.display()),
-            )
-        })?;
-        reject_control(path_text, &path)?;
-        let relative = path.strip_prefix(root)?;
-        let relative = relative.to_str().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("CRS path {} is not UTF-8", path.display()),
-            )
-        })?;
+        reject_control(utf8(&path)?, &path)?;
+        let relative = utf8(path.strip_prefix(root)?)?;
         let key = if relative == CRS_SETUP_SOURCE {
             CRS_SETUP_KEY.to_owned()
         } else {
@@ -423,12 +420,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if key != CRS_905_KEY {
             println!("cargo:rerun-if-changed={}", path.display());
         }
-        let path = path.to_str().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("CRS path {} is not UTF-8", path.display()),
-            )
-        })?;
+        let path = utf8(path)?;
         writeln!(&mut out, "    ({key:?}, include_bytes!({path:?})),")?;
     }
     out.push_str("];\n");

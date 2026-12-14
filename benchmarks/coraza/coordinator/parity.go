@@ -28,9 +28,6 @@ func runParityGate(ctx context.Context, cfg *config, runDir string) (parityRecor
 		Stdout:    relativeArtifact(runDir, stdoutPath),
 		Stderr:    relativeArtifact(runDir, stderrPath),
 	}
-	if cfg.parityReport != "" {
-		record.ReportPath = cfg.parityReport
-	}
 	exitCode, err := runCommand(ctx, record.Command, record.Dir, goEnv(), stdoutPath, stderrPath)
 	if err != nil {
 		return record, fmt.Errorf("run parity command: %w", err)
@@ -97,13 +94,10 @@ func runParityCommand(args []string) (retErr error) {
 		return err
 	}
 	document.Identity = recordedIdentity
-	if err := writeJSON(filepath.Join(runDir, "identity.json"), recordedIdentity); err != nil {
-		return fmt.Errorf("write identity: %w", err)
+	if err := writeIdentity(runDir, recordedIdentity); err != nil {
+		return err
 	}
 	parity, err := runParityGate(ctx, cfg, runDir)
 	document.Parity = parity
-	if err != nil {
-		return err
-	}
-	return nil
+	return err
 }

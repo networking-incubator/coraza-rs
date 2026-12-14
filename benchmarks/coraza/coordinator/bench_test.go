@@ -4,7 +4,6 @@
 package main
 
 import (
-	"encoding/json"
 	"math"
 	"os"
 	"path/filepath"
@@ -195,43 +194,6 @@ func TestBenchRejectsInvalidTiming(t *testing.T) {
 	requireEqual(t, len(result.Cases), 0)
 	if _, statErr := os.Stat(filepath.Join(runDir, result.Runs[0].RawTiming)); statErr != nil {
 		t.Fatalf("raw timing output was not preserved: %v", statErr)
-	}
-}
-
-// TestBenchPublishesDivergentCases verifies that only gate-passing cases get a
-// ratio and that every workload case is published.
-func TestBenchPublishesDivergentCases(t *testing.T) {
-	clearCoordinatorEnv(t)
-	fixture := newBenchFixture(t, "case-a", "case-b", "case-c")
-	report := map[string]any{
-		"schema_version": 1,
-		"cases": []map[string]any{
-			{"case_id": "case-a", "status": "passed"},
-			{"case_id": "case-b", "status": "divergent", "reason": "matched rules differ"},
-		},
-	}
-	data, err := json.Marshal(report)
-	requireNoError(t, err)
-	reportPath := writeTestBytes(t, fixture.work, "parity-report.json", data)
-	args := append(fixture.args(), "--parity-report", reportPath)
-	requireNoError(t, runBenchCommand(args))
-	runDir := findRunDir(t, fixture.outputRoot)
-	result := readBenchResult(t, runDir)
-	requireEqual(t, result.Status, "passed")
-	requireEqual(t, len(result.Cases), 3)
-	requireEqual(t, result.Cases[0].CaseID, "case-a")
-	requireEqual(t, result.Cases[0].Correctness, "passed")
-	if result.Cases[0].RatioRustOverGo == nil {
-		t.Fatal("passing case must have a ratio")
-	}
-	requireEqual(t, result.Cases[1].Correctness, "divergent")
-	requireEqual(t, result.Cases[1].Reason, "matched rules differ")
-	if result.Cases[1].RatioRustOverGo != nil {
-		t.Fatal("divergent case must not have a ratio")
-	}
-	requireEqual(t, result.Cases[2].Correctness, "ineligible")
-	if result.Cases[2].RatioRustOverGo != nil {
-		t.Fatal("ineligible case must not have a ratio")
 	}
 }
 

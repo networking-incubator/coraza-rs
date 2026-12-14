@@ -37,7 +37,7 @@ func run() error {
 	if flags.NArg() != 0 {
 		return fmt.Errorf("unexpected arguments: %v", flags.Args())
 	}
-	moduleRoot, err := moduleRoot()
+	moduleRoot, err := bench.ModuleRoot()
 	if err != nil {
 		return err
 	}
@@ -45,13 +45,9 @@ func run() error {
 	if _, err := os.Stat(filepath.Join(repoRoot, "coraza", "benches", "coraza_workload.rs")); err != nil {
 		return fmt.Errorf("cannot find the Rust driver under %s: %w", repoRoot, err)
 	}
-	root := *workloads
-	if root == "" {
-		root = filepath.Join(moduleRoot, "..", "workloads")
-	}
-	absoluteRoot, err := filepath.Abs(root)
+	absoluteRoot, err := bench.WorkloadRoot(*workloads)
 	if err != nil {
-		return fmt.Errorf("resolve workload directory %s: %w", root, err)
+		return err
 	}
 
 	temporary, err := os.MkdirTemp("", "coraza-parity-")
@@ -66,7 +62,7 @@ func run() error {
 	goOutcomes := filepath.Join(temporary, "go.ndjson")
 
 	ctx := context.Background()
-	if output, err := runCommand(ctx, moduleRoot, goEnv(), "go", "build", "-o", goBinary, "./cmd/workload"); err != nil {
+	if output, err := runCommand(ctx, moduleRoot, bench.GoEnv(), "go", "build", "-o", goBinary, "./cmd/workload"); err != nil {
 		return fmt.Errorf("build Go driver: %w: %s", err, output)
 	}
 	if output, err := runCommand(
@@ -101,19 +97,6 @@ func run() error {
 	return nil
 }
 
-// moduleRoot returns the Go module directory from the runtime working
-// directory, matching the resolution check convention.
-func moduleRoot() (string, error) {
-	root, err := os.Getwd()
-	if err != nil {
-		return "", fmt.Errorf("get working directory: %w", err)
-	}
-	if _, err := os.Stat(filepath.Join(root, "go.mod")); err != nil {
-		return "", fmt.Errorf("run from the Go module directory, %s has no go.mod: %w", root, err)
-	}
-	return root, nil
-}
-
 // runCommand runs one command and returns its combined output on failure.
 func runCommand(ctx context.Context, dir string, env []string, name string, args ...string) (string, error) {
 	command := exec.CommandContext(ctx, name, args...)
@@ -123,22 +106,4 @@ func runCommand(ctx context.Context, dir string, env []string, name string, args
 	}
 	output, err := command.CombinedOutput()
 	return strings.TrimSpace(string(output)), err
-}
-
-// goEnv returns the environment for a Go invocation with workspace and
-// toolchain selection pinned, preserving any inherited GOFLAGS.
-func goEnv() []string {
-	return withEnv(withEnv(os.Environ(), "GOWORK", "off"), "GOTOOLCHAIN", "local")
-}
-
-// withEnv replaces key so no duplicate entry can override it.
-func withEnv(env []string, key, value string) []string {
-	prefix := key + "="
-	out := make([]string, 0, len(env)+1)
-	for _, entry := range env {
-		if !strings.HasPrefix(entry, prefix) {
-			out = append(out, entry)
-		}
-	}
-	return append(out, prefix+value)
 }

@@ -6,7 +6,7 @@
 // See the crate's LICENSE for the complete terms.
 //! Generates Rust tables from the crate's canonical SQL and XSS data.
 
-use std::{env, fmt::Write as _, fs, io, path::Path};
+use std::{env, fmt::Write as _, fs, path::Path};
 
 /// Upstream-generated `KEY<TAB>BYTE` rows, sorted by key.
 const DATA: &str = "data/sqli_keywords.txt";
@@ -47,7 +47,7 @@ fn reject_duplicates(kind: &str, names: &[&str]) -> Result<(), Box<dyn std::erro
     let mut seen = std::collections::HashSet::new();
     for &name in names {
         if !seen.insert(name) {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("duplicate {kind} {name:?}")).into());
+            return Err(format!("duplicate {kind} {name:?}").into());
         }
     }
     Ok(())
@@ -76,11 +76,7 @@ fn sql_row_line(line: &str) -> Result<Option<&str>, Box<dyn std::error::Error>> 
         return Ok(None);
     }
     if line.trim() != line {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("surrounding whitespace in SQL table row {line:?}"),
-        )
-        .into());
+        return Err(format!("surrounding whitespace in SQL table row {line:?}").into());
     }
     Ok(Some(line))
 }
@@ -92,13 +88,10 @@ fn sql_rows(text: &str) -> Result<Vec<SqlRow<'_>>, Box<dyn std::error::Error>> {
         let Some(line) = sql_row_line(line)? else {
             continue;
         };
-        let (key, byte) = line
-            .split_once('\t')
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("no tab in row {line:?}")))?;
-        let kind = token_type(byte)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("unknown keyword type {byte:?}")))?;
+        let (key, byte) = line.split_once('\t').ok_or_else(|| format!("no tab in row {line:?}"))?;
+        let kind = token_type(byte).ok_or_else(|| format!("unknown keyword type {byte:?}"))?;
         if !key.is_ascii() {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("non-ASCII key {key:?}")).into());
+            return Err(format!("non-ASCII key {key:?}").into());
         }
         rows.push((key, kind));
     }
@@ -120,19 +113,18 @@ fn xss_tables(texts: &[&str]) -> Result<String, Box<dyn std::error::Error>> {
         .map(str::trim)
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
     {
+        if !line.is_ascii() {
+            return Err(format!("non-ASCII XSS table row {line:?}").into());
+        }
         match line.split('\t').collect::<Vec<_>>().as_slice() {
             ["event", name] => events.push(*name),
             ["tag", name] => tags.push(*name),
             ["attr", name, kind] => attrs.push((*name, *kind)),
-            _ => {
-                return Err(
-                    io::Error::new(io::ErrorKind::InvalidData, format!("invalid XSS table row {line:?}")).into(),
-                );
-            },
+            _ => return Err(format!("invalid XSS table row {line:?}").into()),
         }
     }
     if events.is_empty() || attrs.is_empty() || tags.is_empty() {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "incomplete XSS tables").into());
+        return Err("incomplete XSS tables".into());
     }
     reject_duplicates("XSS event", &events)?;
     reject_duplicates("XSS tag", &tags)?;
@@ -147,39 +139,19 @@ fn xss_tables(texts: &[&str]) -> Result<String, Box<dyn std::error::Error>> {
     );
     writeln!(&mut out, "pub static BLACK_ATTR_EVENTS: [&str; {}] = [", events.len())?;
     for event in events {
-        if !event.is_ascii() {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("non-ASCII event {event:?}")).into());
-        }
         writeln!(&mut out, "    {event:?},")?;
     }
     out.push_str("];\n\n#[rustfmt::skip]\n/// XSS attribute names and their matching policies.\n");
     writeln!(&mut out, "pub static BLACK_ATTRS: [(&str, A); {}] = [", attrs.len())?;
     for (name, kind) in attrs {
-        let kind = match kind {
-            "Black" => "Black",
-            "Url" => "Url",
-            "UrlScheme" => "UrlScheme",
-            "Style" => "Style",
-            "Indirect" => "Indirect",
-            _ => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("unknown XSS attribute type {kind:?}"),
-                )
-                .into());
-            },
-        };
-        if !name.is_ascii() {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("non-ASCII attribute {name:?}")).into());
+        if !matches!(kind, "Black" | "Url" | "UrlScheme" | "Style" | "Indirect") {
+            return Err(format!("unknown XSS attribute type {kind:?}").into());
         }
         writeln!(&mut out, "    ({name:?}, A::{kind}),")?;
     }
     out.push_str("];\n\n#[rustfmt::skip]\n/// XSS tag names from the pinned upstream table and the local additions.\n");
     writeln!(&mut out, "pub static BLACK_TAGS: [&str; {}] = [", tags.len())?;
     for tag in tags {
-        if !tag.is_ascii() {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("non-ASCII tag {tag:?}")).into());
-        }
         writeln!(&mut out, "    {tag:?},")?;
     }
     out.push_str("];\n");
@@ -213,14 +185,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .windows(2)
         .all(|pair| pair.first().zip(pair.get(1)).is_some_and(|(a, b)| a.0 < b.0));
     if !unique {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "{}, {}, and {} have duplicate keys",
-                data.display(),
-                local_data.display(),
-                strict_sql_data.display()
-            ),
+        return Err(format!(
+            "{}, {}, and {} have duplicate keys",
+            data.display(),
+            local_data.display(),
+            strict_sql_data.display()
         )
         .into());
     }
@@ -253,8 +222,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     out.push_str("];\n");
 
-    let output_dir =
-        env::var_os("OUT_DIR").ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "OUT_DIR is not set"))?;
+    let output_dir = env::var_os("OUT_DIR").ok_or("OUT_DIR is not set")?;
     let output_dir = Path::new(&output_dir);
     fs::write(output_dir.join("keyword_table.rs"), out)?;
     let xss_text = fs::read_to_string(&xss_data)?;

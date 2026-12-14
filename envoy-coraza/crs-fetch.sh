@@ -79,7 +79,6 @@ if ! printf '%s  %s\n' "$sha" "$tmp/crs.tar.gz" | "${sha_tool[@]}" --check --str
 	echo "error: CRS $version tarball does not match the pinned SHA256 $sha" >&2
 	exit 1
 fi
-if [ -d "$marker" ]; then rm -rf "$marker"; else rm -f "$marker"; fi
 rm -rf "$dir"
 mkdir -p "$dir"
 tar --extract --gzip --no-same-owner --no-same-permissions --file "$tmp/crs.tar.gz" --directory "$dir" --strip-components=1 \

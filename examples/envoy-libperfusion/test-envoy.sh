@@ -58,29 +58,17 @@ check_empty_body() {
         || fail "$2 carried a content-type: $content_type"
 }
 
-# Creates an exactly 8 MiB text body with a detector probe in its final bytes.
+# Creates an exactly 8 MiB body padded with the byte `$3` (a space for a text body, `\000` for NUL padding) and a
+# detector probe in its final bytes.
 make_large_body_with_tail() {
     local destination=$1
     local payload=$2
+    local padding=$3
     local body_size=$((8 * 1024 * 1024))
     local padding_size=$((body_size - ${#payload}))
     local actual_size
 
-    head -c "$padding_size" /dev/zero | tr '\000' ' ' >"$destination"
-    printf '%s' "$payload" >>"$destination"
-    actual_size=$(wc -c <"$destination")
-    [[ $actual_size -eq $body_size ]] || fail "$destination is not exactly $body_size bytes"
-}
-
-# Creates an exactly 8 MiB body with NUL padding and a detector probe at the end.
-make_large_nul_body_with_tail() {
-    local destination=$1
-    local payload=$2
-    local body_size=$((8 * 1024 * 1024))
-    local padding_size=$((body_size - ${#payload}))
-    local actual_size
-
-    head -c "$padding_size" /dev/zero >"$destination"
+    head -c "$padding_size" /dev/zero | tr '\000' "$padding" >"$destination"
     printf '%s' "$payload" >>"$destination"
     actual_size=$(wc -c <"$destination")
     [[ $actual_size -eq $body_size ]] || fail "$destination is not exactly $body_size bytes"
@@ -187,22 +175,22 @@ status=$(request "$temp_dir/response" --request POST --header 'content-type: app
     --data-binary "@$temp_dir/upload" http://127.0.0.1:10000/upload)
 check_status 200 "$status" '8 MiB upload'
 
-make_large_body_with_tail "$temp_dir/upload-sqli-at-end" '1 UNION SELECT password FROM users'
+make_large_body_with_tail "$temp_dir/upload-sqli-at-end" '1 UNION SELECT password FROM users' ' '
 status=$(request "$temp_dir/response" --request POST --header 'content-type: text/plain' \
     --data-binary "@$temp_dir/upload-sqli-at-end" http://127.0.0.1:10000/upload)
 check_status 403 "$status" '8 MiB SQLi at end of request body'
 
-make_large_body_with_tail "$temp_dir/upload-xss-at-end" '<script>alert(1)</script>'
+make_large_body_with_tail "$temp_dir/upload-xss-at-end" '<script>alert(1)</script>' ' '
 status=$(request "$temp_dir/response" --request POST --header 'content-type: text/plain' \
     --data-binary "@$temp_dir/upload-xss-at-end" http://127.0.0.1:10000/upload)
 check_status 403 "$status" '8 MiB XSS at end of request body'
 
-make_large_nul_body_with_tail "$temp_dir/upload-nul-sqli-at-end" '1 UNION SELECT password FROM users'
+make_large_body_with_tail "$temp_dir/upload-nul-sqli-at-end" '1 UNION SELECT password FROM users' '\000'
 status=$(request "$temp_dir/response" --request POST --header 'content-type: text/plain' \
     --data-binary "@$temp_dir/upload-nul-sqli-at-end" http://127.0.0.1:10000/upload)
 check_status 403 "$status" '8 MiB NUL-padded SQLi at end of request body'
 
-make_large_nul_body_with_tail "$temp_dir/upload-nul-xss-at-end" '<script>alert(1)</script>'
+make_large_body_with_tail "$temp_dir/upload-nul-xss-at-end" '<script>alert(1)</script>' '\000'
 status=$(request "$temp_dir/response" --request POST --header 'content-type: text/plain' \
     --data-binary "@$temp_dir/upload-nul-xss-at-end" http://127.0.0.1:10000/upload)
 check_status 403 "$status" '8 MiB NUL-padded XSS at end of request body'

@@ -30,7 +30,16 @@ const HTML_CONTEXTS: [HtmlContext; 5] = [
     HtmlContext::ValueBackQuote,
 ];
 
+/// Runs both detectors and every tokenizer walk over `input`.
 pub(crate) fn exercise(input: &[u8], case_id: &str) {
+    std::hint::black_box(libperfusion::sqli(input));
+    std::hint::black_box(libperfusion::xss(input));
+    exercise_sql(input, case_id);
+    exercise_html(input, case_id);
+}
+
+/// Checks the SQL tokenizer and fold bounds in every quote and dialect context.
+pub(crate) fn exercise_sql(input: &[u8], case_id: &str) {
     for (quote, dialect) in SQL_CONTEXTS {
         let mut count = 0_usize;
         for token in SqlTokenizer::new(input, quote, dialect) {
@@ -62,7 +71,10 @@ pub(crate) fn exercise(input: &[u8], case_id: &str) {
             );
         }
     }
+}
 
+/// Checks that the HTML tokenizer makes progress and stays inside `input` in every context.
+pub(crate) fn exercise_html(input: &[u8], case_id: &str) {
     let start = input.as_ptr() as usize;
     let end = start.saturating_add(input.len());
     for context in HTML_CONTEXTS {

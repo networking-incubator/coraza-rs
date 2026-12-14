@@ -116,22 +116,3 @@ func readTiming(path, engine string, workload *workload, iterations int) ([]runC
 	}
 	return cases, nil
 }
-
-// loadParityReport reads the optional report. A missing path yields no report.
-func loadParityReport(path string, workload *workload) (*parityReport, error) {
-	if path == "" {
-		return nil, nil
-	}
-	data, err := readFileLimited(path, maxWorkloadFileBytes)
-	if err != nil {
-		return nil, fmt.Errorf("read parity report %s: %w", path, err)
-	}
-	var report parityReport
-	if err := decodeStrict(data, &report); err != nil {
-		return nil, fmt.Errorf("parity report %s is not valid: %w", path, err)
-	}
-	if err := validateParityReport(&report, workload); err != nil {
-		return nil, err
-	}
-	return &report, nil
-}

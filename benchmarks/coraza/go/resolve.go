@@ -113,7 +113,7 @@ func CheckResolution(ctx context.Context) (Resolution, error) {
 // binaries such as cmd/checkresolve do record dependencies and always verify
 // the linked engine through CheckResolution.
 func checkResolution(ctx context.Context, verifyLinked bool) (Resolution, error) {
-	root, err := moduleRoot()
+	root, err := ModuleRoot()
 	if err != nil {
 		return Resolution{}, err
 	}
@@ -289,10 +289,10 @@ func verifyLinkedEngine(profile Profile, resolved Module, linked debug.Module) e
 	return nil
 }
 
-// moduleRoot returns the module directory from the runtime working directory.
+// ModuleRoot returns the module directory from the runtime working directory.
 // The caller must run from the module directory: runtime.Caller source paths are
 // not filesystem paths under -trimpath.
-func moduleRoot() (string, error) {
+func ModuleRoot() (string, error) {
 	root, err := os.Getwd()
 	if err != nil {
 		return "", fmt.Errorf("get working directory: %w", err)
@@ -306,8 +306,7 @@ func moduleRoot() (string, error) {
 func runGo(ctx context.Context, dir string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, "go", args...)
 	cmd.Dir = dir
-	env := withEnv(os.Environ(), "GOWORK", "off")
-	cmd.Env = withEnv(env, "GOTOOLCHAIN", "local")
+	cmd.Env = GoEnv()
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return nil, fmt.Errorf("go %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
@@ -322,6 +321,12 @@ func git(ctx context.Context, dir string, args ...string) (string, error) {
 		return "", fmt.Errorf("git -C %s %s: %w: %s", dir, strings.Join(args, " "), err, strings.TrimSpace(string(out)))
 	}
 	return string(out), nil
+}
+
+// GoEnv returns the environment for a Go invocation with workspace and
+// toolchain selection pinned, preserving any inherited GOFLAGS.
+func GoEnv() []string {
+	return withEnv(withEnv(os.Environ(), "GOWORK", "off"), "GOTOOLCHAIN", "local")
 }
 
 // withEnv replaces key in env so no duplicate entry can override it on any

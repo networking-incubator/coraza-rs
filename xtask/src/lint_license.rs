@@ -17,12 +17,13 @@
 
 use std::{
     collections::HashSet,
-    fs,
+    fmt, fs,
     path::{Path, PathBuf},
 };
 
-use clap::Parser;
 use glob::glob;
+
+use crate::workspace_root;
 
 /// The copyright header every `.rs` file must start with.
 const LICENSE_HEADER: &str = r#"// Copyright Coraza Kubernetes Operator contributors.
@@ -63,12 +64,8 @@ const GO_HTML_SOURCE_HEADER: &str =
 const GO_XML_SOURCE_HEADER: &str =
     "// Copyright 2009 The Go Authors. All rights reserved.\n// SPDX-License-Identifier: BSD-3-Clause\n";
 
-/// Directory names skipped while walking the workspace for `.rs` files.
-const SKIPPED_DIRS: [&str; 3] = ["target", ".git", "coraza-rs"];
-
-/// CLI arguments for `cargo xtask lint-license`.
-#[derive(Parser)]
-pub(crate) struct Args;
+/// Directory names skipped while walking the workspace for `.rs` files, besides hidden directories.
+const SKIPPED_DIRS: [&str; 2] = ["target", "coraza-rs"];
 
 /// Errors surfaced while checking license headers.
 #[derive(Debug, PartialEq, Eq)]
@@ -89,47 +86,36 @@ enum LintLicenseError {
     },
 }
 
+impl fmt::Display for LintLicenseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Violations(paths) => {
+                f.write_str("missing or malformed copyright header:")?;
+                for path in paths {
+                    write!(f, "\n  {}", path.display())?;
+                }
+                Ok(())
+            },
+            Self::ReadFile { path, message } => write!(f, "failed to read {}: {message}", path.display()),
+            Self::Workspace { message } => f.write_str(message),
+        }
+    }
+}
+
 /// Check every `.rs` file under workspace members for the required
-/// copyright header, exiting with an error if any are missing it.
-pub(crate) fn run(_args: Args) {
-    if execute_lint(&workspace_root()).is_err() {
-        std::process::exit(1);
-    }
+/// copyright header, returning the message to print if any are missing it.
+pub(crate) fn run() -> Result<(), String> {
+    execute_lint(&workspace_root()).map_err(|error| error.to_string())
 }
 
-/// Run the license-header check and emit human-readable status to stdout/stderr.
+/// Check every workspace member `.rs` file for the required header and print the status.
 fn execute_lint(root: &Path) -> Result<(), LintLicenseError> {
-    match lint_license_headers(root) {
-        Ok(()) => {
-            println!("all .rs files carry the required copyright header");
-            Ok(())
-        },
-        Err(LintLicenseError::Violations(violations)) => {
-            eprintln!("missing or malformed copyright header:");
-            for path in &violations {
-                eprintln!("  {}", path.display());
-            }
-            Err(LintLicenseError::Violations(violations))
-        },
-        Err(LintLicenseError::ReadFile { path, message }) => {
-            eprintln!("failed to read {}: {message}", path.display());
-            Err(LintLicenseError::ReadFile { path, message })
-        },
-        Err(LintLicenseError::Workspace { message }) => {
-            eprintln!("{message}");
-            Err(LintLicenseError::Workspace { message })
-        },
-    }
-}
-
-/// Validate every workspace member `.rs` file carries the required header.
-fn lint_license_headers(root: &Path) -> Result<(), LintLicenseError> {
     let violations = collect_violations(root)?;
-    if violations.is_empty() {
-        Ok(())
-    } else {
-        Err(LintLicenseError::Violations(violations))
+    if !violations.is_empty() {
+        return Err(LintLicenseError::Violations(violations));
     }
+    println!("all .rs files carry the required copyright header");
+    Ok(())
 }
 
 /// Collect `.rs` files under workspace members that lack the required header.
@@ -143,19 +129,27 @@ fn collect_violations(root: &Path) -> Result<Vec<PathBuf>, LintLicenseError> {
         .flatten()
         .collect::<Vec<_>>();
 
+    // Upstream Coraza headers are accepted only on Rust files under `coraza/src`, and the Go headers only on the
+    // imported HTML entity table and the XML decoder and tables.
+    let coraza_sources = member_dirs
+        .iter()
+        .filter(|dir| dir.file_name().is_some_and(|name| name == "coraza"))
+        .map(|dir| dir.join("src"))
+        .collect::<Vec<_>>();
     let mut violations = Vec::new();
     for path in files {
         let content = fs::read_to_string(&path).map_err(|err| LintLicenseError::ReadFile {
             path: path.clone(),
             message: err.to_string(),
         })?;
-        let has_expected_header = if is_go_html_source(&member_dirs, &path) {
+        let is_coraza_file = |relative: &str| coraza_sources.iter().any(|src| path == src.join(relative));
+        let has_expected_header = if is_coraza_file("transformations/html_entities.rs") {
             content.starts_with(GO_HTML_SOURCE_HEADER)
-        } else if is_go_xml_source(&member_dirs, &path) {
+        } else if is_coraza_file("body_processors/xml/decoder.rs") || is_coraza_file("body_processors/xml/tables.rs") {
             content.starts_with(GO_XML_SOURCE_HEADER)
         } else if is_libinjection_source(&path) {
             content.starts_with(LIBINJECTION_SOURCE_HEADER)
-        } else if is_coraza_source(&member_dirs, &path) {
+        } else if coraza_sources.iter().any(|src| path.starts_with(src)) {
             content.starts_with(LICENSE_HEADER)
                 || CORAZA_SOURCE_HEADERS.iter().any(|header| content.starts_with(header))
         } else {
@@ -183,32 +177,8 @@ fn is_libinjection_source(path: &Path) -> bool {
     false
 }
 
-/// Upstream Coraza headers are accepted only on Rust files under `coraza/src`.
-fn is_coraza_source(member_dirs: &[PathBuf], path: &Path) -> bool {
-    member_dirs.iter().any(|member_dir| {
-        member_dir.file_name().is_some_and(|name| name == "coraza") && path.starts_with(member_dir.join("src"))
-    })
-}
-
-/// Accept the Go header only on the imported HTML entity table.
-fn is_go_html_source(member_dirs: &[PathBuf], path: &Path) -> bool {
-    member_dirs.iter().any(|member_dir| {
-        member_dir.file_name().is_some_and(|name| name == "coraza")
-            && path == member_dir.join("src/transformations/html_entities.rs")
-    })
-}
-
-/// Accept the Go XML header only on the imported XML decoder and tables.
-fn is_go_xml_source(member_dirs: &[PathBuf], path: &Path) -> bool {
-    member_dirs.iter().any(|member_dir| {
-        member_dir.file_name().is_some_and(|name| name == "coraza")
-            && (path == member_dir.join("src/body_processors/xml/decoder.rs")
-                || path == member_dir.join("src/body_processors/xml/tables.rs"))
-    })
-}
-
 /// Recursively collect every `.rs` file under `root`, skipping
-/// [`SKIPPED_DIRS`] and other hidden directories.
+/// [`SKIPPED_DIRS`] and hidden directories.
 fn find_rs_files(root: &Path) -> Result<Vec<PathBuf>, LintLicenseError> {
     let canonical_root = fs::canonicalize(root).map_err(|err| LintLicenseError::Workspace {
         message: format!("failed to canonicalize directory {}: {err}", root.display()),
@@ -271,18 +241,6 @@ fn walk(
     }
 
     Ok(())
-}
-
-/// Locate the workspace root directory.
-///
-/// Uses `CARGO_MANIFEST_DIR` (set by cargo for the xtask crate) and
-/// navigates one level up to reach the workspace root.
-fn workspace_root() -> PathBuf {
-    let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| ".".to_owned());
-    Path::new(&manifest_dir)
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .to_owned()
 }
 
 /// Resolve workspace member directories from the root `Cargo.toml`.
@@ -378,7 +336,7 @@ mod tests {
 
     #[test]
     fn run_succeeds_on_current_workspace() {
-        run(Args);
+        run().unwrap();
     }
 
     #[test]
@@ -593,9 +551,27 @@ mod tests {
     }
 
     #[test]
-    fn lint_license_headers_ok_on_valid_temp_workspace() {
+    fn execute_lint_accepts_a_workspace_whose_files_carry_the_header() {
         let root = write_temp_workspace(&["crate-a"], &[("crate-a/src/lib.rs", LICENSE_HEADER)]);
-        assert_eq!(lint_license_headers(&root), Ok(()));
+        assert_eq!(execute_lint(&root), Ok(()));
+    }
+
+    #[test]
+    fn lint_errors_print_the_message_the_run_reports() {
+        let paths = vec![PathBuf::from("a.rs"), PathBuf::from("b.rs")];
+        assert_eq!(
+            LintLicenseError::Violations(paths).to_string(),
+            "missing or malformed copyright header:\n  a.rs\n  b.rs"
+        );
+        let read = LintLicenseError::ReadFile {
+            path: PathBuf::from("a.rs"),
+            message: "denied".to_owned(),
+        };
+        assert_eq!(read.to_string(), "failed to read a.rs: denied");
+        let workspace = LintLicenseError::Workspace {
+            message: "no workspace".to_owned(),
+        };
+        assert_eq!(workspace.to_string(), "no workspace");
     }
 
     #[test]

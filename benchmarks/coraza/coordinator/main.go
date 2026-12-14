@@ -46,7 +46,6 @@ type config struct {
 	goModule        string
 	checkresolveCmd string
 	parityCmd       string
-	parityReport    string
 	goProfile       string
 	repetitions     int
 	iterations      int
@@ -103,7 +102,6 @@ Environment variables (flags take precedence):
   CORAZA_CHECKRESOLVE_CMD   checkresolve command (default: go run ./cmd/checkresolve)
   CORAZA_GO_PROFILE         expected Go profile: auto, upstream or local (default: auto)
   CORAZA_PARITY_CMD         parity command (default: go run ./cmd/parity)
-  CORAZA_PARITY_REPORT      optional per-case parity report JSON
   CORAZA_REPETITIONS        paired repetitions, at least 3 (default: 3)
   CORAZA_ITERATIONS         driver --iterations value (default: 1000)
   CORAZA_RUST_BUILD_CMD     Rust build command override
@@ -129,7 +127,6 @@ func parseConfig(name string, args []string) (*config, error) {
 	fs.StringVar(&cfg.checkresolveCmd, "checkresolve-command", envOr("CORAZA_CHECKRESOLVE_CMD", defaultCheckResolveCommand), "Go engine resolution command")
 	fs.StringVar(&cfg.goProfile, "go-profile", envOr("CORAZA_GO_PROFILE", "auto"), "expected Go profile: auto, upstream or local")
 	fs.StringVar(&cfg.parityCmd, "parity-command", envOr("CORAZA_PARITY_CMD", defaultParityCommand), "correctness parity command")
-	fs.StringVar(&cfg.parityReport, "parity-report", envOr("CORAZA_PARITY_REPORT", ""), "optional per-case parity report JSON")
 	fs.StringVar(&repetitions, "repetitions", envOr("CORAZA_REPETITIONS", strconv.Itoa(minRepetitions)), "paired repetitions, at least 3")
 	fs.StringVar(&iterations, "iterations", envOr("CORAZA_ITERATIONS", "1000"), "driver --iterations value")
 	fs.StringVar(&cfg.rustBuildCmd, "rust-build-command", envOr("CORAZA_RUST_BUILD_CMD", ""), "Rust build command override")

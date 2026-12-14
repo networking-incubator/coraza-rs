@@ -1258,13 +1258,7 @@ fn log_errors_to(parser: &mut Parser, logfile: &Logfile) {
     reason = "The standalone FTW server reports marker write failures to its console."
 )]
 fn write_marker(logfile: &Logfile, marker: &str) {
-    let escaped = match log_field(marker) {
-        Ok(escaped) => escaped,
-        Err(error) => {
-            eprintln!("failed to escape the FTW request marker: {error}");
-            return;
-        },
-    };
+    let escaped = log_field(marker);
     let mut file = logfile.lock().unwrap_or_else(PoisonError::into_inner);
     if let Err(error) = writeln!(file, "[X-CRS-Test \"{escaped}\"]") {
         eprintln!("failed to write the FTW request marker: {error}");
@@ -1272,7 +1266,7 @@ fn write_marker(logfile: &Logfile, marker: &str) {
 }
 
 /// Escape a request marker field so it stays on one log line.
-fn log_field(value: &str) -> Result<String, std::fmt::Error> {
+fn log_field(value: &str) -> String {
     let mut escaped = String::with_capacity(value.len());
     for character in value.chars() {
         match character {
@@ -1281,12 +1275,12 @@ fn log_field(value: &str) -> Result<String, std::fmt::Error> {
             '\r' => escaped.push_str("\\r"),
             '\n' => escaped.push_str("\\n"),
             character if character.is_control() => {
-                write!(escaped, "\\u{{{:x}}}", character as u32)?;
+                write!(escaped, "\\u{{{:x}}}", character as u32).unwrap_or_default();
             },
             character => escaped.push(character),
         }
     }
-    Ok(escaped)
+    escaped
 }
 
 /// Build an HTTP response, adding a default content type when needed.
@@ -1960,50 +1954,61 @@ Transfer-Encoding: chunked\r\n\r\n",
         String::from_utf8_lossy(&response).into_owned()
     }
 
+    /// Serves `rules` for one connection, sends `request` and returns the raw response.
+    async fn exchange(rules: &str, request: &[u8]) -> String {
+        let (addr, _dir) = serve_with_rules(rules).await;
+        send_raw(addr, request).await
+    }
+
+    /// Asserts that the response to `request`, served through `rules`, starts with `status_line`.
+    async fn assert_status(rules: &str, request: &[u8], status_line: &str) {
+        let response = exchange(rules, request).await;
+        assert!(
+            response.starts_with(status_line),
+            "expected {status_line}, got: {response}"
+        );
+    }
+
     #[tokio::test]
     async fn escaped_targets_reach_the_waf_as_go_renders_them() {
         // Go's middleware processes `req.URL.String()`, so the unescaped `<`, `>` and `"`
         // never reach the WAF: Go 1.27.3 renders `GET /x<y` as `GET /x%3Cy HTTP/1.1`.
         let rules = r#"SecRule REQUEST_LINE "@rx [<>\"]" "id:998232,phase:1,deny,status:418""#;
         for target in ["/x<y", "/x>y", "/x\"y"] {
-            let (addr, _dir) = serve_with_rules(rules).await;
             let request = format!("GET {target} HTTP/1.1\r\nHost: localhost\r\n\r\n");
-            let response = send_raw(addr, request.as_bytes()).await;
+            let response = exchange(rules, request.as_bytes()).await;
             assert!(response.starts_with("HTTP/1.1 200"), "target {target}: {response}");
         }
 
+        let request = b"GET /x<y HTTP/1.1\r\nHost: localhost\r\n\r\n";
         let rules = r#"SecRule REQUEST_URI_RAW "@contains /x%3Cy" "id:998233,phase:1,deny,status:403""#;
-        let (addr, _dir) = serve_with_rules(rules).await;
-        let response = send_raw(addr, b"GET /x<y HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
-        assert!(response.starts_with("HTTP/1.1 403"), "response: {response}");
+        assert_status(rules, request, "HTTP/1.1 403").await;
 
         let rules = r#"SecRule REQUEST_LINE "@contains GET /x%3Cy HTTP/1.1" "id:998234,phase:1,deny,status:403""#;
-        let (addr, _dir) = serve_with_rules(rules).await;
-        let response = send_raw(addr, b"GET /x<y HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
-        assert!(response.starts_with("HTTP/1.1 403"), "response: {response}");
+        assert_status(rules, request, "HTTP/1.1 403").await;
     }
 
     #[tokio::test]
     async fn fragment_is_escaped_as_in_go() {
         // Go renders `/a#frag` as `/a%23frag`, so a rule matching the raw fragment cannot fire.
+        let request = b"GET /a#frag HTTP/1.1\r\nHost: localhost\r\n\r\n";
         let rules = r#"SecRule REQUEST_URI_RAW "@rx [#]" "id:998235,phase:1,deny,status:418""#;
-        let (addr, _dir) = serve_with_rules(rules).await;
-        let response = send_raw(addr, b"GET /a#frag HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
-        assert!(response.starts_with("HTTP/1.1 200"), "response: {response}");
+        assert_status(rules, request, "HTTP/1.1 200").await;
 
         let rules = r#"SecRule REQUEST_URI_RAW "@contains /a%23frag" "id:998236,phase:1,deny,status:403""#;
-        let (addr, _dir) = serve_with_rules(rules).await;
-        let response = send_raw(addr, b"GET /a#frag HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
-        assert!(response.starts_with("HTTP/1.1 403"), "response: {response}");
+        assert_status(rules, request, "HTTP/1.1 403").await;
     }
 
     #[tokio::test]
     async fn an_unescaped_query_reaches_the_waf() {
         // Go neither validates nor escapes the raw query, so `%zz` stays as sent.
         let rules = r#"SecRule QUERY_STRING "@streq q=%zz" "id:998237,phase:1,deny,status:403""#;
-        let (addr, _dir) = serve_with_rules(rules).await;
-        let response = send_raw(addr, b"GET /a?q=%zz HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
-        assert!(response.starts_with("HTTP/1.1 403"), "response: {response}");
+        assert_status(
+            rules,
+            b"GET /a?q=%zz HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            "HTTP/1.1 403",
+        )
+        .await;
     }
 
     #[tokio::test]
@@ -2014,9 +2019,8 @@ Transfer-Encoding: chunked\r\n\r\n",
             let rules = format!(
                 r#"SecRule REQUEST_LINE "@contains GET {target} HTTP/1.1" "id:998241,phase:1,deny,status:403""#
             );
-            let (addr, _dir) = serve_with_rules(&rules).await;
             let request = format!("GET {target} HTTP/1.1\r\nHost: localhost\r\n\r\n");
-            let response = send_raw(addr, request.as_bytes()).await;
+            let response = exchange(&rules, request.as_bytes()).await;
             assert!(response.starts_with("HTTP/1.1 403"), "target {target}: {response}");
         }
     }
@@ -2028,24 +2032,15 @@ Transfer-Encoding: chunked\r\n\r\n",
         let rules = "\
 SecRule SERVER_NAME \"@streq authority.example\" \"id:998239,phase:1,deny,status:403\"\n\
 SecRule REQUEST_HEADERS:Host \"@streq header.example\" \"id:998240,phase:1,deny,status:418\"\n";
-        let (addr, _dir) = serve_with_rules(rules).await;
-        let response = send_raw(
-            addr,
-            b"GET http://authority.example/x HTTP/1.1\r\nHost: header.example\r\n\r\n",
-        )
-        .await;
-
-        assert!(response.starts_with("HTTP/1.1 403"), "response: {response}");
+        let request = b"GET http://authority.example/x HTTP/1.1\r\nHost: header.example\r\n\r\n";
+        assert_status(rules, request, "HTTP/1.1 403").await;
     }
 
     #[tokio::test]
     async fn unsupported_protocol_gets_505_without_reaching_the_waf() {
         // The rule would answer 403 if the WAF ran, as Go's server does not for this version.
         let rules = r#"SecRule REQUEST_URI "@rx ." "id:998214,phase:1,deny,status:403""#;
-        let (addr, _dir) = serve_with_rules(rules).await;
-        let response = send_raw(addr, b"GET / HTTP/4.0\r\nHost: localhost\r\n\r\n").await;
-
-        assert!(response.starts_with("HTTP/1.1 505"), "response: {response}");
+        assert_status(rules, b"GET / HTTP/4.0\r\nHost: localhost\r\n\r\n", "HTTP/1.1 505").await;
     }
 
     #[tokio::test]
@@ -2053,10 +2048,7 @@ SecRule REQUEST_HEADERS:Host \"@streq header.example\" \"id:998240,phase:1,deny,
         // Go's exact `isH2Upgrade` exemption keeps the missing `Host` from being a 400, so
         // the handler runs and the WAF sees the raw preface request line.
         let rules = r#"SecRule REQUEST_LINE "@streq PRI * HTTP/2.0" "id:998249,phase:1,deny,status:403""#;
-        let (addr, _dir) = serve_with_rules(rules).await;
-        let response = send_raw(addr, b"PRI * HTTP/2.0\r\n\r\n").await;
-
-        assert!(response.starts_with("HTTP/1.1 403"), "response: {response}");
+        assert_status(rules, b"PRI * HTTP/2.0\r\n\r\n", "HTTP/1.1 403").await;
     }
 
     #[tokio::test]
@@ -2071,8 +2063,7 @@ SecRule REQUEST_HEADERS:Host \"@streq header.example\" \"id:998240,phase:1,deny,
                 "QUERY_STRING",
             ),
         ] {
-            let (addr, _dir) = serve_with_rules(rules).await;
-            let response = send_raw(addr, b"GET /a\xffb?q=1 HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+            let response = exchange(rules, b"GET /a\xffb?q=1 HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
 
             assert!(response.starts_with("HTTP/1.1 403"), "{variable}: {response}");
         }
@@ -2082,10 +2073,7 @@ SecRule REQUEST_HEADERS:Host \"@streq header.example\" \"id:998240,phase:1,deny,
     async fn backslash_target_gets_400_without_reaching_the_waf() {
         // The rule would answer 403 if the WAF ran, as Go's server answers 400 first.
         let rules = r#"SecRule REQUEST_LINE "@rx ." "id:998217,phase:1,deny,status:403""#;
-        let (addr, _dir) = serve_with_rules(rules).await;
-        let response = send_raw(addr, b"GET \\ HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
-
-        assert!(response.starts_with("HTTP/1.1 400"), "response: {response}");
+        assert_status(rules, b"GET \\ HTTP/1.1\r\nHost: localhost\r\n\r\n", "HTTP/1.1 400").await;
     }
 
     #[tokio::test]
@@ -2095,26 +2083,17 @@ SecRule REQUEST_HEADERS:Host \"@streq header.example\" \"id:998240,phase:1,deny,
         let rules = "\
 SecRule &REQUEST_HEADERS:Content-Length \"!@eq 0\" \"id:998218,phase:1,deny,status:418\"\n\
 SecRule &REQUEST_HEADERS:Transfer-Encoding \"!@eq 0\" \"id:998219,phase:1,deny,status:403\"\n";
-        let (addr, _dir) = serve_with_rules(rules).await;
         let request = b"POST /anything HTTP/1.1\r\nHost: localhost\r\nContent-Length: 7\r\n\
 Transfer-Encoding: chunked\r\n\r\n7\r\nfoo=bar\r\n0\r\n\r\n";
-        let response = send_raw(addr, request).await;
-
-        assert!(response.starts_with("HTTP/1.1 403"), "response: {response}");
+        assert_status(rules, request, "HTTP/1.1 403").await;
     }
 
     #[tokio::test]
     async fn unsupported_transfer_encoding_gets_501_without_reaching_the_waf() {
         // The rule would answer 403 if the WAF ran; Go answers 501 before its handler.
         let rules = r#"SecRule REQUEST_LINE "@rx ." "id:998244,phase:1,deny,status:403""#;
-        let (addr, _dir) = serve_with_rules(rules).await;
-        let response = send_raw(
-            addr,
-            b"POST /x HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: gzip\r\n\r\n",
-        )
-        .await;
-
-        assert!(response.starts_with("HTTP/1.1 501"), "response: {response}");
+        let request = b"POST /x HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: gzip\r\n\r\n";
+        assert_status(rules, request, "HTTP/1.1 501").await;
     }
 
     #[tokio::test]
@@ -2124,14 +2103,8 @@ Transfer-Encoding: chunked\r\n\r\n7\r\nfoo=bar\r\n0\r\n\r\n";
         let rules = "\
 SecRule &REQUEST_HEADERS:Transfer-Encoding \"@ge 1\" \"id:998245,phase:1,deny,status:418\"\n\
 SecRule REQUEST_LINE \"@contains POST /x HTTP/1.0\" \"id:998246,phase:1,deny,status:403\"\n";
-        let (addr, _dir) = serve_with_rules(rules).await;
-        let response = send_raw(
-            addr,
-            b"POST /x HTTP/1.0\r\nHost: localhost\r\nTransfer-Encoding: gzip\r\n\r\n",
-        )
-        .await;
-
-        assert!(response.starts_with("HTTP/1.0 403"), "response: {response}");
+        let request = b"POST /x HTTP/1.0\r\nHost: localhost\r\nTransfer-Encoding: gzip\r\n\r\n";
+        assert_status(rules, request, "HTTP/1.0 403").await;
     }
 
     #[tokio::test]
@@ -2140,14 +2113,8 @@ SecRule REQUEST_LINE \"@contains POST /x HTTP/1.0\" \"id:998246,phase:1,deny,sta
         let rules = "\
 SecRule &REQUEST_HEADERS:Transfer-Encoding \"@eq 1\" \"id:998247,phase:1,deny,status:403\"\n\
 SecRule REQUEST_HEADERS:Transfer-Encoding \"@streq chunked\" \"id:998248,phase:1,deny,status:418\"\n";
-        let (addr, _dir) = serve_with_rules(rules).await;
-        let response = send_raw(
-            addr,
-            b"POST /x HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: CHUNKED\r\n\r\n0\r\n\r\n",
-        )
-        .await;
-
-        assert!(response.starts_with("HTTP/1.1 403"), "response: {response}");
+        let request = b"POST /x HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: CHUNKED\r\n\r\n0\r\n\r\n";
+        assert_status(rules, request, "HTTP/1.1 403").await;
     }
 
     #[tokio::test]
@@ -2157,47 +2124,32 @@ SecRule REQUEST_HEADERS:Transfer-Encoding \"@streq chunked\" \"id:998248,phase:1
         let rules = "\
 SecRule &REQUEST_HEADERS:Host \"@eq 0\" \"id:998220,phase:1,deny,status:403\"\n\
 SecRule REQUEST_HEADERS:Host \"@rx ^$\" \"id:998221,phase:1,deny,status:418\"\n";
-        let (addr, _dir) = serve_with_rules(rules).await;
-        let response = send_raw(addr, b"GET / HTTP/1.1\r\nHost: \r\n\r\n").await;
-
-        assert!(response.starts_with("HTTP/1.1 403"), "response: {response}");
+        assert_status(rules, b"GET / HTTP/1.1\r\nHost: \r\n\r\n", "HTTP/1.1 403").await;
     }
 
     #[tokio::test]
     async fn host_validation_matches_go() {
         // The rule would answer 403 if the WAF ran; Go answers 400 before any handler.
         let rules = r#"SecRule REQUEST_LINE "@rx ." "id:998222,phase:1,deny,status:403""#;
-        let (addr, _dir) = serve_with_rules(rules).await;
-        let response = send_raw(
-            addr,
-            b"GET / HTTP/1.1\r\nHost: one.example\r\nHost: two.example\r\n\r\n",
-        )
-        .await;
-
-        assert!(response.starts_with("HTTP/1.1 400"), "response: {response}");
+        let request = b"GET / HTTP/1.1\r\nHost: one.example\r\nHost: two.example\r\n\r\n";
+        assert_status(rules, request, "HTTP/1.1 400").await;
     }
 
     #[tokio::test]
     async fn http_1_2_runs_the_handler_and_a_multi_digit_version_is_a_bad_request() {
         // Go refuses only a non-1 major of a well-formed version, so 1.2 runs the handler.
         let rules = r#"SecRule REQUEST_LINE "@contains HTTP/1.2" "id:998223,phase:1,deny,status:403""#;
-        let (addr, _dir) = serve_with_rules(rules).await;
-        let response = send_raw(addr, b"GET / HTTP/1.2\r\nHost: localhost\r\n\r\n").await;
-        assert!(response.starts_with("HTTP/1.1 403"), "response: {response}");
+        assert_status(rules, b"GET / HTTP/1.2\r\nHost: localhost\r\n\r\n", "HTTP/1.1 403").await;
 
         // `HTTP/12.3` is not `HTTP/<digit>.<digit>`, so Go's parser answers 400.
         let rules = r#"SecRule REQUEST_LINE "@rx ." "id:998224,phase:1,deny,status:418""#;
-        let (addr, _dir) = serve_with_rules(rules).await;
-        let response = send_raw(addr, b"GET / HTTP/12.3\r\nHost: localhost\r\n\r\n").await;
-        assert!(response.starts_with("HTTP/1.1 400"), "response: {response}");
+        assert_status(rules, b"GET / HTTP/12.3\r\nHost: localhost\r\n\r\n", "HTTP/1.1 400").await;
     }
 
     #[tokio::test]
     async fn lf_only_heads_are_served_as_go_does() {
         let rules = r#"SecRule REQUEST_HEADERS:Host "@streq localhost" "id:998225,phase:1,deny,status:403""#;
-        let (addr, _dir) = serve_with_rules(rules).await;
-        let response = send_raw(addr, b"GET / HTTP/1.1\nHost: localhost\n\n").await;
-        assert!(response.starts_with("HTTP/1.1 403"), "response: {response}");
+        assert_status(rules, b"GET / HTTP/1.1\nHost: localhost\n\n", "HTTP/1.1 403").await;
     }
 
     #[tokio::test]
@@ -2218,15 +2170,12 @@ SecRule REQUEST_HEADERS:Host \"@rx ^$\" \"id:998221,phase:1,deny,status:418\"\n"
     async fn connect_targets_get_the_same_validation() {
         // Go answers 400 for a CONNECT authority with a byte its host parser rejects.
         let rules = r#"SecRule REQUEST_LINE "@rx ." "id:998227,phase:1,deny,status:418""#;
-        let (addr, _dir) = serve_with_rules(rules).await;
-        let response = send_raw(addr, b"CONNECT \\ HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
-        assert!(response.starts_with("HTTP/1.1 400"), "response: {response}");
+        assert_status(rules, b"CONNECT \\ HTTP/1.1\r\nHost: localhost\r\n\r\n", "HTTP/1.1 400").await;
 
         // A valid CONNECT target reaches the WAF as Go renders it: `//host:port`.
         let rules = r#"SecRule REQUEST_URI_RAW "@contains //www.example.com:443" "id:998228,phase:1,deny,status:403""#;
-        let (addr, _dir) = serve_with_rules(rules).await;
-        let response = send_raw(addr, b"CONNECT www.example.com:443 HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
-        assert!(response.starts_with("HTTP/1.1 403"), "response: {response}");
+        let request = b"CONNECT www.example.com:443 HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        assert_status(rules, request, "HTTP/1.1 403").await;
     }
 
     #[tokio::test]
@@ -2236,14 +2185,8 @@ SecRule REQUEST_HEADERS:Host \"@rx ^$\" \"id:998221,phase:1,deny,status:418\"\n"
         let rules = "\
 SecRule &REQUEST_HEADERS:Content-Length \"@eq 1\" \"id:998229,phase:1,deny,status:403\"\n\
 SecRule &REQUEST_HEADERS:Content-Length \"@eq 2\" \"id:998230,phase:1,deny,status:418\"\n";
-        let (addr, _dir) = serve_with_rules(rules).await;
-        let response = send_raw(
-            addr,
-            b"POST /x HTTP/1.1\r\nHost: localhost\r\nContent-Length: 3\r\nContent-Length: 3\r\n\r\nfoo",
-        )
-        .await;
-
-        assert!(response.starts_with("HTTP/1.1 403"), "response: {response}");
+        let request = b"POST /x HTTP/1.1\r\nHost: localhost\r\nContent-Length: 3\r\nContent-Length: 3\r\n\r\nfoo";
+        assert_status(rules, request, "HTTP/1.1 403").await;
     }
 
     #[tokio::test]

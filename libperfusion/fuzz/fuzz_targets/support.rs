@@ -12,23 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use libperfusion::{Dialect, HtmlContext, HtmlTokenizer, Quote, SqlState, SqlTokenizer};
+#[path = "../../tests/common/safety.rs"]
+mod safety;
 
-const SQL_CONTEXTS: [(Quote, Dialect); 6] = [
-    (Quote::None, Dialect::Ansi),
-    (Quote::None, Dialect::Mysql),
-    (Quote::Single, Dialect::Ansi),
-    (Quote::Single, Dialect::Mysql),
-    (Quote::Double, Dialect::Ansi),
-    (Quote::Double, Dialect::Mysql),
-];
-const HTML_CONTEXTS: [HtmlContext; 5] = [
-    HtmlContext::Data,
-    HtmlContext::ValueNoQuote,
-    HtmlContext::ValueSingleQuote,
-    HtmlContext::ValueDoubleQuote,
-    HtmlContext::ValueBackQuote,
-];
 const SQL_FRAGMENTS: [&[u8]; 18] = [
     b"SELECT",
     b"UNION SELECT",
@@ -71,44 +57,15 @@ const HTML_FRAGMENTS: [&[u8]; 18] = [
 ];
 
 pub(crate) fn exercise_raw(input: &[u8]) {
-    std::hint::black_box(libperfusion::sqli(input));
-    std::hint::black_box(libperfusion::xss(input));
-    exercise_sql(input);
-    exercise_html(input);
+    safety::exercise(input, "raw_bytes");
 }
 
 pub(crate) fn exercise_sql(input: &[u8]) {
-    for (quote, dialect) in SQL_CONTEXTS {
-        let mut count = 0_usize;
-        for token in SqlTokenizer::new(input, quote, dialect) {
-            count = count.saturating_add(1);
-            assert!(count <= input.len().saturating_add(2));
-            assert!(token.pos().checked_add(token.len()).is_some_and(|end| end <= input.len()));
-        }
-
-        let mut state = SqlState::new(input);
-        count = 0;
-        for token in state.fold(quote, dialect) {
-            count = count.saturating_add(1);
-            assert!(count <= input.len().saturating_add(2));
-            assert!(token.pos().checked_add(token.len()).is_some_and(|end| end <= input.len()));
-        }
-    }
+    safety::exercise_sql(input, "sql_grammar");
 }
 
 pub(crate) fn exercise_html(input: &[u8]) {
-    let start = input.as_ptr() as usize;
-    let end = start.saturating_add(input.len());
-    for context in HTML_CONTEXTS {
-        let mut count = 0_usize;
-        for token in HtmlTokenizer::new(input, context) {
-            count = count.saturating_add(1);
-            assert!(count <= input.len().saturating_mul(2).saturating_add(16));
-            let token_start = token.text.as_ptr() as usize;
-            let token_end = token_start.saturating_add(token.text.len());
-            assert!(token_start >= start && token_end <= end);
-        }
-    }
+    safety::exercise_html(input, "html_grammar");
 }
 
 pub(crate) fn compose_grammar(input: &[u8], fragments: &[&[u8]]) -> Vec<u8> {

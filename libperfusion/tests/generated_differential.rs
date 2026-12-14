@@ -24,6 +24,8 @@ use std::{io::Write as _, path::Path, process::Command, time::Duration};
 #[path = "common/subprocess.rs"]
 mod oracle_subprocess;
 
+#[path = "common/generated.rs"]
+mod generated;
 #[path = "common/reviewed.rs"]
 mod reviewed;
 
@@ -31,38 +33,6 @@ use oracle_subprocess::run_with_timeout;
 
 const SEED: u64 = 0x947E_5A13_B06C_D281;
 const ORACLE_TIMEOUT: Duration = Duration::from_secs(300);
-const ALPHABET: &[u8] = b"abcXYZ012 ' \"`<>=/\\#-*;:&%\0\xff\x80\n\r";
-const FRAGMENTS: [&[u8]; 23] = [
-    b"SELECT",
-    b"UNION",
-    b"' OR '1'='1",
-    b"-- ",
-    b"/* comment */",
-    b"#line",
-    b"1e+",
-    b"\\\"",
-    b"&&",
-    b"||",
-    b"<script>",
-    b"</script>",
-    b"<a href=javascript:",
-    b" onerror=alert(1)>",
-    b"<!--",
-    b"-->",
-    b"<![CDATA[",
-    b"]]>",
-    b"&#x14a;",
-    b"\0",
-    b"\xff",
-    b"/>",
-    b"%>",
-];
-
-fn bounded_index(value: u64, len: usize) -> usize {
-    let modulus = u64::try_from(len).unwrap_or(u64::MAX);
-    usize::try_from(value % modulus).unwrap_or_default()
-}
-
 fn response_field<'a>(fields: &'a [&'a str], index: usize) -> &'a str {
     fields.get(index).copied().unwrap_or("<missing>")
 }
@@ -177,35 +147,10 @@ fn is_reviewed_hash_comment_deviation(
 }
 
 fn generated_cases() -> Vec<Case> {
-    let mut cases = Vec::with_capacity(768);
-    let mut state = SEED;
-    for index in 0..384 {
-        let len = bounded_index(next(&mut state), 129);
-        let mut input = Vec::with_capacity(len);
-        for _ in 0..len {
-            let char_index = bounded_index(next(&mut state), ALPHABET.len());
-            input.push(ALPHABET.get(char_index).copied().unwrap_or_default());
-        }
-        cases.push(Case {
-            id: format!("raw-{index:04}"),
-            input,
-        });
-    }
-    for index in 0..384 {
-        let count = 1 + bounded_index(next(&mut state), 8);
-        let mut input = Vec::new();
-        for _ in 0..count {
-            let fragment_index = bounded_index(next(&mut state), FRAGMENTS.len());
-            input.extend_from_slice(FRAGMENTS.get(fragment_index).copied().unwrap_or_default());
-            if next(&mut state) & 1 == 0 {
-                input.push(b' ');
-            }
-        }
-        cases.push(Case {
-            id: format!("grammar-{index:04}"),
-            input,
-        });
-    }
+    let mut cases: Vec<Case> = generated::generate(SEED, 129, 8)
+        .into_iter()
+        .map(|(id, input)| Case { id, input })
+        .collect();
     cases.push(Case {
         id: "cdata-standalone-regression".to_owned(),
         input: b"<![CDATA[]]]".to_vec(),
@@ -215,13 +160,6 @@ fn generated_cases() -> Vec<Case> {
         input: b"<script><![CDATA[]]]".to_vec(),
     });
     cases
-}
-
-fn next(state: &mut u64) -> u64 {
-    *state ^= *state << 13;
-    *state ^= *state >> 7;
-    *state ^= *state << 17;
-    *state
 }
 
 fn run_oracle(manifest_dir: &Path, cases: &[Case]) -> Vec<String> {

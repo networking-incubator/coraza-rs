@@ -27,6 +27,8 @@ use std::{
 use clap::Args;
 use serde_json::Value;
 
+use crate::{pinned_version, workspace_root};
+
 const MODULE: &str = "github.com/corazawaf/coraza/v3";
 const EXPORTER_DIR: &str = "coraza/tests/go_profiles/exporter";
 /// The program that reruns Go Coraza's multipart body processor over `coraza/tests/go_multipart/cases.json`. It
@@ -89,55 +91,42 @@ struct ProfileInventory {
     stages: usize,
 }
 
-pub(crate) fn check_or_exit(args: &CheckArgs) {
+pub(crate) fn run_check(args: &CheckArgs) -> Result<(), String> {
+    check_pinned_fixtures(args).map_err(|error| format!("go fixture check failed: {error}"))
+}
+
+pub(crate) fn run_refresh() -> Result<(), String> {
+    let root = workspace_root();
+    resolve(&root)
+        .and_then(|source| refresh(&root, &source))
+        .map_err(|error| format!("go fixture refresh failed: {error}"))
+}
+
+fn check_pinned_fixtures(args: &CheckArgs) -> Result<(), String> {
     let root = workspace_root();
     // A text check, so it runs without Go: the multipart fixture is regenerated on demand, and nothing else would
     // notice that a bump of the exporter left it on the old Go Coraza.
-    if let Err(error) = check_regenerator_pin(&root) {
-        eprintln!("go fixture check failed: {error}");
-        std::process::exit(1);
-    }
-    match resolve(&root) {
-        Ok(source) => {
-            if let Err(error) = check(&root, &source, args.provenance) {
-                eprintln!("go fixture check failed: {error}");
-                std::process::exit(1);
-            }
-            // The pin check above compares two `go.mod` versions, so a bump of both passes it with the old results.
-            if args.require_go || args.provenance {
-                if let Err(error) = check_multipart_cases(&root, &source) {
-                    eprintln!("go fixture check failed: {error}");
-                    std::process::exit(1);
-                }
-                println!("Verified {MULTIPART_CASES_FILE}: a fresh run of its regenerator reproduces it.");
-            }
+    check_regenerator_pin(&root)?;
+    let require_go = args.require_go || args.provenance;
+    let source = match resolve(&root) {
+        Ok(source) => source,
+        Err(error) if !require_go => {
+            println!("go-fixtures check skipped: {error}");
+            return Ok(());
         },
-        Err(error) if args.require_go || args.provenance => {
-            eprintln!("go fixture check failed: {error}");
-            std::process::exit(1);
-        },
-        Err(error) => println!("go-fixtures check skipped: {error}"),
+        Err(error) => return Err(error),
+    };
+    check(&root, &source, args.provenance)?;
+    // The pin check above compares two `go.mod` versions, so a bump of both passes it with the old results.
+    if require_go {
+        check_multipart_cases(&root, &source)?;
+        println!("Verified {MULTIPART_CASES_FILE}: a fresh run of its regenerator reproduces it.");
     }
-}
-
-pub(crate) fn refresh_or_exit() {
-    let root = workspace_root();
-    let result = resolve(&root).and_then(|source| refresh(&root, &source));
-    if let Err(error) = result {
-        eprintln!("go fixture refresh failed: {error}");
-        std::process::exit(1);
-    }
-}
-
-fn workspace_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("xtask is a workspace member")
-        .to_owned()
+    Ok(())
 }
 
 fn resolve(root: &Path) -> Result<Source, String> {
-    let version = pinned_version(root, EXPORTER_DIR)?;
+    let version = pinned_version(&root.join(EXPORTER_DIR), MODULE)?;
     let cache = go_mod_cache()?;
     let module = cache.join(format!("{MODULE}@{version}"));
     if !module.is_dir() {
@@ -185,8 +174,8 @@ fn pseudo_version_revision(version: &str) -> Option<String> {
 
 /// Fails unless the multipart regenerator requires the Go Coraza version the exporter pins.
 fn check_regenerator_pin(root: &Path) -> Result<(), String> {
-    let exporter = pinned_version(root, EXPORTER_DIR)?;
-    let regenerator = pinned_version(root, MULTIPART_REGENERATOR_DIR)?;
+    let exporter = pinned_version(&root.join(EXPORTER_DIR), MODULE)?;
+    let regenerator = pinned_version(&root.join(MULTIPART_REGENERATOR_DIR), MODULE)?;
     if exporter == regenerator {
         return Ok(());
     }
@@ -244,25 +233,6 @@ fn run_regenerator(regenerator: &Path, cases: &Path, scratch: &Path) -> Result<(
         regenerator.display(),
         String::from_utf8_lossy(&output.stderr).trim()
     ))
-}
-
-fn pinned_version(root: &Path, directory: &str) -> Result<String, String> {
-    let path = root.join(directory).join("go.mod");
-    let go_mod = fs::read_to_string(&path).map_err(|error| format!("{}: {error}", path.display()))?;
-    for line in go_mod.lines() {
-        let line = line.split("//").next().unwrap_or_default().trim();
-        let fields: Vec<_> = line
-            .strip_prefix("require ")
-            .unwrap_or(line)
-            .split_whitespace()
-            .collect();
-        if let [module, version, ..] = fields.as_slice()
-            && *module == MODULE
-        {
-            return Ok((*version).to_owned());
-        }
-    }
-    Err(format!("{} does not pin {MODULE}", path.display()))
 }
 
 fn go_mod_cache() -> Result<PathBuf, String> {
@@ -393,14 +363,7 @@ fn compare_trees(
         drifted.push(format!("{}: unexpected", relative(root, &destination.join(name))));
     }
     for name in expected.intersection(&actual) {
-        let source_path = source.join(name);
-        let destination_path = destination.join(name);
-        let source_bytes = fs::read(&source_path).map_err(|error| format!("{}: {error}", source_path.display()))?;
-        let destination_bytes =
-            fs::read(&destination_path).map_err(|error| format!("{}: {error}", destination_path.display()))?;
-        if source_bytes != destination_bytes {
-            drifted.push(format!("{}: modified", relative(root, &destination_path)));
-        }
+        compare_file(root, &source.join(name), &destination.join(name), drifted)?;
     }
     Ok(())
 }
@@ -455,7 +418,6 @@ fn verify_inventory(root: &Path, operator_files: &[PathBuf], source: &Source) ->
     verify_profile_inventory(
         root,
         &root.join(PROFILES_FILE),
-        &source.version,
         source,
         ProfileInventory {
             build_tag: DEFAULT_BUILD_TAG,
@@ -467,7 +429,6 @@ fn verify_inventory(root: &Path, operator_files: &[PathBuf], source: &Source) ->
     verify_profile_inventory(
         root,
         &root.join(MULTIPHASE_PROFILES_FILE),
-        &source.version,
         source,
         ProfileInventory {
             build_tag: MULTIPHASE_BUILD_TAG,
@@ -482,7 +443,6 @@ fn verify_inventory(root: &Path, operator_files: &[PathBuf], source: &Source) ->
 fn verify_profile_inventory(
     root: &Path,
     path: &Path,
-    version: &str,
     source: &Source,
     inventory: ProfileInventory,
 ) -> Result<(), String> {
@@ -491,7 +451,7 @@ fn verify_profile_inventory(
     let source_json = document
         .get("source")
         .ok_or_else(|| format!("{label}: missing source"))?;
-    if source_json.get("version").and_then(Value::as_str) != Some(version) {
+    if source_json.get("version").and_then(Value::as_str) != Some(source.version.as_str()) {
         return Err(format!(
             "{label} was exported from a different Go Coraza version; rerun `cargo xtask go-fixtures-refresh`"
         ));

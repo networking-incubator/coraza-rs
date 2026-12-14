@@ -111,6 +111,11 @@ fn run(args: impl Iterator<Item = String>) -> Result<(), DriverError> {
     Ok(())
 }
 
+/// The value that follows a flag, or the load error `requirement` words.
+fn next_value(args: &mut impl Iterator<Item = String>, requirement: &str) -> Result<String, DriverError> {
+    args.next().ok_or_else(|| DriverError::Load(requirement.to_owned()))
+}
+
 /// Parses the optional workload directory and the selected output mode.
 fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Arguments, DriverError> {
     let mut workloads = PathBuf::from(DEFAULT_WORKLOADS);
@@ -121,30 +126,10 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Arguments, Drive
         match argument.as_str() {
             // Cargo passes this marker to harness-less benchmark binaries.
             "--bench" | "--test" => {},
-            "--workloads" => {
-                let value = args
-                    .next()
-                    .ok_or_else(|| DriverError::Load("--workloads requires a directory".to_owned()))?;
-                workloads = PathBuf::from(value);
-            },
-            "--outcome" => {
-                let value = args
-                    .next()
-                    .ok_or_else(|| DriverError::Load("--outcome requires a file path".to_owned()))?;
-                outcome = Some(PathBuf::from(value));
-            },
-            "--timing" => {
-                let value = args
-                    .next()
-                    .ok_or_else(|| DriverError::Load("--timing requires a file path".to_owned()))?;
-                timing = Some(PathBuf::from(value));
-            },
-            "--iterations" => {
-                let value = args
-                    .next()
-                    .ok_or_else(|| DriverError::Load("--iterations requires a count".to_owned()))?;
-                iterations = Some(value);
-            },
+            "--workloads" => workloads = PathBuf::from(next_value(&mut args, "--workloads requires a directory")?),
+            "--outcome" => outcome = Some(PathBuf::from(next_value(&mut args, "--outcome requires a file path")?)),
+            "--timing" => timing = Some(PathBuf::from(next_value(&mut args, "--timing requires a file path")?)),
+            "--iterations" => iterations = Some(next_value(&mut args, "--iterations requires a count")?),
             other => {
                 return Err(DriverError::Load(format!(
                     "unknown argument {other}; usage: [--workloads <dir>] [--outcome <file>] or [--workloads <dir>] --timing <file> --iterations <n>"

@@ -91,7 +91,7 @@ fn promoted_fuzz_findings_preserve_parser_safety_and_expected_verdicts() {
 
     assert!(!regressions.is_empty(), "fuzz regression manifest is empty");
     for regression in regressions {
-        exercise_safety(&regression);
+        safety::exercise(&regression.input, regression.name);
         if let Some(expected) = regression.expected_sqli {
             assert_eq!(
                 libperfusion::sqli(&regression.input).is_some(),
@@ -109,12 +109,6 @@ fn promoted_fuzz_findings_preserve_parser_safety_and_expected_verdicts() {
             );
         }
     }
-}
-
-fn exercise_safety(regression: &Regression<'_>) {
-    safety::exercise(&regression.input, regression.name);
-    std::hint::black_box(libperfusion::sqli(&regression.input));
-    std::hint::black_box(libperfusion::xss(&regression.input));
 }
 
 fn parse_bool(value: &str, line_index: usize) -> bool {

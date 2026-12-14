@@ -148,82 +148,8 @@ func TestReadTimingRejectsMissingFile(t *testing.T) {
 	requireError(t, err)
 }
 
-// TestValidateParityReport covers status, coverage and reason rules.
-func TestValidateParityReport(t *testing.T) {
-	_, workload := makeWorkload(t, "case-a", "case-b")
-	tests := []struct {
-		name      string
-		report    parityReport
-		wantError bool
-	}{
-		{
-			name: "valid passed",
-			report: parityReport{SchemaVersion: 1, Cases: []parityReportEntry{
-				{CaseID: "case-a", Status: "passed"},
-				{CaseID: "case-b", Status: "passed"},
-			}},
-		},
-		{
-			name: "valid divergent with reason",
-			report: parityReport{SchemaVersion: 1, Cases: []parityReportEntry{
-				{CaseID: "case-a", Status: "divergent", Reason: "rule set differs"},
-			}},
-		},
-		{
-			name:      "wrong schema",
-			report:    parityReport{SchemaVersion: 2},
-			wantError: true,
-		},
-		{
-			name: "unknown case",
-			report: parityReport{SchemaVersion: 1, Cases: []parityReportEntry{
-				{CaseID: "case-z", Status: "passed"},
-			}},
-			wantError: true,
-		},
-		{
-			name: "duplicate case",
-			report: parityReport{SchemaVersion: 1, Cases: []parityReportEntry{
-				{CaseID: "case-a", Status: "passed"},
-				{CaseID: "case-a", Status: "passed"},
-			}},
-			wantError: true,
-		},
-		{
-			name: "unknown status",
-			report: parityReport{SchemaVersion: 1, Cases: []parityReportEntry{
-				{CaseID: "case-a", Status: "skipped"},
-			}},
-			wantError: true,
-		},
-		{
-			name: "divergent without reason",
-			report: parityReport{SchemaVersion: 1, Cases: []parityReportEntry{
-				{CaseID: "case-a", Status: "divergent"},
-			}},
-			wantError: true,
-		},
-		{
-			name: "ineligible without reason",
-			report: parityReport{SchemaVersion: 1, Cases: []parityReportEntry{
-				{CaseID: "case-a", Status: "ineligible"},
-			}},
-			wantError: true,
-		},
-	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			err := validateParityReport(&test.report, workload)
-			if test.wantError {
-				requireError(t, err)
-			} else {
-				requireNoError(t, err)
-			}
-		})
-	}
-}
-
-// TestSummarizeCasesPublishesEveryCase checks eligibility, reasons and ratios.
+// TestSummarizeCasesPublishesEveryCase checks that every case is published as
+// passed with its statistics and ratio.
 func TestSummarizeCasesPublishesEveryCase(t *testing.T) {
 	_, workload := makeWorkload(t, "case-a", "case-b", "case-c")
 	runs := []runRecord{
@@ -244,11 +170,7 @@ func TestSummarizeCasesPublishesEveryCase(t *testing.T) {
 			},
 		},
 	}
-	report := &parityReport{SchemaVersion: 1, Cases: []parityReportEntry{
-		{CaseID: "case-a", Status: "passed"},
-		{CaseID: "case-b", Status: "divergent", Reason: "matched rules differ"},
-	}}
-	results := summarizeCases(workload, runs, report)
+	results := summarizeCases(workload, runs)
 	requireEqual(t, len(results), 3)
 	requireEqual(t, results[0].CaseID, "case-a")
 	requireEqual(t, results[0].Correctness, "passed")
@@ -261,28 +183,22 @@ func TestSummarizeCasesPublishesEveryCase(t *testing.T) {
 	if math.Abs(*results[0].RatioRustOverGo-200.0/60.0) > 1e-9 {
 		t.Fatalf("unexpected ratio %v", *results[0].RatioRustOverGo)
 	}
-	requireEqual(t, results[1].Correctness, "divergent")
-	requireEqual(t, results[1].Reason, "matched rules differ")
-	if results[1].RatioRustOverGo != nil {
-		t.Fatal("divergent case must not publish a ratio")
-	}
-	requireEqual(t, results[2].Correctness, "ineligible")
-	if results[2].Reason == "" {
-		t.Fatal("uncovered case must explain why it is ineligible")
-	}
-	if results[2].RatioRustOverGo != nil {
-		t.Fatal("ineligible case must not publish a ratio")
+	for index, want := range []float64{200.0 / 60.0, 20.0 / 5.0, 2.0 / 1.0} {
+		requireEqual(t, results[index].Correctness, "passed")
+		if results[index].RatioRustOverGo == nil || math.Abs(*results[index].RatioRustOverGo-want) > 1e-9 {
+			t.Fatalf("case %d: unexpected ratio %v, want %v", index, results[index].RatioRustOverGo, want)
+		}
 	}
 }
 
-// TestSummarizeCasesWithoutReportMarksAllPassed covers the default gate result.
-func TestSummarizeCasesWithoutReportMarksAllPassed(t *testing.T) {
+// TestSummarizeCasesMarksTheCaseAsPassed covers the single-case gate result.
+func TestSummarizeCasesMarksTheCaseAsPassed(t *testing.T) {
 	_, workload := makeWorkload(t, "case-a")
 	runs := []runRecord{
 		{Engine: "rust", Cases: []runCaseRecord{{CaseID: "case-a", SamplesNS: []int64{2}}}},
 		{Engine: "go", Cases: []runCaseRecord{{CaseID: "case-a", SamplesNS: []int64{1}}}},
 	}
-	results := summarizeCases(workload, runs, nil)
+	results := summarizeCases(workload, runs)
 	requireEqual(t, len(results), 1)
 	requireEqual(t, results[0].Correctness, "passed")
 	if results[0].RatioRustOverGo == nil || *results[0].RatioRustOverGo != 2 {

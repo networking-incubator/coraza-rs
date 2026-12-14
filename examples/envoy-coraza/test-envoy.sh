@@ -252,21 +252,31 @@ access_log_count() {
     envoy_logs | grep -c --fixed-strings 'coraza_observability' || true
 }
 
-require_access_log() {
-    local expected=$1
-    local before_count=$2
-    for _attempt in {1..20}; do
-        local latest
-        local count
-        latest=$(envoy_logs | grep --fixed-strings 'coraza_observability' | tail --lines=1 || true)
-        count=$(access_log_count)
-        if (( count > before_count )) && [[ $latest == *"$expected"* ]]; then
+# Polls, 0.1 s apart, up to `$1` times for the command `$3...` to succeed; otherwise it saves the Envoy log to
+# `$temp_dir/envoy.log` and fails with `$2`.
+wait_for_log() {
+    local attempts=$1
+    local message=$2
+    shift 2
+    for ((attempt = 0; attempt < attempts; attempt++)); do
+        if "$@"; then
             return
         fi
         sleep 0.1
     done
     envoy_logs >"$temp_dir/envoy.log"
-    fail "Envoy access log did not contain: $expected"
+    fail "$message"
+}
+
+# Whether the latest access-log line holds `$1` and the log has more access-log lines than `$2`.
+access_log_has() {
+    local latest
+    latest=$(envoy_logs | grep --fixed-strings 'coraza_observability' | tail --lines=1 || true)
+    (( $(access_log_count) > $2 )) && [[ $latest == *"$1"* ]]
+}
+
+require_access_log() {
+    wait_for_log 20 "Envoy access log did not contain: $1" access_log_has "$1" "$2"
 }
 
 make_body_with_byte() {
@@ -276,33 +286,24 @@ make_body_with_byte() {
     head -c "$size" /dev/zero | tr '\000' "$byte" >"$destination"
 }
 
+log_has() {
+    envoy_logs | grep --fixed-strings --quiet "$1"
+}
+
 require_log() {
-    local expected=$1
-    for _attempt in {1..20}; do
-        if envoy_logs | grep --fixed-strings --quiet "$expected"; then
-            return
-        fi
-        sleep 0.1
-    done
-    envoy_logs >"$temp_dir/envoy.log"
-    fail "Envoy logs did not contain: $expected"
+    wait_for_log 20 "Envoy logs did not contain: $1" log_has "$1"
+}
+
+# Whether the logs show rule `$2` for the request to `$1`. No --quiet: an early exit would SIGPIPE the first grep and,
+# under pipefail, fail the pipeline whenever more lines for the path follow the match.
+rule_log_has() {
+    envoy_logs | grep --fixed-strings "[uri \"$1\"]" | grep --fixed-strings "[id \"$2\"]" >/dev/null
 }
 
 # Waits for the request to `path` to log rule `rule_id`. Rule logs reach stderr as
 # each rule matches, unlike the access log, which Envoy flushes on a timer.
 require_rule_log() {
-    local path=$1
-    local rule_id=$2
-    for _attempt in {1..50}; do
-        # No --quiet: an early exit would SIGPIPE the first grep and, under pipefail,
-        # fail the pipeline whenever more lines for the path follow the match.
-        if envoy_logs | grep --fixed-strings "[uri \"$path\"]" | grep --fixed-strings "[id \"$rule_id\"]" >/dev/null; then
-            return
-        fi
-        sleep 0.1
-    done
-    envoy_logs >"$temp_dir/envoy.log"
-    fail "rule $rule_id did not log for $path"
+    wait_for_log 50 "rule $2 did not log for $1" rule_log_has "$1" "$2"
 }
 
 target_dir=${CARGO_TARGET_DIR:-"$repo_root/target"}
