@@ -37,6 +37,21 @@ cargo bench -p libperfusion --bench scaling
 
 Read [docs/performance.md](docs/performance.md) before performance-sensitive changes. Follow the [Rust Performance Book's benchmarking guidance](https://nnethercote.github.io/perf-book/benchmarking.html): use representative workloads and consistent conditions, and account for measurement variance.
 
+## Cleanup passes
+
+Use this process when the task is to remove redundant tests, comments, docs or dead code, or to simplify code structure. It does not apply to ordinary changes.
+
+- Find candidates with these tools, and name the ones used in the pull request:
+  - [`deslop-please`](https://github.com/deterministic-machines/deslop-please) for structure: module cycles, tangles, field leaks, shallow modules, long files. A change must not add diagnostics. Fix a diagnostic by deciding which module owns what; do not move code only to silence it.
+  - The `code-simplifier` plugin ([anthropics/claude-plugins-official](https://github.com/anthropics/claude-plugins-official)) and Claude Code's built-in `simplify` skill, when available, for duplicated and over-complex code.
+  - `improve-codebase-architecture` from [mattpocock/skills](https://github.com/mattpocock/skills) for module-level candidates.
+  - If a tool is not available, apply its criteria by reading the code.
+- These tools propose; they prove nothing. Write the findings as a report first and wait for a maintainer to approve the scope before editing. Re-verify each finding on the current tree before applying it.
+- Remove or merge a test only with proof: mutate the code it guards and confirm that a remaining test fails. Reading two tests side by side is not proof. When tests merge into a table, keep every distinct input and assertion.
+- Shorten a doc comment that only restates a name; do not delete it (`missing_docs` is denied). Keep comments that give a bound, an invariant, a security reason or an upstream reference.
+- Keep changes to production runtime code out of pull requests that change tests, docs or tooling, so the performance gate covers exactly the runtime changes. Mark the removal of a public item as a breaking change.
+- Bounds, validation and error paths on hostile input are not cleanup candidates.
+
 ## GitHub Actions
 
 Reference repository actions with `uses: $/.github/...`, not `uses: ./.github/...`.
