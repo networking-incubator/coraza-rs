@@ -33,6 +33,8 @@ const HTML_CONTEXTS: [HtmlContext; 5] = [
 /// Runs both detectors and every tokenizer walk over `input`.
 pub(crate) fn exercise(input: &[u8], case_id: &str) {
     std::hint::black_box(libperfusion::sqli(input));
+    // Its retries, the control-byte reading among them, are not reached through `sqli()`.
+    std::hint::black_box(libperfusion::sqli_with_strict_fallback(input));
     std::hint::black_box(libperfusion::xss(input));
     exercise_sql(input, case_id);
     exercise_html(input, case_id);

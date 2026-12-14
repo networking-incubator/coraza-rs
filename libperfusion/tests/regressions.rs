@@ -324,9 +324,11 @@ fn sqli_dash_comment_opens_on_a_control_byte_as_in_mysql() {
     assert!(libperfusion::sqli(b"admin'---").is_none());
 
     // Known gap: after a double quote the input is read as MySQL only, and
-    // there the lexer opens a "--" comment on white space alone, so the
-    // control-byte form is not seen. `@detectSQLi` still catches 0x01 to 0x1F
-    // through its control-byte retry; 0x7F is a miss everywhere.
+    // there the lexer opens a "--" comment on white space alone, so `sqli()`
+    // does not see the control-byte form. `sqli_with_strict_fallback()`, behind
+    // `@detectSQLi` and `envoy-libperfusion`, reads a value that missed once
+    // more with 0x01 to 0x08 and 0x0E to 0x1F as blanks, which opens the
+    // comment there; 0x7F is a miss everywhere.
     for known_miss in [b"admin\"--\x01".as_slice(), b"admin\"--\x01x", b"admin\"--\x7f"] {
         assert!(
             libperfusion::sqli(known_miss).is_none(),
@@ -334,6 +336,15 @@ fn sqli_dash_comment_opens_on_a_control_byte_as_in_mysql() {
             known_miss.escape_ascii()
         );
     }
+    for payload in [b"admin\"--\x01".as_slice(), b"admin\"--\x01x", b"admin\"--\x1f-"] {
+        assert_eq!(
+            libperfusion::sqli_with_strict_fallback(payload).map(|fingerprint| fingerprint.as_str().to_owned()),
+            Some("sc".to_owned()),
+            "{}",
+            payload.escape_ascii()
+        );
+    }
+    assert!(libperfusion::sqli_with_strict_fallback(b"admin\"--\x7f").is_none());
     assert_eq!(libperfusion::sqli(b"admin\"-- x").unwrap().as_str(), "sc");
 }
 
@@ -620,6 +631,103 @@ fn sqli_strict_fallback_retries_with_dialect_identifiers() {
             cfg!(feature = "strict-sql-lookup"),
             "{:?}",
             payload.escape_ascii().to_string()
+        );
+    }
+}
+
+/// SQL Server is reported to read 0x01 to 0x08 and 0x0E to 0x1F as blanks
+/// (sqlmap's `space2mssqlblank`), but upstream's lexer skips them only where a
+/// token starts: a word or a variable reads on through them, so
+/// `1<0x01>or<0x01>1=1` is `1` and the one word `or<0x01>1`.
+/// `sqli_with_strict_fallback()` reads a value that still misses once more with
+/// them as blanks, so outside backtick identifiers it gives the verdict and
+/// fingerprint of the value with spaces; `sqli()` keeps upstream's reading.
+#[test]
+fn sqli_strict_fallback_reads_control_bytes_as_blanks_after_a_miss() {
+    let shapes: [&[&[u8]]; 9] = [
+        &[b"1", b"or", b"1=1"],
+        &[b"admin'", b"or", b"1=1--"],
+        &[b"x'", b"or", b"'1'='1"],
+        &[b"1;drop", b"table", b"users"],
+        &[b"-1", b"union", b"select", b"1,2"],
+        // A variable ends there as a word does.
+        &[b"@@version", b"or", b"1=1"],
+        &[b"@x", b"union", b"select", b"1"],
+        // A float suffix is kept, and the strict lookup is tried as well.
+        &[b"1.5f", b"union", b"select", b"1"],
+        &[b"1", b"AND", b"JSON_EXTRACT(a,b)=1--"],
+    ];
+    for byte in (0x01..=0x08).chain(0x0E..=0x1F) {
+        for shape in shapes {
+            let input = shape.join([byte].as_slice());
+            let fingerprint = libperfusion::sqli_with_strict_fallback(&input);
+            assert!(fingerprint.is_some(), "missed {}", input.escape_ascii());
+            assert_eq!(
+                fingerprint,
+                libperfusion::sqli_with_strict_fallback(&shape.join(b" ".as_slice())),
+                "{}",
+                input.escape_ascii()
+            );
+            assert!(
+                libperfusion::sqli(&input).is_none(),
+                "upstream reading flagged {}",
+                input.escape_ascii()
+            );
+        }
+    }
+
+    // Only after a miss: a hit of upstream's reading stays that hit, though
+    // the reading with blanks alone would miss.
+    assert!(libperfusion::sqli_with_strict_fallback(b"or 1.5f/*").is_none());
+    assert_eq!(
+        libperfusion::sqli_with_strict_fallback(b"or\x1f1.5f/*")
+            .unwrap()
+            .as_str(),
+        "nc"
+    );
+
+    // Known gap: inside a backtick identifier the bytes stay part of it, and
+    // the lexer looks the identifier up whole, so `if<0x01>exists` stays a
+    // bareword. With spaces it is the function `IF EXISTS`, so the copy
+    // `@detectSQLi` used to read again flagged these. No database reads a
+    // control byte inside a quoted identifier as a blank, so it is no bypass.
+    for (input, with_spaces) in [
+        (b"1 or `if\x01exists`(1)".as_slice(), "1&f(1"),
+        (b"select `if\x01exists`(1) from x", "Ef(1)"),
+    ] {
+        assert!(
+            libperfusion::sqli_with_strict_fallback(input).is_none(),
+            "flagged {}",
+            input.escape_ascii()
+        );
+        let spaced: Vec<u8> = input
+            .iter()
+            .map(|&byte| if byte == 0x01 { b' ' } else { byte })
+            .collect();
+        assert_eq!(
+            libperfusion::sqli_with_strict_fallback(&spaced).map(|fingerprint| fingerprint.as_str().to_owned()),
+            Some(with_spaces.to_owned()),
+            "{}",
+            spaced.escape_ascii()
+        );
+    }
+
+    // A control byte alone does not make a value SQL, and prose stays prose.
+    for benign in [
+        b"hello\x01world".as_slice(),
+        b"8=FIX.4.2\x019=65\x0135=A\x0149=SERVER\x0156=CLIENT\x0110=062\x01",
+        b"name\x1fvalue\x1eother\x1fthing\x1e",
+        b"\x01",
+        b"salt\x01and\x01pepper",
+        b"sexy\x01and\x0117",
+        b"see\x01attach\x01copy\x01for\x01details",
+        // 0x7F is not a blank: no database is known to read it as one.
+        b"1\x7for\x7f1=1",
+    ] {
+        assert!(
+            libperfusion::sqli_with_strict_fallback(benign).is_none(),
+            "flagged {}",
+            benign.escape_ascii()
         );
     }
 }

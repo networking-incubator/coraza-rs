@@ -102,9 +102,19 @@ pub fn sqli(input: &[u8]) -> Option<Fingerprint> {
 /// `JSON_EXTRACT`) on a retry, plus `ATTACH`, `COPY`, `DETACH` and `VACUUM`
 /// only as a statement directly after a `;`. Elsewhere those four stay
 /// ordinary words, and seeing one never causes a retry. The retry is gated on
-/// a strict-only identifier after a default miss, so one call runs at most two
-/// detector passes. This function has no bounded variant: callers that need a work bound
-/// must pre-slice the input. [`sqli()`] does not use this retry. Its lookup is
+/// a strict-only identifier after a default miss.
+///
+/// An input that still misses and holds `0x01` to `0x08` or `0x0E` to `0x1F`
+/// is read once more, the same two ways, with those bytes as blanks: SQL Server
+/// is reported to read them so, but upstream's lexer reads on through them
+/// inside a word, so `1<0x01>or<0x01>1=1` is one word there. Inside a string or
+/// a backtick identifier they stay bytes of its value, so `` `if<0x01>exists` ``
+/// is not the function `` `if exists` `` would be. That reading
+/// scans the same bytes again without copying them, and it runs only after a
+/// miss, so it can turn a miss into a hit but never a hit into a miss. One call
+/// runs at most four detector passes, and an input without such a byte at most
+/// two. This function has no bounded variant: callers that need a work bound
+/// must pre-slice the input. [`sqli()`] does not use these retries. Its lookup is
 /// unchanged, but it scans inputs of any length (see [`MAX_INPUT_LEN`]).
 #[must_use]
 pub fn sqli_with_strict_fallback(input: &[u8]) -> Option<Fingerprint> {

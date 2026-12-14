@@ -316,13 +316,16 @@ impl<'a, L: SqlLookup> State<'a, L> {
                 // comment outside MySQL, stays suppressed as it is upstream.
                 // After a double quote the input is read as MySQL only, where
                 // the lexer opens the comment on white space alone, so the
-                // control-byte form is not seen there.
+                // control-byte form is not seen there, except by the reading
+                // with `control_bytes_end_words` set: that reading also counts
+                // those control bytes as the white space of a blank body.
                 if tokens[1].len > 2 && tokens[1].byte(0) == b'-' {
                     let body = self.eol_comment(&tokens[1]).get(2..).unwrap_or_default();
                     let closes_string = tokens[0].ty == TokenType::String && tokens[0].str_open.is_none();
                     let opens = |byte: u8| lexer::is_white(byte) || byte.is_ascii_control();
                     let spaced = body.first().copied().is_some_and(opens);
-                    if !((closes_string && spaced) || body.iter().copied().all(lexer::is_white)) {
+                    let blank = body.iter().all(|&byte| self.lexer.is_blank(byte));
+                    if !((closes_string && spaced) || blank) {
                         return false;
                     }
                 }
@@ -421,16 +424,37 @@ pub(crate) fn detect_with_dialect(input: &[u8]) -> Option<(Fingerprint, Dialect)
 /// a miss when the default pass saw one of its identifiers. In both passes
 /// ATTACH, COPY, DETACH and VACUUM are barewords, except directly after a `;`
 /// (see `SqlLookup::is_statement_after_semicolon`); they never cause the retry.
+///
+/// An input that still misses and holds a control byte that upstream reads on
+/// through inside a word (see [`lexer::has_unread_control_byte`]) is read once
+/// more, the same two ways, with the lexer's `control_bytes_end_words` set, so
+/// `1<0x01>or<0x01>1=1` reads as `1 or 1=1`. That reading scans the same bytes
+/// again, without a copy, and only after a miss, so it can turn a miss into a
+/// hit but never a hit into a miss.
 pub(crate) fn detect_with_strict_fallback(input: &[u8]) -> Option<Fingerprint> {
     if input.is_empty() {
         return None;
     }
 
+    if let Some(fingerprint) = detect_default_then_strict(input, false) {
+        return Some(fingerprint);
+    }
+    if !lexer::has_unread_control_byte(input) {
+        return None;
+    }
+    detect_default_then_strict(input, true)
+}
+
+/// The default lookup, then the strict one if the default pass missed and saw
+/// a strict-only identifier, each with the lexer's `control_bytes_end_words`
+/// set as given.
+fn detect_default_then_strict(input: &[u8], control_bytes_end_words: bool) -> Option<Fingerprint> {
     let saw_strict_word = core::cell::Cell::new(false);
     let lookup = DefaultSqlLookup {
         saw_strict_word: &saw_strict_word,
     };
     let mut state = State::with_lookup(input, Quote::None, Dialect::Ansi, lookup);
+    state.lexer.control_bytes_end_words = control_bytes_end_words;
     if let Some((fingerprint, _)) = detect_state(&mut state) {
         return Some(fingerprint);
     }
@@ -439,6 +463,7 @@ pub(crate) fn detect_with_strict_fallback(input: &[u8]) -> Option<Fingerprint> {
     }
 
     let mut state = State::with_lookup(input, Quote::None, Dialect::Ansi, StrictSqlLookup);
+    state.lexer.control_bytes_end_words = control_bytes_end_words;
     detect_state(&mut state).map(|(fingerprint, _)| fingerprint)
 }
 
@@ -469,4 +494,133 @@ pub(crate) fn detect_state<L: SqlLookup>(state: &mut State<'_, L>) -> Option<(Fi
     }
 
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{detect_default_then_strict, detect_with_strict_fallback, lexer};
+
+    /// What the generated inputs are made of: SQL words, operators, quotes,
+    /// comments, brackets and literals whose reading depends on the byte after
+    /// them. Backticks are left out: the lexer looks a backtick identifier up
+    /// whole, so a space inside one can make it a function (`` `if exists` ``)
+    /// where the control byte it replaced does not, and no database reads a
+    /// control byte inside a quoted identifier as a blank (see
+    /// `sqli_strict_fallback_reads_control_bytes_as_blanks_after_a_miss` in
+    /// `tests/regressions.rs`).
+    const FRAGMENTS: [&[u8]; 34] = [
+        b"1",
+        b"0",
+        b"'",
+        b"\"",
+        b"or",
+        b"OR",
+        b"and",
+        b"union",
+        b"select",
+        b"from",
+        b"where",
+        b"@@version",
+        b"@x",
+        b"--",
+        b"-",
+        b"#",
+        b"/*",
+        b"*/",
+        b"=",
+        b"(",
+        b")",
+        b",",
+        b";",
+        b"drop",
+        b"table",
+        b"1.5f",
+        b"0x1f",
+        b"admin",
+        b"JSON_EXTRACT",
+        b"copy",
+        b"sleep",
+        b"$1",
+        b"[",
+        b"]",
+    ];
+
+    /// What goes after a fragment: nothing, white space, the control bytes
+    /// that the second reading treats as blanks, and bytes it leaves alone.
+    const SEPARATORS: [&[u8]; 10] = [
+        b"",
+        b" ",
+        b"\x01",
+        b"\x08",
+        b"\x0e",
+        b"\x1f",
+        b"\x01\x1f",
+        b"\t",
+        b"\x7f",
+        b"\0",
+    ];
+
+    /// A xorshift generator, so that every run checks the same inputs.
+    struct Random(u64);
+
+    impl Random {
+        /// A number below `bound`, which is at most 256.
+        fn below(&mut self, bound: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            usize::from(self.0.to_be_bytes()[0]) % bound
+        }
+    }
+
+    /// `input` with the bytes of [`lexer::has_unread_control_byte`] replaced
+    /// by spaces: how `@detectSQLi` read a missed value again before the
+    /// lexer could.
+    fn spaced(input: &[u8]) -> Vec<u8> {
+        input
+            .iter()
+            .map(|&byte| {
+                if lexer::has_unread_control_byte(&[byte]) {
+                    b' '
+                } else {
+                    byte
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn control_byte_reading_matches_the_input_with_spaces() {
+        let mut random = Random(0x9E37_79B9_7F4A_7C15);
+        let mut gained = 0_usize;
+        for _ in 0..3_000 {
+            let mut input = Vec::new();
+            for _ in 0..=random.below(6) {
+                input.extend_from_slice(FRAGMENTS[random.below(FRAGMENTS.len())]);
+                input.extend_from_slice(SEPARATORS[random.below(SEPARATORS.len())]);
+            }
+
+            // Outside backtick identifiers, the same verdict and fingerprint as
+            // the copy with spaces, the strict lookup included.
+            let expected = detect_default_then_strict(&spaced(&input), false);
+            assert_eq!(
+                detect_default_then_strict(&input, true),
+                expected,
+                "{}",
+                input.escape_ascii()
+            );
+
+            // The public function reads it so only after a miss, so a hit
+            // stays the hit, and its fingerprint, of the first reading.
+            let first = detect_default_then_strict(&input, false);
+            assert_eq!(
+                detect_with_strict_fallback(&input),
+                first.or(expected),
+                "{}",
+                input.escape_ascii()
+            );
+            gained += usize::from(first.is_none() && expected.is_some());
+        }
+        assert!(gained > 0, "no generated input needed the second reading");
+    }
 }

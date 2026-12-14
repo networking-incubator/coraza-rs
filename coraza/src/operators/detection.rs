@@ -28,13 +28,14 @@ use crate::{
 
 /// SQL injection detection operator.
 ///
-/// Detects SQL injection attempts using libinjection's `SQLi` detection algorithm.
-/// It uses the default table, retries with the local dialect identifiers after
-/// a miss, and takes `ATTACH`, `COPY`, `DETACH` and `VACUUM` only as a
-/// statement after `;`. A value that still misses and holds a control byte that
-/// does not end a word in the detector (`0x01` to `0x08`, `0x0E` to `0x1F`) is
-/// checked once more with those bytes read as spaces. Direct `libperfusion`
-/// callers do not get this retry.
+/// Detects SQL injection attempts using libinjection's `SQLi` detection algorithm,
+/// through `libperfusion::sqli_with_strict_fallback`. It uses the default table,
+/// retries with the local dialect identifiers after a miss, and takes `ATTACH`,
+/// `COPY`, `DETACH` and `VACUUM` only as a statement after `;`. A value that still
+/// misses and holds a control byte that upstream reads on through inside a word
+/// (`0x01` to `0x08`, `0x0E` to `0x1F`) is read once more by the detector's lexer
+/// with those bytes as blanks, so `1<0x01>or<0x01>1=1` matches. The lexer does
+/// this for every caller of that function, without copying the value.
 /// Returns true if SQL injection patterns are detected in the input. When a match
 /// is found, the SQL fingerprint (such as `s&sos`) is captured in field 0.
 #[derive(Debug, Clone, Copy)]
@@ -46,48 +47,12 @@ impl Operator for DetectSQLi {
     }
 
     fn evaluate_outcome(&self, _tx: &Transaction, input: &[u8], out: &mut Outputs) -> OperatorOutcome {
-        let fingerprint =
-            libperfusion::sqli_with_strict_fallback(input).or_else(|| sqli_with_control_bytes_as_spaces(input));
-        let Some(fingerprint) = fingerprint else {
+        let Some(fingerprint) = libperfusion::sqli_with_strict_fallback(input) else {
             return OperatorOutcome::NotMatched;
         };
         out.capture(0, fingerprint.as_bytes());
         OperatorOutcome::Matched
     }
-}
-
-/// Whether `byte` is a control byte that does not end a word in the detector.
-///
-/// The detector starts a white-space token on any byte up to `0x20`, but a word or variable it is
-/// already reading ends only at a space, `0x09` to `0x0D` or `0xA0`, so `or<0x01>1` is one word.
-const fn is_unread_control(byte: u8) -> bool {
-    matches!(byte, 0x01..=0x08 | 0x0E..=0x1F)
-}
-
-/// A value up to this long is copied on the stack for the retry; a longer one is copied on the heap.
-const STACK_RETRY_LEN: usize = 256;
-
-/// The verdict on `input` with those control bytes read as spaces, for a value the detector missed.
-///
-/// SQL Server reads them as blanks, so `1<0x01>or<0x01>1=1` is a tautology there. This is a
-/// deliberate deviation: Go Coraza and libinjection do not retry. A value without such a byte is
-/// only scanned.
-fn sqli_with_control_bytes_as_spaces(input: &[u8]) -> Option<libperfusion::Fingerprint> {
-    if !input.iter().copied().any(is_unread_control) {
-        return None;
-    }
-    let mut stack = [0_u8; STACK_RETRY_LEN];
-    let mut heap = Vec::new();
-    let spaced = if let Some(buffer) = stack.get_mut(..input.len()) {
-        buffer
-    } else {
-        heap.resize(input.len(), 0);
-        heap.as_mut_slice()
-    };
-    for (spaced, &byte) in spaced.iter_mut().zip(input) {
-        *spaced = if is_unread_control(byte) { b' ' } else { byte };
-    }
-    libperfusion::sqli_with_strict_fallback(spaced)
 }
 
 /// Creates a new `detectSQLi` operator.
@@ -124,7 +89,7 @@ pub(crate) fn detect_xss() -> DetectXSS {
 #[cfg(test)]
 #[expect(clippy::unwrap_used, reason = "operator tests use fixed valid inputs")]
 mod tests {
-    use super::{Operator as _, OperatorOutcome, Outputs, STACK_RETRY_LEN, detect_sqli, detect_xss};
+    use super::{Operator as _, OperatorOutcome, Outputs, detect_sqli, detect_xss};
     use crate::transaction::Transaction;
 
     /// Return `payload` padded with spaces up to exactly `len` bytes.
@@ -145,6 +110,7 @@ mod tests {
 
     #[test]
     fn sqli_reads_control_bytes_as_blanks_after_a_miss() {
+        // The detector's lexer reads them so on a second pass; the operator only calls it.
         let tx = Transaction::new("operator-test");
         for payload in [
             b"x'\x01or\x01'1'='1".as_slice(),
@@ -153,6 +119,10 @@ mod tests {
             b"1;drop\x1ftable\x1fusers",
             b"1\x08or\x081=1",
             b"1\x0eor\x0e1=1",
+            // After a double quote the value is read as MySQL only, where a control byte after `--` opens the
+            // comment on that pass.
+            b"admin\"--\x01",
+            b"admin\"--\x01x",
         ] {
             let mut out = Outputs::new(true);
             assert_eq!(
@@ -164,8 +134,8 @@ mod tests {
             assert!(!out.take_captures().next().unwrap().1.is_empty());
         }
 
-        // A value past the stack copy takes the same retry.
-        let mut long = vec![b' '; STACK_RETRY_LEN];
+        // Nothing is copied, so a long value takes the same pass.
+        let mut long = vec![b' '; 4096];
         long.extend_from_slice(b"1\x01or\x011=1");
         assert!(detect_sqli().evaluate(&tx, &long, &mut Outputs::default()));
 
@@ -180,13 +150,14 @@ mod tests {
             assert!(detect_sqli().evaluate(&tx, payload, &mut Outputs::default()));
         }
         // A control byte alone does not make a value SQL: plain text, a FIX message, delimited
-        // records. `0x7F` is not retried: no database is known to read it as a blank.
+        // records. `0x7F` is not read as a blank: no database is known to read it so.
         for benign in [
             b"hello\x01world".as_slice(),
             b"8=FIX.4.2\x019=65\x0135=A\x0149=SERVER\x0156=CLIENT\x0110=062\x01",
             b"name\x1fvalue\x1eother\x1fthing\x1e",
             b"\x01",
             b"1\x7for\x7f1=1",
+            b"admin\"--\x7f",
         ] {
             assert_eq!(
                 detect_sqli().evaluate_outcome(&tx, benign, &mut Outputs::default()),

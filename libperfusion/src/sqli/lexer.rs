@@ -166,6 +166,19 @@ impl Parser {
 static WHITE: [bool; 256] = byte_set(b" \t\n\x0b\x0c\r\xa0");
 static WORD_END: [bool; 256] = byte_set(b" []{}<>:\\?=@!#~+-*/&|^%(),';\t\n\x0b\x0c\r\"\xa0");
 static VARIABLE_END: [bool; 256] = byte_set(b" <>:\\?=@!#~+-*/&|^%(),';\t\n\x0b\x0c\r'`\"");
+/// [`WORD_END`] plus the bytes of [`is_unread_control`], for a lexer with
+/// `control_bytes_end_words` set. Not upstream's: it only reads again an input
+/// that missed.
+static WORD_END_WITH_CONTROL: [bool; 256] = byte_set(
+    b" []{}<>:\\?=@!#~+-*/&|^%(),';\t\n\x0b\x0c\r\"\xa0\
+      \x01\x02\x03\x04\x05\x06\x07\x08\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f",
+);
+/// [`VARIABLE_END`] plus the bytes of [`is_unread_control`], as
+/// [`WORD_END_WITH_CONTROL`] is to [`WORD_END`].
+static VARIABLE_END_WITH_CONTROL: [bool; 256] = byte_set(
+    b" <>:\\?=@!#~+-*/&|^%(),';\t\n\x0b\x0c\r'`\"\
+      \x01\x02\x03\x04\x05\x06\x07\x08\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f",
+);
 static MONEY_DIGITS: [bool; 256] = byte_set(b"0123456789.,");
 static LETTERS: [bool; 256] = byte_set(b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ");
 static HEX_DIGITS: [bool; 256] = byte_set(b"0123456789ABCDEFabcdef");
@@ -173,6 +186,40 @@ static BINARY_DIGITS: [bool; 256] = byte_set(b"01");
 
 pub(super) fn is_white(ch: u8) -> bool {
     WHITE[usize::from(ch)]
+}
+
+/// Whether `ch` is a control byte that [`Parser::for_byte`] skips as white
+/// space before a token but that neither [`WORD_END`] nor [`VARIABLE_END`]
+/// stops at, so `1<0x01>or<0x01>1=1` reads as `1` and the one word
+/// `or<0x01>1`: `0x01` to `0x08` and `0x0E` to `0x1F`.
+///
+/// SQL Server is reported to read them as blanks: sqlmap's `space2mssqlblank`
+/// uses `0x01` to `0x0F`, and `0x10` to `0x1F` rest on secondary sources. NUL
+/// ends a word already (`byte_set` adds it to every set), and `0x7F` is left
+/// out: no database is known to read it as a blank.
+const fn is_unread_control(ch: u8) -> bool {
+    matches!(ch, 0x01..=0x08 | 0x0E..=0x1F)
+}
+
+/// Whether `input` holds a byte of [`is_unread_control`], which a lexer
+/// with `control_bytes_end_words` set reads differently.
+///
+/// `detect_with_strict_fallback` asks this over the whole input after every
+/// miss, where the detector itself may have stopped after a few tokens. So it
+/// folds the two range tests over 64 bytes at a time with no branch per byte,
+/// which the compiler vectorizes; an early-exit `any` tests a byte at a time.
+pub(crate) fn has_unread_control_byte(input: &[u8]) -> bool {
+    let (chunks, rest) = input.as_chunks::<64>();
+    for chunk in chunks {
+        // `0x01..=0x08` and `0x0E..=0x1F`, as `is_unread_control` reads them.
+        let hit = chunk.iter().fold(0_u8, |acc, &b| {
+            acc | u8::from(b.wrapping_sub(0x01) < 0x08) | u8::from(b.wrapping_sub(0x0E) < 0x12)
+        });
+        if hit != 0 {
+            return true;
+        }
+    }
+    rest.iter().copied().any(is_unread_control)
 }
 
 /// Whether the byte after `preceding` is escaped: an odd run of backslashes
@@ -231,6 +278,23 @@ pub(crate) struct Lexer<'a, L = BuiltinSqlLookup> {
     pub(crate) quote: Quote,
     pub(crate) dialect: Dialect,
     pub(crate) lookup: L,
+    /// Whether the bytes of [`is_unread_control`] are read as blanks, as if
+    /// they were spaces: they end words and variables, and they count as the
+    /// white space that opens a `--` comment, keeps a number's float suffix
+    /// and makes up a blank comment body ([`Self::is_blank`]). Where a token
+    /// starts they are skipped either way.
+    ///
+    /// Inside a quoted token they stay bytes of its value. A backtick
+    /// identifier is looked up whole ([`Self::parse_tick`]), so
+    /// `` `if<0x01>exists` `` stays a bareword where `` `if exists` `` is the
+    /// function `IF EXISTS`: this reading matches the input with spaces only
+    /// outside backtick identifiers.
+    ///
+    /// Off by default, as upstream reads them; [`Self::reset`] keeps it. Only
+    /// the second reading of an input that missed turns it on (see
+    /// `detect_with_strict_fallback`), so it can add a detection but never
+    /// remove one.
+    pub(crate) control_bytes_end_words: bool,
     pub stats: Stats,
 }
 
@@ -248,8 +312,17 @@ impl<'a, L: SqlLookup> Lexer<'a, L> {
             quote,
             dialect,
             lookup,
+            control_bytes_end_words: false,
             stats: Stats::default(),
         }
+    }
+
+    /// Whether `ch` is white space in a blank comment body: [`is_white`], and
+    /// with `control_bytes_end_words` set the bytes of [`is_unread_control`]
+    /// too, as the scanners then read them where a `--` comment opens and
+    /// after a number's float suffix.
+    pub(super) fn is_blank(&self, ch: u8) -> bool {
+        is_white(ch) || (self.control_bytes_end_words && is_unread_control(ch))
     }
 
     pub(crate) fn reset(&mut self, quote: Quote, dialect: Dialect) {
@@ -301,7 +374,7 @@ impl<'a, L: SqlLookup> Lexer<'a, L> {
         }
     }
 
-    fn parse_dash(&mut self, pos: usize, cur: &mut Token) -> usize {
+    fn parse_dash<const CONTROL: bool>(&mut self, pos: usize, cur: &mut Token) -> usize {
         let s = self.s;
 
         // Five cases:
@@ -310,8 +383,13 @@ impl<'a, L: SqlLookup> Lexer<'a, L> {
         // 3) --[notwhite] in MySQL, not a comment but two unary operators
         // 4) --[notwhite] a comment for everyone else
         // 5) -[not dash]  '-' is a unary operator
+        // With `control_bytes_end_words` set, the unread control bytes are
+        // white here, as MySQL opens the comment on a control character too.
         let double_dash = s.get(pos + 1) == Some(&b'-');
-        if double_dash && s.get(pos + 2).is_none_or(|&next| is_white(next)) {
+        if double_dash
+            && s.get(pos + 2)
+                .is_none_or(|&next| is_white(next) || (CONTROL && is_unread_control(next)))
+        {
             self.parse_eol_comment(pos, cur)
         } else if double_dash && self.dialect == Dialect::Ansi {
             self.stats.comment_ddx += 1;
@@ -399,16 +477,16 @@ impl<'a, L: SqlLookup> Lexer<'a, L> {
     }
 
     /// `PostgreSQL`'s `E'escaped'` and `MySQL`'s `N'national'` strings.
-    fn parse_estring(&self, pos: usize, cur: &mut Token) -> usize {
+    fn parse_estring<const CONTROL: bool>(&self, pos: usize, cur: &mut Token) -> usize {
         let s = self.s;
         if pos + 2 >= s.len() || s[pos + 1] != b'\'' {
-            return self.parse_word(pos, cur);
+            return self.parse_word::<CONTROL>(pos, cur);
         }
         parse_string_core(s, pos, cur, b'\'', 2)
     }
 
     /// `U&'unicode'` strings.
-    fn parse_ustring(&self, pos: usize, cur: &mut Token) -> usize {
+    fn parse_ustring<const CONTROL: bool>(&self, pos: usize, cur: &mut Token) -> usize {
         let s = self.s;
         if pos + 2 < s.len() && s[pos + 1] == b'&' && s[pos + 2] == b'\'' {
             let end = self.parse_string(pos + 2, cur);
@@ -418,25 +496,25 @@ impl<'a, L: SqlLookup> Lexer<'a, L> {
             }
             end
         } else {
-            self.parse_word(pos, cur)
+            self.parse_word::<CONTROL>(pos, cur)
         }
     }
 
     /// Oracle's `q'[...]'` strings, `offset` bytes after `start`.
-    fn parse_qstring_core(&self, start: usize, offset: usize, cur: &mut Token) -> usize {
+    fn parse_qstring_core<const CONTROL: bool>(&self, start: usize, offset: usize, cur: &mut Token) -> usize {
         let s = self.s;
         let slen = s.len();
         let pos = start + offset;
 
         if pos >= slen || (s[pos] != b'q' && s[pos] != b'Q') || pos + 2 >= slen || s[pos + 1] != b'\'' {
-            return self.parse_word(start, cur);
+            return self.parse_word::<CONTROL>(start, cur);
         }
 
         let open = s[pos + 2];
         // Upstream compares a `char`, signed on its reference platform, so
         // bytes above 127 are rejected along with the control characters.
         if open.cast_signed() < 33 {
-            return self.parse_word(start, cur);
+            return self.parse_word::<CONTROL>(start, cur);
         }
         let close = match open {
             b'(' => b')',
@@ -462,31 +540,31 @@ impl<'a, L: SqlLookup> Lexer<'a, L> {
         }
     }
 
-    fn parse_qstring(&self, pos: usize, cur: &mut Token) -> usize {
-        self.parse_qstring_core(pos, 0, cur)
+    fn parse_qstring<const CONTROL: bool>(&self, pos: usize, cur: &mut Token) -> usize {
+        self.parse_qstring_core::<CONTROL>(pos, 0, cur)
     }
 
     /// `MySQL`'s `N'string'` or `Oracle`'s `nq'[...]'`.
-    fn parse_nqstring(&self, pos: usize, cur: &mut Token) -> usize {
+    fn parse_nqstring<const CONTROL: bool>(&self, pos: usize, cur: &mut Token) -> usize {
         let s = self.s;
         if pos + 2 < s.len() && s[pos + 1] == b'\'' {
-            return self.parse_estring(pos, cur);
+            return self.parse_estring::<CONTROL>(pos, cur);
         }
-        self.parse_qstring_core(pos, 1, cur)
+        self.parse_qstring_core::<CONTROL>(pos, 1, cur)
     }
 
     /// `b'0101'` and `x'ff'` literals: a number if every byte up to the
     /// closing quote is in `digits`, a plain word otherwise.
-    fn parse_radix_string(&self, pos: usize, cur: &mut Token, digits: &[bool; 256]) -> usize {
+    fn parse_radix_string<const CONTROL: bool>(&self, pos: usize, cur: &mut Token, digits: &[bool; 256]) -> usize {
         let s = self.s;
         let slen = s.len();
         if pos + 2 >= slen || s[pos + 1] != b'\'' {
-            return self.parse_word(pos, cur);
+            return self.parse_word::<CONTROL>(pos, cur);
         }
 
         let wlen = span(&s[pos + 2..], digits);
         if pos + 2 + wlen >= slen || s[pos + 2 + wlen] != b'\'' {
-            return self.parse_word(pos, cur);
+            return self.parse_word::<CONTROL>(pos, cur);
         }
         cur.assign(TokenType::Number, pos, &s[pos..pos + wlen + 3]);
         pos + wlen + 3
@@ -507,10 +585,11 @@ impl<'a, L: SqlLookup> Lexer<'a, L> {
         }
     }
 
-    fn parse_word(&self, pos: usize, cur: &mut Token) -> usize {
+    fn parse_word<const CONTROL: bool>(&self, pos: usize, cur: &mut Token) -> usize {
         let s = self.s;
+        let word_end = if CONTROL { &WORD_END_WITH_CONTROL } else { &WORD_END };
         let prefix_end = (pos + TOKEN_SIZE).min(s.len());
-        let prefix_len = cspan(&s[pos..prefix_end], &WORD_END);
+        let prefix_len = cspan(&s[pos..prefix_end], word_end);
         cur.assign(TokenType::Bareword, pos, &s[pos..pos + prefix_len]);
 
         // Look inside the word for '.' and '`': if what precedes one is a
@@ -533,7 +612,7 @@ impl<'a, L: SqlLookup> Lexer<'a, L> {
         // for the token buffer was truncated and is left a bareword.
         let wlen = prefix_len
             + if prefix_len == TOKEN_SIZE {
-                cspan(&s[pos + prefix_len..], &WORD_END)
+                cspan(&s[pos + prefix_len..], word_end)
             } else {
                 0
             };
@@ -554,7 +633,7 @@ impl<'a, L: SqlLookup> Lexer<'a, L> {
         end
     }
 
-    fn parse_var(&self, start: usize, cur: &mut Token) -> usize {
+    fn parse_var<const CONTROL: bool>(&self, start: usize, cur: &mut Token) -> usize {
         let s = self.s;
         let mut pos = start + 1;
 
@@ -581,12 +660,16 @@ impl<'a, L: SqlLookup> Lexer<'a, L> {
             _ => {},
         }
 
-        let xlen = cspan(&s[pos..], &VARIABLE_END);
+        let xlen = if CONTROL {
+            cspan(&s[pos..], &VARIABLE_END_WITH_CONTROL)
+        } else {
+            cspan(&s[pos..], &VARIABLE_END)
+        };
         cur.assign(TokenType::Variable, pos, &s[pos..pos + xlen]);
         pos + xlen
     }
 
-    fn parse_money(&self, pos: usize, cur: &mut Token) -> usize {
+    fn parse_money<const CONTROL: bool>(&self, pos: usize, cur: &mut Token) -> usize {
         let s = self.s;
         let slen = s.len();
 
@@ -599,7 +682,7 @@ impl<'a, L: SqlLookup> Lexer<'a, L> {
         let xlen = span(&s[pos + 1..], &MONEY_DIGITS);
         if xlen == 1 && s[pos + 1] == b'.' {
             // "$." is parsed as a word.
-            return self.parse_word(pos, cur);
+            return self.parse_word::<CONTROL>(pos, cur);
         }
         if xlen > 0 {
             cur.assign(TokenType::Number, pos, &s[pos..pos + 1 + xlen]);
@@ -649,7 +732,7 @@ impl<'a, L: SqlLookup> Lexer<'a, L> {
         }
     }
 
-    fn parse_number(&self, start: usize, cur: &mut Token) -> usize {
+    fn parse_number<const CONTROL: bool>(&self, start: usize, cur: &mut Token) -> usize {
         let s = self.s;
         let slen = s.len();
         let mut pos = start;
@@ -703,12 +786,15 @@ impl<'a, L: SqlLookup> Lexer<'a, L> {
         }
 
         // Oracle's float and double suffixes. "1.2f" at the end of input,
-        // before whitespace or ';' keeps the suffix; "1fUNION" is read as
-        // "1f UNION"; anything else ("123FROM") leaves it for the next token.
+        // before whitespace (with `CONTROL`, an unread control byte too) or ';'
+        // keeps the suffix; "1fUNION" is read as "1f UNION"; anything else
+        // ("123FROM") leaves it for the next token.
         if pos < slen && matches!(s[pos], b'd' | b'D' | b'f' | b'F') {
             let keeps_suffix = match s.get(pos + 1) {
                 None => true,
-                Some(&next) => is_white(next) || matches!(next, b';' | b'u' | b'U'),
+                Some(&next) => {
+                    is_white(next) || (CONTROL && is_unread_control(next)) || matches!(next, b';' | b'u' | b'U')
+                },
             };
             if keeps_suffix {
                 pos += 1;
@@ -731,6 +817,19 @@ impl<'a, L: SqlLookup> Lexer<'a, L> {
     /// handing them over by value is a good part of what tokenizing costs.
     #[inline]
     pub(crate) fn next_into(&mut self, cur: &mut Token) -> bool {
+        // Two copies of the scanners, chosen once per token, so that
+        // upstream's reading tests no flag in its loops: testing it there made
+        // long inputs a third slower (`scaling`'s `attack_after_whitespace`).
+        if self.control_bytes_end_words {
+            self.next_into_with::<true>(cur)
+        } else {
+            self.next_into_with::<false>(cur)
+        }
+    }
+
+    /// [`Self::next_into`], with `CONTROL` for `control_bytes_end_words`.
+    #[inline]
+    fn next_into_with<const CONTROL: bool>(&mut self, cur: &mut Token) -> bool {
         let s = self.s;
         *cur = Token::default();
 
@@ -754,22 +853,22 @@ impl<'a, L: SqlLookup> Lexer<'a, L> {
                 Parser::Other => self.parse_other(pos, cur),
                 Parser::Char(ty) => self.parse_char(pos, cur, ty),
                 Parser::Hash => self.parse_hash(pos, cur),
-                Parser::Dash => self.parse_dash(pos, cur),
+                Parser::Dash => self.parse_dash::<CONTROL>(pos, cur),
                 Parser::Slash => self.parse_slash(pos, cur),
                 Parser::Backslash => self.parse_backslash(pos, cur),
                 Parser::String => self.parse_string(pos, cur),
-                Parser::Word => self.parse_word(pos, cur),
-                Parser::Var => self.parse_var(pos, cur),
-                Parser::Number => self.parse_number(pos, cur),
+                Parser::Word => self.parse_word::<CONTROL>(pos, cur),
+                Parser::Var => self.parse_var::<CONTROL>(pos, cur),
+                Parser::Number => self.parse_number::<CONTROL>(pos, cur),
                 Parser::Tick => self.parse_tick(pos, cur),
-                Parser::Ustring => self.parse_ustring(pos, cur),
-                Parser::Qstring => self.parse_qstring(pos, cur),
-                Parser::Nqstring => self.parse_nqstring(pos, cur),
-                Parser::Xstring => self.parse_radix_string(pos, cur, &HEX_DIGITS),
-                Parser::Bstring => self.parse_radix_string(pos, cur, &BINARY_DIGITS),
-                Parser::Estring => self.parse_estring(pos, cur),
+                Parser::Ustring => self.parse_ustring::<CONTROL>(pos, cur),
+                Parser::Qstring => self.parse_qstring::<CONTROL>(pos, cur),
+                Parser::Nqstring => self.parse_nqstring::<CONTROL>(pos, cur),
+                Parser::Xstring => self.parse_radix_string::<CONTROL>(pos, cur, &HEX_DIGITS),
+                Parser::Bstring => self.parse_radix_string::<CONTROL>(pos, cur, &BINARY_DIGITS),
+                Parser::Estring => self.parse_estring::<CONTROL>(pos, cur),
                 Parser::Bword => self.parse_bword(pos, cur),
-                Parser::Money => self.parse_money(pos, cur),
+                Parser::Money => self.parse_money::<CONTROL>(pos, cur),
             };
 
             if cur.ty != TokenType::Null {
@@ -823,5 +922,126 @@ mod tests {
             assert_eq!(dot.pos, index * 4 + 3);
             assert_eq!(dot.value(), b".");
         }
+    }
+
+    /// The token types of `input`, with `control_bytes_end_words` set as given.
+    fn kinds(input: &[u8], dialect: Dialect, control_bytes_end_words: bool) -> Vec<TokenType> {
+        let mut lexer = Lexer::new(input, Quote::None, dialect);
+        lexer.control_bytes_end_words = control_bytes_end_words;
+        lexer.map(|token| token.ty).collect()
+    }
+
+    #[test]
+    fn control_tables_add_exactly_the_unread_control_bytes() {
+        for byte in 0..=u8::MAX {
+            let at = usize::from(byte);
+            assert_eq!(
+                WORD_END_WITH_CONTROL[at],
+                WORD_END[at] || is_unread_control(byte),
+                "{byte:#04x}"
+            );
+            assert_eq!(
+                VARIABLE_END_WITH_CONTROL[at],
+                VARIABLE_END[at] || is_unread_control(byte),
+                "{byte:#04x}"
+            );
+            // The bytes skipped as white space before a token that a word reads
+            // on through, but for 0x7F.
+            let unread = Parser::for_byte(byte) == Parser::White && !WORD_END[at] && byte != 0x7F;
+            assert_eq!(has_unread_control_byte(&[byte]), unread, "{byte:#04x}");
+        }
+        assert!(!has_unread_control_byte(b""));
+        assert!(!has_unread_control_byte(b"1 or\t1=1\r\n\x7f\0\xa0"));
+        assert!(has_unread_control_byte(b"plain text\x1f"));
+    }
+
+    #[test]
+    fn control_byte_scan_finds_every_byte_in_and_after_whole_chunks() {
+        // Two whole 64-byte chunks and a remainder of two: each byte value at
+        // the edges of each part, in a filler that holds none of them.
+        let mut input = [b'a'; 130];
+        for byte in 0..=u8::MAX {
+            for at in [0, 1, 62, 63, 64, 127, 128, 129] {
+                input[at] = byte;
+                assert_eq!(
+                    has_unread_control_byte(&input),
+                    is_unread_control(byte),
+                    "{byte:#04x} at {at}"
+                );
+                input[at] = b'a';
+            }
+        }
+        // Only whole chunks, and a chunk holding every other byte value.
+        assert!(has_unread_control_byte(&[[b'a'; 127].as_slice(), b"\x1f"].concat()));
+        let others: Vec<u8> = (0..=u8::MAX).filter(|&byte| !is_unread_control(byte)).collect();
+        assert!(others.len() > 64);
+        assert!(!has_unread_control_byte(&others));
+    }
+
+    #[test]
+    fn unread_control_bytes_are_blanks_only_when_set() {
+        let spaced = kinds(b"1 or 1=1", Dialect::Ansi, false);
+        for byte in 0x01..=0x1F {
+            let input = [b"1".as_slice(), &[byte], b"or", &[byte], b"1=1"].concat();
+            // Set, every one of them ends the word as a space does.
+            assert_eq!(kinds(&input, Dialect::Ansi, true), spaced, "{byte:#04x}");
+            // Upstream reads on through those that are not white space.
+            assert_eq!(
+                kinds(&input, Dialect::Ansi, false) == spaced,
+                is_white(byte),
+                "{byte:#04x}"
+            );
+        }
+        assert_eq!(
+            kinds(b"1\x01or\x011=1", Dialect::Ansi, false),
+            [
+                TokenType::Number,
+                TokenType::Bareword,
+                TokenType::Operator,
+                TokenType::Number
+            ]
+        );
+
+        // A variable, a MySQL "--" comment and a float suffix read them as a
+        // space too.
+        for (input, spaced, dialect) in [
+            (b"@x\x1for\x1f1".as_slice(), b"@x or 1".as_slice(), Dialect::Ansi),
+            (b"--\x01x", b"-- x", Dialect::Mysql),
+            (b"1f\x0eunion", b"1f union", Dialect::Ansi),
+        ] {
+            assert_eq!(
+                kinds(input, dialect, true),
+                kinds(spaced, dialect, false),
+                "{}",
+                input.escape_ascii()
+            );
+            assert_ne!(
+                kinds(input, dialect, false),
+                kinds(spaced, dialect, false),
+                "{}",
+                input.escape_ascii()
+            );
+        }
+
+        // Neither 0x7F nor the body of a string changes.
+        for input in [b"1\x7for\x7f1=1".as_slice(), b"'a\x01b' x"] {
+            assert_eq!(
+                kinds(input, Dialect::Ansi, true),
+                kinds(input, Dialect::Ansi, false),
+                "{}",
+                input.escape_ascii()
+            );
+        }
+        let string = Lexer::new(b"'a\x01b'", Quote::None, Dialect::Ansi).next();
+        assert_eq!(string.as_ref().map(Token::value), Some(b"a\x01b".as_slice()));
+    }
+
+    #[test]
+    fn reset_keeps_control_bytes_end_words() {
+        let mut lexer = Lexer::new(b"or\x01x", Quote::None, Dialect::Ansi);
+        lexer.control_bytes_end_words = true;
+        lexer.reset(Quote::None, Dialect::Mysql);
+        assert!(lexer.control_bytes_end_words);
+        assert_eq!(lexer.next().map(|token| token.ty), Some(TokenType::LogicOperator));
     }
 }
