@@ -42,8 +42,6 @@ const (
 	modeHealthOnly runMode = "health-only"
 )
 
-var serverLogfile string
-
 func parseMode(value string) (runMode, error) {
 	switch mode := runMode(value); mode {
 	case modeConformance, modeHealthOnly:
@@ -159,7 +157,6 @@ func startServer(opts options) (*Server, func(), error) {
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to create audit directory: %w", err)
 	}
-	serverLogfile = filepath.Join(auditDir, "audit.log")
 	cleanupDir := func() {
 		if err := os.RemoveAll(auditDir); err != nil {
 			fmt.Fprintf(os.Stderr, "failed to remove audit directory %s: %v\n", auditDir, err)
@@ -169,7 +166,7 @@ func startServer(opts options) (*Server, func(), error) {
 	fmt.Println("Starting FTW server...")
 	server := &Server{
 		port:          serverPort,
-		logfile:       serverLogfile,
+		logfile:       filepath.Join(auditDir, "audit.log"),
 		rulesFile:     opts.rulesFile,
 		strict:        opts.mode == modeConformance,
 		expectedRules: opts.expectedRules,
@@ -341,7 +338,7 @@ func stopRedirects(_ *http.Request, _ []*http.Request) error {
 }
 
 // createFTWConfig creates the FTW configuration in memory (no file I/O)
-func createFTWConfig() string {
+func createFTWConfig(logfile string) string {
 	return fmt.Sprintf(`# Auto-generated FTW configuration for coraza-rs
 logfile: %s
 logmarkerheadername: X-CRS-Test
@@ -350,7 +347,7 @@ testoverride:
     dest_addr: "127.0.0.1"
     port: %d
 mode: "default"
-`, serverLogfile, serverPort)
+`, logfile, serverPort)
 }
 
 // inventory is the complete set of FTW files below the configured directory.
@@ -366,18 +363,19 @@ func (inv inventory) selectFiles(maxFiles int) inventory {
 	if maxFiles <= 0 || maxFiles >= len(inv.TestFiles) {
 		return inv
 	}
-	selected := inv
-	selected.TestFiles = inv.TestFiles[:maxFiles]
-	selected.Files = len(selected.TestFiles)
-	selected.Tests = 0
-	selected.Stages = 0
-	for _, ftwTest := range selected.TestFiles {
-		selected.Tests += len(ftwTest.Tests)
+	return countInventory(inv.TestFiles[:maxFiles])
+}
+
+// countInventory counts the files, test cases and stages of testFiles.
+func countInventory(testFiles []*test.FTWTest) inventory {
+	inv := inventory{Files: len(testFiles), TestFiles: testFiles}
+	for _, ftwTest := range testFiles {
+		inv.Tests += len(ftwTest.Tests)
 		for _, testCase := range ftwTest.Tests {
-			selected.Stages += len(testCase.Stages)
+			inv.Stages += len(testCase.Stages)
 		}
 	}
-	return selected
+	return inv
 }
 
 func isYAMLTest(path string) bool {
@@ -423,14 +421,7 @@ func loadInventory(testDir string) (inventory, error) {
 		return inventory{}, fmt.Errorf("test directory %q contains no FTW YAML tests", testDir)
 	}
 
-	inv := inventory{Files: len(testFiles), TestFiles: testFiles}
-	for _, ftwTest := range testFiles {
-		inv.Tests += len(ftwTest.Tests)
-		for _, testCase := range ftwTest.Tests {
-			inv.Stages += len(testCase.Stages)
-		}
-	}
-	return inv, nil
+	return countInventory(testFiles), nil
 }
 
 // runConformance executes the strict run and always writes a result manifest.
@@ -505,7 +496,7 @@ func executeConformance(opts options, server *Server, manifest *resultManifest) 
 	fmt.Printf("Server rules loaded: %d\n", serverInventory.RulesLoaded)
 
 	out := output.NewOutput("normal", os.Stdout)
-	res, err := runFTWTests(selected.TestFiles, out)
+	res, err := runFTWTests(selected.TestFiles, out, server.logfile)
 	if err != nil {
 		return err
 	}
@@ -554,10 +545,10 @@ func executeConformance(opts options, server *Server, manifest *resultManifest) 
 }
 
 // runFTWTests executes the selected files using go-ftw.
-func runFTWTests(tests []*test.FTWTest, out *output.Output) (*runner.TestRunContext, error) {
+func runFTWTests(tests []*test.FTWTest, out *output.Output, logfile string) (*runner.TestRunContext, error) {
 	zerolog.SetGlobalLevel(zerolog.InfoLevel)
 
-	cfg, err := config.NewConfigFromString(createFTWConfig())
+	cfg, err := config.NewConfigFromString(createFTWConfig(logfile))
 	if err != nil {
 		return nil, fmt.Errorf("failed to load config: %w", err)
 	}

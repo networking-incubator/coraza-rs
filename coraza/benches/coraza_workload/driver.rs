@@ -19,6 +19,7 @@
 
 use std::{
     collections::BTreeMap,
+    fmt::Write as _,
     fs,
     io::Write as _,
     path::{Component, Path, PathBuf},
@@ -109,8 +110,8 @@ pub(crate) struct Header {
 pub(crate) struct Request {
     /// Request method.
     pub(crate) method: String,
-    /// Original request target bytes, before any normalization.
-    pub(crate) uri: Vec<u8>,
+    /// Original request target, before any normalization; the Rust public API takes text.
+    pub(crate) uri: String,
     /// Request protocol, for example `HTTP/1.1`.
     pub(crate) protocol: String,
     /// Ordered header occurrences, repeats included.
@@ -170,9 +171,9 @@ pub(crate) struct PhaseCall {
     pub(crate) chunk_index: Option<usize>,
 }
 
-/// One expected rule match.
-#[derive(Debug)]
-pub(crate) struct ExpectedMatch {
+/// One rule match, expected by a case or observed from a transaction.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Match {
     /// Matched rule ID.
     pub(crate) rule_id: i32,
     /// Phase in which the rule matched.
@@ -198,9 +199,9 @@ pub(crate) struct ExpectedInterruption {
     pub(crate) data: Vec<u8>,
 }
 
-/// One expected capture value.
-#[derive(Debug)]
-pub(crate) struct ExpectedCapture {
+/// One TX capture value, expected by a case or observed from a transaction.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Capture {
     /// TX capture index, from 0 through 9.
     pub(crate) index: usize,
     /// Captured bytes.
@@ -212,6 +213,8 @@ pub(crate) struct ExpectedCapture {
 pub(crate) struct ExpectedCollection {
     /// Variable name.
     pub(crate) variable: String,
+    /// The variable name parsed once at load.
+    pub(crate) rule_variable: RuleVariable,
     /// Collection key when the variable is keyed.
     pub(crate) key: Option<String>,
     /// Expected value bytes.
@@ -222,11 +225,11 @@ pub(crate) struct ExpectedCollection {
 #[derive(Debug)]
 pub(crate) struct Expected {
     /// Ordered rule matches.
-    pub(crate) matches: Vec<ExpectedMatch>,
+    pub(crate) matches: Vec<Match>,
     /// Effective interruptions; the engine exposes at most one.
     pub(crate) interruptions: Vec<ExpectedInterruption>,
     /// TX captures in index order.
-    pub(crate) captures: Vec<ExpectedCapture>,
+    pub(crate) captures: Vec<Capture>,
     /// Named TX score values.
     pub(crate) scores: BTreeMap<String, i64>,
     /// Named engine flag values.
@@ -283,21 +286,6 @@ pub(crate) struct TimingCase {
     pub(crate) samples_ns: Vec<u64>,
 }
 
-/// One observed rule match.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct OutcomeMatch {
-    /// Matched rule ID.
-    pub(crate) rule_id: i32,
-    /// Phase in which the match was first observed.
-    pub(crate) phase: u8,
-    /// Variable name of the matched value.
-    pub(crate) variable: String,
-    /// Collection key when the variable is keyed.
-    pub(crate) key: Option<String>,
-    /// Matched value bytes.
-    pub(crate) value: Vec<u8>,
-}
-
 /// One observed effective interruption.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct OutcomeInterruption {
@@ -309,15 +297,6 @@ pub(crate) struct OutcomeInterruption {
     pub(crate) status: u16,
     /// Action data text.
     pub(crate) data: String,
-}
-
-/// One observed capture value.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct OutcomeCapture {
-    /// TX capture index.
-    pub(crate) index: usize,
-    /// Captured bytes.
-    pub(crate) value: Vec<u8>,
 }
 
 /// One observed collection value requested by the case.
@@ -336,10 +315,10 @@ pub(crate) struct OutcomeCollection {
 pub(crate) struct Outcome {
     /// Effective interruption, if any.
     pub(crate) interruption: Option<OutcomeInterruption>,
-    /// Ordered rule matches.
-    pub(crate) matches: Vec<OutcomeMatch>,
+    /// Ordered rule matches, each tagged with the phase in which it was first observed.
+    pub(crate) matches: Vec<Match>,
     /// TX captures in index order.
-    pub(crate) captures: Vec<OutcomeCapture>,
+    pub(crate) captures: Vec<Capture>,
     /// Named TX score values requested by the case.
     pub(crate) scores: BTreeMap<String, i64>,
     /// Named engine flag values.
@@ -479,21 +458,16 @@ fn relative_path(text: &str, context: &str) -> Result<PathBuf, DriverError> {
 
 /// Returns the lower-case hexadecimal SHA-256 of `bytes`.
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
     let mut text = String::with_capacity(64);
-    for byte in digest {
-        for shift in [4_u32, 0] {
-            if let Some(digit) = char::from_digit((u32::from(byte) >> shift) & 0x0F, 16) {
-                text.push(digit);
-            }
-        }
+    for byte in Sha256::digest(bytes) {
+        write!(text, "{byte:02x}").unwrap_or_default();
     }
     text
 }
 
-/// Returns true for a lower-case SHA-256 hex string.
-fn is_sha256(text: &str) -> bool {
-    text.len() == 64
+/// Returns true for a lower-case hex string of exactly `len` characters.
+fn is_lower_hex(text: &str, len: usize) -> bool {
+    text.len() == len
         && text
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
@@ -543,7 +517,7 @@ fn resolve_fixture(
     let data = fs::read(&path)
         .map_err(|error| DriverError::Load(format!("{context} cannot read fixture {}: {error}", path.display())))?;
     let declared = string_field(object, "sha256", context)?;
-    if !is_sha256(declared) {
+    if !is_lower_hex(declared, 64) {
         return Err(DriverError::Load(format!("{context} fixture hash is malformed")));
     }
     let actual = sha256_hex(&data);
@@ -690,11 +664,7 @@ fn parse_reference(value: &Value, context: &str) -> Result<(), DriverError> {
     }
     for field in ["go_commit", "rust_commit"] {
         let commit = string_field(reference, field, context)?;
-        let valid = commit.len() == 40
-            && commit
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
-        if !valid {
+        if !is_lower_hex(commit, 40) {
             return Err(DriverError::Load(format!(
                 "{context} reference {field} is not a 40-character hex commit"
             )));
@@ -705,7 +675,8 @@ fn parse_reference(value: &Value, context: &str) -> Result<(), DriverError> {
 
 /// Parses connection metadata.
 fn parse_connection(value: &Value, context: &str) -> Result<Connection, DriverError> {
-    let object = as_object(value, &format!("{context} connection"))?;
+    let connection_context = format!("{context} connection");
+    let object = as_object(value, &connection_context)?;
     unknown_fields(
         object,
         &[
@@ -716,19 +687,19 @@ fn parse_connection(value: &Value, context: &str) -> Result<Connection, DriverEr
             "tls",
             "tls_version",
         ],
-        &format!("{context} connection"),
+        &connection_context,
     )?;
-    let _tls = bool_field(object, "tls", &format!("{context} connection"))?;
-    let _tls_version = optional_string_field(object, "tls_version", &format!("{context} connection"))?;
+    let _tls = bool_field(object, "tls", &connection_context)?;
+    let _tls_version = optional_string_field(object, "tls_version", &connection_context)?;
     Ok(Connection {
-        remote_addr: string_field(object, "remote_addr", &format!("{context} connection"))?.to_owned(),
+        remote_addr: string_field(object, "remote_addr", &connection_context)?.to_owned(),
         remote_port: to_u16(
-            unsigned_field(object, "remote_port", &format!("{context} connection"))?,
+            unsigned_field(object, "remote_port", &connection_context)?,
             &format!("{context} remote_port"),
         )?,
-        local_addr: string_field(object, "local_addr", &format!("{context} connection"))?.to_owned(),
+        local_addr: string_field(object, "local_addr", &connection_context)?.to_owned(),
         local_port: to_u16(
-            unsigned_field(object, "local_port", &format!("{context} connection"))?,
+            unsigned_field(object, "local_port", &connection_context)?,
             &format!("{context} local_port"),
         )?,
     })
@@ -799,8 +770,8 @@ fn parse_request(
     context: &str,
     first_fixture: &mut Option<String>,
 ) -> Result<Request, DriverError> {
-    let object = as_object(value, &format!("{context} request"))?;
     let request_context = format!("{context} request");
+    let object = as_object(value, &request_context)?;
     unknown_fields(
         object,
         &["method", "uri", "protocol", "headers", "body", "chunks"],
@@ -819,7 +790,7 @@ fn parse_request(
         &request_context,
     )?;
     track_fixture(uri.fixture_sha256, first_fixture);
-    std::str::from_utf8(&uri.bytes).map_err(|error| {
+    let uri = String::from_utf8(uri.bytes).map_err(|error| {
         DriverError::Load(format!(
             "{request_context} URI is not UTF-8; the Rust public API requires text: {error}"
         ))
@@ -843,7 +814,7 @@ fn parse_request(
     )?;
     Ok(Request {
         method: method.to_owned(),
-        uri: uri.bytes,
+        uri,
         protocol: protocol.to_owned(),
         headers,
         body: body.bytes,
@@ -858,8 +829,8 @@ fn parse_response(
     context: &str,
     first_fixture: &mut Option<String>,
 ) -> Result<Response, DriverError> {
-    let object = as_object(value, &format!("{context} response"))?;
     let response_context = format!("{context} response");
+    let object = as_object(value, &response_context)?;
     unknown_fields(
         object,
         &["status", "protocol", "headers", "body", "chunks"],
@@ -906,8 +877,8 @@ fn parse_processor(
     context: &str,
     first_fixture: &mut Option<String>,
 ) -> Result<String, DriverError> {
-    let object = as_object(value, &format!("{context} processor"))?;
     let processor_context = format!("{context} processor");
+    let object = as_object(value, &processor_context)?;
     unknown_fields(
         object,
         &[
@@ -968,8 +939,7 @@ fn parse_phase_calls(
         let object = as_object(item, &item_context)?;
         unknown_fields(object, &["call", "phase", "chunk_index"], &item_context)?;
         let name = string_field(object, "call", &item_context)?;
-        let phase = to_u16(unsigned_field(object, "phase", &item_context)?, &item_context)?;
-        let phase = u8::try_from(phase)
+        let phase = u8::try_from(unsigned_field(object, "phase", &item_context)?)
             .map_err(|error| DriverError::Load(format!("{item_context} phase is out of range: {error}")))?;
         let chunk_index = optional_unsigned_field(object, "chunk_index", &item_context)?
             .map(|value| to_usize(value, &item_context))
@@ -1059,8 +1029,8 @@ fn canonical_calls(request: &Request, response: &Response) -> Vec<PhaseCall> {
 
 /// Parses the expected outcome and rejects parts the Rust driver cannot observe.
 fn parse_expected(value: &Value, corpus_root: &Path, context: &str) -> Result<Expected, DriverError> {
-    let object = as_object(value, &format!("{context} expected"))?;
     let expected_context = format!("{context} expected");
+    let object = as_object(value, &expected_context)?;
     unknown_fields(
         object,
         &[
@@ -1101,18 +1071,12 @@ fn parse_expected(value: &Value, corpus_root: &Path, context: &str) -> Result<Ex
         corpus_root,
         &expected_context,
     )?;
-    let audit = as_object(
-        required(object, "audit", &expected_context)?,
-        &format!("{expected_context} audit"),
-    )?;
-    unknown_fields(
-        audit,
-        &["required", "parts", "entries"],
-        &format!("{expected_context} audit"),
-    )?;
-    let required_audit = bool_field(audit, "required", &format!("{expected_context} audit"))?;
-    string_field(audit, "parts", &format!("{expected_context} audit"))?;
-    let entries = unsigned_field(audit, "entries", &format!("{expected_context} audit"))?;
+    let audit_context = format!("{expected_context} audit");
+    let audit = as_object(required(object, "audit", &expected_context)?, &audit_context)?;
+    unknown_fields(audit, &["required", "parts", "entries"], &audit_context)?;
+    let required_audit = bool_field(audit, "required", &audit_context)?;
+    string_field(audit, "parts", &audit_context)?;
+    let entries = unsigned_field(audit, "entries", &audit_context)?;
     if required_audit || entries != 0 {
         return Err(DriverError::Load(format!(
             "{expected_context} audit required={required_audit} entries={entries} is not supported by the Rust driver; the common subset uses required=false, entries=0"
@@ -1129,7 +1093,7 @@ fn parse_expected(value: &Value, corpus_root: &Path, context: &str) -> Result<Ex
 }
 
 /// Parses expected matches.
-fn parse_expected_matches(value: &Value, corpus_root: &Path, context: &str) -> Result<Vec<ExpectedMatch>, DriverError> {
+fn parse_expected_matches(value: &Value, corpus_root: &Path, context: &str) -> Result<Vec<Match>, DriverError> {
     let mut matches = Vec::new();
     for (index, item) in as_array(value, &format!("{context} matches"))?.iter().enumerate() {
         let item_context = format!("{context} match {index}");
@@ -1138,8 +1102,7 @@ fn parse_expected_matches(value: &Value, corpus_root: &Path, context: &str) -> R
         let rule_id = required(object, "rule_id", &item_context)?
             .as_i64()
             .ok_or_else(|| DriverError::Load(format!("{item_context} rule_id is not an integer")))?;
-        let phase = to_u16(unsigned_field(object, "phase", &item_context)?, &item_context)?;
-        let phase = u8::try_from(phase)
+        let phase = u8::try_from(unsigned_field(object, "phase", &item_context)?)
             .map_err(|error| DriverError::Load(format!("{item_context} phase is out of range: {error}")))?;
         if !(1..=5).contains(&phase) {
             return Err(DriverError::Load(format!("{item_context} phase is out of range")));
@@ -1147,7 +1110,7 @@ fn parse_expected_matches(value: &Value, corpus_root: &Path, context: &str) -> R
         let variable = string_field(object, "variable", &item_context)?;
         let key = optional_string_field(object, "key", &item_context)?;
         let value = resolve_bytes(required(object, "value", &item_context)?, corpus_root, &item_context)?;
-        matches.push(ExpectedMatch {
+        matches.push(Match {
             rule_id: to_i32(rule_id, &format!("{item_context} rule_id"))?,
             phase,
             variable: variable.to_owned(),
@@ -1191,11 +1154,7 @@ fn parse_expected_interruptions(
 }
 
 /// Parses expected captures.
-fn parse_expected_captures(
-    value: &Value,
-    corpus_root: &Path,
-    context: &str,
-) -> Result<Vec<ExpectedCapture>, DriverError> {
+fn parse_expected_captures(value: &Value, corpus_root: &Path, context: &str) -> Result<Vec<Capture>, DriverError> {
     let mut captures = Vec::new();
     for (position, item) in as_array(value, &format!("{context} captures"))?.iter().enumerate() {
         let item_context = format!("{context} capture {position}");
@@ -1216,7 +1175,7 @@ fn parse_expected_captures(
                 "{item_context} value is empty; an empty capture cannot be distinguished from an absent one"
             )));
         }
-        captures.push(ExpectedCapture {
+        captures.push(Capture {
             index,
             value: value.bytes,
         });
@@ -1265,13 +1224,14 @@ fn parse_expected_collections(
         if variable.is_empty() {
             return Err(DriverError::Load(format!("{item_context} variable is empty")));
         }
-        variable
+        let rule_variable = variable
             .parse::<RuleVariable>()
             .map_err(|error| DriverError::Load(format!("{item_context}: {error}")))?;
         let key = optional_string_field(object, "key", &item_context)?;
         let value = resolve_bytes(required(object, "value", &item_context)?, corpus_root, &item_context)?;
         collections.push(ExpectedCollection {
             variable: variable.to_owned(),
+            rule_variable,
             key,
             value: value.bytes,
         });
@@ -1288,7 +1248,7 @@ fn check_fixture_sha(
     context: &str,
 ) -> Result<(), DriverError> {
     let declared = string_field(case, "fixture_sha256", context)?;
-    if !is_sha256(declared) {
+    if !is_lower_hex(declared, 64) {
         return Err(DriverError::Load(format!("{context} fixture_sha256 is malformed")));
     }
     let expected = if let Some(hash) = first_fixture {
@@ -1356,7 +1316,7 @@ pub(crate) fn load_workload(root: &Path) -> Result<Workload, DriverError> {
             )));
         }
         let declared = string_field(entry, "sha256", &entry_context)?;
-        if !is_sha256(declared) {
+        if !is_lower_hex(declared, 64) {
             return Err(DriverError::Load(format!("{entry_context} sha256 is malformed")));
         }
         let case_path = root.join(&path);
@@ -1402,15 +1362,9 @@ fn compile_policy(sec_lang: &str, case_id: &str) -> Result<Waf, DriverError> {
 /// Runs one case through the public transaction lifecycle.
 pub(crate) fn run_case(prepared: &PreparedCase) -> Result<Outcome, DriverError> {
     let case = &prepared.case;
-    let uri = std::str::from_utf8(&case.request.uri).map_err(|error| {
-        DriverError::Run(format!(
-            "case {} request URI is not UTF-8; the Rust public API requires text: {error}",
-            case.case_id
-        ))
-    })?;
     let mut matches = Vec::new();
     let mut seen = 0_usize;
-    let transaction = drive_lifecycle(prepared, uri, |transaction, phase| {
+    let transaction = drive_lifecycle(prepared, |transaction, phase| {
         absorb_matches(transaction, phase, &mut seen, &mut matches);
     })?;
     let interruption = transaction.interruption().map(|value| OutcomeInterruption {
@@ -1420,14 +1374,13 @@ pub(crate) fn run_case(prepared: &PreparedCase) -> Result<Outcome, DriverError> 
         data: value.data.clone(),
     });
     let scores = read_scores(&transaction, &case.expected.scores, &case.case_id)?;
-    let collections = read_collections(&transaction, &case.expected.collections, &case.case_id)?;
     Ok(Outcome {
         interruption,
         matches,
         captures: read_captures(&transaction),
         scores,
         flags: read_flags(&transaction, &case.expected.flags),
-        collections,
+        collections: read_collections(&transaction, &case.expected.collections),
     })
 }
 
@@ -1438,7 +1391,6 @@ pub(crate) fn run_case(prepared: &PreparedCase) -> Result<Outcome, DriverError> 
 /// and logging always runs. The transaction is returned boxed.
 fn drive_lifecycle(
     prepared: &PreparedCase,
-    uri: &str,
     mut after_call: impl FnMut(&Transaction, u8),
 ) -> Result<Box<Transaction>, DriverError> {
     let case = &prepared.case;
@@ -1448,7 +1400,7 @@ fn drive_lifecycle(
     let mut transaction = Box::new(prepared.waf.new_transaction_with_id(case.case_id.clone()));
     let mut logging_ran = false;
     for call in &case.phase_calls {
-        drive_call(&mut transaction, case, uri, call)?;
+        drive_call(&mut transaction, case, call)?;
         after_call(&transaction, call.phase);
         if call.call == Call::ProcessLogging {
             logging_ran = true;
@@ -1467,7 +1419,7 @@ fn drive_lifecycle(
 }
 
 /// Executes one lifecycle call.
-fn drive_call(transaction: &mut Transaction, case: &Case, uri: &str, call: &PhaseCall) -> Result<(), DriverError> {
+fn drive_call(transaction: &mut Transaction, case: &Case, call: &PhaseCall) -> Result<(), DriverError> {
     match call.call {
         Call::ProcessConnection => {
             transaction.set_remote_addr(&case.connection.remote_addr);
@@ -1475,7 +1427,7 @@ fn drive_call(transaction: &mut Transaction, case: &Case, uri: &str, call: &Phas
             transaction.set_server_addr(&case.connection.local_addr);
             transaction.set_server_port(case.connection.local_port);
         },
-        Call::ProcessUri => transaction.process_uri(uri, &case.request.method, &case.request.protocol),
+        Call::ProcessUri => transaction.process_uri(&case.request.uri, &case.request.method, &case.request.protocol),
         Call::ProcessRequestHeaders => {
             for header in &case.request.headers {
                 transaction.add_request_header(&header.name, &header.value);
@@ -1514,10 +1466,10 @@ fn drive_call(transaction: &mut Transaction, case: &Case, uri: &str, call: &Phas
 }
 
 /// Appends matches observed since the previous call, tagged with the call's phase.
-fn absorb_matches(transaction: &Transaction, phase: u8, seen: &mut usize, matches: &mut Vec<OutcomeMatch>) {
+fn absorb_matches(transaction: &Transaction, phase: u8, seen: &mut usize, matches: &mut Vec<Match>) {
     for matched in transaction.matched_rules().iter().skip(*seen) {
         for data in &matched.matches {
-            matches.push(OutcomeMatch {
+            matches.push(Match {
                 rule_id: matched.rule_id(),
                 phase,
                 variable: data.variable.name().to_owned(),
@@ -1534,7 +1486,7 @@ fn absorb_matches(transaction: &Transaction, phase: u8, seen: &mut usize, matche
 }
 
 /// Reads TX captures 0 through 9.
-fn read_captures(transaction: &Transaction) -> Vec<OutcomeCapture> {
+fn read_captures(transaction: &Transaction) -> Vec<Capture> {
     let Some(VariableCollection::Map(map)) = transaction.collection(RuleVariable::TX) else {
         return Vec::new();
     };
@@ -1542,7 +1494,7 @@ fn read_captures(transaction: &Transaction) -> Vec<OutcomeCapture> {
     for index in 0..=MAX_CAPTURE_INDEX {
         // Go seeds TX 0..10 with empty strings, so an empty slot is not a capture.
         if let Some(value) = map.first(index.to_string()).filter(|value| !value.is_empty()) {
-            captures.push(OutcomeCapture {
+            captures.push(Capture {
                 index,
                 value: value.to_vec(),
             });
@@ -1586,18 +1538,10 @@ fn read_scores(
 }
 
 /// Reads the collection values named by the case.
-fn read_collections(
-    transaction: &Transaction,
-    expected: &[ExpectedCollection],
-    case_id: &str,
-) -> Result<Vec<OutcomeCollection>, DriverError> {
+fn read_collections(transaction: &Transaction, expected: &[ExpectedCollection]) -> Vec<OutcomeCollection> {
     let mut collections = Vec::new();
     for item in expected {
-        let variable = item
-            .variable
-            .parse::<RuleVariable>()
-            .map_err(|error| DriverError::Load(format!("case {case_id}: {error}")))?;
-        let value = match (transaction.collection(variable), &item.key) {
+        let value = match (transaction.collection(item.rule_variable), &item.key) {
             (Some(VariableCollection::Single(single)), None) => Some(single.get_bytes().to_vec()),
             (Some(VariableCollection::Map(map)), Some(key)) => map.first(key).map(<[u8]>::to_vec),
             (Some(VariableCollection::Names(_, map)), Some(key)) => {
@@ -1611,7 +1555,7 @@ fn read_collections(
             value,
         });
     }
-    Ok(collections)
+    collections
 }
 
 /// Parses and bounds the `--iterations` value.
@@ -1642,16 +1586,10 @@ pub(crate) fn parse_iterations(text: &str) -> Result<usize, DriverError> {
 pub(crate) fn run_timing(workload: &Workload, iterations: usize) -> Result<Vec<TimingCase>, DriverError> {
     let mut cases = Vec::with_capacity(workload.cases.len());
     for prepared in &workload.cases {
-        let uri = std::str::from_utf8(&prepared.case.request.uri).map_err(|error| {
-            DriverError::Run(format!(
-                "case {} request URI is not UTF-8; the Rust public API requires text: {error}",
-                prepared.case.case_id
-            ))
-        })?;
         let mut samples_ns = Vec::with_capacity(iterations);
         for _ in 0..iterations {
             let start = Instant::now();
-            run_timed_transaction(prepared, uri)?;
+            drop(drive_lifecycle(prepared, |_, _| {})?);
             let elapsed = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
             samples_ns.push(elapsed);
         }
@@ -1661,13 +1599,6 @@ pub(crate) fn run_timing(workload: &Workload, iterations: usize) -> Result<Vec<T
         });
     }
     Ok(cases)
-}
-
-/// Drives and closes one fresh transaction; the caller times the call.
-fn run_timed_transaction(prepared: &PreparedCase, uri: &str) -> Result<(), DriverError> {
-    let transaction = drive_lifecycle(prepared, uri, |_, _| {})?;
-    drop(transaction);
-    Ok(())
 }
 
 /// Builds the timing document defined by the coordinator contract.
@@ -1742,12 +1673,7 @@ fn compare_matches(case: &Case, outcome: &Outcome) -> Result<(), DriverError> {
         )));
     }
     for (index, (expected, actual)) in case.expected.matches.iter().zip(&outcome.matches).enumerate() {
-        if expected.rule_id != actual.rule_id
-            || expected.phase != actual.phase
-            || expected.variable != actual.variable
-            || expected.key != actual.key
-            || expected.value != actual.value
-        {
+        if expected != actual {
             return Err(DriverError::Mismatch(format!(
                 "case {} match {index} is rule {} phase {} {}:{:?} {:?}, expected rule {} phase {} {}:{:?} {:?}",
                 case.case_id,
@@ -1814,7 +1740,7 @@ fn compare_captures(case: &Case, outcome: &Outcome) -> Result<(), DriverError> {
         )));
     }
     for (index, (expected, actual)) in case.expected.captures.iter().zip(&outcome.captures).enumerate() {
-        if expected.index != actual.index || expected.value != actual.value {
+        if expected != actual {
             return Err(DriverError::Mismatch(format!(
                 "case {} capture {index} is TX:{} {:?}, expected TX:{} {:?}",
                 case.case_id, actual.index, actual.value, expected.index, expected.value

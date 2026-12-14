@@ -22,7 +22,6 @@ var coordinatorEnvKeys = []string{
 	"CORAZA_CHECKRESOLVE_CMD",
 	"CORAZA_GO_PROFILE",
 	"CORAZA_PARITY_CMD",
-	"CORAZA_PARITY_REPORT",
 	"CORAZA_REPETITIONS",
 	"CORAZA_ITERATIONS",
 	"CORAZA_RUST_BUILD_CMD",
@@ -42,14 +41,7 @@ func clearCoordinatorEnv(t *testing.T) {
 // writeTestFile writes one file and returns its path.
 func writeTestFile(t *testing.T, dir, name, content string) string {
 	t.Helper()
-	path := filepath.Join(dir, name)
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		t.Fatalf("create directory for %s: %v", path, err)
-	}
-	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
-		t.Fatalf("write %s: %v", path, err)
-	}
-	return path
+	return writeTestBytes(t, dir, name, []byte(content))
 }
 
 // writeTestBytes writes one binary file and returns its path.

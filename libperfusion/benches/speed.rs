@@ -31,7 +31,6 @@
 #![expect(
     clippy::missing_docs_in_private_items,
     clippy::expect_used,
-    clippy::unwrap_used,
     clippy::string_slice,
     clippy::cast_precision_loss,
     clippy::print_stdout,
@@ -184,18 +183,16 @@ fn time_libinjection(driver: &Path, workload: &Workload, budget: Duration) -> Ti
         .expect("cannot run the C benchmark");
 
     // The driver reads all of its input before it prints anything.
-    let mut hex = String::new();
+    let mut request = String::new();
     for input in &workload.inputs {
-        for byte in input {
-            write!(hex, "{byte:02x}").unwrap();
-        }
-        hex.push('\n');
+        request.push_str(&hex(input));
+        request.push('\n');
     }
     child
         .stdin
         .take()
         .expect("stdin is piped")
-        .write_all(hex.as_bytes())
+        .write_all(request.as_bytes())
         .expect("cannot feed the C benchmark");
 
     let output = child.wait_with_output().expect("the C benchmark died");

@@ -17,7 +17,8 @@ import (
 
 // runCommand executes one shell command with captured stdout and stderr. It
 // returns the exit status and only fails when the command could not be started
-// or its output files could not be written.
+// or its output files could not be written. It creates only stdoutPath's
+// directory, so stderrPath must be in that same directory.
 func runCommand(
 	ctx context.Context,
 	command string,
@@ -30,9 +31,6 @@ func runCommand(
 		return -1, err
 	}
 	if err := os.MkdirAll(filepath.Dir(stdoutPath), 0o755); err != nil {
-		return -1, err
-	}
-	if err := os.MkdirAll(filepath.Dir(stderrPath), 0o755); err != nil {
 		return -1, err
 	}
 	stdout, err := os.Create(stdoutPath)

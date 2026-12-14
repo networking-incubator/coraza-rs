@@ -45,7 +45,7 @@
     reason = "the driver prints the timing table and errors to the console"
 )]
 
-use std::{env, fs, hint::black_box, path::PathBuf, process::ExitCode, time::Instant};
+use std::{env, fmt::Write as _, fs, hint::black_box, path::PathBuf, process::ExitCode, time::Instant};
 
 use coraza::{
     RuleVariable, TransformationChain, Waf,
@@ -66,6 +66,8 @@ const DEFAULT_ITERATIONS: usize = 5_000;
 const DEFAULT_REPETITIONS: usize = 5;
 /// Miss-path rule count for the matched-variable reset workload.
 const UNMATCHED_RULES: usize = 128;
+/// The CRS-canonical transformation prefix as rule actions; `crs_chain` is the same chain.
+const CRS_TRANSFORM_ACTIONS: &str = "t:urlDecodeUni,t:htmlEntityDecode,t:jsDecode,t:cssDecode,t:removeNulls";
 /// Rule count in the repeated action-update configure workload.
 const UPDATE_RULES: usize = 668;
 /// Number of updates in the repeated action-update configure workload.
@@ -309,27 +311,13 @@ fn verify_early_match(waf: &Waf, large_value: &[u8]) -> Result<(), String> {
 /// Generate `count` rules with the same variable/operator shape.
 fn unmatched_rules(count: usize, actions: &str) -> String {
     let mut sec_lang = String::from("SecRuleEngine On\nSecRequestBodyAccess On\n");
+    let separator = if actions.is_empty() { "" } else { "," };
     for id in 1..=count {
-        sec_lang.push_str("SecRule ARGS \"@streq absent\" \"id:");
-        sec_lang.push_str(&id.to_string());
-        sec_lang.push_str(",phase:2,pass,nolog");
-        if !actions.is_empty() {
-            sec_lang.push(',');
-            sec_lang.push_str(actions);
-        }
-        sec_lang.push_str("\"\n");
-    }
-    sec_lang
-}
-
-/// Rules with a common five-step transform prefix, as in a CRS rule group.
-fn shared_prefix_rules(count: usize) -> String {
-    let mut sec_lang = String::from("SecRuleEngine On\nSecRequestBodyAccess On\n");
-    for id in 1..=count {
-        sec_lang.push_str("SecRule ARGS \"@streq absent\" \"id:");
-        sec_lang.push_str(&id.to_string());
-        sec_lang
-            .push_str(",phase:2,pass,nolog,t:urlDecodeUni,t:htmlEntityDecode,t:jsDecode,t:cssDecode,t:removeNulls\"\n");
+        writeln!(
+            sec_lang,
+            "SecRule ARGS \"@streq absent\" \"id:{id},phase:2,pass,nolog{separator}{actions}\""
+        )
+        .unwrap_or_default();
     }
     sec_lang
 }
@@ -340,19 +328,16 @@ fn update_action_rules() -> String {
     let message = "m".repeat(256);
     let log_data = "d".repeat(256);
     for id in 1..=UPDATE_RULES {
-        sec_lang.push_str("SecRule ARGS:q \"@rx ^attack[0-9]+$\" \"id:");
-        sec_lang.push_str(&id.to_string());
-        sec_lang.push_str(",phase:1,log,pass,msg:'");
-        sec_lang.push_str(&message);
-        sec_lang.push_str("',logdata:'");
-        sec_lang.push_str(&log_data);
-        sec_lang.push_str("',tag:'performance-batch-d',t:urlDecodeUni,t:lowercase,setvar:TX.bench=+1\"\n");
+        writeln!(
+            sec_lang,
+            "SecRule ARGS:q \"@rx ^attack[0-9]+$\" \"id:{id},phase:1,log,pass,msg:'{message}',logdata:'{log_data}',\
+             tag:'performance-batch-d',t:urlDecodeUni,t:lowercase,setvar:TX.bench=+1\""
+        )
+        .unwrap_or_default();
     }
     for index in 0..ACTION_UPDATES {
         let id = index % UPDATE_RULES + 1;
-        sec_lang.push_str("SecRuleUpdateActionById ");
-        sec_lang.push_str(&id.to_string());
-        sec_lang.push_str(" \"nolog\"\n");
+        writeln!(sec_lang, "SecRuleUpdateActionById {id} \"nolog\"").unwrap_or_default();
     }
     sec_lang
 }
@@ -361,9 +346,7 @@ fn update_action_rules() -> String {
 fn configure_rules() -> String {
     let mut sec_lang = String::with_capacity(CONFIGURE_RULES.saturating_mul(32));
     for id in 1..=CONFIGURE_RULES {
-        sec_lang.push_str("SecAction \"id:");
-        sec_lang.push_str(&id.to_string());
-        sec_lang.push_str(",phase:1,pass\"\n");
+        writeln!(sec_lang, "SecAction \"id:{id},phase:1,pass\"").unwrap_or_default();
     }
     sec_lang
 }
@@ -372,17 +355,11 @@ fn configure_rules() -> String {
 fn update_id_action_rules() -> String {
     let mut sec_lang = String::from("SecRuleEngine On\n");
     for id in 1..=UPDATE_RULES {
-        sec_lang.push_str("SecAction \"id:");
-        sec_lang.push_str(&id.to_string());
-        sec_lang.push_str(",phase:1,log,pass\"\n");
+        writeln!(sec_lang, "SecAction \"id:{id},phase:1,log,pass\"").unwrap_or_default();
     }
     for index in 0..ACTION_UPDATES {
         let id = index % UPDATE_RULES + 1;
-        sec_lang.push_str("SecRuleUpdateActionById ");
-        sec_lang.push_str(&id.to_string());
-        sec_lang.push_str(" \"id:");
-        sec_lang.push_str(&id.to_string());
-        sec_lang.push_str(",nolog\"\n");
+        writeln!(sec_lang, "SecRuleUpdateActionById {id} \"id:{id},nolog\"").unwrap_or_default();
     }
     sec_lang
 }
@@ -391,18 +368,12 @@ fn update_id_action_rules() -> String {
 fn update_target_range_rules() -> String {
     let mut sec_lang = String::with_capacity(CONFIGURE_RULES.saturating_mul(64));
     for id in 1..=CONFIGURE_RULES {
-        sec_lang.push_str("SecRule ARGS:q \"@streq absent\" \"id:");
-        sec_lang.push_str(&id.to_string());
-        sec_lang.push_str(",phase:2,pass\"\n");
+        writeln!(sec_lang, "SecRule ARGS:q \"@streq absent\" \"id:{id},phase:2,pass\"").unwrap_or_default();
     }
     for index in 0..ACTION_UPDATES {
         let start = index * 10 + 1;
         let end = start + 7;
-        sec_lang.push_str("SecRuleUpdateTargetById ");
-        sec_lang.push_str(&start.to_string());
-        sec_lang.push('-');
-        sec_lang.push_str(&end.to_string());
-        sec_lang.push_str(" \"ARGS:target\"\n");
+        writeln!(sec_lang, "SecRuleUpdateTargetById {start}-{end} \"ARGS:target\"").unwrap_or_default();
     }
     sec_lang
 }
@@ -514,7 +485,10 @@ fn bench_select(args: &Args, rows: &mut Vec<(&'static str, Timings)>) -> Result<
         "select rx",
     )?;
     let unmatched = compile(&unmatched_rules(UNMATCHED_RULES, ""), "select unmatched rules")?;
-    let shared_prefix = compile(&shared_prefix_rules(32), "select shared transform prefix")?;
+    let shared_prefix = compile(
+        &unmatched_rules(32, CRS_TRANSFORM_ACTIONS),
+        "select shared transform prefix",
+    )?;
     let message = compile(&unmatched_rules(1, "msg:'uri=%{REQUEST_URI}'"), "select message macro")?;
     let matching = compile(
         "SecRuleEngine On\nSecRequestBodyAccess On\n\
@@ -1022,14 +996,8 @@ fn run(args: &Args) -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
-    match parse_args() {
-        Ok(args) => match run(&args) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("coraza micro benchmark driver failed: {error}");
-                ExitCode::FAILURE
-            },
-        },
+    match parse_args().and_then(|args| run(&args)) {
+        Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("coraza micro benchmark driver failed: {error}");
             ExitCode::FAILURE

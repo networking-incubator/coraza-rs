@@ -35,51 +35,24 @@ fn html5_type_label(kind: HtmlTokenKind) -> &'static str {
     }
 }
 
-/// Go `IsXSS` corpus encoding: detected -> `"1"`, else `"0"`.
-#[must_use]
-pub(crate) fn format_xss_expected(detected: bool) -> &'static str {
-    if detected { "1" } else { "0" }
-}
-
-/// Go `SQLi` corpus encoding: fingerprint text, or empty if not `SQLi`.
-#[must_use]
-pub(crate) fn format_sqli_expected(fingerprint: Option<&str>) -> String {
-    fingerprint.unwrap_or("").to_owned()
-}
-
-/// Go HTML5 corpus encoding: one token per line `TYPE,len,text`, joined by `\n`.
-#[must_use]
-pub(crate) fn format_html5_expected(token_lines: &[String]) -> String {
-    token_lines.join("\n")
-}
-
-/// Go tokens corpus encoding: one raw token per line, joined by `\n`.
-#[must_use]
-pub(crate) fn format_tokens_expected(token_lines: &[String]) -> String {
-    token_lines.join("\n")
-}
-
 /// Go folding corpus encoding: one folded token per line, joined by `\n`.
-#[must_use]
-pub(crate) fn format_folding_expected(token_lines: &[String]) -> String {
-    token_lines.join("\n")
-}
-
 pub(crate) fn actual_folding_output(input: &str) -> String {
     let mut state = SqlState::new(input.as_bytes());
     let lines: Vec<_> = state.fold(Quote::None, Dialect::Ansi).map(format_token_line).collect();
-    format_folding_expected(&lines).trim().to_owned()
+    lines.join("\n").trim().to_owned()
 }
 
+/// Go `IsXSS` corpus encoding: detected -> `"1"`, else `"0"`.
 pub(crate) fn actual_xss_output(input: &str) -> String {
-    format_xss_expected(libperfusion::xss(input.as_bytes())).to_owned()
+    if libperfusion::xss(input.as_bytes()) { "1" } else { "0" }.to_owned()
 }
 
+/// Go `SQLi` corpus encoding: fingerprint text, or empty if not `SQLi`.
 pub(crate) fn actual_sqli_output(input: &str) -> String {
-    let fingerprint = libperfusion::sqli(input.as_bytes());
-    format_sqli_expected(fingerprint.as_ref().map(libperfusion::Fingerprint::as_str))
+    libperfusion::sqli(input.as_bytes()).map_or_else(String::new, |fingerprint| fingerprint.as_str().to_owned())
 }
 
+/// Go HTML5 corpus encoding: one token per line `TYPE,len,text`, joined by `\n`.
 pub(crate) fn actual_html5_output(input: &str) -> String {
     let lines: Vec<_> = HtmlTokenizer::new(input.as_bytes(), HtmlContext::Data)
         .map(|token| {
@@ -87,14 +60,15 @@ pub(crate) fn actual_html5_output(input: &str) -> String {
             format!("{},{},{}", html5_type_label(token.kind), token.text.len(), text)
         })
         .collect();
-    format_html5_expected(&lines).trim().to_owned()
+    lines.join("\n").trim().to_owned()
 }
 
+/// Go tokens corpus encoding: one raw token per line, joined by `\n`.
 pub(crate) fn actual_tokens_output(input: &str) -> String {
     let lines: Vec<_> = SqlTokenizer::new(input.as_bytes(), Quote::None, Dialect::Ansi)
         .map(format_token_line)
         .collect();
-    format_tokens_expected(&lines).trim().to_owned()
+    lines.join("\n").trim().to_owned()
 }
 
 /// Format one SQL token per Go `printToken`.

@@ -13,7 +13,6 @@ import (
 	"flag"
 	"fmt"
 	"os"
-	"path/filepath"
 
 	bench "github.com/corazawaf/coraza-rs/benchmarks/coraza/go"
 )
@@ -35,17 +34,9 @@ func run() error {
 	if flags.NArg() != 0 {
 		return fmt.Errorf("unexpected arguments: %v", flags.Args())
 	}
-	root := *workloads
-	if root == "" {
-		defaultRoot, err := defaultWorkloads()
-		if err != nil {
-			return err
-		}
-		root = defaultRoot
-	}
-	absoluteRoot, err := filepath.Abs(root)
+	absoluteRoot, err := bench.WorkloadRoot(*workloads)
 	if err != nil {
-		return fmt.Errorf("resolve workload directory %s: %w", root, err)
+		return err
 	}
 	cases, _, err := bench.LoadWorkloadWithInfo(absoluteRoot)
 	if err != nil {
@@ -78,17 +69,4 @@ func run() error {
 	}
 	fmt.Fprintf(os.Stderr, "%d cases passed\n", len(cases))
 	return nil
-}
-
-// defaultWorkloads resolves the same workload directory the Rust driver uses
-// by default, relative to the Go module root.
-func defaultWorkloads() (string, error) {
-	root, err := os.Getwd()
-	if err != nil {
-		return "", fmt.Errorf("get working directory: %w", err)
-	}
-	if _, err := os.Stat(filepath.Join(root, "go.mod")); err != nil {
-		return "", fmt.Errorf("run from the Go module directory or pass --workloads: %w", err)
-	}
-	return filepath.Join(root, "..", "workloads"), nil
 }

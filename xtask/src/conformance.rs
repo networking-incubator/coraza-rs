@@ -26,7 +26,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use serde::{Serialize, Serializer};
 use serde_json::Value;
+
+use crate::workspace_root;
 
 const MANIFEST: &str = "coraza/conformance/capability-manifest.json";
 const OVERRIDES: &str = "coraza/conformance/capability-overrides.json";
@@ -38,25 +41,12 @@ const DESCRIPTION: &str = "Capability inventory derived from the Rust factories 
 const NEW_CAPABILITY_NOTE: &str = "New source capability; review required before classifying it.";
 const REVIEW_GO_REFERENCE: &str = "review required";
 
-pub(crate) fn check_or_exit() {
-    if let Err(error) = check(&workspace_root()) {
-        eprintln!("conformance check failed: {error}");
-        std::process::exit(1);
-    }
+pub(crate) fn run_check() -> Result<(), String> {
+    check(&workspace_root()).map_err(|error| format!("conformance check failed: {error}"))
 }
 
-pub(crate) fn refresh_or_exit() {
-    if let Err(error) = refresh(&workspace_root()) {
-        eprintln!("conformance refresh failed: {error}");
-        std::process::exit(1);
-    }
-}
-
-fn workspace_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("xtask is a workspace member")
-        .to_owned()
+pub(crate) fn run_refresh() -> Result<(), String> {
+    refresh(&workspace_root()).map_err(|error| format!("conformance refresh failed: {error}"))
 }
 
 /// Where a capability group's names come from in the Rust source.
@@ -289,26 +279,8 @@ fn function_body<'a>(source: &'a str, signature: &str) -> Result<&'a str, String
         .ok_or_else(|| format!("invalid body range for {signature}"))
 }
 
-/// Returns the string literals in one line.
-fn string_literals(line: &str) -> Vec<String> {
-    let mut literals = Vec::new();
-    let mut buffer = String::new();
-    let mut in_string = false;
-    for ch in line.chars() {
-        if ch == '"' {
-            if in_string {
-                literals.push(std::mem::take(&mut buffer));
-            }
-            in_string = !in_string;
-        } else if in_string {
-            buffer.push(ch);
-        }
-    }
-    literals
-}
-
-/// Returns every string literal in a block.
-fn all_string_literals(source: &str) -> Vec<String> {
+/// Returns the string literals in a line or a block.
+fn string_literals(source: &str) -> Vec<String> {
     let mut literals = Vec::new();
     let mut buffer = String::new();
     let mut in_string = false;
@@ -352,7 +324,7 @@ fn variable_names(source: &str) -> Result<Vec<String>, String> {
         .ok_or("VARIABLES table is not on a character boundary")?;
     let end = rest.find("];").ok_or("unterminated VARIABLES table")?;
     let block = rest.get(..end).ok_or("invalid VARIABLES table range")?;
-    Ok(all_string_literals(block)
+    Ok(string_literals(block)
         .into_iter()
         .filter(|name| is_upper_identifier(name))
         .collect())
@@ -398,7 +370,7 @@ fn source_names(root: &Path, spec: &GroupSpec) -> Result<Vec<String>, String> {
         Source::StringList { file, signature } => {
             let source = read_source(root, file)?;
             let body = function_body(&source, signature)?;
-            all_string_literals(body)
+            string_literals(body)
         },
         Source::EnumVariants {
             file,
@@ -809,7 +781,8 @@ fn verify_symbol(root: &Path, reference: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// One generated manifest entry.
+/// One generated manifest entry, serialized in field order.
+#[derive(Serialize)]
 struct Entry {
     names: Vec<String>,
     state: String,
@@ -1077,29 +1050,22 @@ fn entry_symbols(
 ) -> Result<(Option<String>, Option<String>), String> {
     let producer_override = optional_str(item, "producer", context)?;
     let evaluator_override = optional_str(item, "evaluator", context)?;
-    if state == "unavailable" && (producer_override.is_some() || evaluator_override.is_some()) {
-        return Err(format!(
-            "{context} is unavailable and must not override producer or evaluator"
-        ));
-    }
     if state == "unavailable" {
+        if producer_override.is_some() || evaluator_override.is_some() {
+            return Err(format!(
+                "{context} is unavailable and must not override producer or evaluator"
+            ));
+        }
         return Ok((None, None));
     }
-    let producer = match producer_override {
-        Some(value) => {
-            verify_symbol(root, &value)?;
-            value
-        },
-        None => spec.producer.to_owned(),
+    let resolve = |declared: Option<String>, default: &str| match declared {
+        Some(value) => verify_symbol(root, &value).map(|()| value),
+        None => Ok(default.to_owned()),
     };
-    let evaluator = match evaluator_override {
-        Some(value) => {
-            verify_symbol(root, &value)?;
-            value
-        },
-        None => spec.evaluator.to_owned(),
-    };
-    Ok((Some(producer), Some(evaluator)))
+    Ok((
+        Some(resolve(producer_override, spec.producer)?),
+        Some(resolve(evaluator_override, spec.evaluator)?),
+    ))
 }
 
 /// Builds one group's entries from source names and human overrides.
@@ -1238,153 +1204,67 @@ fn generate(root: &Path) -> Result<String, String> {
     render_manifest(reference, &rendered)
 }
 
-/// Appends a JSON string.
-fn push_json_string(out: &mut String, value: &str) {
-    out.push_str(&serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_owned()));
+/// The manifest document, serialized in field order.
+#[derive(Serialize)]
+struct Manifest<'a> {
+    schema_version: u8,
+    description: &'static str,
+    reference: Reference<'a>,
+    states: [&'static str; 4],
+    capability_groups: Groups<'a>,
 }
 
-/// Appends a string array at the given indent.
-fn push_string_array(out: &mut String, values: &[String], indent: usize) {
-    if values.is_empty() {
-        out.push_str("[]");
-        return;
-    }
-    out.push_str("[\n");
-    for (index, value) in values.iter().enumerate() {
-        out.push_str(&" ".repeat(indent.saturating_add(2)));
-        push_json_string(out, value);
-        if index.saturating_add(1) < values.len() {
-            out.push(',');
-        }
-        out.push('\n');
-    }
-    out.push_str(&" ".repeat(indent));
-    out.push(']');
+/// The `reference` block of the manifest.
+#[derive(Serialize)]
+struct Reference<'a> {
+    profile: &'a str,
+    go_coraza: Repository<'a>,
+    rust: Repository<'a>,
 }
 
-/// Appends an optional string.
-fn push_optional_string(out: &mut String, value: Option<&str>) {
-    match value {
-        Some(value) => push_json_string(out, value),
-        None => out.push_str("null"),
+/// One referenced source repository and its pinned commit.
+#[derive(Serialize)]
+struct Repository<'a> {
+    repository: &'a str,
+    commit: &'a str,
+}
+
+/// The capability groups as a map in `GROUPS` order, which a sorted map would not keep.
+struct Groups<'a>(&'a [(&'a str, Vec<Entry>)]);
+
+impl Serialize for Groups<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_map(self.0.iter().map(|(key, entries)| (key, entries)))
     }
 }
 
-/// Appends one entry at the given indent.
-fn push_entry(out: &mut String, entry: &Entry, indent: usize) {
-    let pad = " ".repeat(indent);
-    let field_pad = " ".repeat(indent.saturating_add(2));
-    out.push_str(&pad);
-    out.push_str("{\n");
-    out.push_str(&field_pad);
-    out.push_str("\"names\": ");
-    push_string_array(out, &entry.names, indent.saturating_add(2));
-    out.push_str(",\n");
-    out.push_str(&field_pad);
-    out.push_str("\"state\": ");
-    push_json_string(out, &entry.state);
-    out.push_str(",\n");
-    out.push_str(&field_pad);
-    out.push_str("\"requires_features\": ");
-    push_string_array(out, &entry.requires_features, indent.saturating_add(2));
-    out.push_str(",\n");
-    out.push_str(&field_pad);
-    out.push_str("\"reference_revision\": ");
-    push_json_string(out, &entry.reference_revision);
-    out.push_str(",\n");
-    out.push_str(&field_pad);
-    out.push_str("\"producer\": ");
-    push_optional_string(out, entry.producer.as_deref());
-    out.push_str(",\n");
-    out.push_str(&field_pad);
-    out.push_str("\"evaluator\": ");
-    push_optional_string(out, entry.evaluator.as_deref());
-    out.push_str(",\n");
-    out.push_str(&field_pad);
-    out.push_str("\"go_reference\": ");
-    push_optional_string(out, entry.go_reference.as_deref());
-    out.push_str(",\n");
-    out.push_str(&field_pad);
-    out.push_str("\"fixtures\": ");
-    push_string_array(out, &entry.fixtures, indent.saturating_add(2));
-    out.push_str(",\n");
-    out.push_str(&field_pad);
-    out.push_str("\"differences\": ");
-    push_string_array(out, &entry.differences, indent.saturating_add(2));
-    out.push('\n');
-    out.push_str(&pad);
-    out.push('}');
-}
-
-/// Appends the reference block.
-fn push_reference(out: &mut String, reference: &Value) -> Result<(), String> {
-    let profile = required_str(reference, "profile", "reference")?;
-    let go = reference.get("go_coraza").ok_or("reference has no go_coraza block")?;
-    let rust = reference.get("rust").ok_or("reference has no rust block")?;
-    out.push_str("  \"reference\": {\n");
-    out.push_str("    \"profile\": ");
-    push_json_string(out, profile);
-    out.push_str(",\n");
-    for (key, block) in [("go_coraza", go), ("rust", rust)] {
-        let repository = required_str(block, "repository", key)?;
-        let commit = required_str(block, "commit", key)?;
-        out.push_str("    ");
-        push_json_string(out, key);
-        out.push_str(": {\n");
-        out.push_str("      \"repository\": ");
-        push_json_string(out, repository);
-        out.push_str(",\n");
-        out.push_str("      \"commit\": ");
-        push_json_string(out, commit);
-        out.push_str("\n    }");
-        if key == "go_coraza" {
-            out.push(',');
-        }
-        out.push('\n');
-    }
-    out.push_str("  },\n");
-    Ok(())
+/// Reads one repository block of the reference.
+fn repository<'a>(block: &'a Value, key: &str) -> Result<Repository<'a>, String> {
+    Ok(Repository {
+        repository: required_str(block, "repository", key)?,
+        commit: required_str(block, "commit", key)?,
+    })
 }
 
 /// Renders the complete manifest deterministically.
 fn render_manifest(reference: &Value, groups: &[(&str, Vec<Entry>)]) -> Result<String, String> {
-    let mut out = String::new();
-    out.push_str("{\n");
-    out.push_str("  \"schema_version\": 1,\n");
-    out.push_str("  \"description\": ");
-    push_json_string(&mut out, DESCRIPTION);
-    out.push_str(",\n");
-    push_reference(&mut out, reference)?;
-    out.push_str("  \"states\": [\n");
-    for (index, state) in STATES.iter().enumerate() {
-        out.push_str("    ");
-        push_json_string(&mut out, state);
-        if index.saturating_add(1) < STATES.len() {
-            out.push(',');
-        }
-        out.push('\n');
-    }
-    out.push_str("  ],\n");
-    out.push_str("  \"capability_groups\": {\n");
-    for (index, (key, entries)) in groups.iter().enumerate() {
-        out.push_str("    ");
-        push_json_string(&mut out, key);
-        out.push_str(": [\n");
-        for (entry_index, entry) in entries.iter().enumerate() {
-            push_entry(&mut out, entry, 6);
-            if entry_index.saturating_add(1) < entries.len() {
-                out.push(',');
-            }
-            out.push('\n');
-        }
-        out.push_str("    ]");
-        if index.saturating_add(1) < groups.len() {
-            out.push(',');
-        }
-        out.push('\n');
-    }
-    out.push_str("  }\n}\n");
-    Ok(out)
+    let profile = required_str(reference, "profile", "reference")?;
+    let go = reference.get("go_coraza").ok_or("reference has no go_coraza block")?;
+    let rust = reference.get("rust").ok_or("reference has no rust block")?;
+    let manifest = Manifest {
+        schema_version: 1,
+        description: DESCRIPTION,
+        reference: Reference {
+            profile,
+            go_coraza: repository(go, "go_coraza")?,
+            rust: repository(rust, "rust")?,
+        },
+        states: STATES,
+        capability_groups: Groups(groups),
+    };
+    let mut text = serde_json::to_string_pretty(&manifest).map_err(|error| error.to_string())?;
+    text.push('\n');
+    Ok(text)
 }
 
 /// Returns the affected group and names for entries that still need classification.
@@ -1485,28 +1365,13 @@ fn check_ledger(root: &Path) -> Result<(), String> {
         if !line.starts_with('|') {
             break;
         }
-        let mut cells = line.trim_matches('|').split('|').map(str::trim);
-        let Some(case_cell) = cells.next() else {
-            return Err("ledger row has no cells".to_owned());
-        };
-        if case_cell.starts_with("---") {
+        let cells = line.trim_matches('|').split('|').map(str::trim).collect::<Vec<_>>();
+        if cells.first().is_some_and(|cell| cell.starts_with("---")) {
             continue;
         }
-        let Some(hash_cell) = cells.next() else {
+        let [case_cell, hash_cell, go_cell, rust_cell, reason_cell] = cells.as_slice() else {
             return Err(format!("ledger row does not have five columns: {line}"));
         };
-        let Some(go_cell) = cells.next() else {
-            return Err(format!("ledger row does not have five columns: {line}"));
-        };
-        let Some(rust_cell) = cells.next() else {
-            return Err(format!("ledger row does not have five columns: {line}"));
-        };
-        let Some(reason_cell) = cells.next() else {
-            return Err(format!("ledger row does not have five columns: {line}"));
-        };
-        if cells.next().is_some() {
-            return Err(format!("ledger row does not have five columns: {line}"));
-        }
         let case_id = code_cell(case_cell, "case ID")?;
         let hash = code_cell(hash_cell, "fixture hash")?;
         if !is_sha256(&hash) {
@@ -1593,17 +1458,6 @@ fn fixture_range(value: &Value, corpus_root: &Path) -> Result<(PathBuf, usize, u
     Ok((path, offset, length))
 }
 
-fn check_bytes(value: &Value, corpus_root: &Path) -> Result<(), String> {
-    if let Some(encoded) = value.get("base64").and_then(Value::as_str) {
-        if !is_base64(encoded) {
-            return Err("corpus case contains invalid base64".to_owned());
-        }
-        return Ok(());
-    }
-    fixture_range(value, corpus_root)?;
-    Ok(())
-}
-
 fn bytes_length(value: &Value, corpus_root: &Path) -> Result<usize, String> {
     if let Some(encoded) = value.get("base64").and_then(Value::as_str) {
         if !is_base64(encoded) {
@@ -1625,7 +1479,7 @@ fn check_headers(value: &Value, corpus_root: &Path) -> Result<(), String> {
         if name.is_empty() {
             return Err("header name is empty".to_owned());
         }
-        check_bytes(header.get("value").ok_or("header has no value")?, corpus_root)?;
+        bytes_length(header.get("value").ok_or("header has no value")?, corpus_root)?;
     }
     Ok(())
 }
@@ -1753,13 +1607,9 @@ fn check_example(root: &Path) -> Result<(), String> {
     for message in ["request", "response"] {
         let value = case.get(message).ok_or_else(|| format!("example has no {message}"))?;
         check_headers(value, &corpus_root)?;
-        check_bytes(
-            value.get("body").ok_or_else(|| format!("{message} has no body"))?,
-            &corpus_root,
-        )?;
         check_chunks(value, &corpus_root)?;
     }
-    check_bytes(
+    bytes_length(
         case.get("request")
             .and_then(|request| request.get("uri"))
             .ok_or("request has no uri")?,

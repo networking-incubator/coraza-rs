@@ -78,17 +78,9 @@ func run(args []string) error {
 	if *iterations < 1 || *iterations > maxIterations {
 		return fmt.Errorf("iterations must be between 1 and %d, got %d", maxIterations, *iterations)
 	}
-	root := *workloads
-	if root == "" {
-		defaultRoot, err := defaultWorkloads()
-		if err != nil {
-			return err
-		}
-		root = defaultRoot
-	}
-	absoluteRoot, err := filepath.Abs(root)
+	absoluteRoot, err := bench.WorkloadRoot(*workloads)
 	if err != nil {
-		return fmt.Errorf("resolve workload directory %s: %w", root, err)
+		return err
 	}
 	cases, info, err := bench.LoadWorkloadWithInfo(absoluteRoot)
 	if err != nil {
@@ -151,17 +143,4 @@ func writeTiming(path string, document timingDocument) error {
 		return fmt.Errorf("replace timing output %s: %w", path, err)
 	}
 	return nil
-}
-
-// defaultWorkloads resolves the same workload directory the other Go commands
-// use by default, relative to the Go module root.
-func defaultWorkloads() (string, error) {
-	root, err := os.Getwd()
-	if err != nil {
-		return "", fmt.Errorf("get working directory: %w", err)
-	}
-	if _, err := os.Stat(filepath.Join(root, "go.mod")); err != nil {
-		return "", fmt.Errorf("run from the Go module directory or pass --workloads: %w", err)
-	}
-	return filepath.Join(root, "..", "workloads"), nil
 }

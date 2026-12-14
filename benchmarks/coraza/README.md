@@ -363,24 +363,6 @@ coordinator does not reimplement it. A non-zero exit status stops the run
 immediately, before builds or timing, and the parity stdout and stderr are kept
 as raw artifacts.
 
-An optional `CORAZA_PARITY_REPORT` (or `--parity-report`) JSON classifies the
-cases:
-
-```json
-{
-  "schema_version": 1,
-  "cases": [
-    {"case_id": "get-benign", "status": "passed"},
-    {"case_id": "get-attack", "status": "divergent", "reason": "matched rules differ"}
-  ]
-}
-```
-
-`status` is `passed`, `divergent` or `ineligible`. Non-passed entries need a
-reason. Unknown, duplicate or extra case IDs are rejected. A workload case
-missing from the report is published as `ineligible`; it is never dropped.
-Without a report, a successful gate marks every case eligible.
-
 ### Timing contract
 
 Both timing drivers implement this contract: the Go driver (`go/cmd/bench`)
@@ -453,9 +435,10 @@ requested with `CORAZA_REPETITIONS`. The engines never run simultaneously.
 exact command, the gate record, the protocol parameters, every run's raw
 samples and, per case, the pooled sample count, median, minimum and maximum
 for each engine. `ratio_rust_over_go` is the Rust median divided by the Go
-median (a value below 1 means Rust was faster). A ratio is published only when
-the correctness gate passed the case. Divergent and ineligible cases keep their
-statistics and a reason but no ratio.
+median (a value below 1 means Rust was faster). Every case in `run.json` passed
+the correctness gate, because a failed gate stops the run before any timing; a
+case with no samples from one engine, or a zero Go median, has no ratio and a
+`ratio_note` instead.
 
 Artifact layout, with one fresh directory per invocation:
 

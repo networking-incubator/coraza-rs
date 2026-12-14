@@ -91,74 +91,72 @@ func runBenchCommand(args []string) (retErr error) {
 	if err != nil {
 		return err
 	}
-	report, err := loadParityReport(cfg.parityReport, workload)
-	if err != nil {
-		return err
-	}
 
-	rustCommand, rustBuild, err := buildRustDriver(ctx, cfg, runDir)
+	rustDriver, err := buildDriver(ctx, runDir, "rust", commands.RustBuild, commands.RustDriver)
 	if err != nil {
 		return err
 	}
-	result.Identity.Commands.RustBuild = rustBuild
-	result.Identity.Commands.RustDriver = &commandRecord{Command: rustCommand, Dir: cfg.repoRoot}
-	goCommand, goBuild, err := buildGoDriver(ctx, cfg, runDir)
+	goDriver, err := buildDriver(ctx, runDir, "go", commands.GoBuild, commands.GoDriver)
 	if err != nil {
 		return err
 	}
-	result.Identity.Commands.GoBuild = goBuild
-	result.Identity.Commands.GoDriver = &commandRecord{Command: goCommand, Dir: cfg.goModule}
+	result.Identity.Commands.RustDriver = rustDriver
+	result.Identity.Commands.GoDriver = goDriver
 	if err := writeIdentity(runDir, result.Identity); err != nil {
 		return err
 	}
 
 	for repetition := 0; repetition < cfg.repetitions; repetition++ {
 		for position, engine := range runOrder(repetition) {
-			command := rustCommand
-			dir := cfg.repoRoot
+			driver := rustDriver
 			if engine == "go" {
-				command = goCommand
-				dir = cfg.goModule
+				driver = goDriver
 			}
-			run, err := executeTimingRun(ctx, cfg, workload, runDir, repetition+1, position+1, engine, command, dir)
+			run, err := executeTimingRun(ctx, cfg, workload, runDir, repetition+1, position+1, engine, driver.Command, driver.Dir)
 			result.Runs = append(result.Runs, run)
 			if err != nil {
 				return err
 			}
 		}
 	}
-	result.Cases = summarizeCases(workload, result.Runs, report)
+	result.Cases = summarizeCases(workload, result.Runs)
 	return nil
 }
 
 // plannedCommands records the commands known before builds resolve executable
-// paths. Driver entries stay absent until the build produces them.
+// paths. A driver entry stays absent until the default build produces it.
 func plannedCommands(cfg *config, runDir string) commandsRecord {
 	commands := commandsRecord{
 		CheckResolve: commandRecord{Command: cfg.checkresolveCmd, Dir: cfg.goModule},
 		Parity:       commandRecord{Command: parityInvocation(cfg), Dir: cfg.goModule},
 	}
-	if cfg.rustDriverCmd != "" {
-		commands.RustDriver = &commandRecord{Command: cfg.rustDriverCmd, Dir: cfg.repoRoot}
-		if cfg.rustBuildCmd != "" {
-			commands.RustBuild = &commandRecord{Command: cfg.rustBuildCmd, Dir: cfg.repoRoot}
-		}
-	} else {
-		commands.RustBuild = &commandRecord{Command: defaultRustBuildCommand, Dir: cfg.repoRoot}
-	}
-	if cfg.goDriverCmd != "" {
-		commands.GoDriver = &commandRecord{Command: cfg.goDriverCmd, Dir: cfg.goModule}
-		if cfg.goBuildCmd != "" {
-			commands.GoBuild = &commandRecord{Command: cfg.goBuildCmd, Dir: cfg.goModule}
-		}
-	} else {
-		binary := filepath.Join(runDir, "bin", defaultGoDriverBinary)
-		commands.GoBuild = &commandRecord{
-			Command: "go build -o " + shellQuote(binary) + " " + defaultGoDriverPackage,
-			Dir:     cfg.goModule,
-		}
-	}
+	commands.RustBuild, commands.RustDriver = planDriver(
+		cfg.repoRoot, cfg.rustBuildCmd, cfg.rustDriverCmd, defaultRustBuildCommand,
+	)
+	commands.GoBuild, commands.GoDriver = planDriver(
+		cfg.goModule, cfg.goBuildCmd, cfg.goDriverCmd,
+		"go build -o "+shellQuote(goDriverBinary(runDir))+" "+defaultGoDriverPackage,
+	)
 	return commands
+}
+
+// planDriver returns one engine's build and driver commands. A configured
+// driver command skips the default build, and its own build is optional.
+// Without one the default build runs and the driver is unknown until it has.
+func planDriver(dir, buildCommand, driverCommand, defaultBuild string) (build, driver *commandRecord) {
+	switch {
+	case driverCommand == "":
+		return &commandRecord{Command: defaultBuild, Dir: dir}, nil
+	case buildCommand == "":
+		return nil, &commandRecord{Command: driverCommand, Dir: dir}
+	default:
+		return &commandRecord{Command: buildCommand, Dir: dir}, &commandRecord{Command: driverCommand, Dir: dir}
+	}
+}
+
+// goDriverBinary is where the default Go build writes the driver.
+func goDriverBinary(runDir string) string {
+	return filepath.Join(runDir, "bin", defaultGoDriverBinary)
 }
 
 // writeIdentity writes the identity document used by both subcommands.
@@ -169,62 +167,45 @@ func writeIdentity(runDir string, value identity) error {
 	return nil
 }
 
-// buildRustDriver builds the Rust driver once and returns the exact command
-// that runs the resolved executable.
-func buildRustDriver(ctx context.Context, cfg *config, runDir string) (string, *commandRecord, error) {
-	if cfg.rustDriverCmd != "" {
-		var build *commandRecord
-		if cfg.rustBuildCmd != "" {
-			build = &commandRecord{Command: cfg.rustBuildCmd, Dir: cfg.repoRoot}
-			if err := runBuild(ctx, *build, runDir, "rust"); err != nil {
-				return "", build, err
+// buildDriver runs one planned build once and returns the command that runs
+// the driver: the planned one, or the executable a default build produced.
+func buildDriver(ctx context.Context, runDir, engine string, build, driver *commandRecord) (*commandRecord, error) {
+	if build != nil {
+		if driver == nil && engine == "go" {
+			if err := os.MkdirAll(filepath.Dir(goDriverBinary(runDir)), 0o755); err != nil {
+				return nil, err
 			}
 		}
-		return cfg.rustDriverCmd, build, nil
+		if err := runBuild(ctx, *build, runDir, engine); err != nil {
+			return nil, err
+		}
 	}
-	build := &commandRecord{Command: defaultRustBuildCommand, Dir: cfg.repoRoot}
-	if err := runBuild(ctx, *build, runDir, "rust"); err != nil {
-		return "", build, err
+	if driver != nil {
+		return driver, nil
 	}
-	executable, err := cargoExecutable(filepath.Join(runDir, "raw", "build-rust.stdout.log"))
+	executable, err := builtExecutable(runDir, engine)
 	if err != nil {
-		return "", build, err
+		return nil, err
 	}
-	return shellQuote(executable), build, nil
+	return &commandRecord{Command: shellQuote(executable), Dir: build.Dir}, nil
 }
 
-// buildGoDriver builds the Go driver once and returns the exact command that
-// runs the resolved executable.
-func buildGoDriver(ctx context.Context, cfg *config, runDir string) (string, *commandRecord, error) {
-	if cfg.goDriverCmd != "" {
-		var build *commandRecord
-		if cfg.goBuildCmd != "" {
-			build = &commandRecord{Command: cfg.goBuildCmd, Dir: cfg.goModule}
-			if err := runBuild(ctx, *build, runDir, "go"); err != nil {
-				return "", build, err
-			}
-		}
-		return cfg.goDriverCmd, build, nil
+// builtExecutable resolves the driver executable a default build produced: the
+// bench artifact named in cargo's JSON messages for Rust, the fixed output
+// file for Go.
+func builtExecutable(runDir, engine string) (string, error) {
+	if engine == "rust" {
+		return cargoExecutable(filepath.Join(runDir, "raw", "build-rust.stdout.log"))
 	}
-	binary := filepath.Join(runDir, "bin", defaultGoDriverBinary)
-	if err := os.MkdirAll(filepath.Dir(binary), 0o755); err != nil {
-		return "", nil, err
-	}
-	build := &commandRecord{
-		Command: "go build -o " + shellQuote(binary) + " " + defaultGoDriverPackage,
-		Dir:     cfg.goModule,
-	}
-	if err := runBuild(ctx, *build, runDir, "go"); err != nil {
-		return "", build, err
-	}
+	binary := goDriverBinary(runDir)
 	info, err := os.Stat(binary)
 	if err != nil {
-		return "", build, fmt.Errorf("Go driver build did not produce %s: %w", binary, err)
+		return "", fmt.Errorf("Go driver build did not produce %s: %w", binary, err)
 	}
 	if info.IsDir() {
-		return "", build, fmt.Errorf("Go driver build produced a directory at %s", binary)
+		return "", fmt.Errorf("Go driver build produced a directory at %s", binary)
 	}
-	return shellQuote(binary), build, nil
+	return binary, nil
 }
 
 // runBuild executes one build command and captures its output.

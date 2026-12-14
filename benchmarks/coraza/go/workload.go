@@ -170,6 +170,25 @@ type WorkloadInfo struct {
 	ManifestSHA256 string
 }
 
+// WorkloadRoot returns the absolute workload directory: flagValue when set,
+// otherwise ../workloads from the module root, the directory the Rust driver
+// uses by default.
+func WorkloadRoot(flagValue string) (string, error) {
+	root := flagValue
+	if root == "" {
+		module, err := ModuleRoot()
+		if err != nil {
+			return "", fmt.Errorf("%w; or pass --workloads", err)
+		}
+		root = filepath.Join(module, "..", "workloads")
+	}
+	absolute, err := filepath.Abs(root)
+	if err != nil {
+		return "", fmt.Errorf("resolve workload directory %s: %w", root, err)
+	}
+	return absolute, nil
+}
+
 // LoadWorkloadWithInfo reads the manifest, verifies every case and fixture hash
 // and compiles every policy once. It also returns the manifest identity the
 // timing document records.

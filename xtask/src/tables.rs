@@ -27,6 +27,8 @@ use clap::Args;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
+use crate::{hex, workspace_root};
+
 const REPOSITORY: &str = "https://github.com/libinjection/libinjection";
 
 /// Upstream-generated SQL table, rewritten by `tables-refresh`.
@@ -47,26 +49,14 @@ pub(crate) struct RefreshArgs {
     upstream: PathBuf,
 }
 
-pub(crate) fn check_or_exit() {
-    if let Err(error) = check(&workspace_root()) {
-        eprintln!("table check failed: {error}");
-        std::process::exit(1);
-    }
+pub(crate) fn run_check() -> Result<(), String> {
+    check(&workspace_root()).map_err(|error| format!("table check failed: {error}"))?;
     println!("upstream and local SQL and XSS tables match their recorded semantic hashes");
+    Ok(())
 }
 
-pub(crate) fn refresh_or_exit(args: &RefreshArgs) {
-    if let Err(error) = refresh(&workspace_root(), &args.upstream) {
-        eprintln!("table refresh failed: {error}");
-        std::process::exit(1);
-    }
-}
-
-fn workspace_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .to_path_buf()
+pub(crate) fn run_refresh(args: &RefreshArgs) -> Result<(), String> {
+    refresh(&workspace_root(), &args.upstream).map_err(|error| format!("table refresh failed: {error}"))
 }
 
 fn refresh(root: &Path, upstream: &Path) -> Result<(), String> {
@@ -181,57 +171,19 @@ fn check(root: &Path) -> Result<(), String> {
     let expected_sql_hash = sql_hash(&sql_rows);
     let expected_xss_hash = xss_hash(&xss_rows);
 
+    let number = |pointer: &str| manifest.pointer(pointer).and_then(Value::as_u64);
+    let text = |pointer: &str| manifest.pointer(pointer).and_then(Value::as_str);
     if manifest.get("schema").and_then(Value::as_u64) != Some(1)
-        || manifest
-            .get("source")
-            .and_then(|source| source.get("repository"))
-            .and_then(Value::as_str)
-            != Some(REPOSITORY)
-        || manifest
-            .get("source")
-            .and_then(|source| source.get("version"))
-            .and_then(Value::as_str)
-            .is_none_or(str::is_empty)
-        || manifest
-            .get("source")
-            .and_then(|source| source.get("commit"))
-            .and_then(Value::as_str)
-            .is_none_or(str::is_empty)
-        || manifest
-            .get("sql")
-            .and_then(|sql| sql.get("entries"))
-            .and_then(Value::as_u64)
-            != Some(sql_rows.len() as u64)
-        || manifest
-            .get("sql")
-            .and_then(|sql| sql.get("sha256"))
-            .and_then(Value::as_str)
-            != Some(expected_sql_hash.as_str())
-        || manifest
-            .get("xss")
-            .and_then(|xss| xss.get("entries"))
-            .and_then(Value::as_u64)
-            != Some(xss_rows.len() as u64)
-        || manifest
-            .get("xss")
-            .and_then(|xss| xss.get("events"))
-            .and_then(Value::as_u64)
-            != Some(events as u64)
-        || manifest
-            .get("xss")
-            .and_then(|xss| xss.get("attributes"))
-            .and_then(Value::as_u64)
-            != Some(attributes as u64)
-        || manifest
-            .get("xss")
-            .and_then(|xss| xss.get("tags"))
-            .and_then(Value::as_u64)
-            != Some(tags as u64)
-        || manifest
-            .get("xss")
-            .and_then(|xss| xss.get("sha256"))
-            .and_then(Value::as_str)
-            != Some(expected_xss_hash.as_str())
+        || text("/source/repository") != Some(REPOSITORY)
+        || text("/source/version").is_none_or(str::is_empty)
+        || text("/source/commit").is_none_or(str::is_empty)
+        || number("/sql/entries") != Some(sql_rows.len() as u64)
+        || text("/sql/sha256") != Some(expected_sql_hash.as_str())
+        || number("/xss/entries") != Some(xss_rows.len() as u64)
+        || number("/xss/events") != Some(events as u64)
+        || number("/xss/attributes") != Some(attributes as u64)
+        || number("/xss/tags") != Some(tags as u64)
+        || text("/xss/sha256") != Some(expected_xss_hash.as_str())
     {
         return Err("local table data differs from data/tables.json; review and refresh it".into());
     }
@@ -350,16 +302,15 @@ fn parse_c_xss(source: &str) -> Result<Vec<Vec<String>>, String> {
     let attributes = quoted_entries(&strip_c_comments(attributes))?
         .into_iter()
         .map(|(name, rest)| {
-            let kind = ["TYPE_BLACK", "TYPE_ATTR_URL", "TYPE_STYLE", "TYPE_ATTR_INDIRECT"]
-                .into_iter()
-                .find(|kind| rest.contains(kind))
-                .ok_or_else(|| format!("unknown attribute type for {name}: {rest}"))?;
-            let kind = match kind {
-                "TYPE_BLACK" => "Black",
-                "TYPE_ATTR_URL" => "Url",
-                "TYPE_STYLE" => "Style",
-                _ => "Indirect",
-            };
+            let kind = [
+                ("TYPE_BLACK", "Black"),
+                ("TYPE_ATTR_URL", "Url"),
+                ("TYPE_STYLE", "Style"),
+                ("TYPE_ATTR_INDIRECT", "Indirect"),
+            ]
+            .into_iter()
+            .find_map(|(constant, kind)| rest.contains(constant).then_some(kind))
+            .ok_or_else(|| format!("unknown attribute type for {name}: {rest}"))?;
             Ok(vec!["attr".to_owned(), name, kind.to_owned()])
         })
         .collect::<Result<Vec<_>, String>>()?;
@@ -670,15 +621,6 @@ fn xss_hash(rows: &[Vec<String>]) -> String {
         hash.update(b"\n");
     }
     hex(&hash.finalize())
-}
-
-fn hex(bytes: &[u8]) -> String {
-    let mut result = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        use std::fmt::Write as _;
-        write!(&mut result, "{byte:02x}").unwrap();
-    }
-    result
 }
 
 #[cfg(test)]

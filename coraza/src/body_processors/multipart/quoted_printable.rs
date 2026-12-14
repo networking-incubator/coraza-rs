@@ -332,11 +332,7 @@ mod tests {
         // The chunk that fills the buffer loses its trailing white space and may end in an escape or a soft break.
         let mut body = line(4092);
         body.extend_from_slice(b"    z");
-        let mut kept = line(4092);
-        assert_eq!(
-            whole(&body),
-            (std::mem::take(&mut kept), Some(failure("bufio: buffer full")))
-        );
+        assert_eq!(whole(&body), (line(4092), Some(failure("bufio: buffer full"))));
         let mut body = line(4095);
         body.extend_from_slice(b"=3D");
         assert_eq!(

@@ -6206,31 +6206,33 @@ v\r\n\
         recorded.pop().unwrap()
     }
 
+    /// The string at a JSON pointer, empty when the pointer or the type does not match.
+    fn json_text(value: &serde_json::Value, pointer: &str) -> String {
+        value
+            .pointer(pointer)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    }
+
     /// Whether a bounded document names rule 4242 and (a part of) its message `Blocked-by-policy`.
     fn names_the_deny(format: crate::types::AuditLogFormat, document: &serde_json::Value) -> bool {
         use crate::types::AuditLogFormat;
 
         let list = |pointer: &str| document.pointer(pointer).and_then(serde_json::Value::as_array).unwrap();
-        let text = |value: &serde_json::Value, pointer: &str| {
-            value
-                .pointer(pointer)
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or_default()
-                .to_owned()
-        };
         let compact = |text: &str| text.contains("[id \"4242\"]") && text.contains("Blocked-by");
         match format {
             AuditLogFormat::Json => list("/messages").iter().any(|message| {
                 message.pointer("/data/id").and_then(serde_json::Value::as_i64) == Some(4242)
-                    && compact(&text(message, "/error_message"))
+                    && compact(&json_text(message, "/error_message"))
             }),
             AuditLogFormat::JsonLegacy => list("/audit_data/messages")
                 .iter()
                 .any(|message| compact(message.as_str().unwrap())),
             _ => list("/enrichments").iter().any(|enrichment| {
-                let data: serde_json::Value = serde_json::from_str(&text(enrichment, "/data")).unwrap();
+                let data: serde_json::Value = serde_json::from_str(&json_text(enrichment, "/data")).unwrap();
                 data.pointer("/id").and_then(serde_json::Value::as_i64) == Some(4242)
-                    && text(enrichment, "/name").contains("Blocked-by")
+                    && json_text(enrichment, "/name").contains("Blocked-by")
             }),
         }
     }
@@ -6304,13 +6306,6 @@ v\r\n\
                 "{format:?}: the request was cut"
             );
             let document: serde_json::Value = serde_json::from_str(&formatted).unwrap();
-            let text = |value: &serde_json::Value, pointer: &str| {
-                value
-                    .pointer(pointer)
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned()
-            };
             match format {
                 AuditLogFormat::Json => {
                     // The message is whole: nothing but the request was reduced.
@@ -6321,7 +6316,7 @@ v\r\n\
                     assert!(
                         messages
                             .iter()
-                            .any(|message| text(message, "/error_message") == full_error),
+                            .any(|message| json_text(message, "/error_message") == full_error),
                         "{format:?}: {formatted}"
                     );
                 },
@@ -6344,9 +6339,10 @@ v\r\n\
                         .unwrap();
                     assert!(
                         enrichments.iter().any(|enrichment| {
-                            let data: serde_json::Value = serde_json::from_str(&text(enrichment, "/data")).unwrap();
+                            let data: serde_json::Value =
+                                serde_json::from_str(&json_text(enrichment, "/data")).unwrap();
                             data.pointer("/id").and_then(serde_json::Value::as_i64) == Some(4242)
-                                && text(enrichment, "/name") == "Blocked-by-policy"
+                                && json_text(enrichment, "/name") == "Blocked-by-policy"
                         }),
                         "{format:?}: the id and the whole message: {formatted}"
                     );

@@ -137,19 +137,15 @@ mod variable_parser;
 
 fuzz_target!(|data: &[u8]| {
     let input = String::from_utf8_lossy(data);
-    let outcome = variable_parser::parse_variables_in_mode(&input, false).map(|specs| {
-        specs
-            .iter()
-            .map(rules::VariableSpec::fingerprint)
-            .fold(0_usize, usize::saturating_add)
-    });
-    let multiphase_outcome = variable_parser::parse_variables_in_mode(&input, true).map(|specs| {
-        specs
-            .iter()
-            .map(rules::VariableSpec::fingerprint)
-            .fold(0_usize, usize::saturating_add)
-    });
-    let outcome = outcome.map_err(|error| error.message.len());
-    let multiphase_outcome = multiphase_outcome.map_err(|error| error.message.len());
-    let _ = std::hint::black_box((outcome, multiphase_outcome));
+    let outcome = |multiphase| {
+        variable_parser::parse_variables_in_mode(&input, multiphase)
+            .map(|specs| {
+                specs
+                    .iter()
+                    .map(rules::VariableSpec::fingerprint)
+                    .fold(0_usize, usize::saturating_add)
+            })
+            .map_err(|error| error.message.len())
+    };
+    let _ = std::hint::black_box((outcome(false), outcome(true)));
 });

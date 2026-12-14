@@ -3,16 +3,11 @@
 
 package main
 
-import (
-	"fmt"
-	"sort"
-)
+import "sort"
 
 const (
 	// resultSchemaVersion versions run.json and parity.json.
 	resultSchemaVersion = 1
-	// parityReportSchemaVersion versions the optional per-case report.
-	parityReportSchemaVersion = 1
 	// timingContractVersion is the driver timing contract documented in
 	// benchmarks/coraza/README.md.
 	timingContractVersion = "1"
@@ -65,14 +60,13 @@ type identity struct {
 
 // parityRecord is the outcome of the correctness gate.
 type parityRecord struct {
-	Attempted  bool   `json:"attempted"`
-	Command    string `json:"command"`
-	Dir        string `json:"dir"`
-	ExitCode   int    `json:"exit_code"`
-	Passed     bool   `json:"passed"`
-	ReportPath string `json:"report,omitempty"`
-	Stdout     string `json:"stdout"`
-	Stderr     string `json:"stderr"`
+	Attempted bool   `json:"attempted"`
+	Command   string `json:"command"`
+	Dir       string `json:"dir"`
+	ExitCode  int    `json:"exit_code"`
+	Passed    bool   `json:"passed"`
+	Stdout    string `json:"stdout"`
+	Stderr    string `json:"stderr"`
 }
 
 // protocolRecord records the timing protocol parameters.
@@ -111,11 +105,11 @@ type caseEngineStats struct {
 	MaxNS       int64   `json:"max_ns"`
 }
 
-// caseResult is the per-case correctness status and, when eligible, ratio.
+// caseResult is the per-case correctness status and, when both engines have
+// samples, ratio.
 type caseResult struct {
 	CaseID          string                     `json:"case_id"`
 	Correctness     string                     `json:"correctness"`
-	Reason          string                     `json:"reason,omitempty"`
 	Engines         map[string]caseEngineStats `json:"engines"`
 	RatioRustOverGo *float64                   `json:"ratio_rust_over_go,omitempty"`
 	RatioNote       string                     `json:"ratio_note,omitempty"`
@@ -152,20 +146,6 @@ type parityDocument struct {
 	Parity        parityRecord     `json:"parity"`
 }
 
-// parityReport is the optional per-case correctness report referenced by
-// --parity-report.
-type parityReport struct {
-	SchemaVersion int                 `json:"schema_version"`
-	Cases         []parityReportEntry `json:"cases"`
-}
-
-// parityReportEntry is one case's correctness classification.
-type parityReportEntry struct {
-	CaseID string `json:"case_id"`
-	Status string `json:"status"`
-	Reason string `json:"reason,omitempty"`
-}
-
 // runOrder returns the engine order for a zero-based repetition. Even
 // repetitions run Rust first; odd repetitions run Go first.
 func runOrder(repetition int) []string {
@@ -198,15 +178,9 @@ func engineStats(samples []int64) caseEngineStats {
 }
 
 // summarizeCases combines the repetitive runs per case. Every manifest case is
-// published: a passing case gets a ratio, a divergent or ineligible case keeps
-// its statistics but no ratio.
-func summarizeCases(workload *workload, runs []runRecord, report *parityReport) []caseResult {
-	statuses := make(map[string]parityReportEntry)
-	if report != nil {
-		for _, entry := range report.Cases {
-			statuses[entry.CaseID] = entry
-		}
-	}
+// published as passed, because a failed correctness gate stops the run before
+// any timing, with a ratio when both engines produced samples.
+func summarizeCases(workload *workload, runs []runRecord) []caseResult {
 	samples := make(map[string]map[string][]int64, len(workload.Cases))
 	for _, run := range runs {
 		for _, entry := range run.Cases {
@@ -223,66 +197,21 @@ func summarizeCases(workload *workload, runs []runRecord, report *parityReport) 
 			Correctness: "passed",
 			Engines:     make(map[string]caseEngineStats, 2),
 		}
-		if report != nil {
-			entry, covered := statuses[manifestCase.CaseID]
-			if !covered {
-				result.Correctness = "ineligible"
-				result.Reason = "the parity report does not cover this case"
-			} else {
-				result.Correctness = entry.Status
-				result.Reason = entry.Reason
-			}
-		}
 		for _, engine := range []string{"rust", "go"} {
 			result.Engines[engine] = engineStats(samples[manifestCase.CaseID][engine])
 		}
-		if result.Correctness == "passed" {
-			rustStats := result.Engines["rust"]
-			goStats := result.Engines["go"]
-			switch {
-			case rustStats.SampleCount == 0 || goStats.SampleCount == 0:
-				result.RatioNote = "missing timing samples"
-			case goStats.MedianNS == 0:
-				result.RatioNote = "go median is zero"
-			default:
-				ratio := rustStats.MedianNS / goStats.MedianNS
-				result.RatioRustOverGo = &ratio
-			}
-		} else if result.Reason == "" {
-			result.Reason = "the correctness gate did not pass this case"
+		rustStats := result.Engines["rust"]
+		goStats := result.Engines["go"]
+		switch {
+		case rustStats.SampleCount == 0 || goStats.SampleCount == 0:
+			result.RatioNote = "missing timing samples"
+		case goStats.MedianNS == 0:
+			result.RatioNote = "go median is zero"
+		default:
+			ratio := rustStats.MedianNS / goStats.MedianNS
+			result.RatioRustOverGo = &ratio
 		}
 		results = append(results, result)
 	}
 	return results
-}
-
-// validateParityReport checks the optional report against the workload. Extra,
-// duplicate or unknown cases are errors; a missing case is published later as
-// ineligible rather than dropped.
-func validateParityReport(report *parityReport, workload *workload) error {
-	if report.SchemaVersion != parityReportSchemaVersion {
-		return fmt.Errorf("parity report schema_version must be %d, got %d", parityReportSchemaVersion, report.SchemaVersion)
-	}
-	seen := make(map[string]struct{}, len(report.Cases))
-	for index, entry := range report.Cases {
-		if entry.CaseID == "" {
-			return fmt.Errorf("parity report case %d has an empty case_id", index)
-		}
-		if !workload.hasCase(entry.CaseID) {
-			return fmt.Errorf("parity report case %q is not in the workload", entry.CaseID)
-		}
-		if _, duplicate := seen[entry.CaseID]; duplicate {
-			return fmt.Errorf("parity report repeats case %q", entry.CaseID)
-		}
-		seen[entry.CaseID] = struct{}{}
-		switch entry.Status {
-		case "passed", "divergent", "ineligible":
-		default:
-			return fmt.Errorf("parity report case %q has unknown status %q", entry.CaseID, entry.Status)
-		}
-		if entry.Status != "passed" && entry.Reason == "" {
-			return fmt.Errorf("parity report case %q must explain a %s status", entry.CaseID, entry.Status)
-		}
-	}
-	return nil
 }
