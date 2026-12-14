@@ -383,4 +383,17 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn custom_audit_names_keep_config_clone_and_equality() {
+        let config = WafConfig {
+            audit_log_custom_type: Some("capture".to_owned()),
+            audit_log_custom_format: Some("json-v2".to_owned()),
+            ..WafConfig::default()
+        };
+
+        // Equal config values do not imply equal parser-scoped audit implementations.
+        assert_eq!(config.clone(), config);
+        assert_ne!(config, WafConfig::default());
+    }
 }

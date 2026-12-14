@@ -229,4 +229,11 @@ mod tests {
         assert!("unknown".parse::<RuleSeverity>().is_err());
         assert!("".parse::<RuleSeverity>().is_err());
     }
+
+    #[test]
+    fn test_ordering() {
+        assert!(RuleSeverity::Emergency < RuleSeverity::Alert);
+        assert!(RuleSeverity::Warning < RuleSeverity::Debug);
+        assert!(RuleSeverity::Critical < RuleSeverity::Error);
+    }
 }

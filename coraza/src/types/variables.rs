@@ -704,6 +704,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_as_u8() {
+        assert_eq!(RuleVariable::Unknown.as_u8(), 0);
+        assert_eq!(RuleVariable::ResponseContentType.as_u8(), 1);
+        // Verify they're sequential
+        assert_eq!(RuleVariable::UniqueID.as_u8(), 2);
+        assert_eq!(RuleVariable::ArgsCombinedSize.as_u8(), 3);
+    }
+
+    #[test]
     fn test_parse_case_insensitive() {
         assert_eq!("request_uri".parse::<RuleVariable>().unwrap(), RuleVariable::RequestURI);
         assert_eq!("args".parse::<RuleVariable>().unwrap(), RuleVariable::Args);
@@ -720,6 +729,48 @@ mod tests {
         assert!("invalid".parse::<RuleVariable>().is_err());
         assert!("not_a_variable".parse::<RuleVariable>().is_err());
         assert!("".parse::<RuleVariable>().is_err());
+    }
+
+    #[test]
+    fn test_parse_all_variables() {
+        // Test a sampling of variables to ensure they all parse correctly
+        let variables = [
+            ("UNKNOWN", RuleVariable::Unknown),
+            ("RESPONSE_CONTENT_TYPE", RuleVariable::ResponseContentType),
+            ("UNIQUE_ID", RuleVariable::UniqueID),
+            ("QUERY_STRING", RuleVariable::QueryString),
+            ("REMOTE_ADDR", RuleVariable::RemoteAddr),
+            ("REQUEST_HEADERS", RuleVariable::RequestHeaders),
+            ("RESPONSE_HEADERS", RuleVariable::ResponseHeaders),
+            ("GEO", RuleVariable::Geo),
+            ("ENV", RuleVariable::Env),
+            ("TIME", RuleVariable::Time),
+            ("TIME_YEAR", RuleVariable::TimeYear),
+            ("ARGUMENTS_LIMIT_REACHED", RuleVariable::ArgumentsLimitReached),
+        ];
+
+        for (name, expected) in &variables {
+            assert_eq!(name.parse::<RuleVariable>().unwrap(), *expected);
+        }
+    }
+
+    #[test]
+    fn test_parse_coraza_canonical_names() {
+        let variables = [
+            ("RES_BODY_PROCESSOR", RuleVariable::ResBodyProcessor),
+            ("FILES_TMPNAMES", RuleVariable::FilesTmpNames),
+            ("RES_BODY_ERROR", RuleVariable::ResBodyError),
+            ("RES_BODY_ERROR_MSG", RuleVariable::ResBodyErrorMsg),
+            ("RES_BODY_PROCESSOR_ERROR", RuleVariable::ResBodyProcessorError),
+            ("RES_BODY_PROCESSOR_ERROR_MSG", RuleVariable::ResBodyProcessorErrorMsg),
+        ];
+
+        for (name, expected) in variables {
+            let parsed = name.parse::<RuleVariable>().unwrap();
+            assert_eq!(parsed, expected);
+            assert_eq!(parsed.name(), name);
+            assert_eq!(name.to_lowercase().parse::<RuleVariable>().unwrap(), expected);
+        }
     }
 
     #[test]

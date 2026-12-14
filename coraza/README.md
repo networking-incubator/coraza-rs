@@ -418,20 +418,25 @@ another operator:
   whole output and returns false. A spawn failure, a read error, or a missed
   deadline reports `OperatorOutcome::NotMatched`, because Go returns `false` for
   every error, so a negated `!@inspectFile` matches on failure exactly as it does
-  in Go. At most 64 runs execute at once in a process; a run above that cap is a
-  plain miss. The value is raw bytes on Unix and converted lossily elsewhere. An
-  empty or whitespace-only program is rejected when the rule loads, where Go
-  accepts it and fails on every value.
+  in Go. At most 64 runs execute at once in a process; a run above that cap
+  reports `OperatorOutcome::NotInspected`, and with `SecRuleEngine On` the rule
+  engine interrupts with status 500 rather than treating the value as clean;
+  `DetectionOnly` records that as a would-be interruption. The value is raw bytes on
+  Unix and converted lossily elsewhere. An empty or whitespace-only program is
+  rejected when the rule loads, where Go accepts it and fails on every value.
 - `rbl` adds `@rbl`, which resolves a DNS blocklist. It queries A/AAAA records
   only: it does not read the TXT record, set `TX.httpbl_msg`, or copy the
   message into capture 0, so an address with a record but no TXT entry matches
   here where Go reports no match. The configured service is trimmed and must be
   non-empty at load, where Go appends it verbatim; the value is decoded lossily
   before it is appended, so invalid UTF-8 reaches the resolver as U+FFFD. A
-  resolver failure is a plain miss, as in Go. A lookup past the 500 ms budget,
-  above the 64-lookups-in-flight cap, or a failed lookup-thread spawn reports
-  `NotMatched` too, because Go returns `false` on its timeout; a negated
-  `!@rbl` therefore matches on failure exactly as it does in Go.
+  resolver failure is a plain miss, as in Go. A lookup past the 500 ms budget
+  or a failed lookup-thread spawn reports `NotMatched` too, because Go returns
+  `false` on its timeout; a negated `!@rbl` therefore matches on those failures
+  exactly as it does in Go. A lookup above the 64-lookups-in-flight cap reports
+  `OperatorOutcome::NotInspected` instead, and with `SecRuleEngine On` the rule
+  engine interrupts with status 500, so a negated `!@rbl` cannot pass the value
+  through; `DetectionOnly` records a would-be interruption and does not block.
 - `host-operators` is the umbrella feature that enables `inspect-file` and
   `rbl`.
 - `validate-schema` adds `@validateSchema`, which validates JSON documents.

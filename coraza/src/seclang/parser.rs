@@ -1744,6 +1744,12 @@ mod tests {
     use crate::rule_data::Memory;
 
     #[test]
+    fn test_parser_new() {
+        let parser = Parser::new();
+        assert_eq!(parser.state.current_line, 0);
+    }
+
+    #[test]
     fn test_split_last_argument() {
         assert_eq!(split_last_argument("1 2 ARGS"), Some(("1 2", "ARGS")));
         assert_eq!(split_last_argument(r#"1 "!ARGS:a b""#), Some(("1", "!ARGS:a b")));
@@ -2297,6 +2303,10 @@ UnknownDirective
 
         let upload_directive = format!("SecUploadDir {}", std::env::temp_dir().display());
         let accepted: &[(&str, Updated)] = &[
+            ("", |c| c.rule_engine == RuleEngineStatus::On),
+            ("  # Indented comment\nSecRuleEngine Off", |c| {
+                c.rule_engine == RuleEngineStatus::Off
+            }),
             ("SecRuleEngine On", |c| c.rule_engine == RuleEngineStatus::On),
             // Directive names and values are case-insensitive, and an argument may be quoted.
             ("secruleengine On", |c| c.rule_engine == RuleEngineStatus::On),
@@ -2438,6 +2448,16 @@ UnknownDirective
 
         assert_eq!(parser.config().rule_engine, RuleEngineStatus::DetectionOnly);
         assert_eq!(parser.config().web_app_id, "from_included");
+    }
+
+    #[test]
+    fn test_sec_component_signature_multiple() {
+        let mut parser = Parser::new();
+        assert!(parser.from_string("SecComponentSignature \"Component1\"").is_ok());
+        assert!(parser.from_string("SecComponentSignature \"Component2\"").is_ok());
+        assert_eq!(parser.config().component_names.len(), 2);
+        assert_eq!(parser.config().component_names[0], "Component1");
+        assert_eq!(parser.config().component_names[1], "Component2");
     }
 
     #[test]

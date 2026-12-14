@@ -4008,6 +4008,12 @@ pub(crate) mod tests {
             assert!(!truncated, "{format:?}: nothing was reduced");
             if format == AuditLogFormat::Ocsf {
                 // Every OCSF record carries the time it was formatted at.
+                assert!(
+                    serde_json::from_str::<serde_json::Value>(&formatted)
+                        .unwrap()
+                        .get("metadata")
+                        .is_some_and(serde_json::Value::is_object)
+                );
                 assert_eq!(
                     parsed_without_time(&formatted),
                     parsed_without_time(&whole),

@@ -58,7 +58,9 @@
 //! detached instead: it holds one descriptor and never more than the cap, and it
 //! ends when the last write end closes. A killed program is reaped within a short
 //! grace; one stuck in uninterruptible sleep stays a zombie until the process exits
-//! rather than parking the caller past its deadline.
+//! rather than parking the caller past its deadline. A saturated in-flight cap is
+//! reported as an uninspected value, so the rule engine fails closed with a 500
+//! interruption when it is `On`; `DetectionOnly` records a would-be interruption.
 
 use std::{
     borrow::Cow,

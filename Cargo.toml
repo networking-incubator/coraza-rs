@@ -222,6 +222,7 @@ format_push_string = "deny"
 deref_by_slicing = "deny"
 lossy_float_literal = "deny"
 semicolon_inside_block = "deny"
+disallowed_methods = "deny"
 
 # Wrapping arithmetic on attacker-controlled sizes and offsets would be silent; a
 # release build must trap instead. This is a security trade for speed, so the

@@ -25,6 +25,15 @@
 use libperfusion::{Dialect, HtmlContext, MAX_INPUT_LEN};
 
 #[test]
+fn sqli_with_limit_detects_full_input() {
+    let attack = b"1' OR '1'='1";
+    assert_eq!(
+        libperfusion::sqli_with_limit(attack, attack.len()),
+        libperfusion::sqli(attack),
+    );
+}
+
+#[test]
 fn sqli_with_limit_overlarge_limit_is_same_as_no_limit() {
     let attack = b"1' OR '1'='1";
     assert_eq!(
@@ -42,6 +51,15 @@ fn sqli_with_limit_truncation_prevents_detection() {
 #[test]
 fn sqli_with_limit_zero_is_none() {
     assert!(libperfusion::sqli_with_limit(b"1' OR '1'='1", 0).is_none());
+}
+
+#[test]
+fn xss_with_limit_detects_full_input() {
+    let attack = b"<script>alert(1)</script>";
+    assert_eq!(
+        libperfusion::xss_with_limit(attack, attack.len()),
+        libperfusion::xss(attack),
+    );
 }
 
 #[test]
@@ -104,6 +122,30 @@ fn xss_context_attribute_value() {
         libperfusion::xss_with_context(b" onclick=x"),
         Some(HtmlContext::ValueNoQuote),
     );
+}
+
+#[test]
+fn xss_context_benign_is_none() {
+    assert!(libperfusion::xss_with_context(b"hello world").is_none());
+    assert!(libperfusion::xss_with_context(b"<p>Hello World</p>").is_none());
+}
+
+#[test]
+fn xss_context_consistent_with_xss() {
+    let cases: &[&[u8]] = &[
+        b"<script>alert(1)</script>",
+        b"javascript:alert(1)",
+        b"<p>Hello</p>",
+        b"",
+    ];
+    for &case in cases {
+        assert_eq!(
+            libperfusion::xss_with_context(case).is_some(),
+            libperfusion::xss(case),
+            "mismatch for {:?}",
+            case.escape_ascii(),
+        );
+    }
 }
 
 #[test]
