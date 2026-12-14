@@ -43,16 +43,6 @@ type ParseResult<T> = Result<T, CompileError>;
 /// Parse variable expressions such as `ARGS|ARGS:id|&TX:score`.
 #[cfg(test)]
 pub(crate) fn parse_variables(input: &str) -> ParseResult<Vec<VariableSpec>> {
-    parse_variables_in(input)
-}
-
-/// Parse variable expressions.
-///
-/// The configured argument key mode does not affect compilation: a selector is lowered
-/// from its variable alone, as Go's `caseSensitiveVariable` decides it, and only the
-/// transaction's argument maps decide whether the keys it is matched against fold case.
-#[cfg(test)]
-pub(crate) fn parse_variables_in(input: &str) -> ParseResult<Vec<VariableSpec>> {
     parse_variables_in_mode(input, false)
 }
 
@@ -404,7 +394,7 @@ mod tests {
     }
 
     fn matches(input: &str, variable: RuleVariable, map: &Map) -> Vec<String> {
-        parse_variables_in(input)
+        parse_variables(input)
             .expect("test variable expression is valid")
             .iter()
             .filter(|spec| spec.variable() == variable)
@@ -567,7 +557,7 @@ mod tests {
     #[test]
     fn names_selectors_are_exact_lookups() {
         let names = |input: &str, variable: RuleVariable, map: &Map| -> Vec<String> {
-            parse_variables_in(input)
+            parse_variables(input)
                 .expect("test variable expression is valid")
                 .iter()
                 .filter(|spec| spec.variable() == variable)
@@ -638,7 +628,7 @@ mod tests {
         let mut headers = Map::new(RuleVariable::RequestHeaders);
         headers.add("X-Foo", b"bar");
         let counted = |input: &str| -> Vec<String> {
-            parse_variables_in(input)
+            parse_variables(input)
                 .expect("test variable expression is valid")
                 .iter()
                 .flat_map(|spec| spec.get_matches(Some(CollectionView::Map(&headers))))
@@ -652,7 +642,7 @@ mod tests {
 
         let mut args = Map::new(RuleVariable::Args);
         args.add("re1", b"one");
-        let counted = parse_variables_in("&ARGS:/re/")
+        let counted = parse_variables("&ARGS:/re/")
             .expect("test variable expression is valid")
             .iter()
             .flat_map(|spec| spec.get_matches(Some(CollectionView::Map(&args))))
@@ -727,24 +717,39 @@ mod tests {
         tx.interruption().map(|interruption| interruption.rule_id)
     }
 
+    /// The rule that interrupts the request headers phase of a transaction holding the GET `args` and `headers`.
+    fn headers_phase_interrupt(rules: &str, args: &[(&str, &str)], headers: &[(&str, &str)]) -> Option<i32> {
+        let mut parser = crate::seclang::Parser::new();
+        parser.from_string(rules).expect("test rules compile");
+        let waf = parser.into_waf().expect("test WAF compiles");
+        let mut tx = waf.new_transaction();
+        for (key, value) in args {
+            tx.add_get_argument(key, value);
+        }
+        for (key, value) in headers {
+            tx.add_request_header(key, value);
+        }
+        let interrupted = tx.process_request_headers().map(|item| item.rule_id);
+        assert_eq!(
+            interrupted.is_none(),
+            tx.matched_rules().is_empty(),
+            "only an interrupting rule matches in {rules}"
+        );
+        interrupted
+    }
+
     const NAMES_EXCLUSION: &str = "SecRule ARGS|ARGS_NAMES \"@contains attack\" \"id:1,phase:2,deny\"\n\
                                    SecRuleUpdateTargetById 1 \"!ARGS_NAMES:/^profile/\"\n";
 
     #[test]
-    fn baseline_names_exclusion_keeps_the_value_inspected() {
-        assert_eq!(
-            interrupting_rule(NAMES_EXCLUSION, false, "/?profile=attack", b""),
-            Some(1)
-        );
-    }
-
-    #[test]
-    fn names_exclusion_keeps_the_value_inspected_under_multiphase() {
-        assert_eq!(
-            interrupting_rule(NAMES_EXCLUSION, true, "/?profile=attack", b""),
-            Some(1),
-            "a names-only exclusion must not stop inspection of the value"
-        );
+    fn names_exclusion_keeps_the_value_inspected() {
+        for multiphase in [false, true] {
+            assert_eq!(
+                interrupting_rule(NAMES_EXCLUSION, multiphase, "/?profile=attack", b""),
+                Some(1),
+                "a names-only exclusion must not stop inspection of the value, multiphase={multiphase}"
+            );
+        }
     }
 
     #[test]
@@ -851,62 +856,27 @@ mod tests {
         // (`internal/corazawaf/transaction.go:684-698`), in count mode too. Before any
         // selector of that variable the exception attaches to nothing, so `!ARGS|ARGS`
         // still selects, and a different variable's selector is unaffected.
-        let mut parser = crate::seclang::Parser::new();
-        parser
-            .from_string("SecRuleEngine On\nSecRule !ARGS \"@rx x\" \"id:1,phase:1,deny\"")
-            .expect("keyless negation compiles");
-        let waf = parser.into_waf().expect("keyless negation builds a WAF");
-        let mut tx = waf.new_transaction_with_id("keyless-negation");
-        tx.add_get_argument("q", "x");
-
-        assert!(tx.process_request_headers().is_none());
-        assert!(tx.matched_rules().is_empty());
-
-        let mut parser = crate::seclang::Parser::new();
-        parser
-            .from_string("SecRuleEngine On\nSecRule ARGS|!ARGS \"@rx x\" \"id:2,phase:1,deny\"")
-            .expect("keyless negation after a selector compiles");
-        let waf = parser.into_waf().expect("keyless negation builds a WAF");
-        let mut tx = waf.new_transaction_with_id("selector-then-keyless-negation");
-        tx.add_get_argument("q", "x");
-
-        // The empty-key exception filters every key: the rule selects nothing.
-        assert!(tx.process_request_headers().is_none());
-
-        let mut parser = crate::seclang::Parser::new();
-        parser
-            .from_string("SecRuleEngine On\nSecRule !ARGS|ARGS \"@rx x\" \"id:3,phase:1,deny\"")
-            .expect("keyless negation before a selector compiles");
-        let waf = parser.into_waf().expect("keyless negation builds a WAF");
-        let mut tx = waf.new_transaction_with_id("keyless-negation-then-selector");
-        tx.add_get_argument("q", "x");
-
-        assert_eq!(tx.process_request_headers().map(|item| item.rule_id), Some(3));
-
-        let mut parser = crate::seclang::Parser::new();
-        parser
-            .from_string("SecRuleEngine On\nSecRule ARGS_GET|!ARGS \"@rx x\" \"id:4,phase:1,deny\"")
-            .expect("keyless negation of another variable compiles");
-        let waf = parser.into_waf().expect("keyless negation builds a WAF");
-        let mut tx = waf.new_transaction_with_id("other-variable-keyless-negation");
-        tx.add_get_argument("q", "x");
-
-        assert_eq!(tx.process_request_headers().map(|item| item.rule_id), Some(4));
+        for (rule, expected) in [
+            ("SecRule !ARGS \"@rx x\" \"id:1,phase:1,deny\"", None),
+            // The empty-key exception filters every key: the rule selects nothing.
+            ("SecRule ARGS|!ARGS \"@rx x\" \"id:2,phase:1,deny\"", None),
+            ("SecRule !ARGS|ARGS \"@rx x\" \"id:3,phase:1,deny\"", Some(3)),
+            ("SecRule ARGS_GET|!ARGS \"@rx x\" \"id:4,phase:1,deny\"", Some(4)),
+        ] {
+            let rules = format!("SecRuleEngine On\n{rule}");
+            assert_eq!(headers_phase_interrupt(&rules, &[("q", "x")], &[]), expected, "{rule}");
+        }
     }
 
     #[test]
     fn keyless_negated_variables_filter_count_mode_like_go() {
         // Go's count mode applies the same empty-key exception: `&ARGS|!ARGS` counts 0.
-        let mut parser = crate::seclang::Parser::new();
-        parser
-            .from_string("SecRuleEngine On\nSecRule &ARGS|!ARGS \"@eq 0\" \"id:5,phase:1,deny\"")
-            .expect("count with keyless negation compiles");
-        let waf = parser.into_waf().expect("count with keyless negation builds a WAF");
-        let mut tx = waf.new_transaction_with_id("count-keyless-negation");
-        tx.add_get_argument("q", "x");
-        tx.add_get_argument("z", "x");
-
-        assert_eq!(tx.process_request_headers().map(|item| item.rule_id), Some(5));
+        let rules = "SecRuleEngine On\nSecRule &ARGS|!ARGS \"@eq 0\" \"id:5,phase:1,deny\"";
+        assert_eq!(
+            headers_phase_interrupt(rules, &[("q", "x"), ("z", "x")], &[]),
+            Some(5),
+            "{rules}"
+        );
     }
 
     #[test]
@@ -918,41 +888,29 @@ mod tests {
         // Go marks REQUEST_XML selectable (`internal/variables/variables.go:594`), so the
         // selector compiles, and the name is case-insensitive.
         for selector in ["REQUEST_XML:/*", "request_xml:/*", "Request_Xml:/*"] {
-            assert_eq!(parse_variables_in(selector).map(|variables| variables.len()), Ok(1));
+            assert_eq!(parse_variables(selector).map(|variables| variables.len()), Ok(1));
             assert_eq!(matches(selector, RuleVariable::RequestXML, &xml), ["superuser & guest"]);
         }
 
         // Selectability does not depend on the key mode, but single-value collections stay
         // unselectable.
         assert!(parse_variables("REQUEST_XML:foo").is_ok());
-        assert!(parse_variables_in("REQUEST_URI:foo").is_err());
+        assert!(parse_variables("REQUEST_URI:foo").is_err());
     }
 
     #[test]
     fn chained_rules_see_the_lowered_selector_patterns() {
-        let mut parser = crate::seclang::Parser::new();
-        parser
-            .from_string(
-                "SecRule REQUEST_HEADERS:/^\\S+$/ \"@unconditionalMatch\" \"id:90,phase:1,deny,chain\"\n\
-                 SecRule REQUEST_HEADERS:/^host$/ \"@unconditionalMatch\" \"\"",
-            )
-            .expect("chained rules compile");
-        let waf = parser.into_waf().expect("chained rules build a WAF");
-        let mut tx = waf.new_transaction_with_id("chain-lowered");
-        tx.add_request_header("Host", b"example");
-        assert_eq!(tx.process_request_headers(), None);
-
-        let mut parser = crate::seclang::Parser::new();
-        parser
-            .from_string(
-                "SecRule REQUEST_HEADERS:/.*/ \"@unconditionalMatch\" \"id:91,phase:1,deny,chain\"\n\
-                 SecRule REQUEST_HEADERS:/^host$/ \"@unconditionalMatch\" \"\"",
-            )
-            .expect("chained rules compile");
-        let waf = parser.into_waf().expect("chained rules build a WAF");
-        let mut tx = waf.new_transaction_with_id("chain-match");
-        tx.add_request_header("Host", b"example");
-        assert_eq!(tx.process_request_headers().map(|item| item.rule_id), Some(91));
+        for (first_selector, id, expected) in [("/^\\S+$/", 90, None), ("/.*/", 91, Some(91))] {
+            let rules = format!(
+                "SecRule REQUEST_HEADERS:{first_selector} \"@unconditionalMatch\" \"id:{id},phase:1,deny,chain\"\n\
+                 SecRule REQUEST_HEADERS:/^host$/ \"@unconditionalMatch\" \"\""
+            );
+            assert_eq!(
+                headers_phase_interrupt(&rules, &[], &[("Host", "example")]),
+                expected,
+                "{rules}"
+            );
+        }
     }
 
     #[test]
@@ -970,7 +928,7 @@ mod tests {
             parse_variables("REQUEST_URI:/foo/").err(),
             parse_variables("REQUEST_URI:foo").err()
         );
-        // A keyless negation is accepted and excludes nothing.
+        // A keyless negation is accepted: the spec stays, with an exception for every key.
         assert_eq!(parsed("ARGS|!ARGS").len(), 1);
         assert!(parse_variables("ARGS:/[/").is_err());
         assert!(parse_variables("ARGS:/^id$").is_err());

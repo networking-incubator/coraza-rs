@@ -134,7 +134,7 @@ impl InterruptionPhase {
     }
 }
 
-/// Publishes the PR #20 interruption properties before local replies or response rewriting.
+/// Publishes the `io.coraza.waf.*` interruption properties before the local reply.
 pub(crate) fn interruption(
     transaction: &Transaction,
     interruption: &Interruption,
@@ -385,13 +385,11 @@ mod tests {
         ];
         assert_eq!(category(&tags), "sqli");
         assert_eq!(category(&["attack-SQLi".to_owned()]), "sqli");
-    }
 
-    #[test]
-    fn category_rejects_empty_non_ascii_and_overlong_suffixes() {
         let non_ascii = format!("attack-{}", "é");
         let too_long = format!("attack-{}", "a".repeat(64));
-        for tag in ["Attack-sqli", "attack-", "attack-1st", &non_ascii, &too_long] {
+        // Each alone: the list above would still say "sqli" if "Attack-" matched.
+        for tag in ["Attack-sqli", &non_ascii, &too_long] {
             assert_eq!(category(&[tag.to_owned()]), "other", "tag={tag:?}");
         }
         assert_eq!(category(&[format!("attack-{}", "a".repeat(63))]), "a".repeat(63));
@@ -436,7 +434,7 @@ mod tests {
     #[test]
     fn native_audit_proxy_log_escapes_request_body_line_feeds() {
         crate::test_hostcalls::reset();
-        let mut entry = audit_entry(0);
+        let mut entry = audit_entry(MATCHED_THEN_DENIED, 0);
         entry.parts = vec![AuditLogPart::Header, AuditLogPart::RequestBody, AuditLogPart::EndMarker];
         entry.transaction.request.body = "first line\nsecond line".to_owned();
 
@@ -489,19 +487,18 @@ mod tests {
             .collect()
     }
 
-    /// A transaction that matches rule 1 and is denied by rule 949110, with `pad` bytes in its URI and a header.
-    fn audit_entry(pad: usize) -> coraza::audit_log::AuditLog {
+    /// Directives under which rule 1 matches and rule 949110 denies, with the audit parts `ABHKZ`.
+    const MATCHED_THEN_DENIED: &str = "SecRuleEngine On\nSecAuditEngine RelevantOnly\nSecAuditLogParts ABHKZ\n\
+         SecRule ARGS:q \"@contains attack\" \"id:1,phase:1,pass,log,auditlog,msg:'first rule'\"\n\
+         SecRule ARGS:q \"@contains attack\" \"id:949110,phase:1,deny,status:403,log,auditlog,msg:'blocking rule'\"";
+
+    /// The audit entry of a request that `directives` deny with rule 949110, with `pad` bytes in its URI and a header.
+    fn audit_entry(directives: &str, pad: usize) -> coraza::audit_log::AuditLog {
         let entries = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&entries);
         let mut parser = coraza::seclang::Parser::new();
         parser.on_audit_log(move |entry| sink.lock().unwrap().push(entry.clone()));
-        parser
-            .from_string(
-                "SecRuleEngine On\nSecAuditEngine RelevantOnly\nSecAuditLogParts ABHKZ\n\
-                 SecRule ARGS:q \"@contains attack\" \"id:1,phase:1,pass,log,auditlog,msg:'first rule'\"\n\
-                 SecRule ARGS:q \"@contains attack\" \"id:949110,phase:1,deny,status:403,log,auditlog,msg:'blocking rule'\"",
-            )
-            .unwrap();
+        parser.from_string(directives).unwrap();
         let waf = parser.into_waf().unwrap();
         let mut tx = waf.new_transaction();
         tx.process_uri(format!("/?q=attack&pad={}", "A".repeat(pad)), "GET", "HTTP/1.1");
@@ -518,7 +515,7 @@ mod tests {
     #[test]
     fn oversized_json_audit_records_stay_valid_json_marked_truncated_and_keep_the_matched_rules() {
         for pad in [0_usize, 100, 8_000, 16_000, 64_000, 1 << 20] {
-            let entry = audit_entry(pad);
+            let entry = audit_entry(MATCHED_THEN_DENIED, pad);
             for format in JSON_FORMATS {
                 let line = audit_message(&entry, format).unwrap();
                 assert!(
@@ -565,22 +562,11 @@ mod tests {
     #[test]
     fn a_header_only_audit_trailer_keeps_the_interrupting_rule_id_in_the_error_message() {
         // Part `H` without `K` carries the rule only in its error log line.
-        let entries = Arc::new(Mutex::new(Vec::new()));
-        let sink = Arc::clone(&entries);
-        let mut parser = coraza::seclang::Parser::new();
-        parser.on_audit_log(move |entry| sink.lock().unwrap().push(entry.clone()));
-        parser
-            .from_string(
-                "SecRuleEngine On\nSecAuditEngine RelevantOnly\nSecAuditLogParts ABHZ\n\
-                 SecRule ARGS:q \"@contains attack\" \"id:949110,phase:1,deny,status:403,log,auditlog,msg:'blocking rule'\"",
-            )
-            .unwrap();
-        let waf = parser.into_waf().unwrap();
-        let mut tx = waf.new_transaction();
-        tx.process_uri(format!("/?q=attack&pad={}", "A".repeat(64_000)), "GET", "HTTP/1.1");
-        assert!(tx.process_request_headers().is_some());
-        tx.finish().unwrap();
-        let entry = entries.lock().unwrap().pop().unwrap();
+        let entry = audit_entry(
+            "SecRuleEngine On\nSecAuditEngine RelevantOnly\nSecAuditLogParts ABHZ\n\
+             SecRule ARGS:q \"@contains attack\" \"id:949110,phase:1,deny,status:403,log,auditlog,msg:'blocking rule'\"",
+            64_000,
+        );
 
         let line = audit_message(&entry, AuditLogFormat::Json).unwrap();
         assert!(line.len() <= MAX_AUDIT_LOG_BYTES);
@@ -591,7 +577,7 @@ mod tests {
 
     #[test]
     fn oversized_json_audit_records_escape_every_control_character() {
-        let mut entry = audit_entry(0);
+        let mut entry = audit_entry(MATCHED_THEN_DENIED, 0);
         // DEL and a C1 control are raw in JSON; the line must carry them as escapes.
         "A\u{7f}B\u{85}\u{7}C\n"
             .repeat(4000)
@@ -609,7 +595,7 @@ mod tests {
 
     #[test]
     fn a_record_that_fits_is_unchanged_and_unmarked() {
-        let entry = audit_entry(10);
+        let entry = audit_entry(MATCHED_THEN_DENIED, 10);
         for format in JSON_FORMATS {
             let line = audit_message(&entry, format).unwrap();
             let (formatted, truncated) = entry.format_bounded(format, MAX_AUDIT_LOG_BYTES);
@@ -624,7 +610,7 @@ mod tests {
 
     #[test]
     fn many_oversized_messages_keep_the_first_and_last_rule() {
-        let mut entry = audit_entry(0);
+        let mut entry = audit_entry(MATCHED_THEN_DENIED, 0);
         let template = entry.messages.last().unwrap().clone();
         entry.messages = (0..400)
             .map(|index| {

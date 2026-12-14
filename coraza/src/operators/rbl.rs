@@ -26,8 +26,7 @@
 //! nor normalised, so an IPv6 value yields a name a blocklist does not publish.
 //! The lookup is bounded by Go's 500ms deadline and a resolver failure is no
 //! match, as in Go, where `LookupHost` returns an error and the rule does not
-//! match. Refusal at the in-flight cap is reported as uninspected and fails
-//! closed in the rule engine.
+//! match.
 //!
 //! Divergences from Go:
 //!
@@ -48,9 +47,7 @@
 //! runs on its own thread with [`LOOKUP_STACK`] of stack and the operator gives
 //! up after [`LOOKUP_TIMEOUT`], abandoning that thread until the resolver
 //! returns. At most [`MAX_IN_FLIGHT`] lookups run at once in a process. A
-//! saturated cap reports [`OperatorOutcome::NotInspected`] and the rule engine
-//! interrupts with status 500; a thread-spawn failure or resolver failure stays
-//! a plain miss, as in Go.
+//! thread-spawn failure or resolver failure stays a plain miss, as in Go.
 
 #[cfg(test)]
 use std::cell::Cell;
@@ -202,7 +199,7 @@ fn verdict(listed: Option<bool>) -> OperatorOutcome {
 /// # Errors
 ///
 /// Returns an error for an empty service; see [`Rbl::new`].
-pub fn rbl(service: &str) -> Result<Rbl, String> {
+pub(crate) fn rbl(service: &str) -> Result<Rbl, String> {
     Rbl::new(service)
 }
 
@@ -266,24 +263,23 @@ mod tests {
     }
 
     #[test]
-    fn query_name_puts_the_address_before_the_service() {
-        let rbl = operator("zen.spamhaus.org");
-        assert_eq!(rbl.query_name("192.0.2.1"), "192.0.2.1.zen.spamhaus.org");
-    }
-
-    #[test]
-    fn ipv6_addresses_are_not_reversed() {
-        // Go's `fmt.Sprintf("%s.%s", ipAddr, service)` keeps the address as is,
-        // so the nibble-reversed form a blocklist publishes is never produced.
-        let rbl = operator("zen.spamhaus.org");
-        assert_eq!(rbl.query_name("2001:db8::1"), "2001:db8::1.zen.spamhaus.org");
-    }
-
-    #[test]
-    fn malformed_addresses_are_queried_verbatim() {
-        // Go leaves address validation as a TODO, so the value is not checked.
-        let rbl = operator("zen.spamhaus.org");
-        assert_eq!(rbl.query_name("not-an-ip"), "not-an-ip.zen.spamhaus.org");
+    fn the_query_name_puts_the_address_verbatim_before_the_service() {
+        for (address, service, name) in [
+            ("192.0.2.1", "zen.spamhaus.org", "192.0.2.1.zen.spamhaus.org"),
+            // Go's `fmt.Sprintf("%s.%s", ipAddr, service)` keeps the address as is,
+            // so the nibble-reversed form a blocklist publishes is never produced.
+            ("2001:db8::1", "zen.spamhaus.org", "2001:db8::1.zen.spamhaus.org"),
+            // Go leaves address validation as a TODO, so the value is not checked.
+            ("not-an-ip", "zen.spamhaus.org", "not-an-ip.zen.spamhaus.org"),
+            // The service is stored without its surrounding whitespace.
+            ("192.0.2.1", " zen.spamhaus.org ", "192.0.2.1.zen.spamhaus.org"),
+        ] {
+            assert_eq!(
+                operator(service).query_name(address),
+                name,
+                "address {address:?} against service {service:?}"
+            );
+        }
     }
 
     #[test]
@@ -291,14 +287,6 @@ mod tests {
         assert_eq!(operator_result(""), Err("missing rbl service".to_owned()));
         assert_eq!(operator_result("   "), Err("missing rbl service".to_owned()));
         assert_eq!(operator_result("\t\n"), Err("missing rbl service".to_owned()));
-    }
-
-    #[test]
-    fn a_service_is_stored_without_surrounding_whitespace() {
-        assert_eq!(
-            operator(" zen.spamhaus.org ").query_name("192.0.2.1"),
-            "192.0.2.1.zen.spamhaus.org"
-        );
     }
 
     #[test]
@@ -410,7 +398,6 @@ mod tests {
             rbl.evaluate_outcome(&Transaction::new("rbl"), b"192.0.2.1\0", &mut Outputs::default()),
             OperatorOutcome::NotMatched
         );
-        assert!(!rbl.evaluate(&Transaction::new("rbl"), b"192.0.2.1\0", &mut Outputs::default()));
     }
 
     #[test]

@@ -1,21 +1,17 @@
 // Copyright 2026 Coraza Rust Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-package bench_test
+package bench
 
-import (
-	"testing"
-
-	bench "github.com/corazawaf/coraza-rs/benchmarks/coraza/go"
-)
+import "testing"
 
 const smokeDirectives = `
 SecRuleEngine On
 SecRule REQUEST_URI "@contains /smoke-deny" "id:900001,phase:1,deny,status:403,log"
 `
 
-func smokeRequest(uri string) bench.Request {
-	return bench.Request{
+func smokeRequest(uri string) Request {
+	return Request{
 		ClientIP:         "127.0.0.1",
 		ClientPort:       12345,
 		ServerIP:         "127.0.0.1",
@@ -30,47 +26,50 @@ func smokeRequest(uri string) bench.Request {
 	}
 }
 
-func TestLifecycleSmoke(t *testing.T) {
-	engine, err := bench.New(smokeDirectives)
+// newSmokeEngine compiles directives and releases the engine when the test
+// ends.
+func newSmokeEngine(t *testing.T, directives string) *Engine {
+	t.Helper()
+	engine, err := New(directives)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() {
+	t.Cleanup(func() {
 		if err := engine.Close(); err != nil {
-			t.Fatal(err)
+			t.Error(err)
 		}
-	}()
+	})
+	return engine
+}
 
-	if got := engine.RulesCount(); got != 1 {
-		t.Fatalf("rules compiled = %d, want 1", got)
-	}
-
-	allowed, err := engine.Run(smokeRequest("/smoke-allow"))
+// runSmoke drives one request through RunCase on the compiled policy.
+func runSmoke(t *testing.T, engine *Engine, request Request) Outcome {
+	t.Helper()
+	outcome, err := RunCase(&PreparedCase{ID: "smoke", engine: engine, request: request})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if allowed.Interrupted {
-		t.Fatalf("benign request was interrupted: %+v", allowed)
+	return outcome
+}
+
+func TestLifecycleSmoke(t *testing.T) {
+	engine := newSmokeEngine(t, smokeDirectives)
+
+	if allowed := runSmoke(t, engine, smokeRequest("/smoke-allow")); allowed.Interruption != nil {
+		t.Fatalf("benign request was interrupted: %+v", allowed.Interruption)
 	}
 
-	denied, err := engine.Run(smokeRequest("/smoke-deny"))
-	if err != nil {
-		t.Fatal(err)
+	denied := runSmoke(t, engine, smokeRequest("/smoke-deny"))
+	if it := denied.Interruption; it == nil || it.Status != 403 || it.Action != "deny" {
+		t.Fatalf("denied request interruption = %+v, want 403 deny", it)
 	}
-	if !denied.Interrupted || denied.Status != 403 || denied.Action != "deny" {
-		t.Fatalf("denied request result = %+v, want interruption 403 deny", denied)
-	}
-	if len(denied.MatchedRuleIDs) != 1 || denied.MatchedRuleIDs[0] != 900001 {
-		t.Fatalf("matched rule ids = %v, want [900001]", denied.MatchedRuleIDs)
+	if len(denied.Matches) != 1 || denied.Matches[0].RuleID != 900001 {
+		t.Fatalf("matches = %+v, want one match of rule 900001", denied.Matches)
 	}
 
 	// Reusing the compiled policy proves compilation is outside the unit of work.
-	again, err := engine.Run(smokeRequest("/smoke-allow"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if again.Interrupted {
-		t.Fatalf("second benign request was interrupted: %+v", again)
+	if again := runSmoke(t, engine, smokeRequest("/smoke-allow")); again.Interruption != nil {
+		t.Fatalf("second benign request was interrupted: %+v", again.Interruption)
 	}
 }
 
@@ -80,32 +79,17 @@ SecRule SERVER_NAME "@streq example.test" "id:900002,phase:1,deny,status:403"
 `
 
 func TestServerNameFromHost(t *testing.T) {
-	engine, err := bench.New(serverNameDirectives)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() {
-		if err := engine.Close(); err != nil {
-			t.Fatal(err)
-		}
-	}()
+	engine := newSmokeEngine(t, serverNameDirectives)
 
-	withHost, err := engine.Run(smokeRequest("/anything"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !withHost.Interrupted || withHost.Status != 403 {
-		t.Fatalf("request with Host was not denied: %+v", withHost)
+	withHost := runSmoke(t, engine, smokeRequest("/anything"))
+	if it := withHost.Interruption; it == nil || it.Status != 403 {
+		t.Fatalf("request with Host was not denied: %+v", it)
 	}
 
 	withoutHost := smokeRequest("/anything")
 	withoutHost.RequestHeaders = nil
-	allowed, err := engine.Run(withoutHost)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if allowed.Interrupted {
-		t.Fatalf("request without Host was interrupted: %+v", allowed)
+	if allowed := runSmoke(t, engine, withoutHost); allowed.Interruption != nil {
+		t.Fatalf("request without Host was interrupted: %+v", allowed.Interruption)
 	}
 }
 
@@ -116,44 +100,30 @@ SecRule REQUEST_METHOD "@streq GET" "id:900003,phase:5,pass,nolog"
 `
 
 func TestLoggingPhaseMatchesAreIncluded(t *testing.T) {
-	engine, err := bench.New(loggingDirectives)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() {
-		if err := engine.Close(); err != nil {
-			t.Fatal(err)
-		}
-	}()
+	engine := newSmokeEngine(t, loggingDirectives)
 
-	allowed, err := engine.Run(smokeRequest("/allow"))
-	if err != nil {
-		t.Fatal(err)
+	allowed := runSmoke(t, engine, smokeRequest("/allow"))
+	if allowed.Interruption != nil {
+		t.Fatalf("benign request was interrupted: %+v", allowed.Interruption)
 	}
-	if allowed.Interrupted {
-		t.Fatalf("benign request was interrupted: %+v", allowed)
-	}
-	if !containsRule(allowed.MatchedRuleIDs, 900003) {
-		t.Fatalf("allowed matched rule ids = %v, want phase-5 rule 900003", allowed.MatchedRuleIDs)
+	if !containsRule(allowed.Matches, 900003) {
+		t.Fatalf("allowed matches = %+v, want phase-5 rule 900003", allowed.Matches)
 	}
 
-	denied, err := engine.Run(smokeRequest("/deny"))
-	if err != nil {
-		t.Fatal(err)
+	denied := runSmoke(t, engine, smokeRequest("/deny"))
+	if denied.Interruption == nil {
+		t.Fatal("denied request was not interrupted")
 	}
-	if !denied.Interrupted {
-		t.Fatalf("denied request was not interrupted: %+v", denied)
-	}
-	for _, id := range []int{900001, 900003} {
-		if !containsRule(denied.MatchedRuleIDs, id) {
-			t.Fatalf("denied matched rule ids = %v, want %d", denied.MatchedRuleIDs, id)
+	for _, id := range []int64{900001, 900003} {
+		if !containsRule(denied.Matches, id) {
+			t.Fatalf("denied matches = %+v, want rule %d", denied.Matches, id)
 		}
 	}
 }
 
-func containsRule(ids []int, want int) bool {
-	for _, id := range ids {
-		if id == want {
+func containsRule(matches []OutcomeMatch, want int64) bool {
+	for _, match := range matches {
+		if match.RuleID == want {
 			return true
 		}
 	}

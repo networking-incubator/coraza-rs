@@ -20,19 +20,10 @@
 
 //! Transformation pipeline for rule evaluation.
 //!
-//! This module implements transformation chains that apply multiple transformations
-//! sequentially to input values before operator matching. Transformations can be
-//! chained together (e.g., `t:lowercase,urlDecode`) and are applied in order.
-//!
 //! Values pass from one transformation to the next as bytes, so that one can produce
 //! bytes that aren't UTF-8 (`t:sha1`, `t:urlDecode` of `%ff`) for the next
 //! (`t:hexEncode`). The chain returns bytes to the operator; lossy UTF-8 conversion
 //! applies only when a text view is needed, not before matching.
-//!
-//! # Modes
-//!
-//! - **Simple Mode**: Apply transformations in sequence, returning the final value
-//! - **Multi-Match Mode**: Collect all intermediate transformed values for matching
 
 use std::{borrow::Cow, sync::Arc};
 
@@ -192,15 +183,6 @@ impl TransformationChain {
     /// Transformations are applied in the order they are added. A chain built with `add` reads a value once, whatever
     /// the function: the other readings of `t:cmdLine` belong to a rule's SecLang `t:cmdLine` (`add_cmd_line`).
     ///
-    /// # Arguments
-    ///
-    /// * `name` - Name of the transformation (for logging/debugging)
-    /// * `function` - The transformation function to apply
-    ///
-    /// # Returns
-    ///
-    /// Result indicating success or error if name is empty.
-    ///
     /// # Errors
     ///
     /// Returns an error when `name` is empty.
@@ -302,30 +284,14 @@ impl TransformationChain {
     ///
     /// Each transformation's output becomes the next transformation's input.
     /// Errors are collected but don't stop execution.
-    ///
-    /// # Arguments
-    ///
-    /// * `input` - The input string to transform
-    ///
-    /// # Returns
-    ///
-    /// A tuple containing:
-    /// - The final transformed string
-    /// - A vector of transformation errors encountered (if any)
     pub fn apply(&self, input: &[u8]) -> (Vec<u8>, Vec<TransformationError>) {
-        let (value, errors) = self.apply_cow(input);
+        let (value, _saw_backtick, errors) = self.apply_primary_cow(input);
         (value.into_owned(), errors)
     }
 
-    /// Apply the chain while borrowing the input until a step produces output.
-    pub(crate) fn apply_cow<'a>(&self, input: &'a [u8]) -> (Cow<'a, [u8]>, Vec<TransformationError>) {
-        let (value, _saw_backtick, errors) = self.apply_primary_cow(input);
-        (value, errors)
-    }
-
-    /// [`Self::apply_cow`], and whether a `t:cmdLine` step found a backtick in the value it was given, which can be one
-    /// an earlier step made (`t:urlDecodeUni` of `%60`). That is when a rule that missed reads the value again with
-    /// [`Self::apply_cmd_line_fallback`].
+    /// Apply the chain while borrowing the input until a step produces output, and report whether a `t:cmdLine` step
+    /// found a backtick in the value it was given, which can be one an earlier step made (`t:urlDecodeUni` of `%60`).
+    /// That is when a rule that missed reads the value again with [`Self::apply_cmd_line_fallback`].
     pub(crate) fn apply_primary_cow<'a>(&self, input: &'a [u8]) -> (Cow<'a, [u8]>, bool, Vec<TransformationError>) {
         if self.transformations.is_empty() {
             return (Cow::Borrowed(input), false, Vec::new());
@@ -400,38 +366,18 @@ impl TransformationChain {
     /// In multi-match mode, the chain collects all intermediate values that
     /// were changed by transformations. This allows operators to match against
     /// both the original value and all transformed values.
-    ///
-    /// # Arguments
-    ///
-    /// * `input` - The input string to transform
-    ///
-    /// # Returns
-    ///
-    /// A tuple containing:
-    /// - A vector of all values (original + all changed intermediate values)
-    /// - A vector of transformation errors encountered (if any)
     pub fn apply_multimatch(&self, input: &[u8]) -> (Vec<Vec<u8>>, Vec<TransformationError>) {
-        let (values, errors) = self.apply_multimatch_cow(input);
-        (values.into_iter().map(Cow::into_owned).collect(), errors)
-    }
-
-    /// Apply multi-match transformations without copying the original input.
-    pub(crate) fn apply_multimatch_cow<'a>(&self, input: &'a [u8]) -> (Vec<Cow<'a, [u8]>>, Vec<TransformationError>) {
         let (slots, errors) = self.multimatch(input, false);
-        let values = slots
-            .into_iter()
-            .map(|slot| match slot.primary {
-                TransformationValue::Borrowed(value) => Cow::Borrowed(value),
-                TransformationValue::Owned(value) => Cow::Owned(value),
-            })
-            .collect();
-        (values, errors)
+        (
+            slots.into_iter().map(|slot| slot.primary.into_owned()).collect(),
+            errors,
+        )
     }
 
-    /// [`Self::apply_multimatch_cow`] with the other readings of `t:cmdLine` kept beside the first, step by step: from
-    /// the step where a `t:cmdLine` finds a backtick, each reading goes on through the rest of the chain, and a step
-    /// that changes any of them makes a slot. A rule evaluates a slot's other readings only when the first misses, so
-    /// a step matches at most once.
+    /// [`Self::apply_multimatch`] without copying the original input, with the other readings of `t:cmdLine` kept
+    /// beside the first, step by step: from the step where a `t:cmdLine` finds a backtick, each reading goes on through
+    /// the rest of the chain, and a step that changes any of them makes a slot. A rule evaluates a slot's other
+    /// readings only when the first misses, so a step matches at most once.
     ///
     /// Unlike a single value's, these readings are built whether or not the first one matches, since each step is
     /// evaluated in order and the rule cannot come back for one. They are built only for a `multiMatch` rule, on a
@@ -443,8 +389,7 @@ impl TransformationChain {
         self.multimatch(input, true)
     }
 
-    /// The slots of [`Self::apply_multimatch_slots`], or with `readings` false, those of
-    /// [`Self::apply_multimatch_cow`].
+    /// The slots of [`Self::apply_multimatch_slots`], or with `readings` false, those of [`Self::apply_multimatch`].
     fn multimatch<'a>(&self, input: &'a [u8], readings: bool) -> (Vec<MultiMatchSlot<'a>>, Vec<TransformationError>) {
         let mut slots = vec![MultiMatchSlot {
             primary: TransformationValue::Borrowed(input),
@@ -559,7 +504,6 @@ mod tests {
         uppercase, url_decode, url_decode_uni,
     };
 
-    // Helper transformations for testing
     fn append_a(input: &[u8]) -> TransformationResult {
         ([input, b"A"].concat(), true, None)
     }
@@ -694,47 +638,27 @@ mod tests {
     }
 
     #[test]
-    fn test_empty_chain_apply() {
+    fn an_empty_chain_returns_its_input_unchanged() {
         let chain = TransformationChain::new();
-        let (result, errors) = chain.apply(b"test");
 
+        let (borrowed, _saw_backtick, errors) = chain.apply_primary_cow(b"test");
+        assert!(
+            matches!(borrowed, Cow::Borrowed(b"test")),
+            "apply_primary_cow must borrow its input"
+        );
+        assert!(errors.is_empty());
+
+        let (result, errors) = chain.apply(b"test");
         assert_eq!(result, b"test");
         assert!(errors.is_empty());
-    }
 
-    #[test]
-    fn empty_chain_borrows_its_input() {
-        let chain = TransformationChain::new();
-        let (result, errors) = chain.apply_cow(b"test");
-
-        assert!(matches!(result, Cow::Borrowed(b"test")));
-        assert!(errors.is_empty());
-    }
-
-    #[test]
-    fn test_empty_chain_multimatch() {
-        let chain = TransformationChain::new();
         let (values, errors) = chain.apply_multimatch(b"test");
-
         assert_eq!(values, vec![b"test".to_vec()]);
         assert!(errors.is_empty());
     }
 
     #[test]
-    fn test_real_transformations() {
-        let mut chain = TransformationChain::new();
-        add(&mut chain, "uppercase", uppercase);
-        add(&mut chain, "lowercase", lowercase);
-
-        let (result, errors) = chain.apply(b"HeLLo");
-
-        assert_eq!(result, b"hello");
-        assert!(errors.is_empty());
-    }
-
-    #[test]
     fn test_multimatch_no_change() {
-        // If a transformation doesn't change the value, it shouldn't be included
         fn no_change(input: &[u8]) -> TransformationResult {
             (input.to_vec(), false, None)
         }
@@ -747,8 +671,6 @@ mod tests {
         let (values, errors) = chain.apply_multimatch(b"input");
 
         assert!(errors.is_empty());
-        // Should have: original "input", changed "inputA", changed "inputAB"
-        // The no_change transformation doesn't add a value since changed=false
         assert_eq!(values.len(), 3);
         assert_eq!(values, vec![b"input".to_vec(), b"inputA".to_vec(), b"inputAB".to_vec()]);
     }
@@ -762,7 +684,6 @@ mod tests {
 
         let (result, errors) = chain.apply(b"input");
 
-        // Chain should continue despite error
         assert_eq!(result, b"inputAB");
         assert_eq!(errors.len(), 1);
         assert_eq!(
@@ -780,13 +701,6 @@ mod tests {
 
         let names = chain.names();
         assert_eq!(names, vec!["lowercase", "uppercase", "custom"]);
-    }
-
-    #[test]
-    fn test_empty_names() {
-        let chain = TransformationChain::new();
-        let names = chain.names();
-        assert!(names.is_empty());
     }
 
     #[test]
@@ -840,35 +754,6 @@ mod tests {
             chain.apply_multimatch(b"%ff").0,
             vec![b"%ff".to_vec(), vec![0xFF], b"ff".to_vec()]
         );
-    }
-
-    /// The doc example of `rules::transformation`, before it became internal.
-    #[test]
-    fn doc_module() {
-        use crate::{
-            rules::TransformationChain,
-            transformations::{lowercase, url_decode},
-        };
-
-        let mut chain = TransformationChain::new();
-        add(&mut chain, "lowercase", lowercase);
-        add(&mut chain, "urlDecode", url_decode);
-
-        let (result, _errors) = chain.apply(b"HELLO%20WORLD");
-        assert_eq!(result, b"hello world");
-    }
-
-    /// The doc example of `rules::transformation::TransformationChain`, before it became internal.
-    #[test]
-    fn doc_transformation_chain_type() {
-        use crate::{rules::TransformationChain, transformations::lowercase};
-
-        let mut chain = TransformationChain::new();
-        add(&mut chain, "lowercase", lowercase);
-
-        let (result, errors) = chain.apply(b"HELLO");
-        assert_eq!(result, b"hello");
-        assert!(errors.is_empty());
     }
 
     /// An embedder's own `cmdline`, which only lowercases.
@@ -1229,54 +1114,5 @@ mod tests {
                 (b"a#b".to_vec(), [None, None]),
             ]
         );
-    }
-
-    /// The doc example of `rules::transformation::TransformationChain::clear`, before it became internal.
-    #[test]
-    fn doc_transformation_chain_clear() {
-        use crate::{rules::TransformationChain, transformations::lowercase};
-
-        let mut chain = TransformationChain::new();
-        add(&mut chain, "lowercase", lowercase);
-        chain.clear();
-        assert_eq!(chain.len(), 0);
-    }
-
-    /// The doc example of `rules::transformation::TransformationChain::names`, before it became internal.
-    #[test]
-    fn doc_transformation_chain_names() {
-        use crate::{rules::TransformationChain, transformations::lowercase};
-
-        let mut chain = TransformationChain::new();
-        add(&mut chain, "lowercase", lowercase);
-        add(&mut chain, "urlDecode", lowercase);
-
-        assert_eq!(chain.names(), vec!["lowercase", "urlDecode"]);
-    }
-
-    /// The doc example of `rules::transformation::TransformationChain::apply`, before it became internal.
-    #[test]
-    fn doc_transformation_chain_apply() {
-        use crate::{rules::TransformationChain, transformations::lowercase};
-
-        let mut chain = TransformationChain::new();
-        add(&mut chain, "lowercase", lowercase);
-
-        let (result, errors) = chain.apply(b"HELLO");
-        assert_eq!(result, b"hello");
-        assert!(errors.is_empty());
-    }
-
-    /// The doc example of `rules::transformation::TransformationChain::apply_multimatch`, before it became internal.
-    #[test]
-    fn doc_transformation_chain_apply_multimatch() {
-        use crate::{rules::TransformationChain, transformations::lowercase};
-
-        let mut chain = TransformationChain::new();
-        add(&mut chain, "lowercase", lowercase);
-
-        let (values, errors) = chain.apply_multimatch(b"HELLO");
-        assert_eq!(values, vec![b"HELLO".to_vec(), b"hello".to_vec()]);
-        assert!(errors.is_empty());
     }
 }

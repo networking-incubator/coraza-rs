@@ -985,9 +985,10 @@ mod tests {
             Some("CET-1CEST,M3.5.0,M10.5.0/3"),
         );
         let zone = Zone::from_tzif(&data).unwrap();
-        // The year of these instants is far outside any date the rule can name, so the
-        // offset falls back to standard time instead of wrapping.
-        assert!(zone.offset_at(i64::MAX) == 3_600 || zone.offset_at(i64::MAX) == 7_200);
-        assert!(zone.offset_at(i64::MIN) == 3_600 || zone.offset_at(i64::MIN) == 7_200);
+        // The rule's dates in the year of the largest instant still fit the clock and end before it, so standard
+        // time stands without wrapping; the smallest instant precedes the only transition, so the zone's first
+        // offset applies.
+        assert_eq!(zone.offset_at(i64::MAX), 3_600, "the largest instant");
+        assert_eq!(zone.offset_at(i64::MIN), 3_600, "the smallest instant");
     }
 }

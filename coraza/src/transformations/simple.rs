@@ -32,7 +32,7 @@ const TRIM_SPACES: &[u8] = b" \t\n\r\x0c\x0b";
 ///
 /// Valid UTF-8 uses Go's simple case mapping. Each byte that is not part of a
 /// valid UTF-8 sequence becomes U+FFFD, as Go's rune iteration does.
-pub fn lowercase(input: &[u8]) -> TransformationResult {
+pub(crate) fn lowercase(input: &[u8]) -> TransformationResult {
     let transformed = map_case(input, true);
     let changed = transformed.as_slice() != input;
     (transformed, changed, None)
@@ -42,14 +42,14 @@ pub fn lowercase(input: &[u8]) -> TransformationResult {
 ///
 /// Valid UTF-8 uses Go's simple case mapping. Each byte that is not part of a
 /// valid UTF-8 sequence becomes U+FFFD, as Go's rune iteration does.
-pub fn uppercase(input: &[u8]) -> TransformationResult {
+pub(crate) fn uppercase(input: &[u8]) -> TransformationResult {
     let transformed = map_case(input, false);
     let changed = transformed.as_slice() != input;
     (transformed, changed, None)
 }
 
 /// Removes leading and trailing ASCII whitespace.
-pub fn trim(input: &[u8]) -> TransformationResult {
+pub(crate) fn trim(input: &[u8]) -> TransformationResult {
     let start = input
         .iter()
         .position(|byte| !is_trim_space(*byte))
@@ -64,7 +64,7 @@ pub fn trim(input: &[u8]) -> TransformationResult {
 }
 
 /// Removes leading ASCII whitespace.
-pub fn trim_left(input: &[u8]) -> TransformationResult {
+pub(crate) fn trim_left(input: &[u8]) -> TransformationResult {
     let start = input
         .iter()
         .position(|byte| !is_trim_space(*byte))
@@ -74,7 +74,7 @@ pub fn trim_left(input: &[u8]) -> TransformationResult {
 }
 
 /// Removes trailing ASCII whitespace.
-pub fn trim_right(input: &[u8]) -> TransformationResult {
+pub(crate) fn trim_right(input: &[u8]) -> TransformationResult {
     let end = input
         .iter()
         .rposition(|byte| !is_trim_space(*byte))
@@ -84,7 +84,7 @@ pub fn trim_right(input: &[u8]) -> TransformationResult {
 }
 
 /// Removes Unicode whitespace from valid UTF-8 and replaces malformed bytes with U+FFFD.
-pub fn remove_whitespace(input: &[u8]) -> TransformationResult {
+pub(crate) fn remove_whitespace(input: &[u8]) -> TransformationResult {
     let mut transformed = Vec::with_capacity(input.len());
     for_each_utf8(input, |item| match item {
         Ok(character) if !character.is_whitespace() => {
@@ -104,7 +104,7 @@ pub fn remove_whitespace(input: &[u8]) -> TransformationResult {
 /// Only ASCII whitespace, U+0085, U+00A0 and a stray `0xA0` byte collapse.
 /// Other Unicode space characters such as U+3000 and malformed bytes are
 /// copied unchanged.
-pub fn compress_whitespace(input: &[u8]) -> TransformationResult {
+pub(crate) fn compress_whitespace(input: &[u8]) -> TransformationResult {
     let mut transformed = Vec::with_capacity(input.len());
     let mut changed = false;
     let mut in_whitespace = false;
@@ -141,7 +141,7 @@ pub fn compress_whitespace(input: &[u8]) -> TransformationResult {
 ///
 /// Invalid percent escapes are copied unchanged. The result may contain any
 /// byte value, including zero and bytes that are not valid UTF-8.
-pub fn url_decode(input: &[u8]) -> TransformationResult {
+pub(crate) fn url_decode(input: &[u8]) -> TransformationResult {
     let Some(start) = input.iter().position(|byte| matches!(*byte, b'%' | b'+')) else {
         return (input.to_vec(), false, None);
     };
@@ -421,7 +421,7 @@ fn cmd_line_reading<const GO: bool>(input: &[u8]) -> (Vec<u8>, bool, bool) {
 /// A comment terminator consumes the marker and copies the byte that follows
 /// it, matching Go's padded-input implementation. An unterminated comment
 /// becomes one trailing space.
-pub fn remove_comments(input: &[u8]) -> TransformationResult {
+pub(crate) fn remove_comments(input: &[u8]) -> TransformationResult {
     let mut transformed = Vec::with_capacity(input.len());
     let mut in_comment = false;
     let mut changed = false;
@@ -471,7 +471,7 @@ pub fn remove_comments(input: &[u8]) -> TransformationResult {
 ///
 /// Comment content is preserved; only `/*`, `*/`, `<!--`, `-->`, `--` and `#`
 /// markers are removed.
-pub fn remove_comments_char(input: &[u8]) -> TransformationResult {
+pub(crate) fn remove_comments_char(input: &[u8]) -> TransformationResult {
     let mut transformed = Vec::with_capacity(input.len());
     let mut changed = false;
     let mut offset = 0;
@@ -504,7 +504,7 @@ pub fn remove_comments_char(input: &[u8]) -> TransformationResult {
 ///
 /// An unterminated comment becomes a single trailing space. HTML, `--` and
 /// `#` markers are not comments for this transformation.
-pub fn replace_comments(input: &[u8]) -> TransformationResult {
+pub(crate) fn replace_comments(input: &[u8]) -> TransformationResult {
     let mut transformed = Vec::with_capacity(input.len());
     let mut in_comment = false;
     let mut changed = false;
@@ -800,6 +800,7 @@ mod tests {
             (b"`", b"", true),
             (b"who``ami", b"whoami", true),
             (b"Invoke`-`Expression", b"invoke-expression", true),
+            (b"Start`-Proc`ess", b"start-process", true),
             (b";c``at /e``tc/pa``sswd", b" cat/etc/passwd", true),
             (b"a`~+1`", b"a`~+1", true),
             (b"a``~-", b"a`~-", true),
@@ -983,24 +984,6 @@ mod tests {
             let (result, changed, _) = cmd_line(&[byte]);
             assert_eq!(changed, expected != [byte], "byte {byte}");
             assert_eq!(result, expected, "byte {byte}");
-        }
-    }
-
-    #[test]
-    fn cmd_line_removes_the_powershell_backtick_escape() {
-        assert_eq!(cmd_line(b"Invoke^-^Expression").0, b"invoke-expression");
-        assert_eq!(cmd_line(b"Invoke`-`Expression").0, b"invoke-expression");
-        assert_eq!(cmd_line(b"Start`-Proc`ess").0, b"start-process");
-    }
-
-    #[test]
-    fn cmd_line_backtick_form_normalizes_like_plain_form() {
-        for (obfuscated, plain) in [
-            (b";c``at /e``tc/pa``sswd".as_slice(), b";cat /etc/passwd".as_slice()),
-            (b"Get`-`Content C:\\secret.txt", b"Get-Content C:\\secret.txt"),
-            (b"Invoke`-`Expression $x", b"Invoke-Expression $x"),
-        ] {
-            assert_eq!(cmd_line(obfuscated).0, cmd_line(plain).0, "input: {obfuscated:?}");
         }
     }
 

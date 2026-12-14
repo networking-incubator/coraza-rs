@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Table test for release-tag.sh: every tag shape from the PR #195 review.
+# Table test for release-tag.sh.
 set -euo pipefail
 cd "$(dirname "$0")"
 

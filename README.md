@@ -45,8 +45,9 @@ instead:
 libperfusion = { path = "../coraza-rs/libperfusion" }
 ```
 
-The workspace requires Rust 1.97 or newer. Commit the application lockfile so
-it retains the resolved Git revision for reproducible builds.
+The workspace requires Rust 1.99 or newer (`rust-version` in the root
+`Cargo.toml`). Commit the application lockfile so it retains the resolved Git
+revision for reproducible builds.
 
 Basic detection uses byte slices:
 
@@ -63,54 +64,10 @@ does before passing bytes to the detector. Detection is heuristic: use the
 result as a security signal, not as a replacement for parameterized SQL,
 contextual output encoding, or application-specific policy.
 
-## Detection API
+## Library API
 
-The top-level functions provide the common detection paths:
-
-| Function | Result |
-| --- | --- |
-| `sqli(input: &[u8])` | `Option<Fingerprint>`; the fingerprint identifies a known SQLi pattern. |
-| `sqli_with_strict_fallback(input: &[u8])` | `Option<Fingerprint>`; default table, then the local dialect identifiers on a retry after a miss that saw a strict-only identifier; `ATTACH`, `COPY`, `DETACH` and `VACUUM` count only as a statement after `;`. |
-| `sqli_with_dialect(input: &[u8])` | `Option<(Fingerprint, Dialect)>`, including the matching SQL dialect. |
-| `sqli_with_limit(input: &[u8], max_bytes: usize)` | SQLi detection over at most the first `max_bytes` bytes. |
-| `xss(input: &[u8])` | `bool`, checking the supported HTML and attribute-value contexts. |
-| `xss_with_context(input: &[u8])` | `Option<HtmlContext>`, identifying a context with an XSS match. |
-| `xss_in_context(input: &[u8], context: HtmlContext)` | `bool`, checking one caller-selected HTML context. |
-| `xss_with_limit(input: &[u8], max_bytes: usize)` | XSS detection over at most the first `max_bytes` bytes. |
-
-The public constant `MAX_INPUT_LEN` is a suggested 65,536-byte bound for
-callers that need to limit scan work; the default detection functions scan the
-complete input. The `_with_limit` functions scan only a prefix of the requested
-length; a miss says nothing about bytes beyond that prefix.
-`sqli_with_strict_fallback` has no bounded variant and may run one additional
-detector pass after a token-gated miss. Callers that need a work bound must
-pre-slice the input before calling it.
-
-### Parser and tokenizer APIs
-
-For callers that need tokens, statistics, or lower-level control, the crate
-also exports:
-
-- `Fingerprint`: `as_str()` and `as_bytes()` expose the SQLi fingerprint.
-- `SqlTokenizer`: `new(input, quote, dialect)` or `with_lookup(...)` creates a
-  SQL token iterator; `stats()` returns its counters. `SqlToken` exposes
-  `kind`, `pos`, `len`, `is_empty`, `variable_count`, `string_open`,
-  `string_close`, `value`, and `c_value`.
-- `SqlState`: `new(input)` or `with_lookup(...)` creates reusable SQL parser
-  state. Its methods are `reset`, `fold`, `fingerprint`, `detect`,
-  `check_fingerprint`, `tokens`, and `stats`. `SqlStatistics` exposes
-  `tokens`, `folds`, `comment_ddx`, and `comment_hash` counters.
-- `SqlLookup` requires `lookup_word` and `is_fingerprint`; its default
-  `lookup_operator` delegates to `lookup_word`, and its default
-  `is_statement_after_semicolon` returns `false`. Use `BuiltinSqlLookup` for the
-  bundled keyword, operator, and fingerprint tables.
-- `HtmlTokenizer::new(input, context)` creates an HTML token iterator.
-  `HtmlToken` provides `kind` and the original input `text`; `HtmlContext`
-  selects `Data`, unquoted attribute value, or single-, double-, or
-  backtick-quoted attribute value parsing.
-- `Dialect`, `Quote`, `SqlTokenType`, `SqlStatistics`, and `HtmlTokenKind`
-  provide the corresponding parser options, categories, and counters.
-
+The [library README](libperfusion/README.md) describes the detection
+functions, the tokenizer and parser types, and the strict-fallback contract.
 Generate complete local API documentation with:
 
 ```sh
@@ -156,10 +113,10 @@ cargo subcommands are pinned.
 references. It needs the C checkout selected by
 `libperfusion/tests/parity/differential.json` and the pinned Go toolchain. See the
 [CI guide](docs/ci.md) for all checks and prerequisites, the
-[performance report](docs/performance.md) for benchmark methods and results,
+[performance records](docs/performance.md) for dated benchmark results,
 and the [fuzzing guide](libperfusion/docs/FUZZING.md) for local fuzzing.
-The [Envoy Wasm coverage contract](docs/envoy-wasm-plan.md) records adapter
-limitations and supported inspection paths.
+The [Envoy Wasm coverage contract](examples/envoy-libperfusion/README.md#coverage-and-limits)
+records adapter limitations and supported inspection paths.
 
 The [library README](libperfusion/README.md) has crate-specific compatibility,
 corpus, and development details. The
@@ -167,22 +124,10 @@ corpus, and development details. The
 build and run the optional filter.
 
 The [Coraza crate guide](coraza/README.md) describes SecLang processing and
-audit logging.
-
-### Custom actions
-
-`coraza::seclang::Parser::register_action` registers a parser-scoped action
-factory. `ActionType` selects when an action runs; it is not a capability
-boundary. The engine does not prevent a custom action from interrupting,
-allowing, or skipping rules regardless of its declared type, so hosts must keep
-the implementation's effects consistent with that type. Metadata-only action
-names are reserved and registration returns an error for: `accuracy`,
-`auditlog`, `capture`, `chain`, `id`, `log`, `logdata`, `maturity`, `msg`,
-`multimatch`, `noauditlog`, `nolog`, `phase`, `rev`, `severity`, `status`, `t`,
-`tag`, and `ver`.
-
-See the [Coraza extension-seam index](coraza/README.md#extension-seams) for the
-other host hooks and their contracts.
+audit logging. Its [extension-seam index](coraza/README.md#extension-seams)
+lists the host hooks, including the
+[custom actions](coraza/README.md#custom-actions) contract and the reserved
+action names.
 
 The [FTW runner guide](ftw-runner/README.md) explains how to build the Coraza
 test server and run go-ftw tests against a CRS checkout.

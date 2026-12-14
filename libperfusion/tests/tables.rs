@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 //! The tables ported from libinjection, compared with the upstream sources
-
 //! selected by `LIBINJECTION_DIR`: the build-generated ones and the tables
 //! kept in the local canonical data files.
 
@@ -23,7 +22,6 @@
 #![expect(
     clippy::expect_used,
     clippy::unwrap_used,
-    clippy::panic,
     clippy::indexing_slicing,
     clippy::string_slice,
     reason = "Table checks fail fast when the pinned upstream source is malformed."
@@ -36,10 +34,9 @@ use libperfusion::internals::tables::{Attribute, BLACK_ATTR_EVENTS, BLACK_ATTRS,
 
 /// The body of the C array introduced by `declaration`, comments removed.
 fn c_array_body(source: &str, declaration: &str) -> String {
-    let start = source
-        .find(declaration)
-        .unwrap_or_else(|| panic!("no `{declaration}` upstream"))
-        + declaration.len();
+    let start = source.find(declaration);
+    assert!(start.is_some(), "no `{declaration}` upstream");
+    let start = start.unwrap() + declaration.len();
     let len = source[start..].find("};").expect("unterminated array");
     let mut body = &source[start..start + len];
 
@@ -69,7 +66,9 @@ fn c_strings(body: &str) -> Vec<(&str, &str)> {
 /// rule has to be one rule.
 fn data_rows(name: &str) -> Vec<Vec<String>> {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("data").join(name);
-    let text = std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+    let text = std::fs::read_to_string(&path);
+    assert!(text.is_ok(), "{}: {text:?}", path.display());
+    let text = text.unwrap();
     let mut rows = Vec::new();
     for line in text.lines() {
         let line = line.strip_suffix('\r').unwrap_or(line);
@@ -91,37 +90,6 @@ fn local_supplements_are_merged_into_the_generated_tables() {
     let strict_sql_local = data_rows("sqli_keywords_strict.txt");
     assert!(!sql_local.is_empty(), "no local SQL rows to merge");
     assert!(!strict_sql_local.is_empty(), "no strict SQL rows to merge");
-    for row in &sql_local {
-        let (key, value) = (row[0].as_str(), row[1].as_str());
-        let found = SQL_KEYWORDS
-            .iter()
-            .find(|&&(word, _)| word == key)
-            .unwrap_or_else(|| panic!("local SQL row {key} is missing from the generated table"));
-        assert_eq!(String::from_utf8(vec![found.1.as_byte()]).unwrap(), value, "{key}");
-    }
-    for row in &strict_sql_local {
-        let key = row[0].as_str();
-        let found = SQL_KEYWORDS.iter().find(|&&(word, _)| word == key);
-        if cfg!(feature = "strict-sql-lookup") {
-            let found = found.unwrap_or_else(|| panic!("strict SQL row {key} is missing from the generated table"));
-            assert_eq!(String::from_utf8(vec![found.1.as_byte()]).unwrap(), row[1], "{key}");
-        } else {
-            assert!(found.is_none(), "strict SQL row {key} leaked into the default table");
-        }
-    }
-    for row in data_rows("sqli_keywords.txt") {
-        assert!(
-            SQL_KEYWORDS.iter().any(|&(word, _)| word == row[0]),
-            "upstream SQL row {} is missing from the generated table",
-            row[0]
-        );
-    }
-    // The lookup hash table and upstream's binary search both need this.
-    assert!(
-        SQL_KEYWORDS.windows(2).all(|pair| pair[0].0 < pair[1].0),
-        "the merged SQL table is not sorted or has duplicates"
-    );
-
     // The default table merges the upstream and local rows; the opt-in
     // feature also includes the strict dialect identifiers.
     let mut expected: Vec<(String, String)> = data_rows("sqli_keywords.txt")
@@ -132,6 +100,7 @@ fn local_supplements_are_merged_into_the_generated_tables() {
     if cfg!(feature = "strict-sql-lookup") {
         expected.extend(strict_sql_local.iter().map(|row| (row[0].clone(), row[1].clone())));
     }
+    // The generated table is sorted: the lookup hash table and upstream's binary search both need that.
     expected.sort();
     let generated: Vec<(String, String)> = SQL_KEYWORDS
         .iter()
@@ -152,22 +121,23 @@ fn local_supplements_are_merged_into_the_generated_tables() {
                 "local event {} is missing",
                 row[1]
             ),
-            "attr" => {
+            kind => {
+                assert_eq!(kind, "attr", "unknown local XSS row kind");
                 let attribute = match row[2].as_str() {
-                    "Black" => Attribute::Black,
-                    "Url" => Attribute::Url,
-                    "UrlScheme" => Attribute::UrlScheme,
-                    "Style" => Attribute::Style,
-                    "Indirect" => Attribute::Indirect,
-                    other => panic!("unknown attribute type {other}"),
+                    "Black" => Some(Attribute::Black),
+                    "Url" => Some(Attribute::Url),
+                    "UrlScheme" => Some(Attribute::UrlScheme),
+                    "Style" => Some(Attribute::Style),
+                    "Indirect" => Some(Attribute::Indirect),
+                    _ => None,
                 };
+                assert!(attribute.is_some(), "unknown attribute type {}", row[2]);
                 assert!(
-                    BLACK_ATTRS.contains(&(row[1].as_str(), attribute)),
+                    BLACK_ATTRS.contains(&(row[1].as_str(), attribute.unwrap())),
                     "local attribute {} is missing",
                     row[1]
                 );
             },
-            other => panic!("unknown local XSS row kind {other}"),
         }
     }
     // The upstream rows come first, so the local ones only extend each table.
@@ -210,7 +180,10 @@ fn sql_keywords() {
         .filter(|&&(word, _)| !local.iter().any(|key| key == word))
         .map(|&(word, ty)| (word, ty.as_byte()))
         .collect();
-    assert!(table == upstream, "src/sqli/keyword_table.rs is out of date");
+    assert!(
+        table == upstream,
+        "data/sqli_keywords.txt is out of date; run `cargo xtask tables-refresh --upstream <checkout>`"
+    );
 }
 
 #[test]
@@ -244,7 +217,7 @@ fn xss_event_handlers() {
     // Local supplement rows are appended after the upstream ones.
     assert!(
         BLACK_ATTR_EVENTS[..events.len()] == events[..],
-        "src/xss/events.rs is out of date"
+        "data/xss_tables.txt is out of date; run `cargo xtask tables-refresh --upstream <checkout>`"
     );
 }
 
@@ -263,13 +236,14 @@ fn xss_attributes() {
                 .next()
                 .unwrap();
             let attribute = match ty {
-                "TYPE_BLACK" => Attribute::Black,
-                "TYPE_ATTR_URL" => Attribute::Url,
-                "TYPE_STYLE" => Attribute::Style,
-                "TYPE_ATTR_INDIRECT" => Attribute::Indirect,
-                other => panic!("unknown attribute type {other}"),
+                "TYPE_BLACK" => Some(Attribute::Black),
+                "TYPE_ATTR_URL" => Some(Attribute::Url),
+                "TYPE_STYLE" => Some(Attribute::Style),
+                "TYPE_ATTR_INDIRECT" => Some(Attribute::Indirect),
+                _ => None,
             };
-            (name, attribute)
+            assert!(attribute.is_some(), "unknown attribute type {ty}");
+            (name, attribute.unwrap())
         })
         .collect();
     assert_eq!(BLACK_ATTRS[..attrs.len()], attrs[..]);

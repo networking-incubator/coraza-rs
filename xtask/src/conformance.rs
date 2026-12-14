@@ -59,10 +59,6 @@ fn workspace_root() -> PathBuf {
         .to_owned()
 }
 
-// -----------------------------------------------------------------------------
-// Source-derived capabilities
-// -----------------------------------------------------------------------------
-
 /// Where a capability group's names come from in the Rust source.
 enum Source {
     /// Match arms in one or more functions, plus any names handled elsewhere.
@@ -813,10 +809,6 @@ fn verify_symbol(root: &Path, reference: &str) -> Result<(), String> {
     Ok(())
 }
 
-// -----------------------------------------------------------------------------
-// Manifest generation
-// -----------------------------------------------------------------------------
-
 /// One generated manifest entry.
 struct Entry {
     names: Vec<String>,
@@ -1246,10 +1238,6 @@ fn generate(root: &Path) -> Result<String, String> {
     render_manifest(reference, &rendered)
 }
 
-// -----------------------------------------------------------------------------
-// Manifest rendering
-// -----------------------------------------------------------------------------
-
 /// Appends a JSON string.
 fn push_json_string(out: &mut String, value: &str) {
     out.push_str(&serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_owned()));
@@ -1398,10 +1386,6 @@ fn render_manifest(reference: &Value, groups: &[(&str, Vec<Entry>)]) -> Result<S
     out.push_str("  }\n}\n");
     Ok(out)
 }
-
-// -----------------------------------------------------------------------------
-// Checks
-// -----------------------------------------------------------------------------
 
 /// Returns the affected group and names for entries that still need classification.
 fn review_required(rendered: &str) -> Result<Vec<String>, String> {

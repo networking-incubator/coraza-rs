@@ -84,19 +84,18 @@ custom code.
 
 ## FIPS build profile
 
-The `hash-transformations` feature (enabled by default) preserves the existing
-`t:md5` and `t:sha1` behavior. The `fips` Cargo feature makes both return their
+The `hash-transformations` feature (enabled by default) provides the `t:md5`
+and `t:sha1` transformations. The `fips` Cargo feature makes both return their
 input unchanged, with `changed == false` and an error (`md5 transformation is
 unavailable in FIPS 140-3 mode` or `sha1 transformation is unavailable in FIPS
-140-3 mode`). It is a build profile, not runtime `GODEBUG=fips140` detection.
-In FIPS mode, the hash transformations return the input unchanged and their
-transformation error is reported at the debug logger's warning level for each
-argument evaluation.
-Use `--no-default-features --features fips` for a digest-free FIPS build (for
-example, `cargo test -p coraza --no-default-features --features fips`). Cargo
-features are additive, so plain `--features fips` keeps the default hash
-dependencies but still selects FIPS behavior. Disabling default features
-without `fips` also omits the hashes, which then return a build-feature error.
+140-3 mode`) that is reported at the debug logger's warning level for each
+argument evaluation. It is a build profile, not runtime `GODEBUG=fips140`
+detection. Use `--no-default-features --features fips` for a digest-free FIPS
+build (for example,
+`cargo test -p coraza --no-default-features --features fips`). Cargo features
+are additive, so plain `--features fips` keeps the default hash dependencies
+but still selects FIPS behavior. Disabling default features without `fips` also
+omits the hashes, which then return a build-feature error.
 
 ## Multiphase evaluation profile
 
@@ -251,11 +250,9 @@ no deadline is configured: a blackholed syslog peer would otherwise park that
 thread for the kernel's SYN timeout, about two minutes. This is a deliberate
 safety deviation from Go Coraza, whose dial is unbounded.
 
-The audit parts control which sections built-in formatters serialize. They do
-not filter fields visible to custom formatters or writers (see the security note
-above). Body capture is bounded by the configured request and response body
-limits. Review the selected parts and storage permissions before enabling audit
-logging for sensitive traffic.
+Body capture is bounded by the configured request and response body limits.
+Review the selected parts and storage permissions before enabling audit logging
+for sensitive traffic.
 
 The error line of a rule (`MatchedRule::error_log`, and part `H`'s per-message
 error line) cuts the first match's `msg` and `data` at 280 bytes, as Go does,
@@ -263,12 +260,14 @@ and the request `[uri]` at 1 KiB, followed by `[+N uri bytes]` when it was cut
 (the whole request line stays in part `B`). For the other matches that have a
 message or data it lists the first eight `[msg_match_N ...] [data_match_N ...]`
 pairs and, when more remain, ends with `[+N more matches]`. Go lists every pair
-and the whole URI. Part `K` still lists every match. Every message of a rule
-carries this line, so without these limits `H` and `K` together made the entry
-quadratic in the matches of one rule and, with a long URI, the URI length times
-the matches. With them each line has a bounded size and the entry grows
-linearly with the rule's matches Q (about 0.8 KB per match in the test shape,
-1.9 MB for 1000 matches of one rule with a 60 KB path).
+and the whole URI. These limits do not shorten the line of a rule with at most
+nine matches and a URI of at most 1 KiB. Part `K` lists every match with its own
+`msg` and `logdata`. A parser that needs every match's expanded `msg` and
+`logdata` must read the JSON format: native part `K` writes only the rule text,
+and JSONLegacy omits `logdata`. Every message of a rule carries this line, so
+with these limits each line has a bounded size and the entry grows linearly with
+the matches of one rule, where Go's entry is quadratic in them and, with a long
+URI, proportional to the URI length times the matches.
 
 ### Engine events
 
@@ -311,9 +310,12 @@ its own work and output and avoid panics.
 
 Implement `coraza::actions::CustomAction` and register a factory with
 `Parser::register_action`. Names are case-insensitive; a custom action overrides
-a built-in name except for the reserved metadata-only names listed in the
-[root README](../README.md#custom-actions). The factory resolves while each
-action is compiled, so later registrations do not rewrite compiled rules.
+a built-in name except for the metadata-only names, which are reserved and for
+which registration returns an error: `accuracy`, `auditlog`, `capture`,
+`chain`, `id`, `log`, `logdata`, `maturity`, `msg`, `multimatch`, `noauditlog`,
+`nolog`, `phase`, `rev`, `severity`, `status`, `t`, `tag`, and `ver`. The
+factory resolves while each action is compiled, so later registrations do not
+rewrite compiled rules.
 
 `ActionType` chooses when the action runs (`Nondisruptive`, `Flow`, or
 `Disruptive`); it does not restrict what the implementation can do. A custom
@@ -439,20 +441,20 @@ another operator:
   tuple `items` or a boolean `exclusiveMinimum` is a compile error. `format` is
   not asserted in either engine: Go leaves the compiler's `AssertFormat` off
   (`compiler.go:65`) and 2020-12 makes `format` an annotation, so
-  `"format": "email"` accepts `not-an-email` whatever `$schema` declares. A
-  schema that declares draft-04/6/7 used to assert its formats, because the old
-  code let `$schema` select the draft, so a rule that relied on `format` as a
-  validator now accepts those values. The schema path must be relative, contain
-  no `..` component, name a `.json` file, and canonicalise under the configured
-  base directory. The type and size are read from the opened descriptor, and on
-  Linux the descriptor's own path is confined again, which catches a symlink
-  swapped in before the open. On other platforms the check and the open are two
-  steps, so a writer inside the configured root can win that window: the schema
-  directory must be writable only by the process' own configuration source.
-  Files over 1 MiB and non-regular files are rejected, a compile error never
-  quotes the schema, external `$ref` targets are disabled, and each operator
-  compiles its own schema instead of sharing Go's content-keyed memoizer. A
-  `pattern` that cannot complete counts as a violation.
+  `"format": "email"` accepts `not-an-email` whatever `$schema` declares, a
+  draft-04/6/7 schema included. A rule that needs `format` as a validator must
+  check the value with another operator. The schema path must be relative,
+  contain no `..` component, name a `.json` file, and canonicalise under the
+  configured base directory. The type and size are read from the opened
+  descriptor, and on Linux the descriptor's own path is confined again, which
+  catches a symlink swapped in before the open. On other platforms the check and
+  the open are two steps, so a writer inside the configured root can win that
+  window: the schema directory must be writable only by the process' own
+  configuration source. Files over 1 MiB and non-regular files are rejected, a
+  compile error never quotes the schema, external `$ref` targets are disabled,
+  and each operator compiles its own schema instead of sharing Go's
+  content-keyed memoizer. A `pattern` that cannot complete counts as a
+  violation.
 
 `@rx` is dot-all: `.` matches a newline. A positive `@rx` is also multi-line,
 as in Go, so an anchored pattern matches when one line of the value does. A
@@ -467,101 +469,24 @@ case-insensitively and consulted before the built-in names, so an embedder can
 add or override an operator. Registering the same name again replaces the
 earlier factory. A registered operator must be `Send` and `Sync`.
 
-## Migrating from the previous release
+## Behavior changes
 
-- `Transaction::with_config` now applies the same configuration checks as
-  `Waf::new` for a rule-less WAF and panics on an invalid body limit instead of
-  building a transaction that inspects nothing. It still does not validate
-  audit-log sinks. `Transaction::try_with_config` is the fallible form.
-- `WafConfig::multiphase_evaluation` is a new runtime setting, defaulting to
-  `false`. Set it before compiling rules; a compiled rule set cannot be paired
-  with a WAF whose setting differs. It replaces the equivalent Go build-tag
-  choice for this Rust crate.
-- `AllowScope::{All, Phase, Request}` and `Transaction::allow` are new public
-  APIs for custom actions. `Transaction::interrupt`, `set_skip`, and
-  `set_skip_after` are also public so host actions can express disruptive and
-  flow effects.
-- `ActionType` and `RuleMetadata` are public custom-action APIs. Metadata is
-  read through `id`, `phase`, `status`, `log`, and `audit_log` getters;
-  `ActionType` is a scheduling declaration, not an enforced capability limit.
-- `DebugLogger` and its event types are public. Supply a shared implementation
-  with `Parser::with_debug_logger` or `Waf::with_debug_logger`; the configured
-  debug level still filters calls. Debug events are synchronous, and a slow
-  logger can block request processing.
-- `SecDebugLog` and `SecDebugLogLevel` now emit engine events. The default level
-  remains 0 (off), and configured sinks open only on `Waf::activate` or the first
-  enabled event.
-- `WafConfig::upload_keep_files` is an `UploadKeepFiles` (`Off`, `On`,
-  `RelevantOnly`) instead of a `bool`.
-- `WafConfig` has new `audit_log_connect_timeout` and `audit_log_write_timeout`
-  fields; both default to `None`, and an unset connect deadline is bounded for
-  internal activation and unbounded for `Waf::activate`.
-- `WafConfig` has new public `audit_log_custom_type` and
-  `audit_log_custom_format` fields (hidden from generated docs). This pre-1.0 API
-  addition breaks exhaustive struct literals and patterns; literals now need
-  `..Default::default()` and patterns need `..` to remain forward compatible.
-- `AuditMessage` has two new public fields (hidden from generated docs):
-  `rule_id: i32`, which bounded audit formatting uses to keep the interrupting
-  rule's message, and `rule_message: String`, which a reduced bounded record
-  uses to name the rule of a message that has part `H` but no part `K`. Neither
-  is serialised in a record that fits. This pre-1.0 addition breaks code that
-  builds an `AuditMessage` with every field named. Set the new fields, or end
-  the literal with `..AuditMessage::default()` (the type implements `Default`)
-  when a fixture needs no distinct `rule_id`.
-- `AuditTransaction` has a new public field, `interruption_rule_id:
-  Option<i32>`: the id of the rule whose disruptive action interrupted the
-  transaction, which bounded formatters use to keep that rule's message when
-  they drop messages. This pre-1.0 addition breaks exhaustive struct literals
-  and patterns. A literal must initialise it or end with
-  `..AuditTransaction::default()` (the type implements `Default`); a pattern
-  that does not need it should end with `..`.
-- `Operator` now requires `Send + Sync`.
-- `MatchData::chain_level` is a new public `usize` field (parent level is zero),
-  replacing the pre-release `u16`. Exhaustive `MatchData` literals must now
-  initialize it; chain depth increments like Go's `int` instead of wrapping or
-  panicking at extreme depths.
-- `OperatorContext` has a new `custom` field for registered operators, and
-  `OperatorEnum` has a new `Custom(Registered)` variant.
-- `OperatorEnum` also has three feature-gated variants: `InspectFile`
-  (`inspect-file`), `Rbl` (`rbl`) and `ValidateSchema` (`validate-schema`). A
-  match over `OperatorEnum` was already exhaustive over the built-in variants,
-  so it needs the new arms, guarded by the same features.
-- `RuleVariable::multiphase_split` is a new public `const fn` that returns the
-  variables `ARGS` and `ARGS_NAMES` compile to under multiphase evaluation.
-  `OperatorEnum::for_negated_rule` is also new and public but hidden from
-  generated docs: it is for the rule parser and compiles the `argument` it is
-  given, not the operator's own pattern.
-- `CustomOperators` is now a struct with `insert`, `get`, `keys`, and
-  `is_empty`, not a bare map.
-- `Transaction::finish` is new: it runs the logging phase, writes the audit
-  entry when one is due, removes temporary uploads and returns the stored
-  terminal failure. `Transaction::process_logging` is now an alias for it.
-- `Waf::activate` returns `std::io::Result<()>` and `Waf::activation_error`
-  returns `Option<(std::io::ErrorKind, String)>`, so a sink failure keeps its
-  error kind. It is not a `ConfigError`: only `Waf::new` and `Parser::compile`
-  report configuration errors.
-- `Waf::new` and `Parser::compile` no longer fail when the audit sink cannot be
-  opened: they validate it and defer activation to `Waf::activate` or the first
-  `Transaction::finish` that writes an entry. A failed activation is reported by
-  `finish`, retried after a retry window that starts at 30 seconds and doubles
-  up to five minutes, and also visible through `Waf::activation_error()`.
+The rules below describe observable behavior of selectors, variables,
+interruptions, limits and body processors, including where it differs from Go
+Coraza.
 
-### Behavior changes
-
-- Argument regex selectors and exceptions no longer fold case.
-  `ARGS:/^userId$/` matched both `UserId` and `USERID` before and matches
-  neither now, because the pattern runs as written against the folded lookup
-  key. `case_sensitive_args_keys` now only selects the argument map mode; it no
-  longer changes how selectors are compiled.
-- `*_NAMES` literal selectors are exact lookups. `ARGS_GET_NAMES:Id` no longer
-  finds a stored `id` in the default folded map. `ARGS_PATH` literals are
+- Argument regex selectors and exceptions do not fold case: the pattern runs as
+  written against the folded lookup key, so `ARGS:/^userId$/` matches neither
+  `UserId` nor `USERID`. `case_sensitive_args_keys` only selects the argument
+  map mode; it does not change how selectors are compiled.
+- `*_NAMES` literal selectors are exact lookups: `ARGS_GET_NAMES:Id` does not
+  find a stored `id` in the default folded map. `ARGS_PATH` literals are
   lowered like Go, so `ARGS_PATH:UserId` becomes `userid` and, under
-  `case_sensitive_args_keys`, no longer selects a stored `UserId`.
-- Count-mode `MATCHED_VAR_NAME` reports Go's compile-time key instead of an
-  empty string, qualified by the variable as Go's `matchVariable` does:
-  `&ARGS:/re/` reports `ARGS:/re/` and `&REQUEST_HEADERS:X-Foo` reports
-  `REQUEST_HEADERS:x-foo`, because the key is lowered for variables outside the
-  case-sensitive selector set.
+  `case_sensitive_args_keys`, does not select a stored `UserId`.
+- Count-mode `MATCHED_VAR_NAME` reports Go's compile-time key, qualified by the
+  variable as Go's `matchVariable` does: `&ARGS:/re/` reports `ARGS:/re/` and
+  `&REQUEST_HEADERS:X-Foo` reports `REQUEST_HEADERS:x-foo`, because the key is
+  lowered for variables outside the case-sensitive selector set.
 - `RESPONSE_CONTENT_TYPE` keeps the last `Content-Type` header, as Go does, and
   stores the raw bytes before the first `;` without trimming. Response-body MIME
   selection is an exact comparison, not a case-insensitive one.
@@ -571,20 +496,10 @@ earlier factory. A registered operator must be `Send` and `Sync`.
   through `TX:9`, which leaves `TX:10` alone. The clear itself is a deliberate
   deviation: Go's `resetCaptures` exists but only its tests call it, so a Go
   rule can see the previous rule's captures.
-- `percent_decode_lenient` no longer decodes `%+1`: only ASCII hexadecimal
-  digits are accepted, as Go's `fromHex` does.
-- `@validateSchema` no longer asserts `format` for a schema that declares
-  draft-04/6/7. Every schema is compiled as 2020-12, where `format` is an
-  annotation, as Go's pinned compiler already treats it (`AssertFormat` off), so
-  `"format": "email"` now accepts `not-an-email` even under a draft-07
-  `$schema`. A rule that used `format` as a validator must check the value with
-  another operator.
-- `Transaction::process_logging` now removes temporary uploads and returns their
-  cleanup errors, like `finish`, and the transaction attempts the audit write at
-  most once instead of retrying it. The syslog writer still reconnects and
-  re-sends one frame after a write failure.
+- `percent_decode_lenient` accepts only ASCII hexadecimal digits after a `%`, as
+  Go's `fromHex` does, so `%+1` is not decoded.
 - The first interruption is kept in every engine mode. A later disruptive
-  rule, such as a phase 5 `deny` after a phase 1 `deny`, no longer replaces it
+  rule, such as a phase 5 `deny` after a phase 1 `deny`, does not replace it
   under `SecRuleEngine On`, matching `DetectionOnly`. This is a deliberate
   deviation: Go's `Transaction.Interrupt` overwrites the interruption in `On`
   mode. A later rule cannot replace an earlier interruption, so
@@ -613,8 +528,9 @@ earlier factory. A registered operator must be `Send` and `Sync`.
   macro expanded from request data, such as `redirect:/login?next=%{ARGS_GET.next}`
   with `next=a%0d%0aSet-Cookie:%20x=1`, reads `/login?next=a%0D%0ASet-Cookie: x=1`
   and cannot split the `Location` header an embedder puts it in. A target
-  without such bytes is unchanged. This is a deliberate deviation: Go Coraza
-  stores the raw bytes, and its HTTP middleware never sends a `Location` header.
+  without such bytes is stored as written. This is a deliberate deviation: Go
+  Coraza stores the raw bytes, and its HTTP middleware never sends a `Location`
+  header.
 - The XML request body processor refuses what a backend's parser would read as
   text this engine never inspects. These are a syntax error: a complete
   reference to an entity that is neither one of XML's five nor an HTML 4 entity
@@ -640,21 +556,21 @@ earlier factory. A registered operator must be `Send` and `Sync`.
   skips just the `<!` of a directive, and reads on from there as markup; and it
   keeps the attributes of a tag, or the text before a reference, that the input
   ends in. `REQBODY_ERROR` and `REQBODY_PROCESSOR_ERROR` are set, no value of
-  the document is kept, and the baseline's rule 200002 denies with 400. Under
-  a body memory budget (`Transaction::set_body_memory_budget`) an error that
-  quotes the document, an undeclared entity, an invalid name or the version or
-  encoding of a declaration, needs room in the budget for its message: where
-  the budget has none, the parse stops for the budget instead, keeping the
-  values it read and setting `REQBODY_ERROR` with the budget's message, and a
-  host that refuses a stop for the budget, as the Envoy connector does with
-  503, refuses it where no rule denies first: with the enforcing
-  `@recommended-conf`, rule 200002 can answer 400 first. Go
-  Coraza publishes `&p;` as written, skips directives, comments and
-  instructions whole, and drops a token the input ends in, so an entity's
-  payload, or markup or values they held, reached such a backend unseen. A bare
-  `<!DOCTYPE name>` before the first element, a body that ends between tags
-  with elements open, references without `;`, numeric references and HTML
-  entities such as `&nbsp;` are unchanged. A body that
+  the document is kept, and the baseline's rule 200002 denies with 400. Under a
+  [body memory budget](#body-memory-budget)
+  (`Transaction::set_body_memory_budget`) an error that quotes the document, an
+  undeclared entity, an invalid name or the version or encoding of a
+  declaration, needs room in the budget for its message: where the budget has
+  none, the parse stops for the budget instead, keeping the values it read and
+  setting `REQBODY_ERROR` with the budget's message, and a host that refuses a
+  stop for the budget, as the Envoy connector does with 503, refuses it where no
+  rule denies first: with the enforcing `@recommended-conf`, rule 200002 can
+  answer 400 first. Go Coraza publishes `&p;` as written, skips directives,
+  comments and instructions whole, and drops a token the input ends in, so an
+  entity's payload, or the markup or values they hold, reaches such a backend
+  unseen. A bare `<!DOCTYPE name>` before the first element, a body that ends
+  between tags with elements open, references without `;`, numeric references
+  and HTML entities such as `&nbsp;` are accepted. A body that
   `SecRequestBodyLimitAction ProcessPartial` cut inside a token is not
   refused, and publishes what the token had read, where Go drops it with the
   token: the complete attributes of a start tag, the part of an attribute value
@@ -703,109 +619,22 @@ earlier factory. A registered operator must be `Send` and `Sync`.
   the direction's body error. Go Coraza has no limit on XML values, and each is
   one more evaluation of every rule that reads XML. Deployments with large SOAP
   or feed uploads raise `SecArgumentsLimit`.
-- The error line of a rule that matched many values lists the first eight
-  `[msg_match_N ...] [data_match_N ...]` pairs after its first match and ends
-  with `[+N more matches]` for the rest, and cuts the request `[uri]` at 1 KiB
-  with a `[+N uri bytes]` marker (the whole request line is in part `B`). This
-  applies to `MatchedRule::error_log` and to the error line of each message
-  under audit part `H`; part `K` still lists every match with its own `msg` and
-  `logdata`. A rule with at most nine matches and a URI of at most 1 KiB reads
-  as before. This is a deliberate deviation: Go Coraza lists every match and
-  the whole URI in the line, and with parts `H` and `K` together that made the
-  audit entry quadratic in the matches of one rule (245,930,171 bytes for 2000
-  matches in the test shape) and proportional to the URI length times the
-  matches. A parser that needs every match's expanded `msg` and `logdata` must
-  read the JSON format. Native part `K` writes only the rule text, and
-  JSONLegacy omits `logdata`.
 - The `message` and `data` of a `MatchData` are cut to 4096 bytes each, at a
   character boundary: the expanded `msg` and `logdata` of a match, as the audit
   log's part `K` and `matched_rules()` report them. CRS's `logdata` expands
-  `%{MATCHED_VAR}`, so every match of a large value kept a second copy of it, and
-  one more where `msg` expanded it too (a 400 KB value, 800 KB of text per match).
-  Go keeps both whole. `RULE:msg` and `RULE:logdata`, which hold the expansion
-  that is made before the rule's variables are selected, are cut alike. The
-  value of a match, `MatchData::value`, is kept whole, because the multiphase
-  duplicate check compares it by equality, and so is what `setvar` and `capture`
-  store, which rules read. The cut applies with or without a memory budget, and
-  it can change a verdict: a rule that compares with or copies `%{RULE.msg}` or
-  `%{RULE.logdata}` (an operator argument, a `setvar` value) reads the cut text,
-  so a rule such as `@streq %{RULE.logdata}` matches a 4,096-byte value and
-  misses a 4,097-byte one, where Go matches both. CRS has no rule that reads
-  `RULE:msg` or `RULE:logdata`, so its verdicts are unchanged.
-- A body memory budget (`Transaction::set_body_memory_budget`) now also bounds
-  what the rules of the body phase keep, which it did not: the processors were
-  charged and rule evaluation was not, so a body the budget admitted made the
-  rules allocate many times its size (a match keeps the value it matched, and a
-  rule that matches every value of a list keeps them all). With a budget set,
-  the rules of that call of `process_request_body` or `process_response_body`
-  draw on what the parse left of it, and charge, before they allocate it, each
-  match (value, key, message, data and its slot), the entry it adds to
-  `MATCHED_VARS`, the buffers `MATCHED_VAR` and `MATCHED_VAR_NAME` grow to, the
-  `TX` entries `setvar` and `capture` write and the `ENV` entries `setenv`
-  writes (each net of the value it replaces, or of the entry `setvar:!tx.key`
-  removes; a removed capture key `TX:0` to `TX:9` is charged if a later capture
-  or the next rule has to make it again), the path arguments an operator writes
-  into `ARGS_PATH` and `ARGS` (a spelling of the name that replaces another is
-  charged beside it, and the other is given back),
-  the matched rule's record (the rule's metadata the record copies, meaning its
-  text, `msg` and `logdata` templates, tags, version and file, and the
-  addresses, URI and id), and, until the rule is done, the list of the values it
-  selects, the list that holds them pending, the copy `multiMatch` makes of each
-  of them, and the copies the multiphase duplicate check keeps (a duplicate it
-  drops gives its copy back). The list of selected values is charged before each
-  growth of the list, so that a collection of any number of values
-  (`MULTIPART_PART_HEADERS`, which no argument limit bounds, is one) cannot make
-  a list larger than the budget has left; the list holds references to the
-  collection's own values and names, so a name that is not UTF-8 costs it no
-  more than any other. A charge that does not fit ends rule evaluation for the
-  transaction, including the phase 5 logging rules: the transaction is
-  interrupted with status 503 (`rule evaluation memory budget exhausted`; in
-  `DetectionOnly`, the would-be interruption, unless an earlier rule recorded
-  one), no rule of any later phase runs (the request is already refused, and a
-  rule that ran would allocate with the budget spent), nothing is charged or
-  evaluated after it (the actions of the rule that was running that come after
-  the charge, a `ctl` among them, do not run), and the rule that was running
-  records nothing and denies nothing: a stop at the rule's own record is the
-  503, never the rule's status, so the interruption never names a rule that
-  `matched_rules()` does not show. The audit entry is written when the
-  transaction finishes if the audit configuration selects it (`SecAuditEngine`,
-  and for `RelevantOnly` the relevance of the status of the interruption or
-  would-be interruption the transaction holds: the 503, unless an earlier rule
-  recorded one, as a would-be 403 in `DetectionOnly` stays 403, or the response
-  status when none was recorded, because the engine was switched `Off`),
-  judged without the phase 5 rules, which did not run; it carries the rules
-  recorded before the stop, the `RuleEvaluationMemoryBudget` engine event and,
-  in the default mode, the interruption with rule id 0. A parse that the budget
-  stopped leaves the rules 64 KiB at least, so that the rule that denies on the
-  body error, the baseline's 200002, can still record its match and answer.
-  `Transaction::rule_evaluation_stopped_by_memory_budget` reports it, in every
-  engine mode, for a host that lets a `DetectionOnly` transaction through. The
-  flag is the signal; the returned interruption follows the engine mode, so
-  under `DetectionOnly`, or when a rule switched the engine `Off` before the
-  refused charge, none is returned (and no further rule runs either). The Envoy
-  connector refuses from the flag in every mode. Below the budget the matches,
-  the scores and the verdict are those of a transaction with none; without a
-  budget, the crate's default, nothing is charged and nothing changes. What a
-  rule needs for one value while it evaluates it is not charged: it is gone when
-  the value is, and bounded by the policy and the largest value, never by the
-  number of values or of rules. A `capture` rule takes up to `G + min(G, 10)`
-  copies of the value (one per group of its pattern, `G` counting the whole
-  match, and the first ten again in the operator's outputs; nine nested groups
-  that each hold the whole value measure 19, and CRS 4.31.0's own `capture`
-  rules have at most three groups), a `multiMatch` rule one per transformation
-  that changes the value (4.3 for six). `setvar` expands its key and value and
-  `setenv` expands its value before the write is checked against the budget,
-  even if the write is refused. Each field's temporary size depends on its
-  expanded length: repeated references append the same value once per
-  reference. `msg` and `logdata` are cut before they are copied (a value that
-  is not UTF-8 is converted only as far as the cut, three source bytes past it
-  at most; the temporary text can be up to three times that prefix before it
-  is cut and freed). Custom body processors are not limited by the budget,
-  and have no parse stop or 64 KiB reserve, but what they publish (`ARGS_POST`,
-  `ARGS`, `FILES`) is taken from the budget before the rules draw on it, as
-  what a built-in processor publishes is: output near or above the budget
-  leaves the rules nothing, and the first charge of a rule stops rule
-  evaluation with the 503.
+  `%{MATCHED_VAR}`, so without the cut every match of a large value would keep a
+  second copy of it, and one more where `msg` expands it too (a 400 KB value,
+  800 KB of text per match). Go keeps both whole. `RULE:msg` and `RULE:logdata`,
+  which hold the expansion that is made before the rule's variables are
+  selected, are cut alike. The value of a match, `MatchData::value`, is kept
+  whole, because the multiphase duplicate check compares it by equality, and so
+  is what `setvar` and `capture` store, which rules read. The cut applies with
+  or without a memory budget, and it can change a verdict: a rule that compares
+  with or copies `%{RULE.msg}` or `%{RULE.logdata}` (an operator argument, a
+  `setvar` value) reads the cut text, so a rule such as `@streq %{RULE.logdata}`
+  matches a 4,096-byte value and misses a 4,097-byte one, where Go matches both.
+  CRS has no rule that reads `RULE:msg` or `RULE:logdata`, so the cut does not
+  change its verdicts.
 - A multipart part with `Content-Transfer-Encoding: quoted-printable` is
   decoded as Go's `mime/multipart` does, and published twice when decoding
   changes it: the decoded body first, as Go publishes it, then the body as it
@@ -816,24 +645,111 @@ earlier factory. A registered operator must be `Send` and `Sync`.
   different text, so a rule reads both. The second value does not count against
   `SecArgumentsLimit`, is charged to the body memory budget, and counts in
   `ARGS_COMBINED_SIZE`; `FILES_COMBINED_SIZE` counts the part as it was sent. A
-  part that decoding does not change is published once. Before, the part
-  reached the rules still encoded, and a payload such as
-  `cmd=3Bcat=20/etc/passwd` matched nothing that read the decoded text. The
-  encoding header stays in `MULTIPART_PART_HEADERS`, where Go removes it, so CRS
-  rule 922120 still matches every part that names an encoding, at paranoia
-  level 1, as it did before the body was decoded. A part Go's quoted-printable
-  reader rejects (a control byte, a `=` before a bare CR, a line over 4096
-  bytes) is a body error with Go's message, published up to the failure and then
-  as sent, and the parts after it are read, where Go stops. What follows the
-  failing byte in that part is visible only as sent, encoded: a backend that
-  decodes the whole part (python-multipart's `FormParser`) acts on text that no
-  rule sees decoded. The recommended configuration's rules 200002 and 200003 and
-  CRS rule 922120 refuse such a body; a policy with none of them does not. The
-  [ledger](conformance/difference-ledger.md) lists where this deviates from Go.
+  part that decoding does not change is published once. Without the decoded
+  value, a payload such as `cmd=3Bcat=20/etc/passwd` would match nothing that
+  reads the decoded text. The encoding header is kept in
+  `MULTIPART_PART_HEADERS`, where Go removes it, so CRS rule 922120 matches
+  every part that names an encoding, at paranoia level 1. A part Go's
+  quoted-printable reader rejects (a control byte, a `=` before a bare CR,
+  a line over 4096 bytes) is a body error with Go's message, published up to the
+  failure and then as sent, and the parts after it are read, where Go stops.
+  What follows the failing byte in that part is visible only as sent, encoded: a
+  backend that decodes the whole part (python-multipart's `FormParser`) acts on
+  text that no rule sees decoded. The recommended configuration's rules 200002
+  and 200003 and CRS rule 922120 refuse such a body; a policy with none of them
+  does not. The [ledger](conformance/difference-ledger.md) lists where this
+  deviates from Go.
 - `FILES_COMBINED_SIZE` is the size of every multipart part's data, form fields
-  included, as in Go Coraza. It counted file parts only, so a size rule such as
-  CRS 920410 (limit set by 900350) saw too little of a body made mostly of
-  fields.
+  included, as in Go Coraza, so a size rule such as CRS 920410 (limit set by
+  900350) sees the whole size of a body made mostly of fields.
+
+## Body memory budget
+
+A body memory budget (`Transaction::set_body_memory_budget`) bounds what the
+built-in body processors hold while they parse a body and what the rules of the
+body phase keep. A body the budget admits would otherwise make the rules
+allocate many times its size (a match keeps the value it matched, and a rule
+that matches every value of a list keeps them all).
+
+With a budget set, the rules of that call of `process_request_body` or
+`process_response_body` draw on what the parse left of it, and charge, before
+they allocate it, each match (value, key, message, data and its slot), the entry
+it adds to `MATCHED_VARS` (held until the next rule clears it), the buffers
+`MATCHED_VAR` and `MATCHED_VAR_NAME` grow to, the `TX` entries `setvar` and
+`capture` write and the `ENV` entries `setenv` writes (each net of the value it
+replaces, or of the entry `setvar:!tx.key` removes; a removed capture key `TX:0`
+to `TX:9` is charged if a later capture or the next rule has to make it again),
+the path arguments an operator writes into
+`ARGS_PATH` and `ARGS` (a spelling of the name that replaces another is charged
+beside it, and the other is given back), the matched rule's record (the rule's
+metadata the record copies, meaning its text, `msg` and `logdata` templates,
+tags, version and file, and the addresses, URI and id), and, until the rule is
+done, the list of the values it selects, the list that holds them pending, the
+snapshots it makes of what its own actions may change, the copy `multiMatch`
+makes of each of them, and the copies the multiphase duplicate check keeps (a
+duplicate it drops gives its copy back). A rule that matches and is not
+recorded, such as a chain whose second link fails, gives its matches back.
+
+The list of selected values is charged before each growth of the list, so that a
+collection of any number of values (`MULTIPART_PART_HEADERS`, which no argument
+limit bounds, is one) cannot make a list larger than the budget has left; the
+list holds references to the collection's own values and names, so a name that
+is not UTF-8 costs it no more than any other.
+
+A charge that does not fit ends rule evaluation for the transaction, including
+the phase 5 logging rules: the transaction is interrupted with status 503
+(`rule evaluation memory budget exhausted`; in `DetectionOnly`, the would-be
+interruption, unless an earlier rule recorded one), no rule of any later phase
+runs (the request is already refused, and a rule that ran would allocate with
+the budget spent), nothing is charged or evaluated after it (the actions of the
+rule that was running that come after the charge, a `ctl` among them, do not
+run), and the rule that was running records nothing and denies nothing: a stop
+at the rule's own record is the 503, never the rule's status, so the
+interruption never names a rule that `matched_rules()` does not show.
+
+The audit entry is written when the transaction finishes if the audit
+configuration selects it (`SecAuditEngine`, and for `RelevantOnly` the relevance
+of the status of the interruption or would-be interruption the transaction
+holds: the 503, unless an earlier rule recorded one, as a would-be 403 in
+`DetectionOnly` stays 403, or the response status when none was recorded,
+because the engine was switched `Off`), judged without the phase 5 rules, which
+did not run; it carries the rules recorded before the stop, the
+`RuleEvaluationMemoryBudget` engine event and, in the default mode, the
+interruption with rule id 0.
+
+A parse that the budget stopped leaves the rules 64 KiB at least, so that the
+rule that denies on the body error, the baseline's 200002, can still record its
+match and answer.
+
+`Transaction::rule_evaluation_stopped_by_memory_budget` reports that rule
+evaluation stopped, in every engine mode, for a host that lets a `DetectionOnly`
+transaction through. The flag is the signal; the returned interruption follows
+the engine mode, so under `DetectionOnly`, or when a rule switched the engine
+`Off` before the refused charge, none is returned (and no further rule runs
+either). The Envoy connector refuses from the flag in every mode. Below the
+budget the matches, the scores and the verdict are those of a transaction with
+none; without a budget, the crate's default, nothing is charged.
+
+What a rule needs for one value while it evaluates it is not charged: it is gone
+when the value is, and bounded by the policy and the largest value, never by the
+number of values or of rules. A `capture` rule takes up to `G + min(G, 10)`
+copies of the value (one per group of its pattern, `G` counting the whole match,
+and the first ten again in the operator's outputs; nine nested groups that each
+hold the whole value measure 19, and CRS 4.31.0's own `capture` rules have at
+most three groups), a `multiMatch` rule one per transformation that changes the
+value (4.3 for six). `setvar` expands its key and value and `setenv` expands its
+value before the write is checked against the budget, even if the write is
+refused. Each field's temporary size depends on its expanded length: repeated
+references append the same value once per reference. `msg` and `logdata` are cut
+before they are copied (a value that is not UTF-8 is converted only as far as
+the cut, three source bytes past it at most; the temporary text can be up to
+three times that prefix before it is cut and freed).
+
+Custom body processors are not limited by the budget, and have no parse stop or
+64 KiB reserve, but what they publish (`ARGS_POST`, `ARGS`, `FILES`) is taken
+from the budget before the rules draw on it, as what a built-in processor
+publishes is: output near or above the budget leaves the rules nothing, and the
+first charge of a rule stops rule evaluation with the 503.
 
 ## FTW integration
 

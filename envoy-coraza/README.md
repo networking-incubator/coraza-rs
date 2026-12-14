@@ -5,194 +5,6 @@ policy generations and enforces them on request and response phases; the
 standalone Envoy harness in [`examples/envoy-coraza`](../examples/envoy-coraza)
 exercises the lifecycle checks.
 
-## Upgrade notes: behaviour changes
-
-This release fails closed where earlier builds passed traffic uninspected. Check
-each item against your policies before upgrading.
-
-* **Request bodies are buffered and inspected by default.** Every policy now
-  starts with `SecRequestBodyAccess On` and `SecRequestBodyLimit 16777216`
-  (16 MiB) before its own directives, so a policy that never mentions body
-  access, such as one that only includes the CRS or holds only its own rules,
-  now reads request bodies. Where earlier builds streamed the request through
-  uninspected, such a policy:
-  * holds each request body until it ends and inspects it before Envoy forwards
-    any of it. A streaming request body, such as a gRPC client or bidirectional
-    stream, a long chunked upload or another long-lived request stream, reaches
-    the backend only when the client finishes it, bounded by Envoy's
-    `request_timeout` and `stream_idle_timeout`, so a bidirectional stream
-    stalls;
-  * refuses with 413 a body of `SecRequestBodyLimit` bytes or more under
-    `SecRequestBodyLimitAction Reject`, the engine default, when the policy is
-    in `SecRuleEngine On` (`inspection_reason=denied`,
-    `inspection_complete=false`), and every body over 16 MiB in any engine mode
-    but `Off` (`inspection_reason=body_too_large`). Envoy answers 413 or 500
-    itself first when the body is over its `per_connection_buffer_limit_bytes`
-    or the route's `request_body_buffer_limit` (1 MiB by default);
-  * refuses with 413 every `multipart/form-data` request with a file part, a
-    part with a non-empty `filename` or `filename*`, when the policy is in
-    `SecRuleEngine On`: the filter has no filesystem, so the engine refuses
-    uploads instead of storing them (`inspection_reason=denied`; the
-    interruption properties carry `rule_id=0` and `status=413`). A multipart
-    body the parser stopped in before its end, because a part is malformed or
-    because it holds more than `SecArgumentsLimit` fields, or that
-    `SecRequestBodyLimitAction ProcessPartial` cut before its closing
-    delimiter, is refused the same way, since what was not read could be a
-    file;
-  * refuses with 413 a URL-encoded body, a JSON body that a rule parses as
-    JSON (CRS does for `application/*+json` and AWS JSON types, with rules
-    901360 and 901370), or an XML body that a rule parses as XML
-    (`@recommended-conf` rule 200000 does for XML content types), with more
-    than `SecArgumentsLimit` fields, or XML attribute and text values (1000 by
-    default), in any engine mode but `Off`
-    (`inspection_reason=incomplete`, `inspection_complete=false`). With
-    `@recommended-conf`, its rules 200002, 200004 and 200005 answer 400
-    first;
-  * refuses with 415 every request whose `Content-Encoding` names anything but
-    `identity`, such as `gzip` or `br`, with or without a body, in any engine
-    mode but `Off` (`inspection_reason=unsupported`): the engine cannot read a
-    compressed body;
-  * charges each buffered body against the root context's 64 MiB body budget
-    (see [Body memory budget](#body-memory-budget)).
-
-  The connector emits bounded, rate-limited decision warnings for refusals it
-  originates. Policy-rule denials, including rule-based 413 responses, follow
-  the rule's `log`/`nolog` action and do not add connector-decision lines.
-  Envoy's access log shows the status, and the v1 health properties show the
-  reason regardless of `enable_filter_state_logs` (see the harness's
-  [observability notes](../examples/envoy-coraza/README.md#observability)).
-  To let a host's bodies through uninspected, write `SecRequestBodyAccess Off`
-  in its policy, or serve the endpoints that need it from a host of their own
-  with such a policy. To do so only for some requests, add a phase-1 rule with
-  `ctl:requestBodyAccess=Off` scoped to the paths that need it, here multipart
-  uploads to `/upload` and bodies sent to `/import` with a `Content-Encoding`
-  header, whatever its value:
-
-  ```text
-  SecRule REQUEST_FILENAME "@streq /upload" "id:1,phase:1,pass,nolog,chain"
-    SecRule REQUEST_HEADERS:Content-Type "@beginsWith multipart/form-data" "ctl:requestBodyAccess=Off"
-  SecRule REQUEST_FILENAME "@streq /import" "id:2,phase:1,pass,nolog,chain"
-    SecRule &REQUEST_HEADERS:Content-Encoding "@gt 0" "ctl:requestBodyAccess=Off"
-  ```
-
-  The filter counts both rules in the policy's configure-time `enforces` line,
-  names each at `info` level, and reports each such request that carries a
-  body as `inspection_complete=false`,
-  `inspection_reason=request_body_not_inspected`.
-
-  **Do not key such a rule only on request headers**, such as the content type
-  or the presence of a `Content-Encoding`: the client chooses them, so any
-  client could switch body inspection off for any request, attacks included,
-  by sending its fields as `multipart/form-data` or adding
-  `Content-Encoding: identity`. The path decides which backend endpoint gets
-  the unread body, so scope the rule by path, and by method if that narrows it.
-
-  To read larger forms, raise `SecArgumentsLimit`. To accept larger bodies,
-  raise `SecRequestBodyLimit`, up to its maximum of 16777216, together with
-  Envoy's buffer limits (see
-  [Required Envoy configuration](#required-envoy-configuration)), or set
-  `SecRequestBodyLimitAction ProcessPartial` to inspect only the first
-  `SecRequestBodyLimit` bytes of a body of up to 16 MiB
-  (`inspection_reason=body_partially_inspected`).
-* **A `SecRequestBodyLimit` over 16 MiB now fails the configuration** when the
-  policy has no `SecRequestBodyAccess` line. Earlier builds loaded it because
-  body access was off and the limit unused; now Envoy rejects the configuration
-  and the filter logs, for example:
-
-  ```text
-  envoy-coraza: rejected plugin configuration: policy "main" cannot run on this host: SecRequestBodyLimit is 20000000 bytes, over the 16777216-byte WASM ceiling
-  ```
-
-  Set `SecRequestBodyLimit` to 16777216 or less, or add
-  `SecRequestBodyAccess Off` if the policy is not meant to read bodies.
-* **Unlisted authorities are refused with 421**, and a configuration with
-  policies but no selector is rejected; see [Policy selection](#policy-selection)
-  for `"unmatched_authority": "allow"`. Authority keys and request authorities
-  must be in normal form: a request whose host is percent-encoded, carries a
-  sub-delimiter, an empty label, or numbers only in another spelling than a
-  dotted-decimal IPv4 address (`010.0.0.1`, `167772161`) is refused with 400.
-  An IPv4-mapped IPv6 literal (`[::ffff:10.0.0.1]`) selects the entry of the
-  IPv4 address it holds, and is no longer accepted as a key itself.
-* **Requests selecting a policy without a usable client IP are refused with
-  503**; Unix-domain and internal listeners that must pass such requests need
-  `"missing_client_address": "allow"`. See
-  [Required Envoy configuration](#required-envoy-configuration).
-* **A configuration without a policy key is rejected**, so Envoy refuses it
-  instead of loading a filter that inspects nothing. A document with only
-  settings (`missing_client_address`, `unmatched_authority`,
-  `enable_filter_state_logs`, `rule_data`, `metric_labels`), for example one
-  whose policy key is misspelled, loaded before and passed every request
-  uninspected. For a filter that is meant to inspect nothing, add
-  `"directives_map": {}`; see
-  [Empty or missing configuration](#empty-or-missing-configuration).
-* **`@recommended-conf` enforces**: a policy that includes it without
-  `SecRuleEngine On` now blocks; see
-  [Recommended baseline](#recommended-baseline-recommended-conf).
-* **A request body the memory budget stopped is refused with 503** in every
-  engine mode, `DetectionOnly` included; see
-  [Body memory budget](#body-memory-budget) for which bodies reach it.
-* **Rules that would keep more than the memory budget has left are stopped**:
-  the request is refused with 503, or the response replaced with 502, in every
-  engine mode (`inspection_reason=body_memory_budget_stopped`), and no rule of a
-  later phase runs, the phase 5 logging rules included. Earlier builds
-  compared only what the transaction still held after the rules, and let the
-  rules allocate what they needed on the way, so they passed a body that this
-  one refuses when the copies its rules make do not fit what the root has left.
-  CRS's `multiMatch` rules copy every `ARGS` value up front, and that copy is
-  charged. A benign URL-encoded body of more than about 10.7 MiB (a sixth of the
-  root's 64 MiB: the copies of the body that the host and the connector hold,
-  what the parse keeps and that copy do not fit the root together) is therefore
-  refused with 503 at CRS paranoia level 1, where earlier builds passed it: 900
-  prose fields pass up to 11,197,689 bytes and stop from 11,198,589, and the
-  recommended `SecRequestBodyLimit` is 12.5 MiB, so the bodies from 10.7 to
-  12.5 MiB are the ones affected. This is deliberate: a body that size is where
-  the root's memory runs out, and a false positive is preferred to the engine
-  allocating past it. The root's budget is the constant
-  `MAX_ROOT_RETAINED_BODY_BYTES` in `envoy-coraza/src/stream.rs` (64 MiB), not
-  a setting: a deployment that must pass such bodies raises it and rebuilds
-  (`make build-envoy-wasm`), and pays for it in linear memory, which a worker
-  never gives back. The `msg` and `logdata` a match keeps, in the audit log's
-  part `K` and in `RULE:msg` and `RULE:logdata`, are cut to 4096 bytes, which
-  changes the verdict of a rule that compares with or copies `%{RULE.msg}` or
-  `%{RULE.logdata}` for a longer text (CRS has no such rule). See
-  [Body memory budget](#body-memory-budget).
-* **Cookies count against `SecArgumentsLimit`**: a request with more than
-  `SecArgumentsLimit` cookies (1000 by default), counted across all its
-  `Cookie` headers, is refused with 413 in any engine mode but `Off`,
-  `DetectionOnly` included, also when the request ends at its headers
-  (`inspection_reason=incomplete`, `inspection_complete=false`). With
-  `@recommended-conf` and `SecRuleEngine On`, its rule 200004 answers 400 first.
-  This holds whatever `SecRequestBodyAccess` says, and earlier builds read every
-  cookie. Raise `SecArgumentsLimit` for clients that send more.
-* **The embedded CRS no longer honours rules 905100 and 905110**; see
-  [Embedding the OWASP Core Rule Set](#embedding-the-owasp-core-rule-set).
-* **A refused response is a local reply**, sent when the filter decides,
-  instead of the upstream response rewritten in place: headers that filters
-  add on the response path are absent on it. Earlier builds could not rewrite
-  a response refused at its headers or before its last body chunk, such as a
-  `HEAD` or 204 response a rule denies, a compressed response of an inspected
-  type or one over 1 MiB, and Envoy's idle timer ended the stream with 504.
-  The reply ends the stream, so a request body that a policy without body
-  access was still sending, which earlier builds let through after a
-  response-phase denial, no longer reaches the backend. A `redirect` whose
-  target is empty, such as a macro that expanded to nothing, is answered 403
-  without `location`, where earlier builds sent the rule's 3xx without one.
-  For a gRPC request, Envoy answers the local reply with HTTP 200 and a
-  `grpc-status` (7, `PERMISSION_DENIED`, for a rule's 403) instead of the
-  configured HTTP status, as it already did for request-phase refusals:
-  HTTP-status-based monitoring no longer sees the rule's status (such as 403)
-  for a gRPC call refused on its response.
-  See [Refused responses](#refused-responses).
-* **Legacy interruption `status` now reports the effective local-reply
-  status when `enable_filter_state_logs` is enabled.** The optional
-  `io.coraza.waf.status` property reports the validated status passed to Envoy
-  for the local reply, not the raw configured interruption status. An invalid
-  status (for example, 100), or a redirect whose target cannot form a
-  `Location` value, falls back to 403 and reports 403. The existing validator
-  accepts 200–599, including 204. A rule using `deny,status:200` still prevents
-  the request from reaching the upstream but returns a 2xx reply that can look
-  successful to clients or success-based monitoring.
-
 ## Empty or missing configuration
 
 A blank, whitespace-only or missing plugin configuration is rejected on every
@@ -225,13 +37,15 @@ in its compressed form and a port without leading zeros, so `Host.example.`,
 literal, such as `[::ffff:10.0.0.1]` or `[::ffff:a00:1]`, names the IPv4
 address it holds, so it selects the `10.0.0.1` entry. A host name may hold only
 letters, digits, `-`, `.` and `_`: an authority with a percent-escape, a `,`
-(what Envoy makes of two `Host` headers) or another sub-delimiter is refused
-with 400. So is a host of numbers only, decimal, octal or `0x` hex, that is not
-an IPv4 address in dotted-decimal form: resolvers and backends read `010.0.0.1`,
-`10.1`, `167772161` and `0xa000001` as addresses, so each is refused rather than
-looked up as a host name, where it would miss an address key and get the
-default policy or a 421. Every `per_authority_directives` key must already be in
-that normal form, and with Envoy's `strip_any_host_port` (see
+(what Envoy makes of two `Host` headers), another sub-delimiter or an empty
+label (`a..b`) is refused with 400. So is a host of numbers only, decimal,
+octal or `0x` hex, that is not an IPv4 address in dotted-decimal form:
+resolvers and backends read `010.0.0.1`, `10.1`, `167772161` and `0xa000001` as
+addresses, so each is refused rather than looked up as a host name, where it
+would miss an address key and get the default policy or a 421. Every
+`per_authority_directives` key must already be in that normal form, so an
+IPv4-mapped IPv6 literal is not accepted as a key, and with Envoy's
+`strip_any_host_port` (see
 [Required Envoy configuration](#required-envoy-configuration)) it must be a bare
 host, as the filter never sees the port.
 
@@ -275,6 +89,12 @@ sets every row marked "set", and its harness fails when one of them is missing.
 | `accept_http_10` | connection manager `http_protocol_options` | off, its default | with an unmodified CRS tree, HTTP/1.0 request lines also match CRS rule 905110 |
 | Wasm log level | Envoy `--component-log-level` | `wasm` at `warn` or more verbose | rule and engine-stop lines, configure-time warnings, rate-limited connector-decision lines and each policy's `enforces` line with its count of rules that switch the rule engine or request body access off, all logged at `warn`, are dropped; the lines naming those rules are logged at `info`; audit lines are logged at `critical`, so only `off` drops them |
 
+Envoy applies `failure_policy` when the VM fails fatally, as on a trap. On a
+dispatch error such as a callback for an unknown context id, the pinned
+Proxy-Wasm SDK fork's dispatcher does not fail the VM: it logs the error and
+returns `Action::Continue` for HTTP headers, bodies and trailers, so
+`FAIL_CLOSED` does not cover that case.
+
 `REMOTE_ADDR` is only as trustworthy as `use_remote_address` and
 `xff_num_trusted_hops`: without them, every rule keyed on the client address,
 an allowlist or a blocklist alike, and any client address a rule or audit log
@@ -286,20 +106,20 @@ header names with an underscore refuses clients that send them on purpose;
 `DROP_HEADER` keeps them working but drops the header without a trace.
 
 For a request that selects a policy, a missing or malformed `source.address`
-now receives 503 before that policy's rules run, with
+receives 503 before that policy's rules run, with
 `inspection_reason=incomplete` and `terminal_outcome=incomplete`. This gate
 applies regardless of `SecRuleEngine`, including `DetectionOnly` and `Off`.
 `source.address` itself comes from `X-Forwarded-For` when Envoy's
 `use_remote_address` is `false`; the filter never falls back to that header, or
 to any other, when the address is missing. A Unix-domain or
 internal listener without an IP address can set the top-level
-`"missing_client_address": "allow"` to retain the previous behavior. This is a
-per-plugin-configuration option, so it applies to all listeners sharing that
-configuration. It emits a configure-time warning because `REMOTE_ADDR` then
-stays empty. An unnegated `@ipMatch` blocklist rule will not match an empty
-`REMOTE_ADDR` (the IP operator rejects empty input), though arbitrary rules can
-still match that empty value. Rules therefore cannot reliably identify or match
-the client's actual IP. A failure of the `source.address` property hostcall
+`"missing_client_address": "allow"` to pass such requests with an empty
+`REMOTE_ADDR`. This is a per-plugin-configuration option, so it applies to all
+listeners sharing that configuration. It emits a configure-time warning because
+`REMOTE_ADDR` is then empty. An unnegated `@ipMatch` blocklist rule will not
+match an empty `REMOTE_ADDR` (the IP operator rejects empty input), though
+arbitrary rules can still match that empty value. Rules therefore cannot
+reliably identify or match the client's actual IP. A failure of the `source.address` property hostcall
 still fails closed with 503 in either mode. The first such rejection in each
 generation is logged even when its decision count is not a power of two;
 subsequent connector decisions use the shared sample. These warnings identify a
@@ -312,7 +132,9 @@ which does not distinguish a missing address from a malformed one.
 
 The additive `io.coraza.waf.v1.*` health properties are published for every
 stream pinned to a configured generation; a context without one cannot publish
-terminal health or emit generation-scoped connector-decision warnings.
+terminal health or emit generation-scoped connector-decision warnings. The
+harness's [observability notes](../examples/envoy-coraza/README.md#observability)
+list the health fields and the closed sets of their values.
 `enable_filter_state_logs` (false by default) gates only the legacy
 `io.coraza.waf.*` interruption properties. The filter finalizes and publishes
 the allowed `SecRuleEngine Off` and `unmatched_authority=allow` bypasses before
@@ -347,18 +169,32 @@ delivery or successful transaction finalization. A stream can still end with
 or report `inspection_reason=finalization_error` and `terminal_outcome=error` if
 finalization fails. Policy-rule denials remain governed by Coraza's
 `log`/`nolog` actions; they do not produce connector-decision lines or consume
-this counter. Connector lines contain no authority, path, header, body or other
-request data.
+this counter, and neither do the interruptions the engine generates itself, such
+as the upload ban and the `SecRequestBodyLimit` refusal. Connector lines contain
+no authority, path, header, body or other request data. A failing telemetry
+hostcall does not change enforcement; its diagnostic names a fixed operation and
+is logged at failure counts 1, 2, 4, 8, and so on.
 
-When published, legacy `io.coraza.waf.status` reports the validated status
-passed to Envoy for the local reply; see the
-[upgrade note](#upgrade-notes-behaviour-changes) for fallback behavior.
+With `enable_filter_state_logs` on, the legacy interruption properties are
+published before the local reply: `event`, `rule_id`, `phase`, `action`,
+`status` and, when the matched rule is available, `severity`, `category` and
+`client_ip`. Their values come from the Coraza interruption and the matched
+rule; no request body or matched variable is exported. The `category` is the
+lowercased suffix of the first tag that starts with `attack-` (case-sensitive)
+and whose suffix is 1 to 63 letters, digits or `-` beginning with a letter, or
+`other`. `io.coraza.waf.status` reports the validated status passed to Envoy
+for the local reply, not the raw configured interruption status: a status
+outside 200 to 599 (for example 100), or a redirect whose target cannot form a
+`Location` value, falls back to 403 and reports 403, and 204 is accepted. A rule
+using `deny,status:200` still keeps the request from the upstream but returns a
+2xx reply that can look successful to clients or success-based monitoring.
 
-All serialized audit formats pass through the control-character sanitizer
-before Proxy-Wasm logging; literal line feeds are escaped as the two characters
-`\n`, so one audit entry stays on one log line. Native-format text appends
-` [truncated]` when cut. The existing 16 KiB output bound and configured audit
-parts remain in force.
+Audit records are opt-in through `SecAuditEngine`, and native audit sinks are
+unavailable in the WASM filter. All serialized audit formats pass through the
+control-character sanitizer before Proxy-Wasm logging; literal line feeds are
+escaped as the two characters `\n`, so one audit entry stays on one log line.
+Native-format text appends ` [truncated]` when cut. The 16 KiB output bound and
+the configured audit parts apply.
 
 ## Recommended baseline (`@recommended-conf`)
 
@@ -398,8 +234,8 @@ release. [`build.rs`](build.rs) derives the built-in file from it on every build
 it adds a header and comments out `SecRequestBodyInMemoryLimit` and `SecDataDir`,
 because this filter has no filesystem and keeps the whole request body in memory.
 It also comments out upstream's `SecRuleEngine DetectionOnly` under its own note,
-so the engine default `On` applies: **policies that include `@recommended-conf`
-without `SecRuleEngine On` now block.** A policy that wants detection only writes
+so the engine default `On` applies: **a policy that includes `@recommended-conf`
+without `SecRuleEngine On` blocks.** A policy that wants detection only writes
 `SecRuleEngine DetectionOnly` itself, before or after the `Include`; the filter
 logs a configure-time warning for a policy in `DetectionOnly` or `Off`, and a
 line at the same `warn` level for each policy that enforces (`envoy-coraza:
@@ -454,16 +290,89 @@ such as `inspection_reason=denied`, `inspection_complete=true` for a rule's
 denial. A request that ends without body bytes, with an empty last DATA frame
 or with trailers alone, is not reported unread either.
 
-**This is a compatibility cost, not only a memory one**: a policy without a
-`SecRequestBodyAccess` line, a CRS-only one included, now holds every request
-body until it ends, streaming ones such as gRPC included, and refuses with 413
-or 415 bodies earlier builds streamed through uninspected: large or numerous
-ones, file uploads and compressed ones. See
-[Upgrade notes](#upgrade-notes-behaviour-changes) for each refusal, its
-telemetry and its opt-out.
+With request body access on, as it is for a policy without a
+`SecRequestBodyAccess` line, a CRS-only one included, the filter holds each
+request body until it ends and inspects it before Envoy forwards any of it. A
+streaming request body, such as a gRPC client or bidirectional stream, a long
+chunked upload or another long-lived request stream, reaches the backend only
+when the client finishes it, bounded by Envoy's `request_timeout` and
+`stream_idle_timeout`, so a bidirectional stream stalls. The filter refuses,
+with the `inspection_reason` shown:
 
-`SecRuleEngine Off` still passes the request before the filter refuses upgrade
-requests with 501, so turning the engine off for a host remains the way to let
+* 413 for a body of `SecRequestBodyLimit` bytes or more under
+  `SecRequestBodyLimitAction Reject`, the engine default, when the policy is in
+  `SecRuleEngine On` (`inspection_reason=denied`, `inspection_complete=false`),
+  and for every body over 16 MiB in any engine mode but `Off`
+  (`inspection_reason=body_too_large`). Envoy answers 413 or 500 itself first
+  when the body is over its `per_connection_buffer_limit_bytes` or the route's
+  `request_body_buffer_limit` (1 MiB by default);
+* 413 for every `multipart/form-data` request with a file part, a part with a
+  non-empty `filename` or `filename*`, when the policy is in `SecRuleEngine On`:
+  the filter has no filesystem, so the engine refuses uploads instead of
+  storing them (`inspection_reason=denied`; the interruption properties carry
+  `rule_id=0` and `status=413`). A multipart body the parser stopped in before
+  its end, because a part is malformed or because it holds more than
+  `SecArgumentsLimit` fields, or that `SecRequestBodyLimitAction ProcessPartial`
+  cut before its closing delimiter, is refused the same way, since what was not
+  read could be a file;
+* 413 for a URL-encoded body, a JSON body that a rule parses as JSON (CRS does
+  for `application/*+json` and AWS JSON types, with rules 901360 and 901370), or
+  an XML body that a rule parses as XML (`@recommended-conf` rule 200000 does
+  for XML content types), with more than `SecArgumentsLimit` fields, or XML
+  attribute and text values (1000 by default), in any engine mode but `Off`
+  (`inspection_reason=incomplete`, `inspection_complete=false`). With
+  `@recommended-conf`, its rules 200002, 200004 and 200005 answer 400 first;
+* 413 for a request with more than `SecArgumentsLimit` cookies (1000 by
+  default), counted across all its `Cookie` headers, in any engine mode but
+  `Off`, `DetectionOnly` included, also when the request ends at its headers
+  (`inspection_reason=incomplete`, `inspection_complete=false`), whatever
+  `SecRequestBodyAccess` says. With `@recommended-conf` and `SecRuleEngine On`,
+  its rule 200004 answers 400 first;
+* 415 for every request whose `Content-Encoding` names anything but
+  `identity`, such as `gzip` or `br`, with or without a body, in any engine mode
+  but `Off` (`inspection_reason=unsupported`): the engine cannot read a
+  compressed body.
+
+To read larger forms, raise `SecArgumentsLimit`. To accept larger bodies, raise
+`SecRequestBodyLimit`, up to its maximum of 16777216, together with Envoy's
+buffer limits (see
+[Required Envoy configuration](#required-envoy-configuration)), or set
+`SecRequestBodyLimitAction ProcessPartial` to inspect only the first
+`SecRequestBodyLimit` bytes of a body of up to 16 MiB
+(`inspection_reason=body_partially_inspected`). A policy that leaves request
+body access on, as it is by default, cannot set `SecRequestBodyLimit` above
+16777216: Envoy rejects the configuration and the filter logs, for example:
+
+```text
+envoy-coraza: rejected plugin configuration: policy "main" cannot run on this host: SecRequestBodyLimit is 20000000 bytes, over the 16777216-byte WASM ceiling
+```
+
+Lower the limit, or add `SecRequestBodyAccess Off` if the policy is not meant to
+read bodies.
+
+To let a host's bodies through uninspected, write `SecRequestBodyAccess Off` in
+its policy, or serve the endpoints that need it from a host of their own with
+such a policy. To do so only for some requests, add a phase-1 rule with
+`ctl:requestBodyAccess=Off` scoped to the paths that need it, here multipart
+uploads to `/upload` and bodies sent to `/import` with a `Content-Encoding`
+header, whatever its value:
+
+```text
+SecRule REQUEST_FILENAME "@streq /upload" "id:1,phase:1,pass,nolog,chain"
+  SecRule REQUEST_HEADERS:Content-Type "@beginsWith multipart/form-data" "ctl:requestBodyAccess=Off"
+SecRule REQUEST_FILENAME "@streq /import" "id:2,phase:1,pass,nolog,chain"
+  SecRule &REQUEST_HEADERS:Content-Encoding "@gt 0" "ctl:requestBodyAccess=Off"
+```
+
+**Do not key such a rule only on request headers**, such as the content type or
+the presence of a `Content-Encoding`: the client chooses them, so any client
+could switch body inspection off for any request, attacks included, by sending
+its fields as `multipart/form-data` or adding `Content-Encoding: identity`. The
+path decides which backend endpoint gets the unread body, so scope the rule by
+path, and by method if that narrows it.
+
+`SecRuleEngine Off` passes the request before the filter refuses upgrade
+requests with 501, so turning the engine off for a host is the way to let
 WebSockets through. A plain `CONNECT` carries no path, so the filter refuses it
 with 503 (`inspection_reason=incomplete`) in every engine mode; one whose
 authority selects no policy is handled as any such request (421 by default).
@@ -514,10 +423,7 @@ becomes `grpc-status: 7` (`PERMISSION_DENIED`) and the 502 of a body the filter
 could not read becomes `grpc-status: 14` (`UNAVAILABLE`). The reply has no
 body, so it carries no `grpc-message`. A client sees the
 refusal as a gRPC error, but monitoring that counts HTTP statuses sees 200, not
-the status the rule chose. Refusals in the request phase already behaved this
-way; a response-phase refusal now does too, since earlier builds rewrote a
-refused response in place, keeping the rule's HTTP status (or let it hang until
-Envoy's timeout).
+the status the rule chose.
 
 A `redirect` reply carries the rule's target as `location` only when the
 target is not empty and holds no control byte; otherwise the filter answers 403
@@ -537,19 +443,18 @@ request held, so the rest of its body never reaches the backend.
 
 ## Body memory budget
 
-Each Proxy-Wasm root context allows its streams 64 MiB of retained body memory, and Wasm linear memory never
-shrinks, so what a body makes the engine allocate while it is parsed sticks to the VM. Before it parses a request or
-response body the filter therefore gives the engine what the root has left (`Transaction::set_body_memory_budget`),
-less what this stream already holds: the host's buffer and the guest's copy of the body, the engine's buffer (the
-prefix of the body that `SecRequestBodyLimit`/`SecResponseBodyLimit` retains, not all of what the host holds) with
-whatever the transaction held before the body (`ARGS`, `TX`, matched rules), and the copy of that prefix the processor
-keeps beside its parse: the raw body of a URL-encoded or raw body, the JSON text of a JSON body. XML and multipart
-bodies keep no such copy. A copy that is made before the parse and does not fit the root is refused with 503, as any
-retained-body overshoot is.
+Each Proxy-Wasm root context allows its streams 64 MiB of retained body memory (the constant
+`MAX_ROOT_RETAINED_BODY_BYTES` in `envoy-coraza/src/stream.rs`, not a setting), and Wasm linear memory never shrinks, so
+what a body makes the engine allocate while it is parsed sticks to the VM. Before it parses a request or response body
+the filter therefore gives the engine what the root has left (`Transaction::set_body_memory_budget`), less what this
+stream already holds: the host's buffer and the guest's copy of the body, the engine's buffer (the prefix of the body
+that `SecRequestBodyLimit`/`SecResponseBodyLimit` retains, not all of what the host holds) with whatever the transaction
+held before the body (`ARGS`, `TX`, matched rules), and the copy of that prefix the processor keeps beside its parse:
+the raw body of a URL-encoded or raw body, the JSON text of a JSON body. XML and multipart bodies keep no such copy. A
+copy that is made before the parse and does not fit the root is refused with 503, as any retained-body overshoot is.
 
-The XML, JSON, URL-encoded and multipart processors charge their values, the entries that hold them and their
-scratch against the budget before allocating, and stop at it keeping what they accepted. What follows differs by
-direction:
+The XML, JSON, URL-encoded and multipart processors stop at the budget keeping what they accepted. What follows
+differs by direction:
 
 * **Request.** `REQBODY_ERROR` is set and the body-phase rules run on what was parsed, so a rule that denies on the
   error still answers first: `@recommended-conf` rule 200002 answers 400. Where the host refuses file uploads, a
@@ -558,61 +463,37 @@ direction:
   rules ran if none of them denied it, since the part it did not read, or the bytes the limit discarded, could be an
   upload. Otherwise the connector itself refuses a body the budget stopped with 503 (`inspection_complete=false`,
   `inspection_reason=body_memory_budget_stopped`), in every engine mode, `DetectionOnly` included: the part the parser
-  did not reach was not inspected. That refusal is the fix's false-positive cost: a URL-encoded or JSON body of
-  roughly 9 to 12 MiB reaches the budget on an idle root, and a smaller one of any kind, XML included, beside other
-  streams that hold bodies. `SecRequestBodyLimitAction ProcessPartial` does not avoid it: the host still holds the
-  whole body, so a 16 MiB XML or URL-encoded body whose 8 MiB prefix the engine keeps is refused on an idle root.
+  did not reach was not inspected. A URL-encoded or JSON body of roughly 9 to 12 MiB reaches the budget on an idle
+  root, and a smaller one of any kind, XML included, beside other streams that hold bodies.
+  `SecRequestBodyLimitAction ProcessPartial` does not avoid it: the host still holds the whole body, so a 16 MiB XML or
+  URL-encoded body whose 8 MiB prefix the engine keeps is refused on an idle root.
 * **Response.** `RES_BODY_ERROR` is set, but `@recommended-conf` has no rule for it: rule 200002 reads only
   `REQBODY_ERROR`. The budget is a limit the connector imposes and not one of the policy's, so the connector itself
-  answers a response whose parser stopped at it with a 502 local reply, unless a rule denied it first. A response body that merely
-  does not parse (`RES_BODY_ERROR` for another reason) is left to the policy's rules, as before.
+  answers a response whose parser stopped at it with a 502 local reply, unless a rule denied it first. A response body
+  that merely does not parse (`RES_BODY_ERROR` for another reason) is left to the policy's rules.
 
-The rules of the body phase draw on what the parse left of the budget (`Transaction::set_body_memory_budget` documents
-the engine side). Before it allocates them, the engine charges what the rules keep: every match with the value it
-matched and its key, both whole, and its expanded `msg` and `logdata`, each cut to 4096 bytes, and the matched rule's
-record with the metadata it copies (the rule's text, its `msg` and `logdata` templates, tags, version and file); the
-entry a match adds to `MATCHED_VARS`, until the next rule clears it, and the buffers `MATCHED_VAR` and
-`MATCHED_VAR_NAME` grow to, which the transaction keeps; what `setvar` and `capture` write to `TX` and `setenv` writes
-to `ENV`, net of the value they replace or the entry `setvar:!tx.key` removes; the path arguments an operator writes;
-and, until the rule is done, the lists of the values it selects, the copies it makes for the multiphase duplicate check,
-the snapshots a rule makes of what its own actions may change, and the copy `multiMatch` makes of each value it selects
-(CRS's `multiMatch` rules make it of every `ARGS` value, which stops a benign URL-encoded body of more than about 10.7
-MiB at paranoia level 1; see [Upgrade notes](#upgrade-notes-behaviour-changes) for what to do about it). The list of
-selected values is charged before each growth of the list, so that a collection of any number of values
-(`MULTIPART_PART_HEADERS`, which `SecArgumentsLimit` does not bound, is one) cannot make a list larger than the budget
-has left; the list holds references to the collection's own values and names, so a name that is not UTF-8 costs it no
-more than any other. A rule that matches and is not recorded, such as a chain whose second link fails, gives its matches
-back. The charge that does not fit ends rule evaluation for the transaction, including the phase 5 logging rules (the
-request is refused already, and a rule that ran would allocate with the budget spent): nothing is charged or evaluated
-after it, the rule that was running records nothing and denies nothing, and the connector refuses the request with 503,
-or replaces the response with 502, in every engine mode, `DetectionOnly` included (`inspection_complete=false`,
+The rules of the body phase draw on what the parse left of the budget, and the engine charges what they keep before it
+allocates it: see the engine's [Body memory budget](../coraza/README.md#body-memory-budget) for what is charged and what
+is not. The budget does not limit a custom body processor, and this connector registers none. A charge that does not fit
+ends rule evaluation for the transaction, the phase 5 logging rules included, and the connector refuses the request with
+503, or replaces the response with 502, in every engine mode, `DetectionOnly` included (`inspection_complete=false`,
 `inspection_reason=body_memory_budget_stopped`, `terminal_outcome=incomplete`; a request whose retained body the root
-cannot also hold is refused with the same 503 and reported `inspection_reason=retained_body_budget_exhausted`). The
-engine writes its audit entry for
-the transaction if the audit configuration selects it (`SecAuditEngine`, and for `RelevantOnly` the relevance of the
-status of the interruption or would-be interruption the transaction holds: the 503, unless an earlier rule recorded one,
-as a would-be 403 in `DetectionOnly` stays 403, or the response status when none was recorded, because the engine was
-switched `Off`), judged without the phase 5 rules, which did not run; it carries the rules recorded before the stop, the
-`RuleEvaluationMemoryBudget` engine event and, in the default mode, the interruption with rule id 0 and status 503, and does not mark a `DetectionOnly` transaction as
-interrupted, as for any would-be interruption: the telemetry above is how the stop is seen there. The
+cannot also hold is refused with the same 503 and reported `inspection_reason=retained_body_budget_exhausted`). A
+`DetectionOnly` transaction is not marked as interrupted, so this telemetry is how the stop is seen there. The
 `inspection_reason` is chosen in this order: `finalization_error`, `request_body_not_inspected` (a request body released
 unread, or one a processor failed on), the first outcome the stream recorded, such as the `body_partially_inspected` of
 a body `ProcessPartial` cut, and last the outcome that ended the stream. A stop in the request phase is reported
 `body_memory_budget_stopped`, since it is refused before the cut is recorded; a stop in the response phase after any
 earlier reason keeps that reason, and `terminal_outcome=incomplete` with `inspection_complete=false` shows the stop, as
-`terminal_outcome=denied` shows a denial there. A parse that the budget stopped leaves the rules 64 KiB, so that the
-rule that denies on the body error still answers first, as above. A request that fits is evaluated as without a budget,
-with the same matches and scores. What is not charged is what a rule needs for one value while it evaluates it, which is
-gone when it is done and bounded by the policy and the largest value, never by the number of values or rules: a
-`capture` rule takes up to `G + min(G, 10)` copies of the value (`G` groups in its pattern, the whole match counted, and
-the first ten again in the operator's outputs; nine nested groups that each hold the whole value measure 19, CRS
-4.31.0's `capture` rules have at most three groups), a `multiMatch` rule one per transformation that changes the value
-(4.3 for six), `setvar` and `setenv` at most two, `msg` and `logdata` none. This connector registers no custom body
-processor; one an embedder adds is not limited by the budget, but what it publishes is taken from what the rules have
-left, with no 64 KiB reserve. Before the budget bounded the rules, they could keep many times the body (a 4 MiB value
-that matched CRS grew the VM to 155 MiB at level 1, 224,000 XML values that matched 838 MiB), memory that Wasm linear
-memory never gives back, and the check after the phase only compared what the transaction still held with the root, when
-the rules had already allocated and freed the rest.
+`terminal_outcome=denied` shows a denial there.
+
+CRS's `multiMatch` rules copy every `ARGS` value up front, and the engine charges that copy. A benign URL-encoded body
+of more than about 10.7 MiB (a sixth of the root's 64 MiB: the copies of the body that the host and the connector hold,
+what the parse keeps and that copy do not fit the root together) is therefore refused with 503 at CRS paranoia level 1.
+The recommended `SecRequestBodyLimit` is 12.5 MiB, so the bodies from 10.7 to 12.5 MiB are the ones affected. This is
+deliberate: a body that size is where the root's memory runs out, and a false positive is preferred to the engine
+allocating past it. A deployment that must pass such bodies raises `MAX_ROOT_RETAINED_BODY_BYTES` and rebuilds
+(`make build-envoy-wasm`), and pays for it in linear memory, which a worker never gives back.
 
 The budget is not all that bounds an XML body: its values count against `SecArgumentsLimit`, and a document with
 more stops at the limit as it stops at the budget, keeping the values before it, but with `ARGUMENTS_LIMIT_REACHED`
@@ -654,8 +535,8 @@ connector refuses that with 503 as it does any budget stop, in every engine mode
 budget does not turn such a refusal into a pass. The 503 is the connector's answer where no rule denies first: with
 `@recommended-conf` enforcing, rule 200002 reads `REQBODY_ERROR`, which the stop sets, and can answer 400 first.
 
-The check after the parse stays the authority on what was retained and answers 503; a response whose rules the budget
-stopped is still replaced with 502 when that check fails first. Without a budget, which is the engine's default, the
+The check after the parse is the authority on what was retained and answers 503; a response whose rules the budget
+stopped is replaced with 502 when that check fails first. Without a budget, which is the engine's default, the
 processors refuse only what Go Coraza refuses, and the XML that the
 [crate's behavior changes](../coraza/README.md#behavior-changes) list.
 
@@ -742,12 +623,11 @@ for a loopback `REMOTE_ADDR` and the request line `GET /` (905100) or, with a
 `User-Agent` ending in `(internal dummy connection)`, `GET /` or `OPTIONS *`
 (905110), they remove every CRS rule from the transaction and turn its audit
 record off. Envoy never sends such requests, and
-behind a proxy the client can choose `REMOTE_ADDR`. **The embedded CRS no longer
-honours rules 905100 and 905110.** A configured `rule_data` entry named
+behind a proxy the client can choose `REMOTE_ADDR`. **The embedded CRS does not
+honour rules 905100 and 905110.** A configured `rule_data` entry named
 `crs/rules/REQUEST-905-COMMON-EXCEPTIONS.conf` replaces the stub, as for any
-embedded file; operators of an older build can configure such an entry, with
-only a comment as its content, to get the same result. The build fails when a
-CRS release no longer has that file, so an upgrade that renames it is noticed.
+embedded file. The build fails when a CRS release no longer has that file, so an
+upgrade that renames it is noticed.
 
 A configured `rule_data` entry whose normalized name matches an embedded file
 overrides that file. Without the `embed-crs` feature the same directives work,
@@ -757,8 +637,8 @@ the complete `crs/rules/*.conf` **and** `crs/rules/*.data` set through the
 `rule_data` config key; a partial set either fails to compile (missing `.data`
 files) or cannot block (missing the blocking evaluation rules). Such a set
 keeps upstream rules 905100 and 905110: neutralise them, with a comment-only
-`crs/rules/REQUEST-905-COMMON-EXCEPTIONS.conf` entry as above or with
-`SecRuleRemoveById 905100 905110` after the `Include` of the rules (see
+`crs/rules/REQUEST-905-COMMON-EXCEPTIONS.conf` entry, as the embedded stub is,
+or with `SecRuleRemoveById 905100 905110` after the `Include` of the rules (see
 [CRS rules 905100 and 905110](../coraza/README.md#crs-rules-905100-and-905110)),
 or at least keep `use_remote_address: true`, so that no client chooses a
 loopback `REMOTE_ADDR`.

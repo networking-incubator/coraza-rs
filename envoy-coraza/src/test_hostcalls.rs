@@ -17,8 +17,7 @@
 //! `cargo test` links this `cdylib` crate into a native lib-test harness, but the Proxy-Wasm
 //! SDK declares its hostcalls as `extern "C"` imports that only a Proxy-Wasm host provides.
 //! These `#[no_mangle]` definitions satisfy the native linker with stubs that default to
-//! `Status::NotFound`, the same checked failure the previous out-of-repo
-//! `/tmp/envoy-coraza-test-hostcalls.o` shim returned, so no test fabricates host data.
+//! `Status::NotFound`, so no test fabricates host data.
 //! The signatures mirror the SDK's `extern "C"` blocks exactly; the WASM build is
 //! unaffected because this module is `#[cfg(test)]`-gated. Buffers, maps, and properties
 //! are reported missing unless a test scripts them.
@@ -200,6 +199,14 @@ pub(crate) fn set_property(path: &str, value: &[u8]) {
 /// Makes the host report a property missing again.
 pub(crate) fn remove_property(path: &str) {
     HOST.with_borrow_mut(|host| host.properties.remove(path));
+}
+
+/// Scripts a property value, or reports the property missing with `None`.
+pub(crate) fn script_property(path: &str, value: Option<impl AsRef<[u8]>>) {
+    match value {
+        Some(value) => set_property(path, value.as_ref()),
+        None => remove_property(path),
+    }
 }
 
 /// Scripts a hostcall failure for a property: the host answers `status` instead of a value.

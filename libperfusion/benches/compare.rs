@@ -18,7 +18,6 @@
 #![expect(
     clippy::missing_docs_in_private_items,
     clippy::expect_used,
-    clippy::panic,
     clippy::indexing_slicing,
     clippy::print_stdout,
     clippy::cast_precision_loss,
@@ -99,7 +98,9 @@ fn workloads() -> Vec<Workload> {
     paths.sort_unstable();
 
     for path in &paths {
-        let case = parse_corpus_file(path).unwrap_or_else(|error| panic!("{}: {error:?}", path.display()));
+        let case = parse_corpus_file(path)
+            .map_err(|error| format!("{}: {error:?}", path.display()))
+            .expect("parse corpus fixture");
         let input = case.input.into_bytes();
         let sqli = libperfusion::sqli(&input);
         let xss = libperfusion::xss(&input);
@@ -124,12 +125,7 @@ fn workloads() -> Vec<Workload> {
                 }
             },
             Some(DriverKind::Xss) => {
-                let expected = match case.expected.as_str() {
-                    "0" => false,
-                    "1" => true,
-                    other => panic!("invalid XSS expectation in {}: {other:?}", case.name),
-                };
-                assert_eq!(xss, expected, "{}", case.name);
+                assert_eq!(if xss { "1" } else { "0" }, case.expected, "{}", case.name);
             },
             _ => {},
         }

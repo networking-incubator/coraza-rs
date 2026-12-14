@@ -39,8 +39,7 @@
 //!   boolean `exclusiveMinimum` is a compile error.
 //! - `format` is not asserted in either engine: Go's compiler keeps `AssertFormat` off (`compiler.go:65`), and 2020-12
 //!   makes `format` an annotation here, so `"format": "email"` accepts `not-an-email`. A schema that declares
-//!   draft-04/6/7 changes nothing, because `$schema` cannot select a dialect; before that dialect pin such a schema did
-//!   assert its formats, so a rule that relied on `format` as a validator now passes those values.
+//!   draft-04/6/7 changes nothing, because `$schema` cannot select a dialect.
 //! - The engine is this crate's `jsonschema`, not Go's `kaptinlin/jsonschema`, and external `$ref` targets are not
 //!   resolved: the `resolve-file` and `resolve-http` features stay off, so a reference to another document fails at
 //!   compile time instead of reading an arbitrary path or URL.
@@ -166,15 +165,6 @@ impl Operator for ValidateSchema {
         }
         !input.is_empty() && !is_valid(&self.validator, input)
     }
-}
-
-/// Creates a new `validateSchema` operator.
-///
-/// # Errors
-///
-/// Returns an error for an invalid schema path or schema; see [`ValidateSchema::new`].
-pub fn validate_schema(base_dir: &Path, argument: &str) -> Result<ValidateSchema, String> {
-    ValidateSchema::new(base_dir, argument)
 }
 
 /// Validate a schema argument and return it as a path relative to the root.
@@ -309,7 +299,7 @@ fn is_valid(validator: &Validator, data: &[u8]) -> bool {
 #[cfg(test)]
 #[expect(clippy::unwrap_used, reason = "validateSchema tests use fixed schemas")]
 mod tests {
-    use super::{SCHEMA_CAP, ValidateSchema, validate_schema};
+    use super::{SCHEMA_CAP, ValidateSchema};
     use crate::{
         operators::{Operator as _, OperatorContext, OperatorEnum, Outputs},
         transaction::Transaction,
@@ -328,7 +318,7 @@ mod tests {
     fn load(contents: &str) -> (tempfile::TempDir, ValidateSchema) {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("schema.json"), contents).unwrap();
-        let operator = validate_schema(dir.path(), "schema.json").unwrap();
+        let operator = ValidateSchema::new(dir.path(), "schema.json").unwrap();
         (dir, operator)
     }
 
@@ -341,40 +331,32 @@ mod tests {
     }
 
     #[test]
-    fn a_valid_document_is_no_violation() {
+    fn only_a_malformed_or_non_conforming_document_is_a_violation() {
         let (_dir, operator) = load(SCHEMA);
-        assert!(!evaluate(&operator, VALID), "valid document must not match");
-    }
-
-    #[test]
-    fn a_missing_required_property_is_a_violation() {
-        let (_dir, operator) = load(SCHEMA);
-        assert!(evaluate(&operator, MISSING_AGE), "missing age must match");
-    }
-
-    #[test]
-    fn invalid_json_is_a_violation() {
-        let (_dir, operator) = load(SCHEMA);
-        assert!(evaluate(&operator, b"{oops"), "malformed JSON must match");
-    }
-
-    #[test]
-    fn an_empty_document_is_no_violation() {
-        let (_dir, operator) = load(SCHEMA);
-        assert!(!evaluate(&operator, b""), "empty document must not match");
+        for (case, document, violation) in [
+            ("valid document", VALID, false),
+            ("missing age", MISSING_AGE, true),
+            ("malformed JSON", b"{oops", true),
+            ("empty document", b"", false),
+        ] {
+            assert_eq!(evaluate(&operator, document), violation, "{case}");
+        }
     }
 
     #[test]
     fn a_missing_schema_file_is_an_error() {
         let dir = tempfile::tempdir().unwrap();
-        let error = validate_schema(dir.path(), "missing.json").unwrap_err();
+        let error = ValidateSchema::new(dir.path(), "missing.json").unwrap_err();
         assert!(error.starts_with("reading schema from root FS:"), "{error}");
     }
 
     #[test]
     fn an_empty_schema_path_is_an_error() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(validate_schema(dir.path(), "").unwrap_err(), "missing schema file path");
+        assert_eq!(
+            ValidateSchema::new(dir.path(), "").unwrap_err(),
+            "missing schema file path"
+        );
     }
 
     #[test]
@@ -382,7 +364,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("schema.xml"), "").unwrap();
         assert_eq!(
-            validate_schema(dir.path(), "schema.xml").unwrap_err(),
+            ValidateSchema::new(dir.path(), "schema.xml").unwrap_err(),
             "unsupported schema type: xml, only JSON is supported"
         );
     }
@@ -391,7 +373,7 @@ mod tests {
     fn a_malformed_schema_is_an_error() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("schema.json"), r#"{"type": "#).unwrap();
-        let error = validate_schema(dir.path(), "schema.json").unwrap_err();
+        let error = ValidateSchema::new(dir.path(), "schema.json").unwrap_err();
         assert!(error.starts_with("validating schema as JSON:"), "{error}");
     }
 
@@ -399,7 +381,7 @@ mod tests {
     fn a_schema_that_does_not_compile_is_an_error_without_echoing_it() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("schema.json"), r#"{"type": "secret-marker"}"#).unwrap();
-        let error = validate_schema(dir.path(), "schema.json").unwrap_err();
+        let error = ValidateSchema::new(dir.path(), "schema.json").unwrap_err();
         assert_eq!(error, "compiling JSON schema failed");
         assert!(!error.contains("secret-marker"), "the error must not quote the schema");
     }
@@ -409,7 +391,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         for argument in ["/etc/passwd", "/etc/coraza-schema.json", "/schema.json"] {
             assert_eq!(
-                validate_schema(dir.path(), argument).unwrap_err(),
+                ValidateSchema::new(dir.path(), argument).unwrap_err(),
                 "schema path must stay inside the configured root",
                 "{argument} must not leave the root"
             );
@@ -422,7 +404,7 @@ mod tests {
         std::fs::create_dir(dir.path().join("schemas")).unwrap();
         for argument in ["../schema.json", "schemas/../../schema.json", "./../schema.json"] {
             assert_eq!(
-                validate_schema(dir.path(), argument).unwrap_err(),
+                ValidateSchema::new(dir.path(), argument).unwrap_err(),
                 "schema path must stay inside the configured root",
                 "{argument} must not leave the root"
             );
@@ -438,7 +420,7 @@ mod tests {
         std::fs::write(&target, SCHEMA).unwrap();
         std::os::unix::fs::symlink(&target, root.path().join("linked.json")).unwrap();
         assert_eq!(
-            validate_schema(root.path(), "linked.json").unwrap_err(),
+            ValidateSchema::new(root.path(), "linked.json").unwrap_err(),
             "schema path must stay inside the configured root"
         );
     }
@@ -449,7 +431,7 @@ mod tests {
         let contents = " ".repeat(usize::try_from(SCHEMA_CAP).unwrap() + 1);
         std::fs::write(dir.path().join("schema.json"), &contents).unwrap();
         assert_eq!(
-            validate_schema(dir.path(), "schema.json").unwrap_err(),
+            ValidateSchema::new(dir.path(), "schema.json").unwrap_err(),
             format!("schema file is larger than {SCHEMA_CAP} bytes")
         );
     }
@@ -459,7 +441,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("schema.json")).unwrap();
         assert_eq!(
-            validate_schema(dir.path(), "schema.json").unwrap_err(),
+            ValidateSchema::new(dir.path(), "schema.json").unwrap_err(),
             "reading schema from root FS: not a regular file"
         );
     }
@@ -515,7 +497,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             std::fs::write(dir.path().join("schema.json"), schema).unwrap();
             assert_eq!(
-                validate_schema(dir.path(), "schema.json").unwrap_err(),
+                ValidateSchema::new(dir.path(), "schema.json").unwrap_err(),
                 "compiling JSON schema failed",
                 "{schema} must not load"
             );
@@ -535,7 +517,7 @@ mod tests {
             let schema = format!(r#"{{{dialect}"type": "string", "format": "email"}}"#);
             let dir = tempfile::tempdir().unwrap();
             std::fs::write(dir.path().join("schema.json"), &schema).unwrap();
-            let operator = validate_schema(dir.path(), "schema.json").unwrap();
+            let operator = ValidateSchema::new(dir.path(), "schema.json").unwrap();
             let matched = evaluate(&operator, br#""not-an-email""#);
             assert!(!matched, "format must not be asserted ({dialect:?}): {schema}");
         }
@@ -652,8 +634,9 @@ mod tests {
         let mut tx = Transaction::new("validate-schema");
         tx.process_request_headers();
         tx.process_request_body(b"");
-        assert!(!evaluate(&operator, VALID), "valid value must not match");
-        assert!(evaluate(&operator, MISSING_AGE), "invalid value must match");
+        assert_eq!(tx.last_phase(), Some(RulePhase::RequestBody));
+        assert!(!evaluate_on(&operator, &tx, VALID), "valid value must not match");
+        assert!(evaluate_on(&operator, &tx, MISSING_AGE), "invalid value must match");
     }
 
     #[test]
@@ -661,7 +644,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("schemas")).unwrap();
         std::fs::write(dir.path().join("schemas").join("api.json"), SCHEMA).unwrap();
-        let operator = validate_schema(dir.path(), "schemas/api.json").unwrap();
+        let operator = ValidateSchema::new(dir.path(), "schemas/api.json").unwrap();
         assert!(!evaluate(&operator, VALID), "nested schema must load");
     }
 

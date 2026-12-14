@@ -68,9 +68,9 @@ func defaultRepoRoot() string {
 	return cwd
 }
 
-// repositoryIdentity records the exact repository revision and whether tracked
-// files were modified. Untracked files are ignored so local notes do not block
-// a run.
+// collectRepositoryIdentity records the exact repository revision and whether
+// tracked files were modified. Untracked files are ignored so local notes do
+// not block a run.
 func collectRepositoryIdentity(root string) (repositoryIdentity, error) {
 	revision, err := gitOutput(root, "rev-parse", "HEAD")
 	if err != nil {

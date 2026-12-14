@@ -562,6 +562,7 @@ mod tests {
             (b"name*0=long; name*1=name", b"longname"),
             (b"name*0*=utf-8''a%20b; name*1*=%FF", b"a b\xff"),
             (b"name=plain; name*=utf-8''extended", b"extended"),
+            // Go's percent decoding keeps the raw byte; it does not transcode.
             (b"name*=utf-8''%FF", b"\xff"),
         ] {
             let value = [b"multipart/form-data; ".as_slice(), value].concat();
@@ -623,8 +624,7 @@ mod tests {
     fn parses_a_mebibyte_of_parameters_in_linear_time() {
         // One `Content-Disposition` line is bounded by `MAX_HEADER_BLOCK`, not by a
         // parameter count, so an attacker can carry a million distinct parameters in
-        // one header. Go indexes them with a map; a linear scan per parameter made this
-        // parser take 12.8 s and 30 MB at 128k parameters.
+        // one header. Go indexes them with a map.
         fn measure(value: &[u8]) -> std::time::Duration {
             let started = std::time::Instant::now();
             let parsed = parse(value).unwrap();
@@ -654,8 +654,7 @@ mod tests {
         }
         let continuation_elapsed = measure(&continuations);
 
-        // A quadratic implementation took seconds for the first shape alone; linear
-        // parsing takes milliseconds, leaving room for a loaded test runner.
+        // Linear parsing takes milliseconds, leaving room for a loaded test runner.
         for (shape, elapsed) in [("plain", plain_elapsed), ("continuation", continuation_elapsed)] {
             assert!(
                 elapsed < std::time::Duration::from_secs(5),

@@ -13,13 +13,13 @@
 // limitations under the License.
 
 //! Drift checks for the conformance manifest, difference ledger and corpus schema.
+//!
+//! `cargo xtask conformance-check`, which `make test` runs first, regenerates the manifest from source and validates
+//! the ledger format and the example case. This file keeps what that task does not check: the pinned Go commit, the
+//! variable states, the Go reference of an `unavailable` entry, the reviewed ledger rows, the example's fixture hash
+//! and the corpus schema shape.
 #![expect(clippy::tests_outside_test_module, reason = "integration test binary")]
 #![expect(clippy::unwrap_used, reason = "conformance fixtures are trusted")]
-#![expect(clippy::panic, reason = "validation failures are the test output")]
-#![expect(
-    clippy::indexing_slicing,
-    reason = "small fixed fixtures and bounded byte scans are checked first"
-)]
 
 use std::{collections::BTreeSet, fs, path::Path};
 
@@ -30,15 +30,9 @@ const MANIFEST: &str = include_str!("../conformance/capability-manifest.json");
 const LEDGER: &str = include_str!("../conformance/difference-ledger.md");
 const SCHEMA: &str = include_str!("../conformance/corpus-schema.json");
 const EXAMPLE: &str = include_str!("../conformance/example-case.json");
-const ACTIONS_SOURCE: &str = include_str!("../src/actions/mod.rs");
-const OPERATORS_SOURCE: &str = include_str!("../src/operators/mod.rs");
-const PARSER_SOURCE: &str = include_str!("../src/seclang/parser.rs");
-const TRANSACTION_CTL_SOURCE: &str = include_str!("../src/transaction/ctl.rs");
 const TRANSACTION_VARIABLES_SOURCE: &str = include_str!("../src/transaction/variables.rs");
 const VARIABLES_SOURCE: &str = include_str!("../src/types/variables.rs");
-const AUDIT_LOG_SOURCE: &str = include_str!("../src/audit_log.rs");
 
-const STATES: [&str; 4] = ["implemented", "rejected", "accepted_without_effect", "unavailable"];
 const GO_COMMIT: &str = "d9cc9befc2721fd217ce1660a0e91aca1157221d";
 const EXAMPLE_FIXTURE_SHA: &str = "7dfaa62fe41c266f931e9d05fb8cefd7ecba57c929b11f02af0ef8737fc93c04";
 const REVIEWED_LEDGER: [(&str, &str); 19] = [
@@ -120,122 +114,10 @@ const REVIEWED_LEDGER: [(&str, &str); 19] = [
     ),
 ];
 
-type SourceFeatureGate = (
-    &'static str,
-    &'static str,
-    &'static str,
-    &'static str,
-    &'static str,
-    &'static str,
-);
-
-const SOURCE_FEATURE_GATES: [SourceFeatureGate; 4] = [
-    (
-        "operators",
-        "inspectFile",
-        "inspect-file",
-        OPERATORS_SOURCE,
-        "pub fn with_context",
-        "\"inspectfile\"",
-    ),
-    (
-        "operators",
-        "rbl",
-        "rbl",
-        OPERATORS_SOURCE,
-        "pub fn with_context",
-        "\"rbl\"",
-    ),
-    (
-        "operators",
-        "validateSchema",
-        "validate-schema",
-        OPERATORS_SOURCE,
-        "pub fn with_context",
-        "\"validateschema\"",
-    ),
-    (
-        "audit_writers",
-        "https",
-        "https-audit",
-        AUDIT_LOG_SOURCE,
-        "enum WriterPlan",
-        "Https {",
-    ),
-];
-
 fn parse_json(name: &str, source: &str) -> Value {
-    serde_json::from_str(source).unwrap_or_else(|error| panic!("{name} is not valid JSON: {error}"))
-}
-
-fn function_body<'a>(source: &'a str, signature: &str) -> &'a str {
-    let start = source
-        .find(signature)
-        .unwrap_or_else(|| panic!("missing source symbol {signature}"));
-    let open = source
-        .get(start..)
-        .and_then(|rest| rest.find('{'))
-        .map_or_else(|| panic!("missing body for {signature}"), |offset| start + offset);
-    let mut depth = 0_usize;
-    let mut end = None;
-    for (offset, ch) in source.get(open..).unwrap_or_default().char_indices() {
-        if ch == '{' {
-            depth += 1;
-        } else if ch == '}' {
-            depth -= 1;
-            if depth == 0 {
-                end = Some(open + offset + ch.len_utf8());
-                break;
-            }
-        }
-    }
-    let end = end.unwrap_or_else(|| panic!("unterminated body for {signature}"));
-    source.get(open..end).unwrap_or_default()
-}
-
-fn string_literals(line: &str) -> Vec<String> {
-    let mut literals = Vec::new();
-    let mut buffer = String::new();
-    let mut in_string = false;
-    for ch in line.chars() {
-        if ch == '"' {
-            if in_string {
-                literals.push(std::mem::take(&mut buffer));
-            }
-            in_string = !in_string;
-        } else if in_string {
-            buffer.push(ch);
-        }
-    }
-    literals
-}
-
-fn match_arm_names(body: &str) -> BTreeSet<String> {
-    let mut names = BTreeSet::new();
-    let mut pending = Vec::new();
-    for line in body.lines() {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with('"') || trimmed.starts_with('|') {
-            pending.extend(string_literals(trimmed));
-            if trimmed.contains("=>") {
-                for name in pending.drain(..) {
-                    names.insert(name.to_ascii_lowercase());
-                }
-            }
-        } else if trimmed.starts_with("_ =>") {
-            pending.clear();
-        }
-    }
-    names
-}
-
-fn body_processor_names() -> BTreeSet<String> {
-    let body = function_body(ACTIONS_SOURCE, "fn is_body_processor");
-    let mut names = BTreeSet::new();
-    for name in string_literals(body) {
-        names.insert(name.to_ascii_lowercase());
-    }
-    names
+    let parsed = serde_json::from_str(source);
+    assert!(parsed.is_ok(), "{name} is not valid JSON: {parsed:?}");
+    parsed.unwrap()
 }
 
 fn variable_variants() -> Vec<(String, String)> {
@@ -265,242 +147,55 @@ fn stored_variants() -> BTreeSet<String> {
 }
 
 fn manifest_group<'a>(manifest: &'a Value, group: &str) -> &'a Vec<Value> {
-    manifest
+    let entries = manifest
         .get("capability_groups")
         .and_then(|groups| groups.get(group))
-        .and_then(Value::as_array)
-        .unwrap_or_else(|| panic!("manifest group {group} must be an array"))
+        .and_then(Value::as_array);
+    assert!(entries.is_some(), "manifest group {group} must be an array");
+    entries.unwrap()
 }
 
 fn manifest_entry<'a>(manifest: &'a Value, group: &str, name: &str) -> &'a Value {
-    manifest_group(manifest, group)
-        .iter()
-        .find(|entry| {
-            entry.get("names").and_then(Value::as_array).is_some_and(|names| {
-                names
-                    .iter()
-                    .any(|candidate| candidate.as_str().is_some_and(|value| value.eq_ignore_ascii_case(name)))
-            })
+    let entry = manifest_group(manifest, group).iter().find(|entry| {
+        entry.get("names").and_then(Value::as_array).is_some_and(|names| {
+            names
+                .iter()
+                .any(|candidate| candidate.as_str().is_some_and(|value| value.eq_ignore_ascii_case(name)))
         })
-        .unwrap_or_else(|| panic!("manifest has no {group} entry for {name}"))
-}
-
-fn required_features(manifest: &Value, group: &str, name: &str) -> BTreeSet<String> {
-    manifest_entry(manifest, group, name)
-        .get("requires_features")
-        .and_then(Value::as_array)
-        .unwrap_or_else(|| panic!("{group} {name} has no requires_features array"))
-        .iter()
-        .map(|feature| feature.as_str().unwrap().to_owned())
-        .collect()
-}
-
-fn source_item_has_feature_gate(source: &str, scope: &str, feature: &str, item: &str) -> bool {
-    let body = function_body(source, scope);
-    let gate = format!("#[cfg(feature = \"{feature}\")]");
-    let lines = body.lines().collect::<Vec<_>>();
-    lines
-        .windows(2)
-        .any(|pair| pair[0].trim() == gate && pair[1].trim_start().starts_with(item))
+    });
+    assert!(entry.is_some(), "manifest has no {group} entry for {name}");
+    entry.unwrap()
 }
 
 fn manifest_names(manifest: &Value, group: &str) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
     for entry in manifest_group(manifest, group) {
-        let entries = entry
-            .get("names")
-            .and_then(Value::as_array)
-            .unwrap_or_else(|| panic!("{group} entry has no names array"));
-        for name in entries {
-            let name = name.as_str().unwrap_or_else(|| panic!("{group} name is not a string"));
-            names.insert(name.to_ascii_lowercase());
+        let entries = entry.get("names").and_then(Value::as_array);
+        assert!(entries.is_some(), "{group} entry has no names array");
+        for name in entries.unwrap() {
+            let name = name.as_str();
+            assert!(name.is_some(), "{group} name is not a string");
+            names.insert(name.unwrap().to_ascii_lowercase());
         }
     }
     names
 }
 
-fn registered_names(manifest: &Value, group: &str) -> BTreeSet<String> {
-    let mut names = BTreeSet::new();
-    for entry in manifest_group(manifest, group) {
-        if entry.get("state").and_then(Value::as_str) == Some("unavailable") {
-            continue;
-        }
-        for name in entry.get("names").and_then(Value::as_array).unwrap() {
-            names.insert(name.as_str().unwrap().to_ascii_lowercase());
-        }
-    }
-    names
-}
-
-fn unavailable_names(manifest: &Value, group: &str) -> BTreeSet<String> {
-    let mut names = BTreeSet::new();
-    for entry in manifest_group(manifest, group) {
-        if entry.get("state").and_then(Value::as_str) != Some("unavailable") {
-            continue;
-        }
-        for name in entry.get("names").and_then(Value::as_array).unwrap() {
-            names.insert(name.as_str().unwrap().to_ascii_lowercase());
-        }
-    }
-    names
-}
-
-fn variable_state<'a>(manifest: &'a Value, name: &str) -> Option<&'a str> {
-    for entry in manifest_group(manifest, "variables") {
-        let names = entry.get("names").and_then(Value::as_array)?;
-        if names
-            .iter()
-            .any(|candidate| candidate.as_str().is_some_and(|value| value.eq_ignore_ascii_case(name)))
-        {
-            return entry.get("state").and_then(Value::as_str);
-        }
-    }
-    None
-}
-
-fn check_manifest_entries(manifest: &Value, go_commit: &str) {
-    let states = manifest.get("states").and_then(Value::as_array).unwrap();
-    let mut advertised = BTreeSet::new();
-    for state in states {
-        advertised.insert(state.as_str().unwrap().to_owned());
-    }
-    let mut expected_states = BTreeSet::new();
-    for state in STATES {
-        expected_states.insert(state.to_owned());
-    }
-    assert_eq!(
-        advertised, expected_states,
-        "manifest states must be exactly the four supported states"
-    );
-
-    let groups = [
-        "operators",
-        "transformations",
-        "actions",
-        "directives",
-        "variables",
-        "body_processors",
-        "runtime_controls",
-        "audit_writers",
-    ];
-    for group in groups {
-        let mut group_names = BTreeSet::new();
-        for entry in manifest_group(manifest, group) {
-            let state = entry.get("state").and_then(Value::as_str).unwrap();
-            assert!(STATES.contains(&state), "{group} has unknown state {state}");
-            let revision = entry.get("reference_revision").and_then(Value::as_str).unwrap();
-            assert_eq!(revision, go_commit, "{group} entry has a different reference revision");
-            assert!(
-                entry.get("differences").and_then(Value::as_array).is_some(),
-                "{group} entry has no differences array"
-            );
-            assert!(
-                entry.get("fixtures").and_then(Value::as_array).is_some(),
-                "{group} entry has no fixtures array"
-            );
-            let features = entry
-                .get("requires_features")
-                .and_then(Value::as_array)
-                .unwrap_or_else(|| panic!("{group} entry has no requires_features array"));
-            let mut feature_names = features
-                .iter()
-                .map(|feature| {
-                    feature
-                        .as_str()
-                        .unwrap_or_else(|| panic!("{group} requires_features contains a non-string"))
-                        .to_owned()
-                })
-                .collect::<Vec<_>>();
-            assert!(
-                feature_names.iter().all(|feature| !feature.is_empty()),
-                "{group} requires_features contains an empty name"
-            );
-            let original_features = feature_names.clone();
-            feature_names.sort();
-            feature_names.dedup();
-            assert_eq!(
-                feature_names, original_features,
-                "{group} requires_features is not sorted and unique"
-            );
-            let producer = entry.get("producer").and_then(Value::as_str);
-            let evaluator = entry.get("evaluator").and_then(Value::as_str);
-            if state == "unavailable" {
-                assert!(producer.is_none(), "{group} unavailable entry has a Rust producer");
-                assert!(evaluator.is_none(), "{group} unavailable entry has a Rust evaluator");
-                assert!(
-                    entry
-                        .get("go_reference")
-                        .and_then(Value::as_str)
-                        .is_some_and(|value| !value.is_empty()),
-                    "{group} unavailable entry has no Go reference"
-                );
-            } else {
-                assert!(
-                    producer.is_some_and(|value| !value.is_empty()),
-                    "{group} entry has no producer"
-                );
-                assert!(
-                    evaluator.is_some_and(|value| !value.is_empty()),
-                    "{group} entry has no evaluator"
-                );
+/// Every `unavailable` entry names the Go source that has the capability: the generated manifest renders a missing
+/// `go_reference` as `null`, which only this check rejects.
+fn check_unavailable_entries_have_a_go_reference(manifest: &Value) {
+    let groups = manifest.get("capability_groups").and_then(Value::as_object).unwrap();
+    for (group, entries) in groups {
+        for entry in entries.as_array().unwrap() {
+            if entry.get("state").and_then(Value::as_str) != Some("unavailable") {
+                continue;
             }
-            for name in entry.get("names").and_then(Value::as_array).unwrap() {
-                let name = name.as_str().unwrap().to_ascii_lowercase();
-                assert!(!name.is_empty(), "{group} has an empty name");
-                assert!(group_names.insert(name), "{group} repeats a capability name");
-            }
-        }
-    }
-}
-
-fn check_factories(manifest: &Value) {
-    assert_eq!(
-        registered_names(manifest, "operators"),
-        match_arm_names(function_body(OPERATORS_SOURCE, "pub fn with_context")),
-        "operator factory and manifest differ"
-    );
-    assert_eq!(
-        registered_names(manifest, "transformations"),
-        match_arm_names(function_body(ACTIONS_SOURCE, "fn transformation_by_name")),
-        "transformation factory and manifest differ"
-    );
-    assert_eq!(
-        registered_names(manifest, "actions"),
-        match_arm_names(function_body(ACTIONS_SOURCE, "pub(crate) fn compile_action")),
-        "action factory and manifest differ"
-    );
-    let mut directives = match_arm_names(function_body(PARSER_SOURCE, "fn directive_handler"));
-    directives.insert("include".to_owned());
-    assert_eq!(
-        registered_names(manifest, "directives"),
-        directives,
-        "directive registry and manifest differ"
-    );
-    let mut controls = match_arm_names(function_body(ACTIONS_SOURCE, "fn validate_ctl"));
-    controls.extend(match_arm_names(function_body(
-        TRANSACTION_CTL_SOURCE,
-        "pub(crate) fn apply_ctl",
-    )));
-    assert_eq!(
-        registered_names(manifest, "runtime_controls"),
-        controls,
-        "ctl registry and manifest differ"
-    );
-    assert_eq!(
-        registered_names(manifest, "body_processors"),
-        body_processor_names(),
-        "body processor registry and manifest differ"
-    );
-    for group in ["operators", "transformations"] {
-        let factory = if group == "operators" {
-            match_arm_names(function_body(OPERATORS_SOURCE, "pub fn with_context"))
-        } else {
-            match_arm_names(function_body(ACTIONS_SOURCE, "fn transformation_by_name"))
-        };
-        for name in unavailable_names(manifest, group) {
             assert!(
-                !factory.contains(&name),
-                "unavailable {group} capability {name} is registered in the factory"
+                entry
+                    .get("go_reference")
+                    .and_then(Value::as_str)
+                    .is_some_and(|value| !value.is_empty()),
+                "{group} unavailable entry has no Go reference: {entry}"
             );
         }
     }
@@ -519,7 +214,10 @@ fn check_variables(manifest: &Value) {
         "variable enum and manifest differ"
     );
     for (variant, name) in &variants {
-        let state = variable_state(manifest, name).unwrap_or_else(|| panic!("variable {name} is unclassified"));
+        let state = manifest_entry(manifest, "variables", name)
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap();
         if stored.contains(variant) {
             assert_eq!(state, "implemented", "stored variable {name} is not implemented");
         } else {
@@ -529,7 +227,7 @@ fn check_variables(manifest: &Value) {
 }
 
 #[test]
-fn manifest_is_pinned_and_classifies_factories() {
+fn manifest_is_pinned_and_classifies_capabilities() {
     let manifest = parse_json("capability-manifest.json", MANIFEST);
     let go_commit = manifest
         .get("reference")
@@ -538,26 +236,13 @@ fn manifest_is_pinned_and_classifies_factories() {
         .and_then(Value::as_str)
         .unwrap();
     assert_eq!(go_commit, GO_COMMIT);
-    check_manifest_entries(&manifest, go_commit);
-    check_factories(&manifest);
+    check_unavailable_entries_have_a_go_reference(&manifest);
     check_variables(&manifest);
 }
 
 #[test]
-fn build_features_are_classified_and_source_gated() {
+fn geo_lookup_and_audit_writer_names_are_pinned() {
     let manifest = parse_json("capability-manifest.json", MANIFEST);
-    assert_eq!(
-        required_features(&manifest, "operators", "inspectFile"),
-        BTreeSet::from(["inspect-file".to_owned()])
-    );
-    assert_eq!(
-        required_features(&manifest, "operators", "rbl"),
-        BTreeSet::from(["rbl".to_owned()])
-    );
-    assert_eq!(
-        required_features(&manifest, "operators", "validateSchema"),
-        BTreeSet::from(["validate-schema".to_owned()])
-    );
     let geo_lookup = manifest_entry(&manifest, "operators", "geoLookup");
     assert_eq!(geo_lookup.get("state").and_then(Value::as_str), Some("implemented"));
     assert!(
@@ -578,45 +263,11 @@ fn build_features_are_classified_and_source_gated() {
             "syslog".to_owned(),
         ])
     );
-    assert_eq!(
-        required_features(&manifest, "audit_writers", "https"),
-        BTreeSet::from(["https-audit".to_owned()])
-    );
-
-    for (group, name, feature, source, scope, item) in SOURCE_FEATURE_GATES {
-        assert!(
-            source_item_has_feature_gate(source, scope, feature, item),
-            "{group} {name} must remain gated by {feature} in {scope}"
-        );
-    }
-    let groups = manifest.get("capability_groups").and_then(Value::as_object).unwrap();
-    for (group, entries) in groups {
-        for entry in entries.as_array().unwrap() {
-            let names = entry.get("names").and_then(Value::as_array).unwrap();
-            let expected = SOURCE_FEATURE_GATES
-                .iter()
-                .filter(|(gate_group, gate_name, ..)| {
-                    *gate_group == group.as_str()
-                        && names
-                            .iter()
-                            .any(|name| name.as_str().is_some_and(|value| value.eq_ignore_ascii_case(gate_name)))
-                })
-                .map(|(_, _, feature, ..)| (*feature).to_owned())
-                .collect::<BTreeSet<_>>();
-            let actual = entry
-                .get("requires_features")
-                .and_then(Value::as_array)
-                .unwrap()
-                .iter()
-                .map(|feature| feature.as_str().unwrap().to_owned())
-                .collect::<BTreeSet<_>>();
-            assert_eq!(actual, expected, "{group} entry claims a feature without a source gate");
-        }
-    }
 }
 
+/// The case ID and fixture hash of each row of the ledger table. `cargo xtask conformance-check` validates the rest of
+/// the row.
 fn ledger_rows() -> Vec<(String, String)> {
-    let sha = Regex::new("^[0-9a-f]{64}$").unwrap();
     let mut rows = Vec::new();
     let mut in_table = false;
     for line in LEDGER.lines() {
@@ -631,27 +282,13 @@ fn ledger_rows() -> Vec<(String, String)> {
             break;
         }
         let cells = line.trim_matches('|').split('|').map(str::trim).collect::<Vec<_>>();
-        if cells.first().is_some_and(|cell| cell.starts_with("---")) {
+        let [case_id, hash, ..] = cells.as_slice() else {
+            continue;
+        };
+        if case_id.starts_with("---") {
             continue;
         }
-        assert_eq!(cells.len(), 5, "ledger row does not have five columns: {line}");
-        let case_id = cells[0];
-        let hash = cells[1];
-        assert!(
-            case_id.len() >= 2 && case_id.starts_with('`'),
-            "ledger case ID is not code: {case_id}"
-        );
-        assert!(
-            hash.len() >= 2 && hash.starts_with('`'),
-            "ledger hash is not code: {hash}"
-        );
-        let case_id = case_id.trim_matches('`');
-        let hash = hash.trim_matches('`');
-        assert!(sha.is_match(hash), "ledger hash is not SHA-256: {hash}");
-        assert!(!cells[2].is_empty(), "ledger Go outcome is empty for {case_id}");
-        assert!(!cells[3].is_empty(), "ledger Rust outcome is empty for {case_id}");
-        assert!(!cells[4].is_empty(), "ledger reason is empty for {case_id}");
-        rows.push((case_id.to_owned(), hash.to_owned()));
+        rows.push((case_id.trim_matches('`').to_owned(), hash.trim_matches('`').to_owned()));
     }
     rows
 }
@@ -711,18 +348,13 @@ fn reviewed_cases_are_listed_on_the_capability_they_affect() {
                 .and_then(Value::as_array)
                 .is_some_and(|names| names.iter().any(|name| name.as_str() == Some("REQUEST_XML")))
         })
-        .unwrap_or_else(|| panic!("manifest has no REQUEST_XML variable entry"));
-    let fixtures = entry
-        .get("fixtures")
-        .and_then(Value::as_array)
-        .unwrap_or_else(|| panic!("REQUEST_XML has no fixtures array"));
+        .unwrap();
+    let fixtures = entry.get("fixtures").and_then(Value::as_array).unwrap();
 
     // A reviewed case that exercises a capability has to be named on its entry, and the
     // name has to resolve to a reviewed ledger row.
     for fixture in fixtures {
-        let case_id = fixture
-            .as_str()
-            .unwrap_or_else(|| panic!("REQUEST_XML fixture is not a string"));
+        let case_id = fixture.as_str().unwrap();
         assert!(
             rows.iter().any(|(id, _)| id == case_id),
             "REQUEST_XML lists {case_id}, which is not a ledger row"
@@ -734,101 +366,6 @@ fn reviewed_cases_are_listed_on_the_capability_they_affect() {
             "REQUEST_XML does not name the reviewed case {case_id}"
         );
     }
-}
-
-fn is_base64(value: &str) -> bool {
-    let bytes = value.as_bytes();
-    if !bytes.len().is_multiple_of(4) {
-        return false;
-    }
-    let padding = bytes.iter().rev().take_while(|byte| **byte == b'=').count();
-    if padding > 2 {
-        return false;
-    }
-    let data_len = bytes.len() - padding;
-    bytes.get(..data_len).is_some_and(|data| {
-        data.iter()
-            .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'+' || *byte == b'/')
-    })
-}
-
-fn decoded_len(value: &str) -> usize {
-    let padding = value.as_bytes().iter().rev().take_while(|byte| **byte == b'=').count();
-    value.len() / 4 * 3 - padding
-}
-
-fn fixture_range(value: &Value, corpus_root: &Path) -> (std::path::PathBuf, usize, usize) {
-    let fixture = value
-        .get("fixture")
-        .and_then(Value::as_str)
-        .unwrap_or_else(|| panic!("byte value has neither base64 nor fixture"));
-    let sha = value.get("sha256").and_then(Value::as_str).unwrap();
-    assert!(
-        Regex::new("^[0-9a-f]{64}$").unwrap().is_match(sha),
-        "fixture hash is malformed"
-    );
-    let path = corpus_root.join(fixture);
-    let file_len = fs::metadata(&path)
-        .unwrap_or_else(|error| panic!("cannot read referenced fixture {path:?}: {error}"))
-        .len();
-    let file_len = usize::try_from(file_len).unwrap();
-    let offset = value
-        .get("offset")
-        .and_then(Value::as_u64)
-        .map_or(0, |offset| usize::try_from(offset).unwrap());
-    assert!(offset <= file_len, "fixture offset is past the end of {path:?}");
-    let length = value
-        .get("length")
-        .and_then(Value::as_u64)
-        .map_or(file_len - offset, |length| usize::try_from(length).unwrap());
-    let end = offset
-        .checked_add(length)
-        .unwrap_or_else(|| panic!("fixture range overflows for {path:?}"));
-    assert!(end <= file_len, "fixture range extends past the end of {path:?}");
-    (path, offset, length)
-}
-
-fn bytes_length(value: &Value, corpus_root: &Path) -> usize {
-    if let Some(encoded) = value.get("base64").and_then(Value::as_str) {
-        assert!(is_base64(encoded), "invalid base64 in corpus case");
-        decoded_len(encoded)
-    } else {
-        let (_, _, length) = fixture_range(value, corpus_root);
-        length
-    }
-}
-
-fn check_bytes(value: &Value, corpus_root: &Path) {
-    if let Some(encoded) = value.get("base64").and_then(Value::as_str) {
-        assert!(is_base64(encoded), "invalid base64 in corpus case: {encoded}");
-        return;
-    }
-    fixture_range(value, corpus_root);
-}
-
-fn check_headers(value: &Value, corpus_root: &Path) {
-    let headers = value.get("headers").and_then(Value::as_array).unwrap();
-    for header in headers {
-        let name = header.get("name").and_then(Value::as_str).unwrap();
-        assert!(!name.is_empty(), "header name is empty");
-        check_bytes(header.get("value").unwrap(), corpus_root);
-    }
-}
-
-fn check_chunks(value: &Value, body: &Value, corpus_root: &Path) {
-    let body_len = bytes_length(body, corpus_root);
-    let chunks = value.get("chunks").and_then(Value::as_array).unwrap();
-    let mut next = 0_usize;
-    for chunk in chunks {
-        let offset = usize::try_from(chunk.get("offset").and_then(Value::as_u64).unwrap()).unwrap();
-        let length = usize::try_from(chunk.get("length").and_then(Value::as_u64).unwrap()).unwrap();
-        assert_eq!(offset, next, "chunk offsets are not contiguous");
-        next = offset
-            .checked_add(length)
-            .unwrap_or_else(|| panic!("chunk length overflows"));
-        assert!(next <= body_len, "chunk extends past the body");
-    }
-    assert_eq!(next, body_len, "chunks do not cover the body");
 }
 
 fn check_schema_shape(schema: &Value) {
@@ -913,31 +450,12 @@ fn corpus_schema_matches_example() {
         let field = field.as_str().unwrap();
         assert!(case.get(field).is_some(), "example case is missing {field}");
     }
-    let sha = Regex::new("^[0-9a-f]{64}$").unwrap();
     let case_sha = case.get("fixture_sha256").and_then(Value::as_str).unwrap();
-    assert!(sha.is_match(case_sha));
     assert_eq!(
         case_sha, EXAMPLE_FIXTURE_SHA,
         "example fixture hash changed without review"
     );
-    let reference = case.get("reference").unwrap();
-    for commit in ["go_commit", "rust_commit"] {
-        let value = reference.get(commit).and_then(Value::as_str).unwrap();
-        assert_eq!(value.len(), 40, "{commit} is not a full commit hash");
-        assert!(
-            value.bytes().all(|byte| byte.is_ascii_hexdigit()),
-            "{commit} is not hexadecimal"
-        );
-    }
-
-    let corpus_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("conformance");
     let request = case.get("request").unwrap();
-    let response = case.get("response").unwrap();
-    check_headers(request, &corpus_root);
-    check_headers(response, &corpus_root);
-    check_bytes(request.get("uri").unwrap(), &corpus_root);
-    check_bytes(request.get("body").unwrap(), &corpus_root);
-    check_bytes(response.get("body").unwrap(), &corpus_root);
     if let Some(body_sha) = request
         .get("body")
         .and_then(|body| body.get("sha256"))
@@ -946,52 +464,6 @@ fn corpus_schema_matches_example() {
         assert_eq!(
             body_sha, case_sha,
             "case hash and referenced request fixture hash differ"
-        );
-    }
-    check_chunks(request, request.get("body").unwrap(), &corpus_root);
-    check_chunks(response, response.get("body").unwrap(), &corpus_root);
-
-    let mut last_phase = 0_u64;
-    for call in case.get("phase_calls").and_then(Value::as_array).unwrap() {
-        let phase = call.get("phase").and_then(Value::as_u64).unwrap();
-        assert!(phase >= last_phase, "phase calls are not ordered");
-        last_phase = phase;
-        let call_name = call
-            .get("call")
-            .and_then(Value::as_str)
-            .unwrap_or_else(|| panic!("phase call has no name"));
-        if matches!(call_name, "append_request_body" | "append_response_body") {
-            assert!(
-                call.get("chunk_index").and_then(Value::as_u64).is_some(),
-                "{call_name} requires an integer chunk_index"
-            );
-        }
-    }
-    let expected = case.get("expected").unwrap();
-    for field in [
-        "matches",
-        "interruptions",
-        "captures",
-        "scores",
-        "flags",
-        "collections",
-        "audit",
-    ] {
-        assert!(expected.get(field).is_some(), "expected is missing {field}");
-    }
-    let normalize = case.get("normalize").and_then(Value::as_array).unwrap();
-    for field in normalize {
-        let field = field.as_str().unwrap();
-        assert!(
-            [
-                "timestamps",
-                "generated_ids",
-                "temporary_paths",
-                "audit_boundaries",
-                "header_order"
-            ]
-            .contains(&field),
-            "unknown normalization {field}"
         );
     }
 }

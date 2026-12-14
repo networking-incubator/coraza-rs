@@ -14,7 +14,6 @@
 
 //! Safety and optional expected-verdict checks for promoted fuzz findings.
 #![expect(clippy::tests_outside_test_module, reason = "integration test binary")]
-#![expect(clippy::panic, reason = "malformed regression fixtures should fail loudly")]
 
 use std::collections::HashSet;
 
@@ -55,33 +54,35 @@ fn promoted_fuzz_findings_preserve_parser_safety_and_expected_verdicts() {
                 line_index + 1
             );
             let encoded = fields.get(1).copied().unwrap_or_default();
-            let input =
-                decode_hex(encoded).unwrap_or_else(|| panic!("line {}: malformed hexadecimal input", line_index + 1));
+            let input = decode_hex(encoded);
+            assert!(input.is_some(), "line {}: malformed hexadecimal input", line_index + 1);
             let mut regression = Regression {
                 name,
-                input,
+                input: input.unwrap_or_default(),
                 expected_sqli: None,
                 expected_xss: None,
             };
             for expectation in fields.iter().skip(2) {
-                match expectation.split_once('=') {
-                    Some(("sqli", value)) => {
-                        assert!(
-                            regression.expected_sqli.is_none(),
-                            "line {}: duplicate SQL expectation",
-                            line_index + 1
-                        );
-                        regression.expected_sqli = Some(parse_bool(value, line_index + 1));
-                    },
-                    Some(("xss", value)) => {
-                        assert!(
-                            regression.expected_xss.is_none(),
-                            "line {}: duplicate XSS expectation",
-                            line_index + 1
-                        );
-                        regression.expected_xss = Some(parse_bool(value, line_index + 1));
-                    },
-                    _ => panic!("line {}: malformed expectation {expectation:?}", line_index + 1),
+                let (detector, value) = expectation.split_once('=').unwrap_or_default();
+                assert!(
+                    matches!(detector, "sqli" | "xss"),
+                    "line {}: malformed expectation {expectation:?}",
+                    line_index + 1
+                );
+                if detector == "sqli" {
+                    assert!(
+                        regression.expected_sqli.is_none(),
+                        "line {}: duplicate SQL expectation",
+                        line_index + 1
+                    );
+                    regression.expected_sqli = Some(parse_bool(value, line_index + 1));
+                } else {
+                    assert!(
+                        regression.expected_xss.is_none(),
+                        "line {}: duplicate XSS expectation",
+                        line_index + 1
+                    );
+                    regression.expected_xss = Some(parse_bool(value, line_index + 1));
                 }
             }
             Some(regression)
@@ -117,11 +118,11 @@ fn exercise_safety(regression: &Regression<'_>) {
 }
 
 fn parse_bool(value: &str, line_index: usize) -> bool {
-    match value {
-        "0" => false,
-        "1" => true,
-        _ => panic!("line {line_index}: expected boolean 0 or 1, found {value:?}"),
-    }
+    assert!(
+        matches!(value, "0" | "1"),
+        "line {line_index}: expected boolean 0 or 1, found {value:?}"
+    );
+    value == "1"
 }
 
 fn decode_hex(encoded: &str) -> Option<Vec<u8>> {

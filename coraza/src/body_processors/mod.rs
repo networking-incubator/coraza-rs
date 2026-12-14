@@ -578,7 +578,6 @@ mod tests {
             more_filename - base >= 100 * (2 * 4 + 3),
             "filename bytes are charged per copy"
         );
-        assert!(file_metadata_bytes(1, 1, 1, 0, true) > base);
         assert_eq!(
             file_metadata_bytes(1, 1, 1, 0, true) - base,
             FIRST_INSERT_OVERHEAD_BYTES * 7,

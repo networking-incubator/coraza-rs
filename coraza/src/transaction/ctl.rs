@@ -33,7 +33,7 @@ use crate::{
 };
 
 impl Transaction {
-    /// Apply transaction-scoped `ctl` settings supported by this runtime slice.
+    /// Apply a transaction-scoped `ctl` setting; a name it does not handle is ignored.
     pub(crate) fn apply_ctl(&mut self, expression: &str) {
         let Some((name, value)) = expression.split_once('=') else {
             return;
@@ -309,12 +309,17 @@ fn parse_id_range(value: &str) -> Option<RangeInclusive<i32>> {
 mod tests {
     use super::Transaction;
 
+    /// Build a transaction after applying `configure` to the parser's WAF config.
+    fn transaction_with_config(rules: &str, configure: impl FnOnce(&mut crate::config::WafConfig)) -> Transaction {
+        let mut parser = crate::seclang::Parser::new();
+        configure(parser.config_mut());
+        parser.from_string(rules).unwrap();
+        parser.into_waf().unwrap().new_transaction_with_id("ctl-test")
+    }
+
     /// Run `rules` against one request and return the ID of the rule that interrupted it.
     fn interrupting_rule(rules: &str, setup: impl FnOnce(&mut Transaction)) -> Option<i32> {
-        let mut parser = crate::seclang::Parser::new();
-        parser.from_string(rules).unwrap();
-        let waf = parser.into_waf().unwrap();
-        let mut transaction = waf.new_transaction_with_id("ctl-target");
+        let mut transaction = transaction_with_config(rules, |_config| {});
         setup(&mut transaction);
         transaction
             .process_request_headers()
@@ -326,10 +331,7 @@ mod tests {
         let rules = "SecAction \"id:80,phase:1,pass,ctl:ruleEngine=Off\"\n\
                      SecAction \"id:81,phase:1,pass,ctl:ruleEngine=On\"\n\
                      SecRule ARGS:q \"@streq attack\" \"id:82,phase:1,deny\"";
-        let mut parser = crate::seclang::Parser::new();
-        parser.from_string(rules).unwrap();
-        let waf = parser.into_waf().unwrap();
-        let mut transaction = waf.new_transaction_with_id("ctl-rule-engine-off");
+        let mut transaction = transaction_with_config(rules, |_config| {});
         transaction.add_get_argument("q", "attack");
 
         assert!(transaction.process_request_headers().is_none());
@@ -350,10 +352,7 @@ mod tests {
                      SecRule ARGS:off \"@streq go\" \"ctl:ruleEngine=Off,chain\"\n\
                      SecRule ARGS:final \"@streq go\" \"\"\n\
                      SecAction \"id:91,phase:1,deny,ctl:ruleEngine=On\"";
-        let mut parser = crate::seclang::Parser::new();
-        parser.from_string(rules).unwrap();
-        let waf = parser.into_waf().unwrap();
-        let mut transaction = waf.new_transaction_with_id("ctl-rule-engine-off-chain");
+        let mut transaction = transaction_with_config(rules, |_config| {});
         transaction.add_get_argument("trigger", "go");
         transaction.add_get_argument("off", "go");
         transaction.add_get_argument("final", "go");
@@ -414,11 +413,7 @@ mod tests {
                      SecAction \"id:80,phase:1,pass,ctl:ruleRemoveTargetById=81;ARGS:fbclid,ctl:ruleRemoveTargetById=82;ARGS_NAMES:fbclid\"\n\
                      SecRule ARGS \"@contains bad\" \"id:81,phase:2,deny\"\n\
                      SecRule ARGS_NAMES \"@contains fbclid\" \"id:82,phase:2,deny\"";
-        let mut parser = crate::seclang::Parser::new();
-        parser.config_mut().multiphase_evaluation = true;
-        parser.from_string(rules).unwrap();
-        let waf = parser.into_waf().unwrap();
-        let mut transaction = waf.new_transaction_with_id("ctl-multiphase-target");
+        let mut transaction = transaction_with_config(rules, |config| config.multiphase_evaluation = true);
         transaction.process_uri("/?fbclid=bad", "POST", "HTTP/1.1");
         transaction.add_request_header("content-type", "application/x-www-form-urlencoded");
         transaction.process_request_headers();
@@ -437,11 +432,7 @@ mod tests {
                      SecRule &ARGS \"@eq 1\" \"id:81,phase:2,deny,status:403\"";
 
         for multiphase in [false, true] {
-            let mut parser = crate::seclang::Parser::new();
-            parser.config_mut().multiphase_evaluation = multiphase;
-            parser.from_string(rules).unwrap();
-            let waf = parser.into_waf().unwrap();
-            let mut transaction = waf.new_transaction_with_id("ctl-count-target");
+            let mut transaction = transaction_with_config(rules, |config| config.multiphase_evaluation = multiphase);
             transaction.add_get_argument("skip", "1");
             transaction.add_get_argument("keep", "2");
 
@@ -465,11 +456,7 @@ mod tests {
                      SecRule &ARGS:skip \"@eq 0\" \"id:81,phase:1,deny,status:403\"";
 
         for multiphase in [false, true] {
-            let mut parser = crate::seclang::Parser::new();
-            parser.config_mut().multiphase_evaluation = multiphase;
-            parser.from_string(rules).unwrap();
-            let waf = parser.into_waf().unwrap();
-            let mut transaction = waf.new_transaction_with_id("ctl-count-selector");
+            let mut transaction = transaction_with_config(rules, |config| config.multiphase_evaluation = multiphase);
             transaction.add_get_argument("skip", "1");
             transaction.process_request_headers();
             assert!(
@@ -554,49 +541,42 @@ mod tests {
     }
 
     #[test]
-    fn full_lowercase_expansion_does_not_widen_target_removal() {
-        // Go lowers `İ` (U+0130) to `i`, so the ambiguous `i` + U+0307 pattern excludes nothing;
-        // Rust's full mapping would lower the key to exactly those two code points.
-        let rules = "SecAction \"id:80,phase:1,ctl:ruleRemoveTargetById=81;ARGS:/^i\u{307}$/,pass\"\n\
-                     SecRule ARGS \"@contains bad\" \"id:81,phase:1,deny\"";
+    fn a_regex_target_is_compared_with_the_key_as_go_lowercases_it() {
+        // (regex of the removed target, argument name, interrupting rule, why)
+        let cases = [
+            // Go lowers `İ` (U+0130) to `i`, so the ambiguous `i` + U+0307 pattern excludes nothing;
+            // Rust's full mapping would lower the key to exactly those two code points.
+            (
+                "^i\u{307}$",
+                "\u{130}",
+                Some(81),
+                "the key is inspected, matching Go's simple lowercase mapping",
+            ),
+            (
+                "^i$",
+                "\u{130}",
+                None,
+                "Go lowers `İ` to `i`, so the plain pattern excludes it",
+            ),
+            (
+                "^\u{00e4}$",
+                "\u{00c4}",
+                None,
+                "single-character lowercase mappings still apply",
+            ),
+        ];
+        for (pattern, name, interrupted, why) in cases {
+            let rules = format!(
+                "SecAction \"id:80,phase:1,ctl:ruleRemoveTargetById=81;ARGS:/{pattern}/,pass\"\n\
+                 SecRule ARGS \"@contains bad\" \"id:81,phase:1,deny\""
+            );
 
-        assert_eq!(
-            interrupting_rule(rules, |transaction| transaction.add_get_argument("\u{130}", "bad")),
-            Some(81),
-            "the key is inspected, matching Go's simple lowercase mapping"
-        );
-    }
-
-    #[test]
-    fn simple_lowercase_mapping_still_removes_keys() {
-        let rules = "SecAction \"id:80,phase:1,ctl:ruleRemoveTargetById=81;ARGS:/^i$/,pass\"\n\
-                     SecRule ARGS \"@contains bad\" \"id:81,phase:1,deny\"";
-
-        assert_eq!(
-            interrupting_rule(rules, |transaction| transaction.add_get_argument("\u{130}", "bad")),
-            None,
-            "Go lowers `İ` to `i`, so the plain pattern excludes it"
-        );
-    }
-
-    #[test]
-    fn non_ascii_lowercase_still_removes_keys() {
-        let rules = "SecAction \"id:80,phase:1,ctl:ruleRemoveTargetById=81;ARGS:/^\u{00e4}$/,pass\"\n\
-                     SecRule ARGS \"@contains bad\" \"id:81,phase:1,deny\"";
-
-        assert_eq!(
-            interrupting_rule(rules, |transaction| transaction.add_get_argument("\u{00c4}", "bad")),
-            None,
-            "single-character lowercase mappings still apply"
-        );
-    }
-
-    /// Build a transaction after applying `configure` to the parser's WAF config.
-    fn transaction_with_config(rules: &str, configure: impl FnOnce(&mut crate::config::WafConfig)) -> Transaction {
-        let mut parser = crate::seclang::Parser::new();
-        configure(parser.config_mut());
-        parser.from_string(rules).unwrap();
-        parser.into_waf().unwrap().new_transaction_with_id("ctl-limits")
+            assert_eq!(
+                interrupting_rule(&rules, |transaction| transaction.add_get_argument(name, "bad")),
+                interrupted,
+                "{pattern:?} against {name:?}: {why}"
+            );
+        }
     }
 
     #[test]
@@ -708,10 +688,7 @@ mod tests {
         // phase still captures the body.
         let rules = "SecRequestBodyAccess On\n\
                      SecAction \"id:80,phase:2,pass,ctl:auditLogParts=+C\"";
-        let mut parser = crate::seclang::Parser::new();
-        parser.from_string(rules).unwrap();
-        let waf = parser.into_waf().unwrap();
-        let mut transaction = waf.new_transaction_with_id("ctl-late-audit-parts");
+        let mut transaction = transaction_with_config(rules, |_config| {});
         transaction.add_request_header("Content-Type", "application/x-www-form-urlencoded");
         transaction.process_request_headers();
         transaction.process_request_body(b"attack=1");

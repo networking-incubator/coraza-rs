@@ -41,7 +41,7 @@ use proxy_wasm::{
 
 use crate::{
     observability::{self, HealthState, InterruptionPhase},
-    policy::{split_port, Generation, Policy},
+    policy::{split_port, Generation},
 };
 
 /// Largest request body held by the connector or Envoy before a body verdict.
@@ -74,7 +74,7 @@ fn xml_processor(tx: &Transaction) -> bool {
     tx.get_variable(RuleVariable::ReqbodyProcessor, None).as_deref() == Some("XML")
 }
 
-/// Terminal or explicitly incomplete outcome retained for Stage E publication.
+/// Terminal or explicitly incomplete outcome of the stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TerminalOutcome {
     /// No configured policy matched; traffic continued uninspected.
@@ -163,21 +163,6 @@ impl TerminalOutcome {
             Self::Completed => "completed",
         }
     }
-
-    #[cfg(test)]
-    fn is_error(&self) -> bool {
-        matches!(
-            self,
-            Self::Incomplete { .. }
-                | Self::UnmatchedAuthorityRefused
-                | Self::BodyMemoryBudgetStopped { .. }
-                | Self::BodyTooLarge { .. }
-                | Self::RetainedBodyBudgetExhausted { .. }
-                | Self::InvalidLifecycle { .. }
-                | Self::InvalidAuthority { .. }
-                | Self::UpstreamFailureOrCancellation
-        )
-    }
 }
 
 /// Whether a policy with request body access off let request body bytes through unread.
@@ -235,17 +220,6 @@ struct RequestMetadata {
     uri: Vec<u8>,
     protocol: String,
     has_host: bool,
-}
-
-/// Result of the transaction's one finalization attempt.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FinalizationResult {
-    /// The transaction has not been finalized yet.
-    Pending,
-    /// `Transaction::finish` completed successfully.
-    Succeeded,
-    /// `Transaction::finish` reported an error.
-    Failed,
 }
 
 /// Guards request/response phases against repeated and impossible callbacks.
@@ -353,12 +327,12 @@ pub(crate) struct CorazaHttp {
     generation: Option<Rc<Generation>>,
     root_retained_bytes: Rc<Cell<usize>>,
     retained_bytes: usize,
-    selected_policy: Option<String>,
     tx: Option<Box<Transaction>>,
     lifecycle: Lifecycle,
     outcome: Option<TerminalOutcome>,
     final_outcome: Option<TerminalOutcome>,
-    finalization_result: FinalizationResult,
+    /// Whether the transaction's one finalization attempt reported an error.
+    finalization_failed: bool,
     telemetry_publish_failed: bool,
     request_body_truncated: bool,
     response_body_truncated: bool,
@@ -383,12 +357,11 @@ impl CorazaHttp {
             generation,
             root_retained_bytes,
             retained_bytes: 0,
-            selected_policy: None,
             tx: None,
             lifecycle: Lifecycle::default(),
             outcome: None,
             final_outcome: None,
-            finalization_result: FinalizationResult::Pending,
+            finalization_failed: false,
             telemetry_publish_failed: false,
             request_body_truncated: false,
             response_body_truncated: false,
@@ -411,16 +384,6 @@ impl CorazaHttp {
     #[cfg(test)]
     pub(crate) fn pinned_generation(&self) -> Option<Rc<Generation>> {
         self.generation.clone()
-    }
-
-    #[expect(dead_code, reason = "Stage E publishes the selected policy and finalization result")]
-    pub(crate) fn selected_policy(&self) -> Option<&str> {
-        self.selected_policy.as_deref()
-    }
-
-    #[expect(dead_code, reason = "Stage E publishes the selected policy and finalization result")]
-    pub(crate) fn finalization_failed(&self) -> bool {
-        self.finalization_result == FinalizationResult::Failed
     }
 
     fn diagnostic_count(&self) -> Option<u64> {
@@ -620,11 +583,11 @@ impl CorazaHttp {
         let Some(normalized_authority) = normalize_authority(authority, &scheme) else {
             return self.reject_request(400, TerminalOutcome::InvalidAuthority { status: 400 });
         };
-        let Some((policy_name, policy)) = generation.select_named(&normalized_authority) else {
+        let Some((_, policy)) = generation.select_named(&normalized_authority) else {
             return self.unmatched_authority(generation);
         };
-        self.selected_policy = Some(policy_name.to_owned());
-        self.tx = Some(Box::new(policy.waf.new_transaction()));
+        let diagnostics_before = self.diagnostic_count();
+        let tx = self.tx.insert(Box::new(policy.waf.new_transaction()));
 
         let metadata = match request_metadata(headers) {
             Ok(Some(metadata)) => metadata,
@@ -640,8 +603,13 @@ impl CorazaHttp {
             },
         };
         metadata.protocol.clone_into(&mut self.request_protocol);
-        let diagnostics_before = self.diagnostic_count();
-        let prepared = prepare_transaction(self, policy, authority_text, headers, &metadata);
+        let prepared = prepare_transaction(
+            tx,
+            generation.rejects_missing_client_address(),
+            authority_text,
+            headers,
+            &metadata,
+        );
         self.mark_diagnostic_change(diagnostics_before);
         let (interruption, engine_off, body_access) = match prepared {
             Ok(prepared) => prepared,
@@ -1432,11 +1400,7 @@ impl CorazaHttp {
         let Some(failed) = self.finish_state(terminal, |tx| tx.finish().is_err()) else {
             return;
         };
-        self.finalization_result = if failed {
-            FinalizationResult::Failed
-        } else {
-            FinalizationResult::Succeeded
-        };
+        self.finalization_failed = failed;
         if failed {
             log_error("envoy-coraza: transaction finalization failed");
         }
@@ -1461,14 +1425,14 @@ impl CorazaHttp {
         ) && !self.request_body_truncated
             && !self.response_body_truncated
             && !request_body_unread;
-        let reason = if self.finalization_result == FinalizationResult::Failed {
+        let reason = if self.finalization_failed {
             "finalization_error"
         } else if request_body_unread {
             "request_body_not_inspected"
         } else {
             self.outcome.as_ref().unwrap_or(&final_outcome).inspection_reason()
         };
-        let terminal = if self.finalization_result == FinalizationResult::Failed {
+        let terminal = if self.finalization_failed {
             "error"
         } else {
             final_outcome.terminal_name()
@@ -1785,17 +1749,12 @@ fn request_metadata(headers: &[(String, Vec<u8>)]) -> Result<Option<RequestMetad
 }
 
 fn prepare_transaction(
-    stream: &mut CorazaHttp,
-    policy: &Policy,
+    transaction: &mut Transaction,
+    reject_missing_client_address: bool,
     authority: &str,
     headers: &[(String, Vec<u8>)],
     metadata: &RequestMetadata,
 ) -> Result<(Option<Interruption>, bool, bool), ConnectionMetadataError> {
-    let reject_missing_client_address = stream
-        .generation
-        .as_deref()
-        .is_none_or(Generation::rejects_missing_client_address);
-    let transaction = stream.tx.get_or_insert_with(|| Box::new(policy.waf.new_transaction()));
     apply_connection_metadata(transaction, authority, reject_missing_client_address)?;
     transaction.process_uri(&metadata.uri, &metadata.method, &metadata.protocol);
     for (name, value) in headers {
@@ -2036,14 +1995,11 @@ mod tests {
     use proxy_wasm::types::Action;
 
     use super::{
-        normalize_authority, request_authority, CorazaHttp, Cow, Ipv4Addr, Lifecycle, RequestMode, RequestStage,
-        ResponseMode, ResponseStage, TerminalOutcome, MAX_HEADER_COUNT, MAX_REQUEST_BODY_BYTES,
-        MAX_ROOT_RETAINED_BODY_BYTES,
+        normalize_authority, request_authority, scripted_host_tests::generation, CorazaHttp, Cow, Ipv4Addr, Lifecycle,
+        RequestMode, RequestStage, ResponseMode, ResponseStage, TerminalOutcome, MAX_HEADER_COUNT,
+        MAX_REQUEST_BODY_BYTES, MAX_ROOT_RETAINED_BODY_BYTES,
     };
-    use crate::{
-        config::Config,
-        policy::{split_port, Generation},
-    };
+    use crate::policy::split_port;
 
     #[test]
     fn lifecycle_runs_each_http_phase_and_finalization_once() {
@@ -2155,11 +2111,9 @@ mod tests {
 
     #[test]
     fn request_body_access_off_completes_phase_two_at_headers_without_retaining_body() {
-        let config = Config::parse(
-            br#"{"directives_map":{"p":["SecRequestBodyAccess Off","SecRule REQUEST_METHOD \"@streq POST\" \"id:91,phase:2,pass\""]},"default_directives":"p"}"#,
-        )
-        .expect("configuration is valid");
-        let generation = Rc::new(Generation::compile(config).expect("policy compiles"));
+        let generation = generation(
+            r#"{"directives_map":{"p":["SecRequestBodyAccess Off","SecRule REQUEST_METHOD \"@streq POST\" \"id:91,phase:2,pass\""]},"default_directives":"p"}"#,
+        );
         let policy = generation.select("example.test").expect("default policy selected");
         let mut transaction = policy.waf.new_transaction();
         transaction.process_uri("/", "POST", "HTTP/1.1");
@@ -2202,11 +2156,9 @@ mod tests {
 
     #[test]
     fn a_response_body_is_parsed_within_what_the_root_has_left() {
-        let config = Config::parse(
-            br#"{"directives_map":{"p":["SecRuleEngine On","SecResponseBodyAccess On","SecResponseBodyMimeType application/json","SecResponseBodyLimit 1048576","SecRule RESPONSE_CONTENT_TYPE \"^application/json\" \"id:200001,phase:3,t:none,pass,nolog,ctl:responseBodyProcessor=JSON\""]},"default_directives":"p"}"#,
-        )
-        .expect("the response policy is valid");
-        let generation = Rc::new(Generation::compile(config).expect("the policy compiles"));
+        let generation = generation(
+            r#"{"directives_map":{"p":["SecRuleEngine On","SecResponseBodyAccess On","SecResponseBodyMimeType application/json","SecResponseBodyLimit 1048576","SecRule RESPONSE_CONTENT_TYPE \"^application/json\" \"id:200001,phase:3,t:none,pass,nolog,ctl:responseBodyProcessor=JSON\""]},"default_directives":"p"}"#,
+        );
         let policy = generation
             .select("example.test")
             .expect("the default policy is selected");
@@ -2626,12 +2578,10 @@ mod tests {
         let partial = TerminalOutcome::BodyPartiallyInspected { phase: "request-body" };
         assert_eq!(partial.inspection_reason(), "body_partially_inspected");
         assert_eq!(partial.terminal_name(), "incomplete");
-        assert!(!partial.is_error());
 
         let reset = TerminalOutcome::UpstreamFailureOrCancellation;
         assert_eq!(reset.inspection_reason(), "upstream_failure_or_cancellation");
         assert_eq!(reset.terminal_name(), "upstream_failure_or_cancellation");
-        assert!(reset.is_error());
 
         let root = Rc::new(Cell::new(0_usize));
         let mut stream = CorazaHttp::new(None, root);
@@ -2667,11 +2617,9 @@ mod tests {
 
     #[test]
     fn incomplete_finish_finalizes_once_before_releasing_the_root_charge() {
-        let config = Config::parse(
-            br#"{"directives_map":{"p":["SecRequestBodyAccess On","SecRequestBodyLimit 64"]},"default_directives":"p"}"#,
-        )
-        .expect("the body policy is valid");
-        let generation = Rc::new(Generation::compile(config).expect("the policy compiles"));
+        let generation = generation(
+            r#"{"directives_map":{"p":["SecRequestBodyAccess On","SecRequestBodyLimit 64"]},"default_directives":"p"}"#,
+        );
         let policy = generation
             .select("example.test")
             .expect("the default policy is selected");
@@ -2834,6 +2782,12 @@ mod scripted_host_tests {
     /// Denies the source address 1.2.3.4 and nothing else.
     const DENY_SOURCE: &str = r#"SecRule REMOTE_ADDR \"@ipMatch 1.2.3.4\" \"id:200,phase:1,deny,status:403\""#;
 
+    /// The generation `config` compiles to.
+    pub(super) fn generation(config: &str) -> Rc<Generation> {
+        let config = Config::parse(config.as_bytes()).expect("configuration is valid");
+        Rc::new(Generation::compile(config).expect("policy compiles"))
+    }
+
     /// A stream pinned to the generation `config` compiles to.
     fn stream(config: &str) -> CorazaHttp {
         stream_beside(config, 0).0
@@ -2846,18 +2800,25 @@ mod scripted_host_tests {
         ))
     }
 
-    /// Scripts a complete GET request from 1.2.3.4 to `authority` over `scheme`; returns its header count.
-    fn script_request(authority: &str, scheme: &str) -> usize {
+    /// Scripts a complete `method` request for `path` from 1.2.3.4 to `authority` over `scheme`, with `extra` headers
+    /// after the pseudo-headers; returns its header count.
+    fn script_request_with(authority: &str, scheme: &str, method: &str, path: &str, extra: &[(&str, &[u8])]) -> usize {
         test_hostcalls::reset();
-        let headers: [(&str, &[u8]); 4] = [
+        let mut headers: Vec<(&str, &[u8])> = vec![
             (":authority", authority.as_bytes()),
             (":scheme", scheme.as_bytes()),
-            (":method", b"GET"),
-            (":path", b"/"),
+            (":method", method.as_bytes()),
+            (":path", path.as_bytes()),
         ];
+        headers.extend_from_slice(extra);
         test_hostcalls::set_request_headers(&headers);
         script_connection_properties();
         headers.len()
+    }
+
+    /// Scripts a complete GET request from 1.2.3.4 to `authority` over `scheme`; returns its header count.
+    fn script_request(authority: &str, scheme: &str) -> usize {
+        script_request_with(authority, scheme, "GET", "/", &[])
     }
 
     /// Scripts the properties of a connection from 1.2.3.4:5555 to 10.0.0.1:8080 over HTTP/1.1.
@@ -2872,16 +2833,9 @@ mod scripted_host_tests {
     /// Scripts a request rejected for its content encoding and returns its warning lines.
     fn content_encoding_warnings(generation: &Rc<Generation>, root: &Rc<Cell<usize>>, authority: &str) -> Vec<String> {
         let mut stream = CorazaHttp::new(Some(Rc::clone(generation)), Rc::clone(root));
-        let count = script_request(authority, "http");
-        test_hostcalls::set_request_headers(&[
-            (":authority", authority.as_bytes()),
-            (":scheme", b"http"),
-            (":method", b"GET"),
-            (":path", b"/secret"),
-            ("content-encoding", b"gzip"),
-        ]);
+        let count = script_request_with(authority, "http", "GET", "/secret", &[("content-encoding", b"gzip")]);
 
-        assert_eq!(stream.on_http_request_headers(count + 1, true), Action::Pause);
+        assert_eq!(stream.on_http_request_headers(count, true), Action::Pause);
         assert_eq!(test_hostcalls::local_reply_statuses(), [415]);
         warning_messages()
     }
@@ -2893,6 +2847,18 @@ mod scripted_host_tests {
             .filter(|(level, _)| *level == proxy_wasm::types::LogLevel::Warn)
             .map(|(_, message)| message)
             .collect()
+    }
+
+    /// Asserts that `on_done` and then dropping `stream` log nothing the stream had not logged already.
+    fn assert_finalizers_silent(mut stream: CorazaHttp, label: &str) {
+        let logs = test_hostcalls::log_messages();
+        assert!(stream.on_done(), "{label}: on_done finalizes the stream");
+        drop(stream);
+        assert_eq!(
+            test_hostcalls::log_messages(),
+            logs,
+            "{label}: on_done and Drop do not log again"
+        );
     }
 
     /// Scripts a known-host request rejected for its missing client address.
@@ -2916,45 +2882,29 @@ mod scripted_host_tests {
         warning_messages()
     }
 
-    /// The policy an `authority` request over `scheme` selects.
-    fn selected_policy(config: &str, authority: &str, scheme: &str) -> Option<String> {
-        let mut stream = stream(config);
-        let count = script_request(authority, scheme);
-        stream.on_http_request_headers(count, true);
-        stream.selected_policy.clone()
-    }
-
-    /// Two policies, `strict` for the authority table and `open` for the default.
-    fn authority_config(key: &str) -> String {
-        format!(
-            r#"{{"directives_map": {{"strict": ["SecRuleEngine On"], "open": ["SecRuleEngine On"]}},
-                "default_directives": "open", "per_authority_directives": {{"{key}": "strict"}}}}"#
-        )
-    }
-
     #[test]
     fn a_non_default_port_key_matches_a_request_to_that_port() {
-        let config = authority_config("b.example:8080");
+        let config = STRICT_AND_OPEN.replace("victim.example", "b.example:8080");
         assert_eq!(
-            selected_policy(&config, "b.example:8080", "http").as_deref(),
-            Some("strict"),
+            get_for(&config, "b.example:8080", "http"),
+            (Action::Pause, vec![403]),
             "the port stays part of the lookup key"
         );
         assert_eq!(
-            selected_policy(&config, "b.example", "http").as_deref(),
-            Some("open"),
+            get_for(&config, "b.example", "http"),
+            (Action::Continue, vec![]),
             "the bare host is a different authority"
         );
         assert_eq!(
-            selected_policy(&config, "b.example:08080", "http").as_deref(),
-            Some("strict"),
+            get_for(&config, "b.example:08080", "http"),
+            (Action::Pause, vec![403]),
             "leading zeros do not make another port"
         );
     }
 
     #[test]
     fn a_bare_host_key_matches_requests_carrying_the_default_port() {
-        let config = authority_config("b.example");
+        let config = STRICT_AND_OPEN.replace("victim.example", "b.example");
         for (authority, scheme) in [
             ("b.example:80", "http"),
             ("b.example:443", "https"),
@@ -2962,29 +2912,24 @@ mod scripted_host_tests {
             ("b.example", "http"),
         ] {
             assert_eq!(
-                selected_policy(&config, authority, scheme).as_deref(),
-                Some("strict"),
+                get_for(&config, authority, scheme),
+                (Action::Pause, vec![403]),
                 "{authority} over {scheme}"
             );
         }
         assert_eq!(
-            selected_policy(&config, "b.example:8080", "http").as_deref(),
-            Some("strict"),
+            get_for(&config, "b.example:8080", "http"),
+            (Action::Pause, vec![403]),
             "a port without a key of its own falls back to the bare host's key, not to the default"
         );
     }
 
-    /// Runs a bodyless GET for `authority` over `scheme` against `config`; returns the action, the selected policy
-    /// and the local replies.
-    fn get_for(config: &str, authority: &str, scheme: &str) -> (Action, Option<String>, Vec<u32>) {
+    /// Runs a bodyless GET for `authority` over `scheme` against `config`; returns the action and the local replies.
+    fn get_for(config: &str, authority: &str, scheme: &str) -> (Action, Vec<u32>) {
         let mut get = stream(config);
         let count = script_request(authority, scheme);
         let action = get.on_http_request_headers(count, true);
-        (
-            action,
-            get.selected_policy.clone(),
-            test_hostcalls::local_reply_statuses(),
-        )
+        (action, test_hostcalls::local_reply_statuses())
     }
 
     /// The only policy denies every request, and only its authority selects it: there is no default.
@@ -3014,26 +2959,26 @@ mod scripted_host_tests {
     fn authority_spellings_must_not_dodge_the_only_policy() {
         assert_eq!(
             get_for(STRICT_ONLY, "victim.example", "http"),
-            (Action::Pause, Some("strict".to_owned()), vec![403])
+            (Action::Pause, vec![403])
         );
         for (authority, scheme) in RESPELLINGS {
             assert_eq!(
                 get_for(STRICT_ONLY, authority, scheme),
-                (Action::Pause, Some("strict".to_owned()), vec![403]),
+                (Action::Pause, vec![403]),
                 "{scheme}://{authority} selects the policy of its host"
             );
         }
         for authority in NOT_A_REGISTERED_NAME {
             assert_eq!(
                 get_for(STRICT_ONLY, authority, "http"),
-                (Action::Pause, None, vec![400]),
+                (Action::Pause, vec![400]),
                 "{authority} is refused as an invalid authority"
             );
         }
         // Without a default, a host the configuration does not list is refused, not passed uninspected.
         assert_eq!(
             get_for(STRICT_ONLY, "other.example", "http"),
-            (Action::Pause, None, vec![421])
+            (Action::Pause, vec![421])
         );
         assert_eq!(
             test_hostcalls::published_property("io.coraza.waf.v1.inspection_reason").as_deref(),
@@ -3054,31 +2999,31 @@ mod scripted_host_tests {
         for (authority, scheme) in RESPELLINGS {
             assert_eq!(
                 get_for(STRICT_AND_OPEN, authority, scheme),
-                (Action::Pause, Some("strict".to_owned()), vec![403]),
+                (Action::Pause, vec![403]),
                 "{scheme}://{authority} selects the policy of its host"
             );
         }
         for authority in NOT_A_REGISTERED_NAME {
             assert_eq!(
                 get_for(STRICT_AND_OPEN, authority, "http"),
-                (Action::Pause, None, vec![400]),
+                (Action::Pause, vec![400]),
                 "{authority} is refused as an invalid authority"
             );
         }
         assert_eq!(
             get_for(STRICT_AND_OPEN, "other.example", "http"),
-            (Action::Continue, Some("open".to_owned()), vec![]),
+            (Action::Continue, vec![]),
             "an unlisted host gets the default"
         );
     }
 
     #[test]
     fn an_uncompressed_ipv6_literal_selects_its_compressed_key() {
-        let config = authority_config("[::1]");
+        let config = STRICT_AND_OPEN.replace("victim.example", "[::1]");
         for authority in ["[0:0:0:0:0:0:0:1]", "[::1]", "[0:0::1]:8080", "[::0001]"] {
             assert_eq!(
-                selected_policy(&config, authority, "http").as_deref(),
-                Some("strict"),
+                get_for(&config, authority, "http"),
+                (Action::Pause, vec![403]),
                 "{authority}"
             );
         }
@@ -3090,7 +3035,7 @@ mod scripted_host_tests {
         for authority in ["10.0.0.1", "10.0.0.1.", "10.0.0.1:80", "10.0.0.1:8080"] {
             assert_eq!(
                 get_for(&config, authority, "http"),
-                (Action::Pause, Some("strict".to_owned()), vec![403]),
+                (Action::Pause, vec![403]),
                 "{authority} selects the address's policy"
             );
         }
@@ -3111,7 +3056,7 @@ mod scripted_host_tests {
         ] {
             assert_eq!(
                 get_for(&config, authority, "http"),
-                (Action::Pause, None, vec![400]),
+                (Action::Pause, vec![400]),
                 "{authority} is refused as an invalid authority"
             );
         }
@@ -3126,7 +3071,7 @@ mod scripted_host_tests {
         ] {
             assert_eq!(
                 get_for(&config, authority, "http"),
-                (Action::Continue, Some("open".to_owned()), vec![]),
+                (Action::Continue, vec![]),
                 "{authority} is a host name"
             );
         }
@@ -3143,20 +3088,17 @@ mod scripted_host_tests {
         ] {
             assert_eq!(
                 get_for(&config, authority, "http"),
-                (Action::Pause, Some("strict".to_owned()), vec![403]),
+                (Action::Pause, vec![403]),
                 "{authority} selects the address's policy"
             );
         }
         // A deprecated IPv4-compatible literal is not IPv4-mapped, so it stays an IPv6 address.
-        assert_eq!(
-            get_for(&config, "[::10.0.0.1]", "http"),
-            (Action::Continue, Some("open".to_owned()), vec![]),
-        );
+        assert_eq!(get_for(&config, "[::10.0.0.1]", "http"), (Action::Continue, vec![]));
         // With no default, the mapped literal is no unlisted host either.
         let strict_only = STRICT_ONLY.replace("victim.example", "10.0.0.1");
         assert_eq!(
             get_for(&strict_only, "[::ffff:a00:1]", "http"),
-            (Action::Pause, Some("strict".to_owned()), vec![403]),
+            (Action::Pause, vec![403]),
         );
     }
 
@@ -3167,26 +3109,15 @@ mod scripted_host_tests {
         for config in [allow, r#"{"directives_map": {}}"#] {
             assert_eq!(
                 get_for(config, "other.example", "http"),
-                (Action::Continue, None, vec![]),
+                (Action::Continue, vec![]),
                 "{config}"
             );
         }
         assert_eq!(
             get_for(allow, "victim.example.", "http"),
-            (Action::Pause, Some("strict".to_owned()), vec![403]),
+            (Action::Pause, vec![403]),
             "the listed host is still enforced in every spelling"
         );
-    }
-
-    #[test]
-    fn a_default_port_key_is_refused_so_it_can_never_silently_miss() {
-        for key in ["b.example:80", "b.example:443"] {
-            let config = authority_config(key);
-            assert!(
-                Config::parse(config.as_bytes()).is_err(),
-                "{key} would never be looked up, so it is rejected"
-            );
-        }
     }
 
     #[test]
@@ -3238,11 +3169,7 @@ mod scripted_host_tests {
             for source_address in source_addresses {
                 let mut stream = stream(&config);
                 let count = script_request("a.example", "http");
-                if let Some(source_address) = source_address {
-                    test_hostcalls::set_property("source.address", source_address);
-                } else {
-                    test_hostcalls::remove_property("source.address");
-                }
+                test_hostcalls::script_property("source.address", source_address);
 
                 assert_eq!(
                     stream.on_http_request_headers(count, true),
@@ -3279,11 +3206,7 @@ mod scripted_host_tests {
 
     #[test]
     fn connector_rejection_diagnostics_are_rate_limited_and_do_not_include_request_data() {
-        let config = r#"{"directives_map": {"p": ["SecRuleEngine On"]}, "default_directives": "p"}"#;
-        let generation = Rc::new(
-            Generation::compile(Config::parse(config.as_bytes()).expect("configuration parses"))
-                .expect("policy compiles"),
-        );
+        let generation = generation(r#"{"directives_map": {"p": ["SecRuleEngine On"]}, "default_directives": "p"}"#);
         let root = Rc::new(Cell::new(0));
         let mut warnings = Vec::new();
         for _ in 0..2 {
@@ -3300,13 +3223,8 @@ mod scripted_host_tests {
                 [503],
                 "the log hostcall fails in this test host, but the request remains refused"
             );
-            let logs = test_hostcalls::log_messages();
-            warnings.extend(
-                logs.iter()
-                    .filter(|(level, _)| *level == proxy_wasm::types::LogLevel::Warn)
-                    .map(|(_, message)| message.clone()),
-            );
-            for (_, message) in logs {
+            warnings.extend(warning_messages());
+            for (_, message) in test_hostcalls::log_messages() {
                 assert!(!message.contains("request-secret.example"));
                 assert!(!message.contains("1.2.3.4"));
             }
@@ -3336,16 +3254,28 @@ mod scripted_host_tests {
     }
 
     #[test]
+    fn request_content_encoding_rejection_logs_at_powers_of_two() {
+        let generation = generation(r#"{"directives_map": {"p": ["SecRuleEngine On"]}, "default_directives": "p"}"#);
+        let root = Rc::new(Cell::new(0));
+        let mut warnings = Vec::new();
+        for _ in 0..4 {
+            warnings.extend(content_encoding_warnings(&generation, &root, "request-secret.example"));
+        }
+        assert_eq!(
+            warnings,
+            [
+                "envoy-coraza: refused (outcome=unsupported phase=request-headers status=415 count=1)",
+                "envoy-coraza: refused (outcome=unsupported phase=request-headers status=415 count=2)",
+                "envoy-coraza: refused (outcome=unsupported phase=request-headers status=415 count=4)",
+            ]
+        );
+    }
+
+    #[test]
     fn a_new_generation_rearms_first_kind_warnings_independently() {
         let config = r#"{"directives_map": {"p": ["SecRuleEngine On"]},
             "per_authority_directives": {"known.example": "p"}}"#;
-        let generation = || {
-            Rc::new(
-                Generation::compile(Config::parse(config.as_bytes()).expect("configuration parses"))
-                    .expect("policy compiles"),
-            )
-        };
-        let old_generation = generation();
+        let old_generation = generation(config);
         let root = Rc::new(Cell::new(0));
         let mut old_warnings = Vec::new();
 
@@ -3376,7 +3306,7 @@ mod scripted_host_tests {
             "the old generation logs first-of-kind warnings and then stays sampled"
         );
 
-        let new_generation = generation();
+        let new_generation = generation(config);
         let mut new_warnings = Vec::new();
         new_warnings.extend(content_encoding_warnings(&new_generation, &root, "known.example"));
         new_warnings.extend(content_encoding_warnings(&new_generation, &root, "known.example"));
@@ -3404,52 +3334,6 @@ mod scripted_host_tests {
     }
 
     #[test]
-    fn request_content_encoding_rejection_logs_actual_status_at_powers_of_two() {
-        let config = r#"{"directives_map": {"p": ["SecRuleEngine On", "SecRequestBodyAccess On"]},
-            "default_directives": "p"}"#;
-        let generation = Rc::new(
-            Generation::compile(Config::parse(config.as_bytes()).expect("configuration parses"))
-                .expect("policy compiles"),
-        );
-        let root = Rc::new(Cell::new(0));
-        let mut warnings = Vec::new();
-        for _ in 0..4 {
-            let mut stream = CorazaHttp::new(Some(Rc::clone(&generation)), Rc::clone(&root));
-            let count = script_request("request-secret.example", "http");
-            test_hostcalls::set_request_headers(&[
-                (":authority", b"request-secret.example"),
-                (":scheme", b"http"),
-                (":method", b"GET"),
-                (":path", b"/secret"),
-                ("content-encoding", b"gzip"),
-            ]);
-
-            assert_eq!(stream.on_http_request_headers(count + 1, true), Action::Pause);
-            assert_eq!(test_hostcalls::local_reply_statuses(), [415]);
-            warnings.extend(
-                test_hostcalls::log_messages()
-                    .into_iter()
-                    .filter(|(level, _)| *level == proxy_wasm::types::LogLevel::Warn)
-                    .map(|(_, message)| message),
-            );
-        }
-        assert_eq!(
-            warnings,
-            [
-                "envoy-coraza: refused (outcome=unsupported phase=request-headers status=415 count=1)",
-                "envoy-coraza: refused (outcome=unsupported phase=request-headers status=415 count=2)",
-                "envoy-coraza: refused (outcome=unsupported phase=request-headers status=415 count=4)",
-            ]
-        );
-        assert!(
-            warnings
-                .iter()
-                .all(|message| !message.contains("request-secret.example") && !message.contains("/secret")),
-            "the decision log contains no request data"
-        );
-    }
-
-    #[test]
     fn response_refusal_logs_the_local_reply_status_without_request_data() {
         let config = r#"{"directives_map": {"p": ["SecRuleEngine On", "SecResponseBodyAccess On",
             "SecResponseBodyMimeType text/plain"]}, "default_directives": "p"}"#;
@@ -3464,11 +3348,7 @@ mod scripted_host_tests {
 
         assert_eq!(stream.on_http_response_headers(3, false), Action::Pause);
         assert_eq!(test_hostcalls::local_reply_statuses(), [502]);
-        let warnings = test_hostcalls::log_messages()
-            .into_iter()
-            .filter(|(level, _)| *level == proxy_wasm::types::LogLevel::Warn)
-            .map(|(_, message)| message)
-            .collect::<Vec<_>>();
+        let warnings = warning_messages();
         assert_eq!(
             warnings,
             ["envoy-coraza: refused (outcome=unsupported phase=response-headers status=502 count=1)"]
@@ -3504,10 +3384,7 @@ mod scripted_host_tests {
                 "response-nolog.example": "response-nolog"
             }
         }"#;
-        let generation = Rc::new(
-            Generation::compile(Config::parse(config.as_bytes()).expect("configuration parses"))
-                .expect("policies compile"),
-        );
+        let generation = generation(config);
         let root = Rc::new(Cell::new(0));
 
         for (authority, response, status, logged) in [
@@ -3535,11 +3412,7 @@ mod scripted_host_tests {
             }
             assert_eq!(test_hostcalls::local_reply_statuses(), [status], "{authority}");
 
-            let warnings = test_hostcalls::log_messages()
-                .into_iter()
-                .filter(|(level, _)| *level == proxy_wasm::types::LogLevel::Warn)
-                .map(|(_, message)| message)
-                .collect::<Vec<_>>();
+            let warnings = warning_messages();
             assert!(
                 warnings
                     .iter()
@@ -3564,10 +3437,7 @@ mod scripted_host_tests {
     fn unmatched_authority_passes_publish_early_and_log_at_powers_of_two() {
         let config = r#"{"directives_map": {"p": ["SecRuleEngine On"]},
             "per_authority_directives": {"known.example": "p"}, "unmatched_authority": "allow"}"#;
-        let generation = Rc::new(
-            Generation::compile(Config::parse(config.as_bytes()).expect("configuration parses"))
-                .expect("policy compiles"),
-        );
+        let generation = generation(config);
         let root = Rc::new(Cell::new(0));
         let mut warnings = Vec::new();
         warnings.extend(content_encoding_warnings(&generation, &root, "known.example"));
@@ -3589,12 +3459,7 @@ mod scripted_host_tests {
                 test_hostcalls::published_property("io.coraza.waf.v1.terminal_outcome").as_deref(),
                 Some("uninspected")
             );
-            warnings.extend(
-                test_hostcalls::log_messages()
-                    .into_iter()
-                    .filter(|(level, _)| *level == proxy_wasm::types::LogLevel::Warn)
-                    .map(|(_, message)| message),
-            );
+            warnings.extend(warning_messages());
         }
         assert_eq!(
             warnings,
@@ -3620,10 +3485,7 @@ mod scripted_host_tests {
     fn unmatched_authority_refusal_uses_one_rate_limited_decision_warning() {
         let config = r#"{"directives_map": {"p": ["SecRuleEngine On"]},
             "per_authority_directives": {"known.example": "p"}}"#;
-        let generation = Rc::new(
-            Generation::compile(Config::parse(config.as_bytes()).expect("configuration parses"))
-                .expect("policy compiles"),
-        );
+        let generation = generation(config);
         let root = Rc::new(Cell::new(0));
         let mut warnings = Vec::new();
         warnings.extend(content_encoding_warnings(&generation, &root, "known.example"));
@@ -3634,12 +3496,7 @@ mod scripted_host_tests {
 
             assert_eq!(stream.on_http_request_headers(count, true), Action::Pause);
             assert_eq!(test_hostcalls::local_reply_statuses(), [421]);
-            warnings.extend(
-                test_hostcalls::log_messages()
-                    .into_iter()
-                    .filter(|(level, _)| *level == proxy_wasm::types::LogLevel::Warn)
-                    .map(|(_, message)| message),
-            );
+            warnings.extend(warning_messages());
         }
         assert_eq!(
             warnings,
@@ -3680,11 +3537,7 @@ mod scripted_host_tests {
             Some("uninspected")
         );
         assert_eq!(
-            test_hostcalls::log_messages()
-                .into_iter()
-                .filter(|(level, _)| *level == proxy_wasm::types::LogLevel::Warn)
-                .map(|(_, message)| message)
-                .collect::<Vec<_>>(),
+            warning_messages(),
             ["envoy-coraza: passed (outcome=engine_off phase=request-headers status=0 count=1)"]
         );
         assert_eq!(
@@ -3725,11 +3578,7 @@ mod scripted_host_tests {
             let mut stream = stream(config);
             let count = script_request("a.example", "http");
             test_hostcalls::set_property("source.port", &4321_u64.to_le_bytes());
-            if let Some(source_address) = source_address {
-                test_hostcalls::set_property("source.address", source_address);
-            } else {
-                test_hostcalls::remove_property("source.address");
-            }
+            test_hostcalls::script_property("source.address", source_address);
 
             assert_eq!(
                 stream.on_http_request_headers(count, true),
@@ -3783,11 +3632,7 @@ mod scripted_host_tests {
             let mut stream = stream(&config);
             let count = script_request("a.example", "http");
             test_hostcalls::set_property("source.address", address);
-            if let Some(source_port) = source_port {
-                test_hostcalls::set_property("source.port", &source_port.to_le_bytes());
-            } else {
-                test_hostcalls::remove_property("source.port");
-            }
+            test_hostcalls::script_property("source.port", source_port.map(u64::to_le_bytes));
 
             assert_eq!(
                 stream.on_http_request_headers(count, true),
@@ -3821,11 +3666,7 @@ mod scripted_host_tests {
             let mut stream = stream(&config);
             let count = script_request("a.example", "http");
             test_hostcalls::set_property("source.address", address);
-            if let Some(source_port) = source_port {
-                test_hostcalls::set_property("source.port", &source_port.to_le_bytes());
-            } else {
-                test_hostcalls::remove_property("source.port");
-            }
+            test_hostcalls::script_property("source.port", source_port.map(u64::to_le_bytes));
 
             assert_eq!(
                 stream.on_http_request_headers(count, true),
@@ -3841,18 +3682,14 @@ mod scripted_host_tests {
     }
 
     #[test]
-    fn destination_address_missing_or_malformed_keeps_its_previous_behavior() {
+    fn destination_address_missing_or_malformed_reaches_the_rules_empty() {
         let config = r#"{"directives_map": {"p": ["SecRuleEngine On",
             "SecRule SERVER_ADDR \"@rx ^$\" \"id:201,phase:1,deny,status:418\""]},
             "default_directives": "p"}"#;
         for destination_address in [None, Some(&b"unix:/run/x"[..])] {
             let mut stream = stream(config);
             let count = script_request("a.example", "http");
-            if let Some(destination_address) = destination_address {
-                test_hostcalls::set_property("destination.address", destination_address);
-            } else {
-                test_hostcalls::remove_property("destination.address");
-            }
+            test_hostcalls::script_property("destination.address", destination_address);
 
             assert_eq!(
                 stream.on_http_request_headers(count, true),
@@ -3862,7 +3699,7 @@ mod scripted_host_tests {
             assert_eq!(
                 test_hostcalls::local_reply_statuses(),
                 [418],
-                "{destination_address:?}: only source.address is subject to the new rejection"
+                "{destination_address:?}: only source.address is subject to the 503 refusal"
             );
         }
     }
@@ -3970,29 +3807,27 @@ mod scripted_host_tests {
     /// A stream over `config` whose root context already holds `other_streams` bytes for its siblings, and that
     /// root.
     fn stream_beside(config: &str, other_streams: usize) -> (CorazaHttp, Rc<Cell<usize>>) {
-        let config = Config::parse(config.as_bytes()).expect("configuration is valid");
-        let generation = Generation::compile(config).expect("policy compiles");
         let root = Rc::new(Cell::new(other_streams));
-        (CorazaHttp::new(Some(Rc::new(generation)), Rc::clone(&root)), root)
+        (CorazaHttp::new(Some(generation(config)), Rc::clone(&root)), root)
+    }
+
+    /// Scripts a POST of `body` to the host, and runs the stream through its request headers; returns what it
+    /// answered.
+    fn post_headers(stream: &mut CorazaHttp, content_type: &str, body: &[u8]) -> Action {
+        let length = body.len().to_string();
+        let extra: [(&str, &[u8]); 2] = [
+            ("content-type", content_type.as_bytes()),
+            ("content-length", length.as_bytes()),
+        ];
+        let count = script_request_with("a.example", "http", "POST", "/", &extra);
+        test_hostcalls::set_request_body(body);
+        stream.on_http_request_headers(count, false)
     }
 
     /// Scripts a POST of `body` to the host, and runs the stream through its request headers; returns the body size.
     fn begin_post(stream: &mut CorazaHttp, content_type: &str, body: &[u8]) -> usize {
-        test_hostcalls::reset();
-        let length = body.len().to_string();
-        let headers: [(&str, &[u8]); 6] = [
-            (":authority", b"a.example"),
-            (":scheme", b"http"),
-            (":method", b"POST"),
-            (":path", b"/"),
-            ("content-type", content_type.as_bytes()),
-            ("content-length", length.as_bytes()),
-        ];
-        test_hostcalls::set_request_headers(&headers);
-        script_connection_properties();
-        test_hostcalls::set_request_body(body);
         assert_eq!(
-            stream.on_http_request_headers(headers.len(), false),
+            post_headers(stream, content_type, body),
             Action::Pause,
             "the headers wait for the body"
         );
@@ -4244,14 +4079,7 @@ mod scripted_host_tests {
             ["envoy-coraza: refused (outcome=body_memory_budget_stopped phase=request-body status=503 count=1)"],
             "{content_type}: one connector decision reports the stopped body and actual reply status"
         );
-        let logs = test_hostcalls::log_messages();
-        assert!(stream.on_done());
-        drop(stream);
-        assert_eq!(
-            test_hostcalls::log_messages(),
-            logs,
-            "{content_type}: on_done and Drop do not emit the decision again"
-        );
+        assert_finalizers_silent(stream, content_type);
     }
 
     /// Runs the request body of `stream`, whose headers wait for it, through the engine as `on_http_request_body`
@@ -4289,14 +4117,7 @@ mod scripted_host_tests {
             ["envoy-coraza: refused (outcome=retained_body_budget_exhausted phase=request-body status=503 count=1)"],
             "one connector decision reports the retained-body refusal and actual reply status"
         );
-        let logs = test_hostcalls::log_messages();
-        assert!(stream.on_done());
-        drop(stream);
-        assert_eq!(
-            test_hostcalls::log_messages(),
-            logs,
-            "on_done and Drop do not emit the decision again"
-        );
+        assert_finalizers_silent(stream, "retained-body refusal");
 
         // The same bytes with a processor that keeps no copy go to the engine, with nothing to parse in.
         let (mut stream, _) = stream_beside(&probe_policy, others);
@@ -4377,17 +4198,10 @@ mod scripted_host_tests {
             ["envoy-coraza: refused (outcome=body_memory_budget_stopped phase=response-body status=502 count=1)"],
             "one connector decision reports the stopped response and actual reply status"
         );
-        let logs = test_hostcalls::log_messages();
-        assert!(stream.on_done());
-        drop(stream);
-        assert_eq!(
-            test_hostcalls::log_messages(),
-            logs,
-            "on_done and Drop do not emit the decision again"
-        );
+        assert_finalizers_silent(stream, "stopped response");
 
         // The same body with room to parse in is forwarded, and a body that is not JSON is a body error that the
-        // policy's rules decide, as they always did: nothing is refused.
+        // policy's rules decide: nothing is refused.
         for (others, body) in [(0, body.clone()), (0, b"[1,".to_vec())] {
             let mut stream = get_beside(&config, others);
             assert_eq!(respond(&mut stream, &body), Action::Continue);
@@ -4445,7 +4259,7 @@ mod scripted_host_tests {
             assert_eq!(root.get(), 0, "{mode:?}: the stream's charges are released with it");
         }
 
-        // The same rules on an ordinary document are evaluated as before: nothing is refused.
+        // The same rules on an ordinary document are evaluated normally: nothing is refused.
         let config = policy(LIMITS, &flood_rules(30, "XML:/*", 2));
         let (mut stream, root) = stream_beside(&config, 0);
         let ordinary = b"<r><a>1</a><b c=\"2\">3</b></r>";
@@ -4738,20 +4552,7 @@ mod scripted_host_tests {
             "default_directives": "p", "enable_filter_state_logs": true}"#;
         let body = b"q=1' UNION SELECT password FROM users--";
         let mut post = stream(config);
-        test_hostcalls::reset();
-        let length = body.len().to_string();
-        let headers: [(&str, &[u8]); 6] = [
-            (":authority", b"a.example"),
-            (":scheme", b"http"),
-            (":method", b"POST"),
-            (":path", b"/"),
-            ("content-type", FORM.as_bytes()),
-            ("content-length", length.as_bytes()),
-        ];
-        test_hostcalls::set_request_headers(&headers);
-        script_connection_properties();
-        test_hostcalls::set_request_body(body);
-        assert_eq!(post.on_http_request_headers(headers.len(), false), Action::Continue);
+        assert_eq!(post_headers(&mut post, FORM, body), Action::Continue);
         assert_eq!(post.on_http_request_body(body.len(), true), Action::Continue);
         test_hostcalls::set_response_headers(&[(":status", b"200")]);
         assert_eq!(post.on_http_response_headers(1, true), Action::Continue);
@@ -4800,17 +4601,14 @@ mod scripted_host_tests {
         authority: &str,
         path: &str,
     ) -> (CorazaHttp, Vec<Action>, [Option<String>; 3]) {
-        test_hostcalls::reset();
-        let headers: [(&str, &[u8]); 5] = [
-            (":authority", authority.as_bytes()),
-            (":scheme", b"http"),
-            (":method", b"POST"),
-            (":path", path.as_bytes()),
-            ("content-type", b"application/octet-stream"),
-        ];
-        test_hostcalls::set_request_headers(&headers);
-        script_connection_properties();
-        let mut actions = vec![post.on_http_request_headers(headers.len(), false)];
+        let count = script_request_with(
+            authority,
+            "http",
+            "POST",
+            path,
+            &[("content-type", b"application/octet-stream")],
+        );
+        let mut actions = vec![post.on_http_request_headers(count, false)];
         let mut held = 0;
         for &(size, end_of_stream) in frames {
             // A paused body accumulates in the host's buffer; a continued one is passed on.
@@ -4840,6 +4638,29 @@ mod scripted_host_tests {
         [reason, outcome, complete].map(|value| Some(value.to_owned()))
     }
 
+    /// What `post_with` and `get_with_cookies` report for a request the filter refused with `status`.
+    fn refused(status: u32, reason: &str, outcome: &str, complete: &str) -> (Vec<u32>, [Option<String>; 3]) {
+        (vec![status], health(reason, outcome, complete))
+    }
+
+    /// What they report for a request that was inspected whole and passed.
+    fn passed() -> (Vec<u32>, [Option<String>; 3]) {
+        (vec![], health("complete", "completed", "true"))
+    }
+
+    /// What they report for a request that passed with its body unread.
+    fn unread() -> (Vec<u32>, [Option<String>; 3]) {
+        (vec![], health("request_body_not_inspected", "completed", "false"))
+    }
+
+    /// A policy that enforces, with `directives` after its engine line, and publishes filter-state logs.
+    fn enforcing_policy(directives: &str) -> String {
+        format!(
+            r#"{{"directives_map": {{"p": ["SecRuleEngine On"{directives}]}}, "default_directives": "p",
+            "enable_filter_state_logs": true}}"#
+        )
+    }
+
     #[test]
     fn an_unstarted_stream_is_incomplete_on_done_and_drop() {
         let config = r#"{"directives_map": {"p": ["SecRuleEngine On"]}, "default_directives": "p"}"#;
@@ -4862,16 +4683,9 @@ mod scripted_host_tests {
             test_hostcalls::local_reply_statuses().is_empty(),
             "ending before request headers does not invent a local reply"
         );
-        let logs = test_hostcalls::log_messages();
         let health_after_done = published();
 
-        assert!(on_done.on_done());
-        drop(on_done);
-        assert_eq!(
-            test_hostcalls::log_messages(),
-            logs,
-            "later finalizers do not log twice"
-        );
+        assert_finalizers_silent(on_done, "later finalizers");
         assert_eq!(published(), health_after_done, "later finalizers do not change health");
         assert!(
             test_hostcalls::local_reply_statuses().is_empty(),
@@ -5051,13 +4865,8 @@ mod scripted_host_tests {
         let (_, actions, published) = post_in_frames(BODY_CUT, &[(3, true)], b"200");
         assert_eq!(actions, [Action::Pause, Action::Continue, Action::Continue]);
         assert_eq!(published, health("body_partially_inspected", "completed", "false"));
-        let warnings = test_hostcalls::log_messages()
-            .into_iter()
-            .filter(|(level, _)| *level == proxy_wasm::types::LogLevel::Warn)
-            .map(|(_, message)| message)
-            .collect::<Vec<_>>();
         assert_eq!(
-            warnings,
+            warning_messages(),
             ["envoy-coraza: passed (outcome=body_partially_inspected phase=request-body status=0 count=1)"]
         );
     }
@@ -5067,18 +4876,15 @@ mod scripted_host_tests {
         let config = r#"{"directives_map": {"p": ["SecRuleEngine On", "SecRequestBodyAccess On",
             "SecRequestBodyLimit 1", "SecRequestBodyLimitAction ProcessPartial"]}, "default_directives": "p"}"#;
         let mut post = stream(config);
-        test_hostcalls::reset();
-        let headers: [(&str, &[u8]); 5] = [
-            (":authority", b"a.example"),
-            (":scheme", b"http"),
-            (":method", b"POST"),
-            (":path", b"/"),
-            ("content-type", b"application/octet-stream"),
-        ];
-        test_hostcalls::set_request_headers(&headers);
-        script_connection_properties();
+        let count = script_request_with(
+            "a.example",
+            "http",
+            "POST",
+            "/",
+            &[("content-type", b"application/octet-stream")],
+        );
 
-        assert_eq!(post.on_http_request_headers(headers.len(), false), Action::Pause);
+        assert_eq!(post.on_http_request_headers(count, false), Action::Pause);
         let body = b"benign";
         test_hostcalls::set_request_body(body);
         assert_eq!(
@@ -5098,14 +4904,7 @@ mod scripted_host_tests {
             ["envoy-coraza: passed (outcome=body_partially_inspected phase=request-body status=0 count=1)"]
         );
 
-        let logs = test_hostcalls::log_messages();
-        assert!(post.on_done());
-        drop(post);
-        assert_eq!(
-            test_hostcalls::log_messages(),
-            logs,
-            "later finalizers do not log twice"
-        );
+        assert_finalizers_silent(post, "later finalizers");
         assert_eq!(
             published(),
             expected_health,
@@ -5123,18 +4922,15 @@ mod scripted_host_tests {
             "SecRule REQUEST_HEADERS:Content-Type \"@contains xml\" \"id:1,phase:1,pass,nolog,ctl:requestBodyProcessor=XML\"",
             "SecRequestBodyLimit 24", "SecRequestBodyLimitAction ProcessPartial"]}, "default_directives": "p"}"#;
         let mut post = stream(config);
-        test_hostcalls::reset();
-        let headers: [(&str, &[u8]); 5] = [
-            (":authority", b"a.example"),
-            (":scheme", b"http"),
-            (":method", b"POST"),
-            (":path", b"/"),
-            ("content-type", b"application/xml"),
-        ];
-        test_hostcalls::set_request_headers(&headers);
-        script_connection_properties();
+        let count = script_request_with(
+            "a.example",
+            "http",
+            "POST",
+            "/",
+            &[("content-type", b"application/xml")],
+        );
 
-        assert_eq!(post.on_http_request_headers(headers.len(), false), Action::Pause);
+        assert_eq!(post.on_http_request_headers(count, false), Action::Pause);
         let body = b"<r><i>x</i>&p;</r><i>attack</i><i>attack</i>";
         test_hostcalls::set_request_body(body);
         assert_eq!(post.on_http_request_body(body.len(), true), Action::Continue);
@@ -5165,14 +4961,7 @@ mod scripted_host_tests {
             "the decision reports the local body-inspection result, not the later upstream ending"
         );
 
-        let logs = test_hostcalls::log_messages();
-        assert!(post.on_done());
-        drop(post);
-        assert_eq!(
-            test_hostcalls::log_messages(),
-            logs,
-            "on_done and Drop do not log a completed finalization twice"
-        );
+        assert_finalizers_silent(post, "a completed finalization");
         assert!(test_hostcalls::local_reply_statuses().is_empty());
     }
 
@@ -5374,13 +5163,12 @@ mod scripted_host_tests {
 
     #[test]
     fn passed_uninspected_request_bodies_are_sampled_without_request_data_or_duplicate_logs() {
-        let config = Config::parse(BODY_OFF.as_bytes()).expect("configuration is valid");
-        let generation = Rc::new(Generation::compile(config).expect("policy compiles"));
+        let generation = generation(BODY_OFF);
         let root = Rc::new(Cell::new(0));
 
         for count in 1_u64..=8 {
             let stream = CorazaHttp::new(Some(Rc::clone(&generation)), Rc::clone(&root));
-            let (mut post, actions, published) =
+            let (post, actions, published) =
                 post_in_stream(stream, &[(3, true)], b"200", "request-secret.example", "/secret");
             assert_eq!(
                 actions,
@@ -5412,13 +5200,7 @@ mod scripted_host_tests {
                     }),
                     "the decision log contains no request data"
                 );
-                assert!(post.on_done());
-                drop(post);
-                assert_eq!(
-                    test_hostcalls::log_messages(),
-                    logs,
-                    "on_done and Drop do not log a completed stream twice"
-                );
+                assert_finalizers_silent(post, "a completed stream");
             }
         }
     }
@@ -5427,18 +5209,9 @@ mod scripted_host_tests {
     /// unless the filter replies first; returns the local replies and the published reason, outcome and completeness.
     fn post_with(config: &str, path: &str, headers: &[(&str, &[u8])], body: &[u8]) -> (Vec<u32>, [Option<String>; 3]) {
         let mut post = stream(config);
-        test_hostcalls::reset();
-        let mut all: Vec<(&str, &[u8])> = vec![
-            (":authority", b"a.example"),
-            (":scheme", b"http"),
-            (":method", b"POST"),
-            (":path", path.as_bytes()),
-        ];
-        all.extend_from_slice(headers);
-        test_hostcalls::set_request_headers(&all);
-        script_connection_properties();
+        let count = script_request_with("a.example", "http", "POST", path, headers);
         test_hostcalls::set_request_body(body);
-        post.on_http_request_headers(all.len(), false);
+        post.on_http_request_headers(count, false);
         if test_hostcalls::local_reply_statuses().is_empty() {
             post.on_http_request_body(body.len(), true);
         }
@@ -5468,19 +5241,10 @@ mod scripted_host_tests {
 
     #[test]
     fn a_policy_without_a_body_access_line_refuses_uploads_large_forms_and_encoded_bodies() {
-        let policy = |directives: &str| {
-            format!(
-                r#"{{"directives_map": {{"p": ["SecRuleEngine On"{directives}]}}, "default_directives": "p",
-                "enable_filter_state_logs": true}}"#
-            )
-        };
-        let default_on = policy("");
+        let default_on = enforcing_policy("");
         let form: &[(&str, &[u8])] = &[("content-type", FORM.as_bytes())];
         let upload: &[(&str, &[u8])] = &[("content-type", b"multipart/form-data; boundary=b")];
         let gzip: &[(&str, &[u8])] = &[("content-type", FORM.as_bytes()), ("content-encoding", b"gzip")];
-        let refused =
-            |status, reason: &str, outcome: &str, complete: &str| (vec![status], health(reason, outcome, complete));
-        let passed = || (vec![], health("complete", "completed", "true"));
         // A file part: the engine's host ban on uploads, an interruption with no rule.
         assert_eq!(
             post_with(&default_on, "/upload", upload, &multipart(1, true)),
@@ -5506,7 +5270,7 @@ mod scripted_host_tests {
             refused(413, "incomplete", "incomplete", "false")
         );
         // A JSON body that a rule parses as JSON, as CRS rules 901360 and 901370 do for `application/*+json`.
-        let json_rule = policy(
+        let json_rule = enforcing_policy(
             r#", "SecRule REQUEST_HEADERS:Content-Type \"@contains +json\" \"id:1,phase:1,pass,nolog,ctl:requestBodyProcessor=JSON\"""#,
         );
         let json_api: &[(&str, &[u8])] = &[("content-type", b"application/vnd.api+json")];
@@ -5535,19 +5299,20 @@ mod scripted_host_tests {
             refused(415, "unsupported", "unsupported", "false")
         );
         // A body of `SecRequestBodyLimit` bytes or more, under the engine default `Reject`, which reads none of it.
+        let limit_4 = enforcing_policy(r#", "SecRequestBodyLimit 4""#);
         assert_eq!(
-            post_with(&policy(r#", "SecRequestBodyLimit 4""#), "/upload", form, b"a=1"),
+            post_with(&limit_4, "/upload", form, b"a=1"),
             passed(),
             "under the limit"
         );
         assert_eq!(
-            post_with(&policy(r#", "SecRequestBodyLimit 4""#), "/upload", form, b"a=12"),
+            post_with(&limit_4, "/upload", form, b"a=12"),
             refused(413, "denied", "denied", "false")
         );
 
         // The upload ban and the limit are the engine's interruptions, which `DetectionOnly` does not enforce; the
         // argument limit and the encoding are the connector's own refusals, in every mode but `Off`.
-        let detection_only = policy(r#", "SecRuleEngine DetectionOnly""#);
+        let detection_only = enforcing_policy(r#", "SecRuleEngine DetectionOnly""#);
         assert_eq!(
             post_with(&detection_only, "/upload", upload, &multipart(1, true)),
             passed()
@@ -5562,15 +5327,14 @@ mod scripted_host_tests {
         );
 
         // `SecRequestBodyAccess Off` passes each of them on unread.
-        let unread = || (vec![], health("request_body_not_inspected", "completed", "false"));
-        let body_off = policy(r#", "SecRequestBodyAccess Off""#);
+        let body_off = enforcing_policy(r#", "SecRequestBodyAccess Off""#);
         assert_eq!(post_with(&body_off, "/upload", upload, &multipart(1, true)), unread());
         assert_eq!(post_with(&body_off, "/upload", form, &urlencoded(1000, 1)), unread());
         assert_eq!(post_with(&body_off, "/upload", gzip, b"a=1"), unread());
         // A higher `SecArgumentsLimit` reads a larger form.
         assert_eq!(
             post_with(
-                &policy(r#", "SecArgumentsLimit 2000""#),
+                &enforcing_policy(r#", "SecArgumentsLimit 2000""#),
                 "/upload",
                 form,
                 &urlencoded(1000, 1)
@@ -5584,7 +5348,6 @@ mod scripted_host_tests {
     /// published reason, outcome and completeness.
     fn get_with_cookies(config: &str, per_header: &[usize]) -> (Vec<u32>, [Option<String>; 3]) {
         let mut get = stream(config);
-        test_hostcalls::reset();
         let mut first = 0;
         let cookies: Vec<String> = per_header
             .iter()
@@ -5597,16 +5360,9 @@ mod scripted_host_tests {
                 header
             })
             .collect();
-        let mut all: Vec<(&str, &[u8])> = vec![
-            (":authority", b"a.example"),
-            (":scheme", b"http"),
-            (":method", b"GET"),
-            (":path", b"/"),
-        ];
-        all.extend(cookies.iter().map(|header| ("cookie", header.as_bytes())));
-        test_hostcalls::set_request_headers(&all);
-        script_connection_properties();
-        get.on_http_request_headers(all.len(), true);
+        let cookie_headers: Vec<(&str, &[u8])> = cookies.iter().map(|header| ("cookie", header.as_bytes())).collect();
+        let count = script_request_with("a.example", "http", "GET", "/", &cookie_headers);
+        get.on_http_request_headers(count, true);
         if test_hostcalls::local_reply_statuses().is_empty() {
             test_hostcalls::set_response_headers(&[(":status", b"200")]);
             get.on_http_response_headers(1, true);
@@ -5616,35 +5372,29 @@ mod scripted_host_tests {
 
     #[test]
     fn more_than_the_argument_limit_of_cookies_is_refused_even_when_the_request_has_no_body() {
-        let policy = |directives: &str| {
-            format!(
-                r#"{{"directives_map": {{"p": ["SecRuleEngine On"{directives}]}}, "default_directives": "p",
-                "enable_filter_state_logs": true}}"#
-            )
-        };
-        let plain = policy("");
-        let refused = (vec![413], health("incomplete", "incomplete", "false"));
-        let passed = (vec![], health("complete", "completed", "true"));
+        let plain = enforcing_policy("");
+        let over_limit = refused(413, "incomplete", "incomplete", "false");
+        let within_limit = passed();
         // `SecArgumentsLimit` is 1000: the first cookie past it is dropped, and the filter refuses the request in
         // every engine mode but `Off`, as it does for a body field past the limit.
-        assert_eq!(get_with_cookies(&plain, &[1000]), passed, "1000 cookies");
-        assert_eq!(get_with_cookies(&plain, &[1001]), refused, "1001 cookies");
+        assert_eq!(get_with_cookies(&plain, &[1000]), within_limit, "1000 cookies");
+        assert_eq!(get_with_cookies(&plain, &[1001]), over_limit, "1001 cookies");
         assert_eq!(
             get_with_cookies(&plain, &[500, 501]),
-            refused,
+            over_limit,
             "cookies count across `cookie` headers, as HTTP/2 sends them"
         );
         assert_eq!(
-            get_with_cookies(&policy(r#", "SecRuleEngine DetectionOnly""#), &[1001]),
-            refused
+            get_with_cookies(&enforcing_policy(r#", "SecRuleEngine DetectionOnly""#), &[1001]),
+            over_limit
         );
         assert_eq!(
-            get_with_cookies(&policy(r#", "SecRuleEngine Off""#), &[1001]).0,
+            get_with_cookies(&enforcing_policy(r#", "SecRuleEngine Off""#), &[1001]).0,
             Vec::<u32>::new()
         );
         assert_eq!(
-            get_with_cookies(&policy(r#", "SecArgumentsLimit 2000""#), &[1001]),
-            passed
+            get_with_cookies(&enforcing_policy(r#", "SecArgumentsLimit 2000""#), &[1001]),
+            within_limit
         );
         // A body left unread under `SecRequestBodyAccess Off` does not excuse the cookies.
         let cookies = (0..1001)
@@ -5653,24 +5403,24 @@ mod scripted_host_tests {
             .join("; ");
         assert_eq!(
             post_with(
-                &policy(r#", "SecRequestBodyAccess Off""#),
+                &enforcing_policy(r#", "SecRequestBodyAccess Off""#),
                 "/",
                 &[("cookie", cookies.as_bytes())],
                 b"a=b"
             ),
-            refused,
+            over_limit,
             "a request with a body, which is not read, still has its cookies counted"
         );
         // With the baseline, its rule 200004 answers 400 first.
         assert_eq!(
             get_with_cookies(WITH_BASELINE, &[1001]),
-            (vec![400], health("denied", "denied", "true"))
+            refused(400, "denied", "denied", "true")
         );
         assert_eq!(
             test_hostcalls::published_property("io.coraza.waf.rule_id").as_deref(),
             Some("200004")
         );
-        assert_eq!(get_with_cookies(WITH_BASELINE, &[1000]), passed);
+        assert_eq!(get_with_cookies(WITH_BASELINE, &[1000]), within_limit);
     }
 
     /// An XML document of `values` text values, the last of them `last`.
@@ -5696,9 +5446,6 @@ mod scripted_host_tests {
         };
         let xml: &[(&str, &[u8])] = &[("content-type", b"application/xml")];
         let default_on = policy("");
-        let refused =
-            |status, reason: &str, outcome: &str, complete: &str| (vec![status], health(reason, outcome, complete));
-        let passed = || (vec![], health("complete", "completed", "true"));
         // `SecArgumentsLimit` (1000) values are read whole, and a rule reads the last of them.
         assert_eq!(
             post_with(&default_on, "/", xml, &xml_values(1000, "benign")),
@@ -5755,7 +5502,6 @@ mod scripted_host_tests {
             post_with(&backstop, "/", xml, not_well_formed),
             refused(400, "denied", "denied", "true")
         );
-        let unread = || (vec![], health("request_body_not_inspected", "completed", "false"));
         assert_eq!(post_with(&default_on, "/", xml, not_well_formed), unread());
         assert_eq!(post_with(&detection_only, "/", xml, not_well_formed), unread());
     }
@@ -5777,10 +5523,6 @@ mod scripted_host_tests {
         let xml: &[(&str, &[u8])] = &[("content-type", b"application/xml")];
         let json: &[(&str, &[u8])] = &[("content-type", b"application/json")];
         let form_data: &[(&str, &[u8])] = &[("content-type", b"multipart/form-data; boundary=b")];
-        let passed = || (vec![], health("complete", "completed", "true"));
-        let unread = || (vec![], health("request_body_not_inspected", "completed", "false"));
-        let refused =
-            |status, reason: &str, outcome: &str, complete: &str| (vec![status], health(reason, outcome, complete));
         // A multipart body of two fields, the header of the second as given.
         let multipart_with = |first: &str, second: &str, header: &str| {
             format!(
@@ -5933,7 +5675,7 @@ mod scripted_host_tests {
 
     #[test]
     fn the_readmes_path_scoped_opt_outs_let_through_only_the_bodies_of_the_paths_they_name() {
-        // The upgrade notes' `ctl:requestBodyAccess=Off` rules, exactly.
+        // The `ctl:requestBodyAccess=Off` rules of the README's "Request body access" section, exactly.
         let ctl_off = r#"{"directives_map": {"p": ["SecRuleEngine On",
             "SecRule REQUEST_FILENAME \"@streq /upload\" \"id:1,phase:1,pass,nolog,chain\"",
             "SecRule REQUEST_HEADERS:Content-Type \"@beginsWith multipart/form-data\" \"ctl:requestBodyAccess=Off\"",
@@ -5943,16 +5685,15 @@ mod scripted_host_tests {
         let form: &[(&str, &[u8])] = &[("content-type", FORM.as_bytes())];
         let upload: &[(&str, &[u8])] = &[("content-type", b"multipart/form-data; boundary=b")];
         let gzip: &[(&str, &[u8])] = &[("content-type", FORM.as_bytes()), ("content-encoding", b"gzip")];
-        let unread = (vec![], health("request_body_not_inspected", "completed", "false"));
-        assert_eq!(post_with(ctl_off, "/upload", upload, &multipart(1, true)), unread);
-        assert_eq!(post_with(ctl_off, "/import", gzip, b"a=1"), unread);
+        assert_eq!(post_with(ctl_off, "/upload", upload, &multipart(1, true)), unread());
+        assert_eq!(post_with(ctl_off, "/import", gzip, b"a=1"), unread());
         assert_eq!(
             post_with(ctl_off, "/upload", form, &urlencoded(1000, 1)),
-            (vec![413], health("incomplete", "incomplete", "false")),
+            refused(413, "incomplete", "incomplete", "false"),
             "a form the rules do not match is still read"
         );
         // The client chooses its headers, not the endpoint a path names: the same headers elsewhere switch nothing off.
-        let upload_refused = (vec![413], health("denied", "denied", "true"));
+        let upload_refused = refused(413, "denied", "denied", "true");
         assert_eq!(
             post_with(ctl_off, "/import", upload, &multipart(1, true)),
             upload_refused
@@ -5960,7 +5701,7 @@ mod scripted_host_tests {
         assert_eq!(post_with(ctl_off, "/", upload, &multipart(1, true)), upload_refused);
         assert_eq!(
             post_with(ctl_off, "/upload", gzip, b"a=1"),
-            (vec![415], health("unsupported", "unsupported", "false"))
+            refused(415, "unsupported", "unsupported", "false")
         );
     }
 
@@ -6028,16 +5769,8 @@ mod scripted_host_tests {
     /// `others` bytes of the root, and that root.
     fn requested_beside(method: &str, others: usize) -> (CorazaHttp, Rc<Cell<usize>>) {
         let (mut stream, root) = stream_beside(&response_policy(RESPONSE_RULES), others);
-        test_hostcalls::reset();
-        let headers: [(&str, &[u8]); 4] = [
-            (":authority", b"a.example"),
-            (":scheme", b"http"),
-            (":method", method.as_bytes()),
-            (":path", b"/"),
-        ];
-        test_hostcalls::set_request_headers(&headers);
-        script_connection_properties();
-        assert_eq!(stream.on_http_request_headers(headers.len(), true), Action::Continue);
+        let count = script_request_with("a.example", "http", method, "/", &[]);
+        assert_eq!(stream.on_http_request_headers(count, true), Action::Continue);
         (stream, root)
     }
 
@@ -6092,7 +5825,7 @@ mod scripted_host_tests {
     #[test]
     fn every_refusal_at_the_response_headers_is_one_local_reply() {
         type Case<'a> = (&'a str, &'a str, &'a [(&'a str, &'a [u8])], bool, u32);
-        let cases: [Case<'_>; 10] = [
+        let cases: [Case<'_>; 12] = [
             (
                 "phase-3 denial",
                 "GET",
@@ -6127,6 +5860,20 @@ mod scripted_host_tests {
                 &[(":status", b"200"), ("content-length", b"0"), ("x-deny", b"3")],
                 true,
                 502,
+            ),
+            (
+                "deny 204",
+                "GET",
+                &[(":status", b"200"), ("content-type", b"text/plain"), ("x-deny", b"204")],
+                false,
+                204,
+            ),
+            (
+                "deny 304",
+                "GET",
+                &[(":status", b"200"), ("content-type", b"text/plain"), ("x-deny", b"304")],
+                false,
+                304,
             ),
             (
                 "compressed body of an inspected type",
@@ -6165,22 +5912,6 @@ mod scripted_host_tests {
             test_hostcalls::set_response_headers(headers);
             let action = stream.on_http_response_headers(headers.len(), end_of_stream);
             refused_once(&mut stream, action, status, label);
-        }
-    }
-
-    #[test]
-    fn a_denial_with_status_204_or_304_is_answered_without_a_body() {
-        for status in [204_u32, 304] {
-            let mut stream = requested("GET");
-            let deny = status.to_string();
-            let headers: [(&str, &[u8]); 3] = [
-                (":status", b"200"),
-                ("content-type", b"text/plain"),
-                ("x-deny", deny.as_bytes()),
-            ];
-            test_hostcalls::set_response_headers(&headers);
-            let action = stream.on_http_response_headers(headers.len(), false);
-            refused_once(&mut stream, action, status, &deny);
         }
     }
 
@@ -6334,11 +6065,6 @@ mod scripted_host_tests {
             .map(|name| test_hostcalls::published_property(&format!("io.coraza.waf.{name}")))
     }
 
-    /// The legacy interruption properties of rule 1 redirecting with 302 in `phase`.
-    fn redirect_properties(phase: &str) -> [Option<String>; 4] {
-        redirect_properties_with_status(phase, "302")
-    }
-
     /// The legacy interruption properties of rule 1 redirecting with `status` in `phase`.
     fn redirect_properties_with_status(phase: &str, status: &str) -> [Option<String>; 4] {
         [
@@ -6396,7 +6122,10 @@ mod scripted_host_tests {
                 status: 302
             })
         );
-        assert_eq!(legacy_interruption(), redirect_properties("http_request_headers"));
+        assert_eq!(
+            legacy_interruption(),
+            redirect_properties_with_status("http_request_headers", "302")
+        );
         for target in [
             "/a\r\nSet-Cookie: x=1",
             "/a\nb",

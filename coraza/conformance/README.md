@@ -100,9 +100,12 @@ indentation. Running the refresh twice must produce no diff.
    SHA-256 of the exact input bytes.
 2. Add the same case ID to the entry's `fixtures` or explain the outcome in
    `differences` in `capability-overrides.json`.
-3. Run `cargo xtask conformance-refresh` and `cargo xtask conformance-check`.
+3. Add the same case ID and hash to `REVIEWED_LEDGER` in
+   `coraza/tests/conformance_manifest.rs`. The `ledger_rows_are_pinned` test
+   (part of `make test`) fails until that list and the ledger table agree.
+4. Run `cargo xtask conformance-refresh` and `cargo xtask conformance-check`.
 
 The ledger format is five columns: case ID, fixture SHA-256, expected Go
 outcome, expected Rust outcome, and reason. The check task enforces the
 column shape, a lower-case 64-character hash, and non-empty outcomes and
-reason.
+reason; it does not read `REVIEWED_LEDGER`.

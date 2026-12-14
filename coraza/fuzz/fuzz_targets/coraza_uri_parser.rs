@@ -20,10 +20,7 @@ use libfuzzer_sys::fuzz_target;
 fuzz_target!(|data: &[u8]| {
     let (mode, target) = data.split_first().map_or((0, data), |(mode, rest)| (*mode, rest));
 
-    // The connector hands over the request target as raw bytes, which the parser
-    // takes directly, as Go's `url` package does.
     let mut tx = Transaction::new("uri-fuzz");
-    tx.set_request_uri(target);
 
     let (method, protocol) = match mode % 5 {
         0 => ("GET", "HTTP/1.1"),

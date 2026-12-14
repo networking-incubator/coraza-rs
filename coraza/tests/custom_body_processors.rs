@@ -13,7 +13,6 @@
 // limitations under the License.
 
 #![expect(
-    clippy::panic,
     clippy::unwrap_used,
     clippy::tests_outside_test_module,
     reason = "custom body processor tests use fixed rules and bounded fixtures"
@@ -32,6 +31,7 @@ use std::{
 
 use coraza::{
     BodyDirection, BodyLimitAction, BodyProcessor, BodyProcessorOptions, BodyProcessorOutput, RuleVariable,
+    collection::Map,
     config::UploadKeepFiles,
     seclang::Parser,
     transaction::{Transaction, VariableCollection},
@@ -65,9 +65,13 @@ impl BodyProcessor for JsonLines {
     }
 }
 
-struct Literal(&'static str);
+/// What an [`Emit`] processor adds to its output.
+type Emitter = Arc<dyn Fn(&mut BodyProcessorOutput) + Send + Sync>;
 
-impl BodyProcessor for Literal {
+/// Emits what its closure emits, whatever the body is.
+struct Emit(Emitter);
+
+impl BodyProcessor for Emit {
     fn process(
         &self,
         _body: &[u8],
@@ -75,57 +79,22 @@ impl BodyProcessor for Literal {
         _options: &BodyProcessorOptions<'_>,
         out: &mut BodyProcessorOutput,
     ) -> Result<(), String> {
-        out.add_argument(b"source", self.0.as_bytes());
+        (self.0)(out);
         Ok(())
     }
 }
 
-struct FileAndXml;
+/// The argument `source` with the value `value`.
+fn literal(value: &'static str) -> Emitter {
+    Arc::new(move |out| out.add_argument(b"source", value.as_bytes()))
+}
 
-impl BodyProcessor for FileAndXml {
-    fn process(
-        &self,
-        _body: &[u8],
-        _direction: BodyDirection,
-        _options: &BodyProcessorOptions<'_>,
-        out: &mut BodyProcessorOutput,
-    ) -> Result<(), String> {
+/// A file `payload.txt` of the field `upload`, and an XML value at `/root/item`.
+fn file_and_xml() -> Emitter {
+    Arc::new(|out| {
         out.add_file(b"upload", b"payload.txt", b"text/plain", b"file bytes");
         out.add_xml(b"/root/item", b"xml value");
-        Ok(())
-    }
-}
-
-struct TwoFiles;
-
-impl BodyProcessor for TwoFiles {
-    fn process(
-        &self,
-        _body: &[u8],
-        _direction: BodyDirection,
-        _options: &BodyProcessorOptions<'_>,
-        out: &mut BodyProcessorOutput,
-    ) -> Result<(), String> {
-        out.add_file(b"first", b"first.txt", b"text/plain", b"first");
-        out.add_file(b"second", b"second.txt", b"text/plain", b"second");
-        Ok(())
-    }
-}
-
-struct TwoArguments;
-
-impl BodyProcessor for TwoArguments {
-    fn process(
-        &self,
-        _body: &[u8],
-        _direction: BodyDirection,
-        _options: &BodyProcessorOptions<'_>,
-        out: &mut BodyProcessorOutput,
-    ) -> Result<(), String> {
-        out.add_argument(b"first", b"kept");
-        out.add_argument(b"second", b"dropped");
-        Ok(())
-    }
+    })
 }
 
 struct ErrorProcessor;
@@ -171,35 +140,6 @@ impl BodyProcessor for LargeErrors {
     }
 }
 
-#[derive(Clone, Copy)]
-enum OversizedOutputKind {
-    Argument,
-    File,
-    Xml,
-}
-
-struct OversizedOutput(OversizedOutputKind);
-
-impl BodyProcessor for OversizedOutput {
-    fn process(
-        &self,
-        _body: &[u8],
-        _direction: BodyDirection,
-        _options: &BodyProcessorOptions<'_>,
-        out: &mut BodyProcessorOutput,
-    ) -> Result<(), String> {
-        const TOO_LARGE: [u8; 128] = [b'x'; 128];
-        out.add_argument(b"kept", b"yes");
-        match self.0 {
-            OversizedOutputKind::Argument => out.add_argument(b"large", &TOO_LARGE),
-            OversizedOutputKind::File => out.add_file(b"upload", b"large.txt", b"text/plain", &TOO_LARGE),
-            OversizedOutputKind::Xml => out.add_xml(b"/large", &TOO_LARGE),
-        }
-        out.add_argument(b"after-limit", b"dropped");
-        Ok(())
-    }
-}
-
 type RecordedOptions = Arc<Mutex<Vec<(&'static str, BodyDirection, bool, bool)>>>;
 
 struct OptionsRecorder(&'static str, RecordedOptions);
@@ -216,21 +156,6 @@ impl BodyProcessor for OptionsRecorder {
             .lock()
             .unwrap()
             .push((self.0, direction, options.truncated, options.data_error));
-        Ok(())
-    }
-}
-
-struct ResponseFile;
-
-impl BodyProcessor for ResponseFile {
-    fn process(
-        &self,
-        _body: &[u8],
-        _direction: BodyDirection,
-        _options: &BodyProcessorOptions<'_>,
-        out: &mut BodyProcessorOutput,
-    ) -> Result<(), String> {
-        out.add_file(b"response", b"response.txt", b"text/plain", b"response file");
         Ok(())
     }
 }
@@ -301,6 +226,15 @@ fn request_transaction(waf: &coraza::Waf, body: &[u8], content_type: &[u8]) -> T
     tx.process_request_headers();
     tx.process_request_body(body);
     tx
+}
+
+/// Reads the map variable `variable` with `read`. For a variable that is not a map it gives `T::default()`, which
+/// the assertion on the result then rejects.
+fn read_map<T: Default>(tx: &Transaction, variable: RuleVariable, read: impl FnOnce(&Map) -> T) -> T {
+    match tx.collection(variable) {
+        Some(VariableCollection::Map(map)) => read(map),
+        _ => T::default(),
+    }
 }
 
 #[test]
@@ -396,7 +330,7 @@ fn custom_processors_receive_resolved_non_default_body_options() {
 fn custom_processors_override_builtins_only_when_selected_by_ctl() {
     let mut parser = Parser::new();
     parser.config_mut().request_body_access = true;
-    parser.register_body_processor("JSON", Arc::new(|| Box::new(Literal("custom-json"))));
+    parser.register_body_processor("JSON", Arc::new(|| Box::new(Emit(literal("custom-json")))));
     parser
         .from_string("SecAction \"id:1,phase:1,ctl:requestBodyProcessor=JSON,pass\"")
         .unwrap();
@@ -408,7 +342,7 @@ fn custom_processors_override_builtins_only_when_selected_by_ctl() {
 
     let mut parser = Parser::new();
     parser.config_mut().request_body_access = true;
-    parser.register_body_processor("URLENCODED", Arc::new(|| Box::new(Literal("must-not-run"))));
+    parser.register_body_processor("URLENCODED", Arc::new(|| Box::new(Emit(literal("must-not-run")))));
     parser.from_string("SecRequestBodyAccess On").unwrap();
     let tx = request_transaction(
         &parser.compile().unwrap(),
@@ -435,7 +369,7 @@ fn processor_factories_are_lazy_and_multiple_selectors_construct_once() {
         "counted",
         Arc::new(move || {
             factory_count.fetch_add(1, Ordering::SeqCst);
-            Box::new(Literal("counted"))
+            Box::new(Emit(literal("counted")))
         }),
     );
     parser
@@ -452,7 +386,7 @@ fn processor_factories_are_lazy_and_multiple_selectors_construct_once() {
         "counted",
         Arc::new(move || {
             factory_count.fetch_add(1, Ordering::SeqCst);
-            Box::new(Literal("counted"))
+            Box::new(Emit(literal("counted")))
         }),
     );
     parser
@@ -471,15 +405,43 @@ fn processor_factories_are_lazy_and_multiple_selectors_construct_once() {
 
 #[test]
 fn output_byte_budget_covers_arguments_files_and_xml_and_keeps_the_prefix() {
-    for (name, kind) in [
-        ("oversized-argument", OversizedOutputKind::Argument),
-        ("oversized-file", OversizedOutputKind::File),
-        ("oversized-xml", OversizedOutputKind::Xml),
-    ] {
+    const TOO_LARGE: [u8; 128] = [b'x'; 128];
+    // The processor name, the output past the body limit, and the variable and key that must not hold it.
+    type Case = (&'static str, fn(&mut BodyProcessorOutput), RuleVariable, &'static str);
+    let cases: [Case; 3] = [
+        (
+            "oversized-argument",
+            |out| out.add_argument(b"large", &TOO_LARGE),
+            RuleVariable::ArgsPost,
+            "large",
+        ),
+        (
+            "oversized-file",
+            |out| out.add_file(b"upload", b"large.txt", b"text/plain", &TOO_LARGE),
+            RuleVariable::FilesSizes,
+            "large.txt",
+        ),
+        (
+            "oversized-xml",
+            |out| out.add_xml(b"/large", &TOO_LARGE),
+            RuleVariable::RequestXML,
+            "/large",
+        ),
+    ];
+    for (name, oversized, variable, key) in cases {
         let mut parser = Parser::new();
         parser.config_mut().request_body_access = true;
         parser.config_mut().request_body_limit = 128;
-        parser.register_body_processor(name, Arc::new(move || Box::new(OversizedOutput(kind))));
+        parser.register_body_processor(
+            name,
+            Arc::new(move || {
+                Box::new(Emit(Arc::new(move |out| {
+                    out.add_argument(b"kept", b"yes");
+                    oversized(out);
+                    out.add_argument(b"after-limit", b"dropped");
+                })))
+            }),
+        );
         parser
             .from_string(&format!(
                 "SecAction \"id:1,phase:1,ctl:requestBodyProcessor={name},pass\""
@@ -489,34 +451,34 @@ fn output_byte_budget_covers_arguments_files_and_xml_and_keeps_the_prefix() {
 
         assert_eq!(
             tx.get_variable(RuleVariable::ArgsPost, Some("kept")).as_deref(),
-            Some("yes")
+            Some("yes"),
+            "{name}"
         );
-        assert_eq!(tx.get_variable(RuleVariable::ArgsPost, Some("after-limit")), None);
-        assert_eq!(tx.get_variable(RuleVariable::ReqbodyError, None).as_deref(), Some("1"));
+        assert_eq!(
+            tx.get_variable(RuleVariable::ArgsPost, Some("after-limit")),
+            None,
+            "{name}"
+        );
+        assert_eq!(
+            tx.get_variable(RuleVariable::ReqbodyError, None).as_deref(),
+            Some("1"),
+            "{name}"
+        );
         assert_eq!(
             tx.get_variable(RuleVariable::InboundDataError, None).as_deref(),
-            Some("1")
+            Some("1"),
+            "{name}"
         );
-        let expected_error = match name {
-            "oversized-argument" => "OVERSIZED-ARGUMENT: custom body processor output exceeded byte limit",
-            "oversized-file" => "OVERSIZED-FILE: custom body processor output exceeded byte limit",
-            _ => "OVERSIZED-XML: custom body processor output exceeded byte limit",
-        };
+        let expected_error = format!(
+            "{}: custom body processor output exceeded byte limit",
+            name.to_ascii_uppercase()
+        );
         assert_eq!(
             tx.get_variable(RuleVariable::ReqbodyErrorMsg, None).as_deref(),
-            Some(expected_error)
+            Some(expected_error.as_str()),
+            "{name}"
         );
-        match kind {
-            OversizedOutputKind::Argument => {
-                assert_eq!(tx.get_variable(RuleVariable::ArgsPost, Some("large")), None);
-            },
-            OversizedOutputKind::File => {
-                assert_eq!(tx.get_variable(RuleVariable::FilesSizes, Some("large.txt")), None);
-            },
-            OversizedOutputKind::Xml => {
-                assert_eq!(tx.get_variable(RuleVariable::RequestXML, Some("/large")), None);
-            },
-        }
+        assert_eq!(tx.get_variable(variable, Some(key)), None, "{name}");
     }
 }
 
@@ -620,7 +582,7 @@ fn custom_files_use_engine_temp_paths_and_xml_keeps_its_path() {
     let mut parser = Parser::new();
     parser.config_mut().request_body_access = true;
     parser.config_mut().upload_dir = directory.path().to_string_lossy().into_owned();
-    parser.register_body_processor("filexml", Arc::new(|| Box::new(FileAndXml)));
+    parser.register_body_processor("filexml", Arc::new(|| Box::new(Emit(file_and_xml()))));
     parser
         .from_string("SecAction \"id:1,phase:1,ctl:requestBodyProcessor=filexml,pass\"")
         .unwrap();
@@ -685,76 +647,77 @@ fn custom_files_use_engine_temp_paths_and_xml_keeps_its_path() {
 
 #[test]
 fn custom_files_obey_the_transaction_upload_file_limit() {
-    let directory = tempfile::tempdir().unwrap();
-    let mut parser = Parser::new();
-    parser.config_mut().request_body_access = true;
-    parser.config_mut().upload_dir = directory.path().to_string_lossy().into_owned();
-    parser.config_mut().upload_file_limit = 1;
-    parser.register_body_processor("twofiles", Arc::new(|| Box::new(TwoFiles)));
-    parser
-        .from_string("SecAction \"id:1,phase:1,ctl:requestBodyProcessor=twofiles,pass\"")
-        .unwrap();
-    let mut tx = request_transaction(&parser.compile().unwrap(), b"body", b"application/x-custom");
+    for multiphase in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let mut parser = Parser::new();
+        parser.config_mut().request_body_access = true;
+        parser.config_mut().multiphase_evaluation = multiphase;
+        parser.config_mut().upload_dir = directory.path().to_string_lossy().into_owned();
+        parser.config_mut().upload_file_limit = 1;
+        parser.register_body_processor(
+            "twofiles",
+            Arc::new(|| {
+                Box::new(Emit(Arc::new(|out| {
+                    out.add_file(b"first", b"first.txt", b"text/plain", b"first");
+                    out.add_file(b"second", b"second.txt", b"text/plain", b"second");
+                })))
+            }),
+        );
+        parser
+            .from_string(
+                "SecAction \"id:1,phase:1,ctl:requestBodyProcessor=twofiles,pass\"\n\
+                 SecRule FILES \"@contains second.txt\" \"id:2,phase:2,setvar:tx.real_upload=matched,pass\"",
+            )
+            .unwrap();
+        let mut tx = request_transaction(&parser.compile().unwrap(), b"body", b"application/x-custom");
 
-    let VariableCollection::Map(files) = tx.collection(RuleVariable::Files).unwrap() else {
-        panic!("FILES is a map");
-    };
-    assert_eq!(files.get(""), ["first.txt", "second.txt"]);
-    let VariableCollection::Map(names) = tx.collection(RuleVariable::FilesNames).unwrap() else {
-        panic!("FILES_NAMES is a map");
-    };
-    assert_eq!(names.get(""), ["first", "second"]);
-    assert_eq!(
-        tx.get_variable(RuleVariable::FilesSizes, Some("first.txt")).as_deref(),
-        Some("5")
-    );
-    assert_eq!(
-        tx.get_variable(RuleVariable::FilesSizes, Some("second.txt")).as_deref(),
-        Some("6")
-    );
-    let path = tx.get_variable(RuleVariable::FilesTmpNames, Some("")).unwrap();
-    assert_eq!(fs::read(&*path).unwrap(), b"first");
-    assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
-    assert_eq!(
-        tx.get_variable(RuleVariable::MultipartStrictError, None).as_deref(),
-        Some("1")
-    );
-    tx.finish().unwrap();
-    assert!(!std::path::Path::new(&*path).exists());
-}
-
-#[test]
-fn custom_file_past_the_limit_stays_visible_to_rules() {
-    let directory = tempfile::tempdir().unwrap();
-    let mut parser = Parser::new();
-    parser.config_mut().request_body_access = true;
-    parser.config_mut().multiphase_evaluation = true;
-    parser.config_mut().upload_dir = directory.path().to_string_lossy().into_owned();
-    parser.config_mut().upload_file_limit = 1;
-    parser.register_body_processor("twofiles", Arc::new(|| Box::new(TwoFiles)));
-    parser
-        .from_string(
-            "SecAction \"id:1,phase:1,ctl:requestBodyProcessor=twofiles,pass\"\n\
-             SecRule FILES \"@contains second.txt\" \"id:2,phase:2,setvar:tx.real_upload=matched,pass\"",
-        )
-        .unwrap();
-    let mut tx = request_transaction(&parser.compile().unwrap(), b"body", b"application/x-custom");
-
-    assert_eq!(
-        tx.get_variable(RuleVariable::TX, Some("real_upload")).as_deref(),
-        Some("matched")
-    );
-    let VariableCollection::Map(files) = tx.collection(RuleVariable::Files).unwrap() else {
-        panic!("FILES is a map");
-    };
-    assert!(files.get("").iter().any(|name| name == "second.txt"));
-    assert_eq!(
-        tx.get_variable(RuleVariable::FilesSizes, Some("second.txt")).as_deref(),
-        Some("6")
-    );
-    let path = tx.get_variable(RuleVariable::FilesTmpNames, Some("")).unwrap();
-    assert_eq!(fs::read(&*path).unwrap(), b"first");
-    tx.finish().unwrap();
+        assert_eq!(
+            read_map(&tx, RuleVariable::Files, |files| files.get("")),
+            ["first.txt", "second.txt"],
+            "multiphase_evaluation {multiphase}"
+        );
+        assert_eq!(
+            read_map(&tx, RuleVariable::FilesNames, |names| names.get("")),
+            ["first", "second"],
+            "multiphase_evaluation {multiphase}"
+        );
+        assert_eq!(
+            tx.get_variable(RuleVariable::FilesSizes, Some("first.txt")).as_deref(),
+            Some("5"),
+            "multiphase_evaluation {multiphase}"
+        );
+        assert_eq!(
+            tx.get_variable(RuleVariable::FilesSizes, Some("second.txt")).as_deref(),
+            Some("6"),
+            "multiphase_evaluation {multiphase}"
+        );
+        assert_eq!(
+            tx.get_variable(RuleVariable::TX, Some("real_upload")).as_deref(),
+            Some("matched"),
+            "a rule on FILES matches the file past the limit, multiphase_evaluation {multiphase}"
+        );
+        let path = tx.get_variable(RuleVariable::FilesTmpNames, Some("")).unwrap();
+        assert_eq!(
+            fs::read(&*path).unwrap(),
+            b"first",
+            "multiphase_evaluation {multiphase}"
+        );
+        assert_eq!(
+            fs::read_dir(directory.path()).unwrap().count(),
+            1,
+            "multiphase_evaluation {multiphase}"
+        );
+        assert_eq!(
+            tx.get_variable(RuleVariable::MultipartStrictError, None).as_deref(),
+            Some("1"),
+            "multiphase_evaluation {multiphase}"
+        );
+        tx.finish().unwrap();
+        assert!(
+            !std::path::Path::new(&*path).exists(),
+            "multiphase_evaluation {multiphase}"
+        );
+    }
 }
 
 #[test]
@@ -769,7 +732,14 @@ fn response_file_capacity_counts_stored_uploads_not_alternate_filenames() {
         .push("text/plain".to_owned());
     parser.config_mut().upload_file_limit = 2;
     parser.config_mut().upload_dir = directory.path().to_string_lossy().into_owned();
-    parser.register_body_processor("response-file", Arc::new(|| Box::new(ResponseFile)));
+    parser.register_body_processor(
+        "response-file",
+        Arc::new(|| {
+            Box::new(Emit(Arc::new(|out| {
+                out.add_file(b"response", b"response.txt", b"text/plain", b"response file");
+            })))
+        }),
+    );
     parser
         .from_string("SecAction \"id:1,phase:3,ctl:responseBodyProcessor=response-file,pass\"")
         .unwrap();
@@ -814,7 +784,15 @@ fn custom_argument_limits_and_errors_keep_existing_body_error_semantics() {
     let mut parser = Parser::new();
     parser.config_mut().request_body_access = true;
     parser.config_mut().argument_limit = 1;
-    parser.register_body_processor("two", Arc::new(|| Box::new(TwoArguments)));
+    parser.register_body_processor(
+        "two",
+        Arc::new(|| {
+            Box::new(Emit(Arc::new(|out| {
+                out.add_argument(b"first", b"kept");
+                out.add_argument(b"second", b"dropped");
+            })))
+        }),
+    );
     parser
         .from_string("SecAction \"id:1,phase:1,ctl:requestBodyProcessor=two,pass\"")
         .unwrap();
@@ -995,7 +973,7 @@ fn body_processor_registries_are_parser_scoped_and_late_registration_is_not_retr
     fn parser_with_literal(value: &'static str) -> Parser {
         let mut parser = Parser::new();
         parser.config_mut().request_body_access = true;
-        parser.register_body_processor("same", Arc::new(move || Box::new(Literal(value))));
+        parser.register_body_processor("same", Arc::new(move || Box::new(Emit(literal(value)))));
         parser
             .from_string("SecAction \"id:1,phase:1,ctl:requestBodyProcessor=same,pass\"")
             .unwrap();
@@ -1026,7 +1004,7 @@ fn body_processor_registries_are_parser_scoped_and_late_registration_is_not_retr
     parser
         .from_string("SecRequestBodyAccess On\nSecAction \"id:2,phase:1,ctl:requestBodyProcessor=JSON,pass\"")
         .unwrap();
-    parser.register_body_processor("JSON", Arc::new(|| Box::new(Literal("late"))));
+    parser.register_body_processor("JSON", Arc::new(|| Box::new(Emit(literal("late")))));
     let tx = request_transaction(
         &parser.compile().unwrap(),
         br#"{"name":"builtin","value":"json"}"#,
@@ -1070,7 +1048,7 @@ fn built_in_only_policy_is_unchanged_and_unknown_custom_names_are_rejected() {
 fn file_output_is_rejected_without_a_wasi_storage_sink() {
     let mut parser = Parser::new();
     parser.config_mut().request_body_access = true;
-    parser.register_body_processor("filexml", Arc::new(|| Box::new(FileAndXml)));
+    parser.register_body_processor("filexml", Arc::new(|| Box::new(Emit(file_and_xml()))));
     parser
         .from_string("SecAction \"id:1,phase:1,ctl:requestBodyProcessor=filexml,pass\"")
         .unwrap();
@@ -1085,19 +1063,11 @@ fn file_output_is_rejected_without_a_wasi_storage_sink() {
 }
 
 #[test]
-fn custom_body_processor_contract_is_send_and_sync() {
-    fn assert_send_sync<T: Send + Sync>() {}
-
-    assert_send_sync::<JsonLines>();
-    assert_send_sync::<Arc<dyn BodyProcessor>>();
-}
-
-#[test]
 fn oversized_selected_processor_names_stay_bounded_in_the_reported_variable() {
     let long_name = "n".repeat(4096);
     let mut parser = Parser::new();
     parser.config_mut().request_body_access = true;
-    parser.register_body_processor(&long_name, Arc::new(|| Box::new(Literal("value"))));
+    parser.register_body_processor(&long_name, Arc::new(|| Box::new(Emit(literal("value")))));
     parser
         .from_string(&format!(
             "SecRequestBodyAccess On\n\
@@ -1122,7 +1092,7 @@ fn oversized_selected_response_processor_names_stay_bounded() {
     let long_name = "r".repeat(4096);
     let mut parser = Parser::new();
     parser.config_mut().response_body_access = true;
-    parser.register_body_processor(&long_name, Arc::new(|| Box::new(Literal("value"))));
+    parser.register_body_processor(&long_name, Arc::new(|| Box::new(Emit(literal("value")))));
     parser
         .from_string(&format!(
             "SecResponseBodyAccess On\n\
@@ -1201,26 +1171,7 @@ impl BodyProcessor for MimeRecorder {
     }
 }
 
-/// What an [`Emit`] processor adds to its output.
-type Emitter = Arc<dyn Fn(&mut BodyProcessorOutput) + Send + Sync>;
-
-/// Emits what its closure emits, whatever the body is.
-struct Emit(Emitter);
-
-impl BodyProcessor for Emit {
-    fn process(
-        &self,
-        _body: &[u8],
-        _direction: BodyDirection,
-        _options: &BodyProcessorOptions<'_>,
-        out: &mut BodyProcessorOutput,
-    ) -> Result<(), String> {
-        (self.0)(out);
-        Ok(())
-    }
-}
-
-/// One 800-byte upload followed by one argument, the shape that used to lose both at a 1,024-byte limit.
+/// One upload of `content` followed by one argument: at a 1,024-byte limit both are kept while the upload fits it.
 fn upload_then_argument(content: &'static [u8]) -> Emitter {
     Arc::new(move |out| {
         out.add_file(b"upload", b"payload.txt", b"text/plain", content);
@@ -1397,10 +1348,7 @@ fn file_metadata_exhaustion_is_bounded_keeps_the_prefix_and_reports_its_own_erro
             tx.get_variable(message, None).as_deref(),
             Some("EMIT: custom body processor file metadata exceeded byte limit")
         );
-        let VariableCollection::Map(files) = tx.collection(RuleVariable::Files).unwrap() else {
-            panic!("FILES is a map");
-        };
-        let kept = files.get("").len();
+        let kept = read_map(&tx, RuleVariable::Files, |files| files.get("").len());
         assert!(kept >= 1, "the files before the budget ran out are kept");
         assert!(kept < 40, "metadata for 10,000 files was bounded, kept {kept}");
         assert_eq!(tx.get_variable(RuleVariable::ArgsPost, Some("after")), None);
@@ -1438,10 +1386,7 @@ fn an_xml_entry_flood_from_a_tiny_body_stops_with_an_error_inside_the_allowance(
         tx.get_variable(RuleVariable::ReqbodyErrorMsg, None).as_deref(),
         Some("EMIT: custom body processor collection copies exceeded byte limit")
     );
-    let VariableCollection::Map(xml) = tx.collection(RuleVariable::XML).unwrap() else {
-        panic!("XML is a map");
-    };
-    let kept = xml.get("/*").len();
+    let kept = read_map(&tx, RuleVariable::XML, |xml| xml.get("/*").len());
     assert!(
         (1..300_000).contains(&kept),
         "the prefix is kept and the flood stopped: {kept}"
@@ -1468,13 +1413,10 @@ fn an_argument_flood_under_a_raised_limit_stops_with_an_error_inside_the_allowan
         tx.get_variable(RuleVariable::ReqbodyErrorMsg, None).as_deref(),
         Some("EMIT: custom body processor collection copies exceeded byte limit")
     );
-    let VariableCollection::Map(args) = tx.collection(RuleVariable::ArgsPost).unwrap() else {
-        panic!("ARGS_POST is a map");
-    };
+    let posted = read_map(&tx, RuleVariable::ArgsPost, Map::value_count);
     assert!(
-        (1000..300_000).contains(&args.value_count()),
-        "ordinary counts fit and the flood stopped: {}",
-        args.value_count()
+        (1000..300_000).contains(&posted),
+        "ordinary counts fit and the flood stopped: {posted}"
     );
     assert!(
         tx.body_memory_bytes() <= 5 << 20,

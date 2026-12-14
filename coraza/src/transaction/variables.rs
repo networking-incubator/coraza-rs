@@ -195,7 +195,7 @@ pub(super) enum BodyProcessor {
 }
 
 impl BodyProcessor {
-    /// Parse a processor name supported by this runtime slice.
+    /// Parse a processor name, ignoring case.
     pub(super) fn parse(name: &str) -> Option<Self> {
         if name.eq_ignore_ascii_case("RAW") {
             Some(Self::Raw)

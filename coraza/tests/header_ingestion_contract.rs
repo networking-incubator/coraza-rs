@@ -14,13 +14,16 @@
 
 #![expect(
     clippy::tests_outside_test_module,
-    clippy::panic,
     clippy::unwrap_used,
     reason = "The connector contract test uses fixed rules and headers."
 )]
 //! Core-side contract for HTTP headers forwarded by connectors.
 
-use coraza::{RuleVariable, seclang::Parser};
+use coraza::{
+    RuleVariable,
+    seclang::Parser,
+    transaction::{Transaction, VariableCollection},
+};
 
 const CONNECTOR_HEADERS: [(&str, &[u8]); 8] = [
     ("Referer", b"https://example.test/path with spaces"),
@@ -33,7 +36,40 @@ const CONNECTOR_HEADERS: [(&str, &[u8]); 8] = [
     ("X-Padded", b"  padded  "),
 ];
 
-/// Issue #126 contract: connectors forwarding headers must preserve spaces,
+/// The ids of the rules that matched, in order.
+fn matched_ids(tx: &Transaction) -> Vec<i32> {
+    tx.matched_rules()
+        .iter()
+        .map(coraza::audit_log::MatchedRule::rule_id)
+        .collect()
+}
+
+/// The `(name, value)` pairs that rule `id` matched, in order.
+fn matches_of(tx: &Transaction, id: i32) -> Vec<(&str, Vec<u8>)> {
+    let rule = tx.matched_rules().iter().find(|rule| rule.rule_id() == id).unwrap();
+    rule.matches
+        .iter()
+        .map(|matched| (matched.key.as_str(), matched.value.clone()))
+        .collect()
+}
+
+/// What a rule on the header values matches: every connector header, its value unchanged.
+fn expected_values() -> Vec<(&'static str, Vec<u8>)> {
+    CONNECTOR_HEADERS
+        .iter()
+        .map(|(name, value)| (*name, value.to_vec()))
+        .collect()
+}
+
+/// What a rule on the header names matches: every connector header, its name as the value.
+fn expected_names() -> Vec<(&'static str, Vec<u8>)> {
+    CONNECTOR_HEADERS
+        .iter()
+        .map(|(name, _)| (*name, name.as_bytes().to_vec()))
+        .collect()
+}
+
+/// Connectors forwarding headers must preserve spaces,
 /// tabs, original name casing, empty values, duplicates, and raw value bytes when
 /// calling `Transaction::add_request_header`; these properties feed
 /// `REQUEST_HEADERS` and `REQUEST_HEADERS_NAMES` unchanged.
@@ -54,39 +90,9 @@ fn request_header_ingestion_preserves_connector_supplied_names_and_values() {
     }
 
     assert!(tx.process_request_headers().is_none());
-    assert_eq!(
-        tx.matched_rules()
-            .iter()
-            .map(coraza::audit_log::MatchedRule::rule_id)
-            .collect::<Vec<_>>(),
-        [126, 127]
-    );
-
-    let request_headers = tx.matched_rules().iter().find(|rule| rule.rule_id() == 126).unwrap();
-    assert_eq!(
-        request_headers
-            .matches
-            .iter()
-            .map(|matched| (matched.key.as_str(), matched.value.clone()))
-            .collect::<Vec<_>>(),
-        CONNECTOR_HEADERS
-            .iter()
-            .map(|(name, value)| (*name, value.to_vec()))
-            .collect::<Vec<_>>()
-    );
-
-    let request_header_names = tx.matched_rules().iter().find(|rule| rule.rule_id() == 127).unwrap();
-    assert_eq!(
-        request_header_names
-            .matches
-            .iter()
-            .map(|matched| (matched.key.as_str(), matched.value.clone()))
-            .collect::<Vec<_>>(),
-        CONNECTOR_HEADERS
-            .iter()
-            .map(|(name, _)| (*name, name.as_bytes().to_vec()))
-            .collect::<Vec<_>>()
-    );
+    assert_eq!(matched_ids(&tx), [126, 127]);
+    assert_eq!(matches_of(&tx, 126), expected_values());
+    assert_eq!(matches_of(&tx, 127), expected_names());
     assert_eq!(
         tx.get_variable(RuleVariable::RequestHeaders, Some("x-duplicate"))
             .as_deref(),
@@ -97,11 +103,15 @@ fn request_header_ingestion_preserves_connector_supplied_names_and_values() {
             .as_deref(),
         Some("x-MiXeD")
     );
-    let duplicates = match tx.collection(RuleVariable::RequestHeaders).unwrap() {
-        coraza::transaction::VariableCollection::Map(headers) => headers.values("X-dUpLiCaTe").collect::<Vec<_>>(),
-        _ => panic!("REQUEST_HEADERS must expose a map collection"),
+    let duplicates = match tx.collection(RuleVariable::RequestHeaders) {
+        Some(VariableCollection::Map(headers)) => headers.values("X-dUpLiCaTe").collect::<Vec<_>>(),
+        _ => Vec::new(),
     };
-    assert_eq!(duplicates, [b"first".as_slice(), b"second\t value"]);
+    assert_eq!(
+        duplicates,
+        [b"first".as_slice(), b"second\t value"],
+        "REQUEST_HEADERS must expose a map collection"
+    );
 }
 
 /// The response side of the same contract: `add_response_header` must preserve
@@ -124,39 +134,9 @@ fn response_header_ingestion_preserves_connector_supplied_names_and_values() {
     }
 
     assert!(tx.process_response_headers(200, "HTTP/1.1").is_none());
-    assert_eq!(
-        tx.matched_rules()
-            .iter()
-            .map(coraza::audit_log::MatchedRule::rule_id)
-            .collect::<Vec<_>>(),
-        [128, 129]
-    );
-
-    let response_headers = tx.matched_rules().iter().find(|rule| rule.rule_id() == 128).unwrap();
-    assert_eq!(
-        response_headers
-            .matches
-            .iter()
-            .map(|matched| (matched.key.as_str(), matched.value.clone()))
-            .collect::<Vec<_>>(),
-        CONNECTOR_HEADERS
-            .iter()
-            .map(|(name, value)| (*name, value.to_vec()))
-            .collect::<Vec<_>>()
-    );
-
-    let response_header_names = tx.matched_rules().iter().find(|rule| rule.rule_id() == 129).unwrap();
-    assert_eq!(
-        response_header_names
-            .matches
-            .iter()
-            .map(|matched| (matched.key.as_str(), matched.value.clone()))
-            .collect::<Vec<_>>(),
-        CONNECTOR_HEADERS
-            .iter()
-            .map(|(name, _)| (*name, name.as_bytes().to_vec()))
-            .collect::<Vec<_>>()
-    );
+    assert_eq!(matched_ids(&tx), [128, 129]);
+    assert_eq!(matches_of(&tx, 128), expected_values());
+    assert_eq!(matches_of(&tx, 129), expected_names());
     assert_eq!(
         tx.get_variable(RuleVariable::ResponseHeaders, Some("x-padded"))
             .as_deref(),
@@ -184,8 +164,8 @@ fn interrupted_by(rules: &str, reject_uploads: bool, content_type: &str, body: &
         .map(|interruption| (interruption.rule_id, interruption.status))
 }
 
-/// A3-10: Go Coraza and Go's `mime.ParseMediaType` lower-case with `strings.ToLower`, which maps U+0130 to `i`, so a
-/// Go backend parses this body as a form.
+/// Go Coraza and Go's `mime.ParseMediaType` lower-case with `strings.ToLower`, which maps U+0130 to `i`, so a Go
+/// backend parses this body as a form.
 #[test]
 fn a_content_type_go_folds_to_urlencoded_selects_the_processor() {
     let rule = "SecRule ARGS_POST:m \"@streq MARK\" \"id:1,phase:2,deny,status:403\"";
@@ -220,7 +200,7 @@ fn host_upload_ban_refuses_a_multipart_upload() {
     );
 }
 
-/// A3-10: the U+0130 spelling, which Go reads as multipart, must not get a file past the ban.
+/// The U+0130 spelling, which Go reads as multipart, must not get a file past the ban.
 #[test]
 fn host_upload_ban_refuses_a_multipart_upload_spelled_with_dotted_capital_i() {
     assert_eq!(

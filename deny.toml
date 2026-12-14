@@ -1,7 +1,6 @@
 [advisories]
 unmaintained = "all"
 maximum-db-staleness = "P30D"
-ignore = []
 
 [licenses]
 allow = [
@@ -29,8 +28,6 @@ multiple-versions = "warn"
 wildcards = "deny"
 allow-wildcard-paths = true
 highlight = "all"
-skip = []
-skip-tree = []
 
 [sources]
 unknown-registry = "deny"

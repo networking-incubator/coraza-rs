@@ -606,18 +606,11 @@ impl Map {
         Some((value.key_text, if names { value.key } else { value.value }))
     }
 
-    /// The keys and values whose (lookup) key matches `regex`.
+    /// Keys and values whose (lookup) key matches `regex`, with stable map-entry/value positions, see
+    /// [`Map::iter_bytes_indexed`].
     ///
-    /// The regex runs on the lossy text view described on [`Map::iter`]; matches are still
-    /// reported once per stored byte key.
-    pub fn iter_regex<'a>(&'a self, regex: &'a Regex) -> impl Iterator<Item = (&'a str, &'a [u8])> {
-        self.data
-            .iter()
-            .filter(|(lookup_key, _)| regex.is_match(lookup_key.text()))
-            .flat_map(|(map_key, values)| values.iter().map(move |kv| (kv.key_text(map_key), kv.value())))
-    }
-
-    /// Keys and values matching `regex`, with stable map-entry/value positions, see [`Map::iter_bytes_indexed`].
+    /// The regex runs on the lossy text view described on [`Map::iter`]; matches are still reported once per stored
+    /// byte key.
     pub(crate) fn iter_regex_bytes_indexed<'a>(&'a self, regex: &'a Regex) -> impl Iterator<Item = IndexedValue<'a>> {
         self.data
             .iter()
@@ -629,11 +622,6 @@ impl Map {
                     .enumerate()
                     .map(move |(value_index, kv)| IndexedValue::new(entry_index, value_index, map_key, kv))
             })
-    }
-
-    /// Name of the variable this map holds (e.g. `ARGS`).
-    pub fn name(&self) -> &str {
-        self.variable.name()
     }
 
     /// The variable this map holds.
@@ -1145,25 +1133,6 @@ pub(crate) fn keys_scanned() -> usize {
     KEYS_SCANNED.with(std::cell::Cell::get)
 }
 
-impl std::fmt::Display for Map {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        writeln!(f, "{}:", self.name())?;
-        for (map_key, values) in &self.data {
-            if let Some(first) = values.first() {
-                write!(f, "    {}: ", first.key_text(map_key))?;
-                for (i, kv) in values.iter().enumerate() {
-                    if i > 0 {
-                        write!(f, ",")?;
-                    }
-                    write!(f, "{}", kv.text())?;
-                }
-                writeln!(f)?;
-            }
-        }
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 #[expect(clippy::unwrap_used, reason = "map tests use fixed fixtures")]
 mod tests {
@@ -1223,83 +1192,55 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_map_case_insensitive() {
-        let mut map = Map::new(RuleVariable::RequestHeaders);
+    fn lookups_scans_and_counts_follow_the_case_rule_of_the_map() {
+        // (label, map, key, second key, regex over both keys, the key in upper case, the values that spelling finds)
+        let cases = [
+            (
+                "case-insensitive",
+                Map::new(RuleVariable::RequestHeaders),
+                "user",
+                "user-agent",
+                "user.*",
+                "USER",
+                vec!["value"],
+            ),
+            (
+                "case-sensitive",
+                Map::new_case_sensitive(RuleVariable::ArgsPost),
+                "key",
+                "key2",
+                "k.*",
+                "KEY",
+                vec![],
+            ),
+        ];
+        for (label, mut map, key, second, pattern, upper, upper_values) in cases {
+            map.set_index(key, 1, "value");
+            map.set(second, vec!["value2".to_owned()]);
 
-        map.set_index("user", 1, "value");
-        map.set("user-agent", vec!["value2".to_owned()]);
+            assert_eq!(map.get(key), vec!["value"], "{label}: the key as it was set");
+            assert_eq!(map.get(upper), upper_values, "{label}: the key in upper case");
+            assert!(map.iter().next().is_some(), "{label}: iter");
+            assert!(map.iter_key("a").next().is_none(), "{label}: iter_key of an absent key");
 
-        assert_eq!(map.get("user"), vec!["value"]);
-        assert_eq!(map.get("USER"), vec!["value"]); // Case-insensitive
-        assert!(map.iter().next().is_some());
-        assert!(map.iter_key("a").next().is_none());
+            let regex = Regex::new(pattern).unwrap();
+            assert_eq!(
+                map.iter_regex_bytes_indexed(&regex).count(),
+                2,
+                "{label}: iter_regex_bytes_indexed"
+            );
 
-        let regex = Regex::new("user.*");
-        assert!(regex.is_ok());
-        if let Ok(regex) = regex {
-            assert_eq!(map.iter_regex(&regex).count(), 2);
+            map.add(second, "value3");
+            assert_eq!(map.get(second).len(), 2, "{label}: a value added to an existing key");
+            assert_eq!(map.len(), 2, "{label}: distinct keys");
         }
-
-        map.add("user-agent", "value3");
-        assert_eq!(map.get("user-agent").len(), 2);
-
-        assert_eq!(map.len(), 2);
-    }
-
-    #[test]
-    fn test_map_case_sensitive() {
-        let mut map = Map::new_case_sensitive(RuleVariable::ArgsPost);
-
-        map.set_index("key", 1, "value");
-        map.set("key2", vec!["value2".to_owned()]);
-
-        assert_eq!(map.get("key"), vec!["value"]);
-        assert!(map.get("KEY").is_empty()); // Case-sensitive
-        assert!(map.iter().next().is_some());
-        assert!(map.iter_key("a").next().is_none());
-
-        let regex = Regex::new("k.*");
-        assert!(regex.is_ok());
-        if let Ok(regex) = regex {
-            assert_eq!(map.iter_regex(&regex).count(), 2);
-        }
-
-        map.add("key2", "value3");
-        assert_eq!(map.get("key2").len(), 2);
-
-        assert_eq!(map.len(), 2);
-    }
-
-    #[test]
-    fn test_map_reset() {
-        let mut map = Map::new(RuleVariable::RequestHeaders);
-        map.add("key1", "value1");
-        map.add("key2", "value2");
-        assert_eq!(map.len(), 2);
-
-        map.reset();
-        assert_eq!(map.len(), 0);
-        assert!(map.iter().next().is_none());
-    }
-
-    #[test]
-    fn test_map_remove() {
-        let mut map = Map::new(RuleVariable::RequestHeaders);
-        map.add("key1", "value1");
-        map.add("key2", "value2");
-        assert_eq!(map.len(), 2);
-
-        map.remove("key1");
-        assert_eq!(map.len(), 1);
-        assert!(map.get("key1").is_empty());
-        assert_eq!(map.get("key2"), vec!["value2"]);
     }
 
     #[test]
     fn test_map_set_index_beyond_size() {
         let mut map = Map::new_case_sensitive(RuleVariable::Args);
         map.set_index("key", 0, "value0");
-        map.set_index("key", 5, "value5"); // Index beyond size, should append
+        map.set_index("key", 5, "value5");
 
         let values = map.get("key");
         assert_eq!(values.len(), 2);
@@ -1308,7 +1249,6 @@ mod tests {
 
     #[test]
     fn test_map_lookup_lowercases_non_ascii_keys() {
-        // Keys whose only uppercase letters aren't ASCII
         let mut map = Map::new(RuleVariable::RequestHeaders);
         map.add("\u{00dc}ber", "value");
 
@@ -1368,18 +1308,6 @@ mod tests {
         map.set_index("MSG", 0, "a longer message than before");
         assert_eq!(map.get("msg"), vec!["a longer message than before", "second"]);
         assert_eq!(map.iter_key("msg").next().map(|(key, _)| key), Some("MSG"));
-    }
-
-    #[test]
-    fn test_map_multiple_values_same_key() {
-        let mut map = Map::new_case_sensitive(RuleVariable::Args);
-        map.add("id", "123");
-        map.add("id", "456");
-        map.add("id", "789");
-
-        let values = map.get("id");
-        assert_eq!(values.len(), 3);
-        assert_eq!(values, vec!["123", "456", "789"]);
     }
 
     #[test]
@@ -1509,11 +1437,22 @@ mod tests {
         // identity keeps them apart here.
         let mut map = Map::new(RuleVariable::RequestHeaders);
         map.add_bytes(b"X\xff", b"ff");
+        map.add_bytes(b"x\xff", b"ff2");
         map.add_bytes(b"X\xfe", b"fe");
 
         assert_eq!(map.len(), 2);
         assert_eq!(map.first(b"x\xff"), Some(&b"ff"[..]));
         assert_eq!(map.first(b"x\xfe"), Some(&b"fe"[..]));
+        assert_eq!(
+            map.values(b"x\xff").count(),
+            2,
+            "two ASCII-case spellings of an invalid-byte key share one folded key"
+        );
+        assert_eq!(
+            map.values(b"x\xfd").count(),
+            0,
+            "an invalid byte that was never added is not merged into another by folding"
+        );
         // Only the lossy text projection merges them.
         assert_eq!(map.entries().len(), 1);
     }
@@ -1573,7 +1512,7 @@ mod tests {
         assert_eq!(bytes, [&b"User-Agent"[..], b"user-agent", b"USER-AGENT", b"User-Agent"]);
         let values: Vec<&[u8]> = map.iter_key("uSeR-aGeNt").map(|(_, value)| value).collect();
         assert_eq!(values, [&b"a"[..], b"b", b"c", b"d"]);
-        // The entries are keyed by the lower-case form, as before.
+        // The entries are keyed by the lower-case form.
         assert_eq!(map.entries().keys().collect::<Vec<_>>(), ["user-agent"]);
         assert_eq!(map.value_at(0, 2, true), Some(("USER-AGENT", &b"USER-AGENT"[..])));
         assert_eq!(map.value_at(0, 1, false), Some(("user-agent", &b"b"[..])));
@@ -1582,7 +1521,10 @@ mod tests {
         let indexed: Vec<&str> = map.iter_bytes_indexed().map(|value| value.key_text).collect();
         assert_eq!(indexed, spellings, "the text of a key is the stored spelling, borrowed");
         let regex = Regex::new("^user-agent$").unwrap();
-        let matched: Vec<&str> = map.iter_regex(&regex).map(|(key, _)| key).collect();
+        let matched: Vec<&str> = map
+            .iter_regex_bytes_indexed(&regex)
+            .map(|value| value.key_text)
+            .collect();
         assert_eq!(
             matched, spellings,
             "a regex selects on the map key and reports each spelling"
@@ -1842,20 +1784,6 @@ mod tests {
         assert_count(&map, 0);
         map.add("again", "1");
         assert_count(&map, 1);
-    }
-
-    /// The doc example of `collection::map::Map`, before it became internal.
-    #[test]
-    fn doc_map_type() {
-        use crate::{collection::Map, types::RuleVariable};
-
-        let mut map = Map::new(RuleVariable::RequestHeaders);
-        map.add("Content-Type", "application/json");
-        map.add("content-type", "text/html"); // Same key, different case
-
-        // Case-insensitive lookup returns both values
-        let values = map.get("CONTENT-TYPE");
-        assert_eq!(values.len(), 2);
     }
 
     #[test]

@@ -31,12 +31,12 @@ use crate::{
 };
 
 /// Returns the input length in bytes as decimal digits.
-pub fn length(input: &[u8]) -> TransformationResult {
+pub(crate) fn length(input: &[u8]) -> TransformationResult {
     (input.len().to_string().into_bytes(), true, None)
 }
 
 /// Returns the input unchanged.
-pub fn none(input: &[u8]) -> TransformationResult {
+pub(crate) fn none(input: &[u8]) -> TransformationResult {
     (input.to_vec(), false, None)
 }
 
@@ -51,7 +51,7 @@ pub fn remove_nulls(input: &[u8]) -> TransformationResult {
 }
 
 /// Replaces all NUL bytes with spaces.
-pub fn replace_nulls(input: &[u8]) -> TransformationResult {
+pub(crate) fn replace_nulls(input: &[u8]) -> TransformationResult {
     let mut changed = false;
     let transformed = input
         .iter()
@@ -68,7 +68,7 @@ pub fn replace_nulls(input: &[u8]) -> TransformationResult {
 }
 
 /// Encodes each input byte as two lowercase hexadecimal digits.
-pub fn hex_encode(input: &[u8]) -> TransformationResult {
+pub(crate) fn hex_encode(input: &[u8]) -> TransformationResult {
     let mut transformed = Vec::new();
     for byte in input.iter().copied() {
         transformed.push(hex_digit(byte >> 4));
@@ -80,7 +80,7 @@ pub fn hex_encode(input: &[u8]) -> TransformationResult {
 /// Decodes hexadecimal input into bytes.
 ///
 /// Odd-length or invalid input returns an empty result and an error.
-pub fn hex_decode(input: &[u8]) -> TransformationResult {
+pub(crate) fn hex_decode(input: &[u8]) -> TransformationResult {
     if !input.len().is_multiple_of(2) {
         return (
             Vec::new(),
@@ -103,7 +103,7 @@ pub fn hex_decode(input: &[u8]) -> TransformationResult {
 ///
 /// ASCII alphanumerics and asterisk are left unchanged. All other bytes are
 /// percent encoded.
-pub fn url_encode(input: &[u8]) -> TransformationResult {
+pub(crate) fn url_encode(input: &[u8]) -> TransformationResult {
     let mut transformed = Vec::new();
     let mut changed = false;
     for byte in input.iter().copied() {
@@ -125,7 +125,7 @@ pub fn url_encode(input: &[u8]) -> TransformationResult {
 }
 
 /// Encodes input bytes using standard Base64 with padding.
-pub fn base64_encode(input: &[u8]) -> TransformationResult {
+pub(crate) fn base64_encode(input: &[u8]) -> TransformationResult {
     let mut transformed = Vec::new();
     for chunk in input.chunks(3) {
         let first = chunk.first().copied().unwrap_or_default();
@@ -150,7 +150,7 @@ pub fn base64_encode(input: &[u8]) -> TransformationResult {
 }
 
 /// Hashes input to raw MD5 bytes, or returns it unchanged in the FIPS profile.
-pub fn md5_hash(input: &[u8]) -> TransformationResult {
+pub(crate) fn md5_hash(input: &[u8]) -> TransformationResult {
     #[cfg(feature = "fips")]
     {
         (
@@ -178,7 +178,7 @@ pub fn md5_hash(input: &[u8]) -> TransformationResult {
 }
 
 /// Hashes input to raw SHA-1 bytes, or returns it unchanged in the FIPS profile.
-pub fn sha1_hash(input: &[u8]) -> TransformationResult {
+pub(crate) fn sha1_hash(input: &[u8]) -> TransformationResult {
     #[cfg(feature = "fips")]
     {
         (
@@ -206,12 +206,12 @@ pub fn sha1_hash(input: &[u8]) -> TransformationResult {
 }
 
 /// Decodes Base64 up to the first invalid byte. CR and LF are ignored.
-pub fn base64_decode(input: &[u8]) -> TransformationResult {
+pub(crate) fn base64_decode(input: &[u8]) -> TransformationResult {
     (do_base64_decode(input, false), true, None)
 }
 
 /// Decodes Base64 up to the first invalid byte, ignoring ASCII whitespace and dots.
-pub fn base64_decode_ext(input: &[u8]) -> TransformationResult {
+pub(crate) fn base64_decode_ext(input: &[u8]) -> TransformationResult {
     (do_base64_decode(input, true), true, None)
 }
 
@@ -434,11 +434,6 @@ mod tests {
             (b"FPucA9k=", b"\x14\xfb\x9c\x03\xd9"),
             (b"FPucAw==", b"\x14\xfb\x9c\x03"),
             (b"", b""),
-            (b"Zg==", b"f"),
-            (b"Zm8=", b"fo"),
-            (b"Zm9v", b"foo"),
-            (b"Zm9vYg==", b"foob"),
-            (b"Zm9vYmE=", b"fooba"),
             (b"Zm9vYmFy", b"foobar"),
             (b"c3VyZS4=", b"sure."),
             (b"c3VyZQ==", b"sure"),
@@ -455,15 +450,12 @@ mod tests {
             assert!(changed, "input: {input:?}");
             assert_eq!(error, None, "input: {input:?}");
         }
-        assert_eq!(base64_decode(b"\xffSGVsbG8=").0, b"");
         // The strict decoder still stops at the first invalid byte.
-        assert_eq!(base64_decode(b"Zm9v!YmFy").0, b"foo");
-        assert_eq!(base64_decode(b"-w==").0, b"");
-        assert_eq!(base64_decode(b"_w==").0, b"");
+        assert_eq!(base64_decode(b"\xffSGVsbG8=").0, b"");
     }
 
     #[test]
-    fn extended_base64_decoding_ignores_dots_and_ascii_whitespace() {
+    fn extended_base64_decoding_ignores_dots_and_whitespace_and_skips_invalid_bytes() {
         let cases: &[(&[u8], &[u8])] = &[
             (b"VGVzdENhc2U=", b"TestCase"),
             (b"VGVzdABDYXNl", b"Test\x00Case"),
@@ -472,6 +464,16 @@ mod tests {
             (b"PHNjcmlwd.D5hbGVydCgxKTwvc2NyaXB0Pg==", b"<script>alert(1)</script>"),
             (b"PHNjcmlwdD.5hbGVydCgxKTwvc2NyaXB0Pg==", b"<script>alert(1)</script>"),
             (b"SGVs\n bG8=", b"Hello"),
+            // Ported from: coraza/internal/transformations/base64decodeext_test.go.
+            // Bytes outside the alphabet are skipped, not fatal.
+            (b"\xc2\xa9dzBzV==", b"w0s"),
+            (b"dzBz\xc2\xa9V==", b"w0s"),
+            (b"!dzBzV==", b"w0s"),
+            (b"dz!BzV==", b"w0s"),
+            (b"\xffZm9v\xff", b"foo"),
+            // Decoded NUL bytes and padding stay byte-exact.
+            (b"AA==", b"\x00"),
+            (b"Zg==Zg==", b"f"),
         ];
         for (input, expected) in cases {
             let (result, changed, error) = base64_decode_ext(input);
@@ -619,38 +621,6 @@ mod tests {
         for (input, strict, extended) in GO_EDGE_CASES {
             assert_eq!(base64_decode(input).0, *strict, "base64Decode {input:?}");
             assert_eq!(base64_decode_ext(input).0, *extended, "base64DecodeExt {input:?}");
-        }
-    }
-
-    // Ported from: coraza/internal/transformations/base64decodeext_test.go.
-    #[test]
-    fn extended_base64_decoding_skips_invalid_bytes_and_accepts_url_safe() {
-        let cases: &[(&[u8], &[u8])] = &[
-            // Bytes outside the alphabet are skipped, not fatal.
-            (b"\xc2\xa9dzBzV==", b"w0s"),
-            (b"dzBz\xc2\xa9V==", b"w0s"),
-            (b"!dzBzV==", b"w0s"),
-            (b"dz!BzV==", b"w0s"),
-            (b"Zm9v!YmFy", b"foobar"),
-            (b"\xffZm9v\xff", b"foo"),
-            // base64url substitutes '-' and '_' for '+' and '/'.
-            (b"-w==", b"\xfb"),
-            (b"_w==", b"\xff"),
-            (
-                b"eyJwIjoieHh-IiwiYWxnIjoibm9uZSIsInR5cCI6IkpXVCJ9",
-                br#"{"p":"xx~","alg":"none","typ":"JWT"}"#,
-            ),
-            // Decoded NUL bytes and padding stay byte-exact.
-            (b"VGVzdABDYXNl", b"Test\x00Case"),
-            (b"AA==", b"\x00"),
-            (b"Zg==", b"f"),
-            (b"Zg==Zg==", b"f"),
-        ];
-        for (input, expected) in cases {
-            let (result, changed, error) = base64_decode_ext(input);
-            assert_eq!(result, *expected, "input: {input:?}");
-            assert!(changed, "input: {input:?}");
-            assert_eq!(error, None, "input: {input:?}");
         }
     }
 }

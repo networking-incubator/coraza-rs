@@ -348,10 +348,6 @@ pub(crate) struct Outcome {
     pub(crate) collections: Vec<OutcomeCollection>,
 }
 
-// -----------------------------------------------------------------------------
-// JSON helpers
-// -----------------------------------------------------------------------------
-
 /// Returns a JSON object or a descriptive error.
 fn as_object<'a>(value: &'a Value, context: &str) -> Result<&'a Map<String, Value>, DriverError> {
     value
@@ -462,10 +458,6 @@ fn to_i32(value: i64, context: &str) -> Result<i32, DriverError> {
     i32::try_from(value).map_err(|error| DriverError::Load(format!("{context} is out of range: {error}")))
 }
 
-// -----------------------------------------------------------------------------
-// Path and hash helpers
-// -----------------------------------------------------------------------------
-
 /// Rejects absolute paths and parent traversal in workload references.
 fn relative_path(text: &str, context: &str) -> Result<PathBuf, DriverError> {
     if text.is_empty() {
@@ -506,10 +498,6 @@ fn is_sha256(text: &str) -> bool {
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
-
-// -----------------------------------------------------------------------------
-// Byte resolution
-// -----------------------------------------------------------------------------
 
 /// Resolved bytes and, when a fixture file was read, that file's SHA-256.
 struct ResolvedBytes {
@@ -619,10 +607,6 @@ fn track_fixture(hash: Option<String>, first: &mut Option<String>) {
         *first = hash;
     }
 }
-
-// -----------------------------------------------------------------------------
-// Case parsing
-// -----------------------------------------------------------------------------
 
 /// Parses and validates one case file against the repository schema subset.
 pub(crate) fn parse_case_bytes(source: &[u8], corpus_root: &Path) -> Result<Case, DriverError> {
@@ -1322,10 +1306,6 @@ fn check_fixture_sha(
     Ok(())
 }
 
-// -----------------------------------------------------------------------------
-// Workload loading
-// -----------------------------------------------------------------------------
-
 /// Reads the manifest, verifies every case hash and compiles every policy once.
 pub(crate) fn load_workload(root: &Path) -> Result<Workload, DriverError> {
     let manifest_path = root.join("manifest.json");
@@ -1418,10 +1398,6 @@ fn compile_policy(sec_lang: &str, case_id: &str) -> Result<Waf, DriverError> {
         .into_waf()
         .map_err(|error| DriverError::Policy(format!("case {case_id}: {error}")))
 }
-
-// -----------------------------------------------------------------------------
-// Lifecycle
-// -----------------------------------------------------------------------------
 
 /// Runs one case through the public transaction lifecycle.
 pub(crate) fn run_case(prepared: &PreparedCase) -> Result<Outcome, DriverError> {
@@ -1638,10 +1614,6 @@ fn read_collections(
     Ok(collections)
 }
 
-// -----------------------------------------------------------------------------
-// Timing
-// -----------------------------------------------------------------------------
-
 /// Parses and bounds the `--iterations` value.
 pub(crate) fn parse_iterations(text: &str) -> Result<usize, DriverError> {
     let iterations = text
@@ -1747,10 +1719,6 @@ pub(crate) fn write_timing_document(path: &Path, document: &Value) -> Result<(),
         .map_err(|error| DriverError::Load(format!("cannot replace {}: {error}", path.display())))?;
     Ok(())
 }
-
-// -----------------------------------------------------------------------------
-// Comparison
-// -----------------------------------------------------------------------------
 
 /// Compares an observed outcome with the case's expected block.
 pub(crate) fn compare_expected(case: &Case, outcome: &Outcome) -> Result<(), DriverError> {
@@ -1916,10 +1884,6 @@ fn compare_collections(case: &Case, outcome: &Outcome) -> Result<(), DriverError
     Ok(())
 }
 
-// -----------------------------------------------------------------------------
-// Language-neutral outcome document
-// -----------------------------------------------------------------------------
-
 /// Builds the NDJSON outcome object shared with the Go driver.
 ///
 /// Byte values are standard base64 so arbitrary bytes survive JSON. Rule
@@ -1947,8 +1911,6 @@ pub(crate) fn outcome_document(case: &Case, outcome: &Outcome) -> Value {
             })
         })
         .collect::<Vec<_>>();
-    // `read_captures` already drops empty slots: the Go transaction seeds TX 0..10 with
-    // empty strings and cannot tell an empty slot from an explicitly cleared capture.
     let captures = outcome
         .captures
         .iter()

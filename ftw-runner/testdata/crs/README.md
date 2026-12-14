@@ -51,20 +51,8 @@ The runner is invoked with the inventory of this CRS revision:
 
 ## Result
 
-The suite loads 681 rules from 336 files and runs 5328 test cases in 5334
-stages. It is not expected to pass completely: the raw CRS expectations are
-written for Apache.
-
-| CRS revision | Test cases | Passed | Failed |
-| --- | --- | --- | --- |
-| v4.30.0 (previous pin) | 5231 | 5215 | 16 |
-| v4.31.0 (current pin) | 5328 | 5312 | 16 |
-
-The v4.31.0 run fails the same 16 tests as v4.30.0. The v4.30.0 row was
-reproduced on this revision with the script as it was before the bump (CRS
-v4.30.0 has no `tests/regression/plugins` directory, so the current script
-rejects it), so the difference comes from the CRS bump. The v4.31.0 failure set
-is:
+The suite is not expected to pass completely: the raw CRS expectations are
+written for Apache. Of the 5328 test cases, 5312 pass and these 16 fail:
 
 ```
 920100-5 920100-8 920270-4 920274-1 920280-3 920290-1 920290-4 920430-3

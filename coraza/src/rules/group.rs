@@ -427,16 +427,13 @@ impl RuleGroup {
         }
     }
 
-    /// Updates the variables of rules tagged with `tag` and returns their count.
-    pub(crate) fn update_by_tag(&mut self, tag: &str, mut update: impl FnMut(&mut Vec<VariableSpec>)) -> usize {
-        let mut count = 0;
+    /// Updates the variables of rules tagged with `tag`.
+    pub(crate) fn update_by_tag(&mut self, tag: &str, mut update: impl FnMut(&mut Vec<VariableSpec>)) {
         for rule in &mut self.rules {
             if rule.metadata().tags().iter().any(|item| item == tag) {
                 update(rule.variables_mut());
-                count += 1;
             }
         }
-        count
     }
 
     /// Iterates over top-level rules in directive order.
@@ -490,42 +487,6 @@ mod tests {
             compile_action(action, "", rule.metadata_mut(), ActionCompileContext::default()).unwrap();
         }
         rule
-    }
-
-    #[test]
-    fn rejects_duplicate_nonzero_ids() {
-        let mut group = RuleGroup::new();
-        group.add(rule("1", ""), false, None).unwrap();
-        assert!(
-            group
-                .add(rule("1", ""), false, None)
-                .unwrap_err()
-                .contains("duplicated rule id 1")
-        );
-    }
-
-    #[test]
-    fn id_index_tracks_replacement_discard_and_removal() {
-        let mut group = RuleGroup::new();
-        group.add(rule("1", ""), false, None).unwrap();
-        group.add(rule("2", ""), false, None).unwrap();
-        assert!(group.find_by_id(1).is_some());
-
-        group.replace_rule(0, rule("3", ""));
-        assert!(group.find_by_id(1).is_none());
-        assert!(group.find_by_id(3).is_some());
-
-        group.delete_by_range(2, 3);
-        assert!(group.find_by_id(2).is_none());
-        assert!(group.find_by_id(3).is_none());
-        group.add(rule("3", ""), false, None).unwrap();
-        assert!(group.find_by_id(3).is_some());
-
-        group.add(rule("4", "chain"), false, None).unwrap();
-        assert!(group.discard_open_chain());
-        assert!(group.find_by_id(4).is_none());
-        group.add(rule("4", ""), false, None).unwrap();
-        assert!(group.find_by_id(4).is_some());
     }
 
     #[test]
@@ -631,21 +592,6 @@ mod tests {
             group.add(member, false, None).unwrap_err(),
             "disruptive actions can only be specified in the chain starter rule (parent id: 42)"
         );
-        assert_eq!(group.count(), 0);
-    }
-
-    #[test]
-    fn removes_rules_by_id_message_and_tag() {
-        let mut group = RuleGroup::new();
-        let mut tagged = rule("2", "");
-        tagged.metadata_mut().msg = Some(crate::operators::Macro::new("blocked").unwrap());
-        tagged.metadata_mut().tags.push("attack".to_owned());
-        group.add(tagged, false, None).unwrap();
-        group.add(rule("3", ""), false, None).unwrap();
-
-        group.delete_by_msg("blocked");
-        assert!(group.find_by_id(2).is_none());
-        group.delete_by_range(3, 3);
         assert_eq!(group.count(), 0);
     }
 

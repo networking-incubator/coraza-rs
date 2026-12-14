@@ -65,14 +65,6 @@ fn canonical_net(net: IpNet) -> IpNet {
 /// Can match individual IPs or IP ranges. Automatically adds appropriate subnet masks
 /// (/32 for IPv4, /128 for IPv6) when not specified. Unparsable entries are ignored, as Go's
 /// `newIPMatch` ignores them, so an argument with no valid entry matches nothing.
-///
-/// # Arguments
-///
-/// Comma-separated list of IP addresses with optional CIDR blocks (e.g., "192.168.1.0/24, 10.0.0.1").
-///
-/// # Returns
-///
-/// `true` if the input IP address matches any of the provided IPs or ranges, `false` otherwise.
 #[derive(Debug, Clone)]
 pub struct IpMatch {
     /// List of IP networks (CIDR blocks) to match against
@@ -84,10 +76,6 @@ impl IpMatch {
     ///
     /// `10.0.0.0/100` alone yields an operator that matches nothing rather than an error, which
     /// is what Go's `newIPMatch` does when `net.ParseCIDR` rejects an entry.
-    ///
-    /// # Arguments
-    ///
-    /// * `ips` - Comma-separated list of IP addresses with optional CIDR notation
     pub fn new(ips: &str) -> Self {
         let mut subnets = Vec::new();
 
@@ -97,12 +85,9 @@ impl IpMatch {
                 continue;
             }
 
-            // Auto-add CIDR suffix if not present
             let ip_with_cidr = if ip_str.contains(':') && !ip_str.contains('/') {
-                // IPv6 without CIDR - add /128
                 format!("{ip_str}/128")
             } else if ip_str.contains('.') && !ip_str.contains('/') {
-                // IPv4 without CIDR - add /32
                 format!("{ip_str}/32")
             } else {
                 ip_str.to_owned()
@@ -123,7 +108,6 @@ impl Operator for IpMatch {
             return false;
         };
 
-        // Check if the IP is contained in any of the configured subnets
         for subnet in &self.subnets {
             if subnet.contains(&ip) {
                 return true;
@@ -135,11 +119,7 @@ impl Operator for IpMatch {
 }
 
 /// Creates a new `ipMatch` operator.
-///
-/// # Arguments
-///
-/// * `ips` - Comma-separated list of IP addresses with optional CIDR blocks
-pub fn ip_match(ips: &str) -> IpMatch {
+pub(crate) fn ip_match(ips: &str) -> IpMatch {
     IpMatch::new(ips)
 }
 
@@ -163,7 +143,7 @@ impl Operator for IpMatchFromDataset {
 /// # Errors
 ///
 /// If `datasets` has no dataset `name`, or an empty one.
-pub fn ip_match_from_dataset(name: &str, datasets: &Datasets) -> Result<IpMatchFromDataset, String> {
+pub(crate) fn ip_match_from_dataset(name: &str, datasets: &Datasets) -> Result<IpMatchFromDataset, String> {
     let items = datasets
         .get(name)
         .filter(|items| !items.is_empty())
@@ -189,10 +169,6 @@ pub fn ip_match_from_dataset(name: &str, datasets: &Datasets) -> Result<IpMatchF
 /// # Specific IPs
 /// 203.0.113.42, 203.0.113.43
 /// ```
-///
-/// # Arguments
-///
-/// File path to load IP addresses from.
 #[derive(Debug, Clone)]
 pub struct IpMatchFromFile {
     /// List of IP networks (CIDR blocks) loaded from file
@@ -202,22 +178,8 @@ pub struct IpMatchFromFile {
 impl IpMatchFromFile {
     /// Creates a new `IpMatchFromFile` operator by loading IPs from a file.
     ///
-    /// # Arguments
-    ///
-    /// * `file_path` - Path to a file containing comma-separated IP addresses or CIDR blocks; relative paths use the
-    ///   working directory
-    ///
-    /// # Returns
-    ///
-    /// `Ok(IpMatchFromFile)` if the file was read, even when it holds no valid entry (which
-    /// matches nothing, as in Go), `Err` if the file could not be read.
-    ///
-    /// # File Format
-    ///
-    /// - Comma-separated IP addresses or CIDR blocks
-    /// - Empty lines are ignored
-    /// - Lines starting with `#` are treated as comments and ignored
-    /// - Invalid IP addresses are silently skipped
+    /// Relative paths use the working directory. An entry that does not parse is skipped, so a file that is read
+    /// but holds no valid entry yields an operator that matches nothing, as in Go.
     ///
     /// # Errors
     ///
@@ -241,7 +203,6 @@ impl IpMatchFromFile {
         for line in content.lines() {
             let line = line.trim();
 
-            // Skip empty lines and comments
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
@@ -259,34 +220,18 @@ impl IpMatchFromFile {
 
 impl Operator for IpMatchFromFile {
     fn evaluate(&self, _tx: &Transaction, input: &[u8], _out: &mut Outputs) -> bool {
-        // Parse input IP address
         let Some(ip) = parse_input(input) else {
             return false;
         };
 
-        // Check if IP is in any of the subnets
         self.subnets.iter().any(|subnet| subnet.contains(&ip))
     }
-}
-
-/// Creates a new `@ipMatchFromFile` operator.
-///
-/// # Arguments
-///
-/// * `file_path` - Path to a file containing comma-separated IP addresses or CIDR blocks; relative paths use the
-///   working directory
-///
-/// # Errors
-///
-/// Returns an error when the file cannot be read or contains no valid addresses.
-pub fn ip_match_from_file(file_path: impl AsRef<Path>) -> Result<IpMatchFromFile, String> {
-    IpMatchFromFile::new(file_path)
 }
 
 #[cfg(test)]
 #[expect(clippy::unwrap_used, reason = "operator tests use fixed valid inputs")]
 mod tests {
-    use super::{Datasets, Operator as _, Outputs, ip_match, ip_match_from_dataset, ip_match_from_file};
+    use super::{Datasets, IpMatchFromFile, Operator as _, Outputs, ip_match, ip_match_from_dataset};
     use crate::transaction::Transaction;
 
     #[test]
@@ -321,19 +266,19 @@ mod tests {
 
         let mixed = dir.path().join("mixed.dat");
         std::fs::write(&mixed, "192.168.1.0/24\n10.0.0.0/100\nnot-an-ip\n").unwrap();
-        let operator = ip_match_from_file(&mixed).unwrap();
+        let operator = IpMatchFromFile::new(&mixed).unwrap();
         assert!(operator.evaluate(&tx, b"192.168.1.10", &mut Outputs::default()));
         assert!(!operator.evaluate(&tx, b"10.10.10.11", &mut Outputs::default()));
 
         let invalid = dir.path().join("invalid.dat");
         std::fs::write(&invalid, "10.0.0.0/100\n").unwrap();
         assert!(
-            !ip_match_from_file(&invalid)
+            !IpMatchFromFile::new(&invalid)
                 .unwrap()
                 .evaluate(&tx, b"10.10.10.11", &mut Outputs::default())
         );
 
-        assert!(ip_match_from_file(dir.path().join("missing.dat")).is_err());
+        assert!(IpMatchFromFile::new(dir.path().join("missing.dat")).is_err());
     }
 
     #[test]
@@ -349,7 +294,7 @@ mod tests {
              2001:db8::1 , 2001:db8::2\n",
         )
         .unwrap();
-        let operator = ip_match_from_file(&path).unwrap();
+        let operator = IpMatchFromFile::new(&path).unwrap();
 
         for ip in [
             b"192.0.2.1".as_slice(),

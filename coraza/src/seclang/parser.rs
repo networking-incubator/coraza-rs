@@ -236,8 +236,7 @@ struct ParserState {
 /// [`Memory`](crate::rule_data::Memory), because a non-filesystem source has no
 /// directory to probe; the embedder is then responsible for rejecting a
 /// directory its runtime cannot write. The default
-/// [`FileSystem`](crate::rule_data::FileSystem) source keeps probing exactly as
-/// before.
+/// [`FileSystem`](crate::rule_data::FileSystem) source probes.
 ///
 /// # Example
 ///
@@ -338,7 +337,7 @@ impl Parser {
             state: ParserState::default(),
             include_count: 0,
             included_files: 0,
-            waf_config: WafConfig::new(),
+            waf_config: WafConfig::default(),
             rules: RuleGroup::new(),
             default_actions: DefaultActions::default(),
             datasets: Datasets::new(),
@@ -364,8 +363,7 @@ impl Parser {
     /// Stop parsing once more than `limit` rule compilations have been attempted.
     ///
     /// The count includes failed compilations and chain members. Exceeding the limit is an ordinary
-    /// [`ParseError`] naming it; the default is unlimited, so native parsing is
-    /// unchanged.
+    /// [`ParseError`] naming it; the default is unlimited.
     #[must_use]
     pub fn with_rule_limit(mut self, limit: usize) -> Self {
         self.rule_limit = Some(limit);
@@ -592,23 +590,10 @@ impl Parser {
 
     /// Parse directives from a string.
     ///
-    /// # Arguments
-    ///
-    /// * `data` - `SecLang` directive text
-    ///
-    /// # Returns
-    ///
-    /// Ok(()) if all directives parsed successfully, Err otherwise
-    ///
     /// # Errors
     ///
-    /// Returns an error with the directive location if parsing or compilation fails.
-    ///
-    /// A top-level parse through a non-filesystem
-    /// [`RuleData`](crate::rule_data::RuleData) source reads at most 1024
-    /// included files, including the entry file; files read by
-    /// `@pmFromFile`, `@ipMatchFromFile` and `@validateSchema` come on top of
-    /// that. The default filesystem source has no such limit.
+    /// Returns an error with the directive location if parsing or compilation fails. The include budget described
+    /// on [`Parser::from_file`] applies to the files that `data` includes.
     ///
     /// # Example
     ///
@@ -631,15 +616,7 @@ impl Parser {
         result
     }
 
-    /// Parse directives from a file.
-    ///
-    /// # Arguments
-    ///
-    /// * `path` - Path to `SecLang` configuration file or glob pattern
-    ///
-    /// # Returns
-    ///
-    /// Ok(()) if file parsed successfully, Err otherwise
+    /// Parse directives from a file, or from each file a glob pattern matches.
     ///
     /// # Errors
     ///
@@ -651,13 +628,6 @@ impl Parser {
     /// included files, including the entry file; files read by
     /// `@pmFromFile`, `@ipMatchFromFile` and `@validateSchema` come on top of
     /// that. The default filesystem source has no such limit.
-    ///
-    /// # Features
-    ///
-    /// - Supports glob patterns like `/path/to/rules/*.conf`
-    /// - Handles relative paths (resolved from current directory)
-    /// - Handles absolute paths
-    /// - Tracks current directory for nested includes
     ///
     /// # Example
     ///
@@ -707,8 +677,7 @@ impl Parser {
             vec![pattern_path]
         };
 
-        // The budget bounds a memory-backed source; native disk parsing keeps
-        // reading as many files as it always has.
+        // The budget bounds a memory-backed source; a filesystem source is not budgeted.
         let budgeted = self.rule_data.as_file_system().is_none();
         for file in files {
             if budgeted && self.included_files >= MAX_INCLUDED_FILES {
@@ -736,13 +705,7 @@ impl Parser {
         Ok(())
     }
 
-    /// Internal string parsing implementation
-    ///
-    /// Handles:
-    /// - Line continuations (`\` at end of line)
-    /// - Comments (`#` at start of line)
-    /// - Multi-line backtick blocks (for `SecDataset`)
-    /// - Directive dispatch
+    /// Parse the directives of `data` one at a time, as the module doc describes.
     fn parse_string(&mut self, data: &str) -> ParseResult<()> {
         let mut input = data;
         loop {
@@ -827,23 +790,18 @@ impl Parser {
             return Err(self.error("empty directive".to_owned()));
         }
 
-        // Extract directive name and options
-        // Format: "DirectiveName options..."
         let (directive_name, mut opts) = match line.split_once(' ') {
             Some((name, rest)) => (name, rest.to_owned()),
             None => (line, String::new()),
         };
 
-        // Convert directive name to lowercase (case-insensitive)
         let directive_lower = directive_name.to_lowercase();
 
-        // Remove surrounding quotes if present
         if opts.len() >= 2 && opts.starts_with('"') && opts.ends_with('"') {
             opts.remove(0);
             opts.truncate(opts.len() - 1);
         }
 
-        // Special case: Include directive (handled separately due to recursion)
         if directive_lower == "include" {
             if self.include_count >= MAX_INCLUDE_RECURSION {
                 return Err(self.budget_error(format!("include nesting exceeds {MAX_INCLUDE_RECURSION} levels")));
@@ -1077,11 +1035,7 @@ fn directive_handler(name: &str) -> Option<Directive> {
     Some(directive)
 }
 
-// ============================================================================
-// Directive Implementations
-// ============================================================================
-
-/// Helper function to parse boolean values (On/Off)
+/// `On` or `Off`, any case.
 fn parse_boolean(value: &str) -> Result<bool, String> {
     match value.to_lowercase().as_str() {
         "on" => Ok(true),
@@ -1520,7 +1474,6 @@ fn directive_sec_arguments_limit(options: &mut DirectiveOptions<'_>) -> Result<(
         .parse::<usize>()
         .map_err(|e| format!("invalid arguments limit: {e}"))?;
 
-    // Validate limit is > 0
     if limit == 0 {
         return Err("arguments limit must be greater than 0".to_owned());
     }
@@ -1809,20 +1762,6 @@ mod tests {
     }
 
     #[test]
-    fn test_parser_new() {
-        let parser = Parser::new();
-        assert_eq!(parser.state.current_line, 0);
-        assert_eq!(parser.include_count, 0);
-        assert_eq!(parser.included_files, 0);
-    }
-
-    #[test]
-    fn test_parse_empty_string() {
-        let mut parser = Parser::new();
-        assert!(parser.from_string("").is_ok());
-    }
-
-    #[test]
     fn rule_observer_sees_only_top_level_rules_in_source_order() {
         let ids = Arc::new(Mutex::new(Vec::new()));
         let observed_ids = Arc::clone(&ids);
@@ -1901,7 +1840,8 @@ mod tests {
             .from_string("SecAction \"id:1,pass\"\nSecAction \"id:1,pass\"")
             .unwrap_err();
 
-        assert!(error.message.contains("duplicated rule id 1"));
+        assert_eq!(error.line, 2);
+        assert!(error.message.contains("duplicated rule id 1"), "{error:?}");
         assert_eq!(*ids.lock().unwrap(), [1]);
     }
 
@@ -2145,19 +2085,6 @@ SecRule ARGS:q "@rx \"q\"" "id:3,phase:1,pass""#,
     }
 
     #[test]
-    fn changing_case_sensitive_args_keys_after_rules_fails_into_waf() {
-        let mut parser = Parser::new();
-        parser
-            .from_string("SecRule ARGS:password \"@contains secret\" \"id:1,phase:1,deny\"")
-            .unwrap();
-        parser.config_mut().case_sensitive_args_keys = true;
-
-        let error = parser.into_waf().unwrap_err();
-
-        assert!(error.to_string().contains("case_sensitive_args_keys"));
-    }
-
-    #[test]
     fn changing_case_sensitive_args_keys_between_rules_is_rejected() {
         let mut parser = Parser::new();
         parser
@@ -2171,7 +2098,8 @@ SecRule ARGS:q "@rx \"q\"" "id:3,phase:1,pass""#,
 
         assert!(error.to_string().contains("case_sensitive_args_keys"));
         assert_eq!(parser.rule_count(), 1);
-        assert!(parser.into_waf().is_err());
+        let error = parser.into_waf().unwrap_err();
+        assert!(error.to_string().contains("case_sensitive_args_keys"));
     }
 
     #[test]
@@ -2269,32 +2197,6 @@ SecRule ARGS:q "@rx \"q\"" "id:3,phase:1,pass""#,
     }
 
     #[test]
-    fn test_parse_comment_only() {
-        let mut parser = Parser::new();
-        assert!(parser.from_string("# This is a comment").is_ok());
-    }
-
-    #[test]
-    fn test_parse_multiple_comments() {
-        let mut parser = Parser::new();
-        let input = "
-# Comment 1
-# Comment 2
-  # Indented comment
-";
-        assert!(parser.from_string(input).is_ok());
-    }
-
-    #[test]
-    fn test_parse_directive_case_insensitive() {
-        let mut parser = Parser::new();
-        assert!(parser.from_string("SecRuleEngine On").is_ok());
-        assert!(parser.from_string("secruleengine On").is_ok());
-        assert!(parser.from_string("SECRULEENGINE On").is_ok());
-        assert!(parser.from_string("sEcRuLeEnGiNe On").is_ok());
-    }
-
-    #[test]
     fn test_parse_unknown_directive() {
         let mut parser = Parser::new();
         let result = parser.from_string("UnknownDirective foo");
@@ -2302,28 +2204,6 @@ SecRule ARGS:q "@rx \"q\"" "id:3,phase:1,pass""#,
         let err = result.unwrap_err();
         assert!(err.message.contains("unknown directive"));
         assert!(err.message.contains("UnknownDirective"));
-    }
-
-    #[test]
-    fn test_parse_line_continuation() {
-        let mut parser = Parser::new();
-        let input = r"
-SecRuleEngine \
-On
-";
-        assert!(parser.from_string(input).is_ok());
-    }
-
-    #[test]
-    fn test_parse_multiple_line_continuations() {
-        let mut parser = Parser::new();
-        let input = r"
-SecRuleEngine \
-\
-\
-On
-";
-        assert!(parser.from_string(input).is_ok());
     }
 
     #[test]
@@ -2389,46 +2269,11 @@ On
     #[test]
     fn line_accounting_stays_linear_in_the_directive_text() {
         // The consumed prefix is found by length, so line accounting is linear in the
-        // directive text. Comparing the whole remaining text per directive made this
-        // quadratic: 200k cheap directives took seconds natively and minutes per VM.
+        // directive text.
         let text = "SecRuleEngine On\n".repeat(200_000);
         let mut parser = Parser::new();
         parser.from_string(&text).unwrap();
         assert_eq!(parser.total_rule_count(), 0, "no directive compiles a rule");
-    }
-
-    #[test]
-    fn test_parse_directive_with_quotes() {
-        let mut parser = Parser::new();
-        // Quotes around options should be removed
-        assert!(parser.from_string("SecRuleEngine \"On\"").is_ok());
-    }
-
-    #[test]
-    fn test_sec_rule_engine_valid_values() {
-        let mut parser = Parser::new();
-        assert!(parser.from_string("SecRuleEngine On").is_ok());
-        assert!(parser.from_string("SecRuleEngine Off").is_ok());
-        assert!(parser.from_string("SecRuleEngine DetectionOnly").is_ok());
-    }
-
-    #[test]
-    fn test_sec_rule_engine_invalid_value() {
-        let mut parser = Parser::new();
-        let result = parser.from_string("SecRuleEngine Invalid");
-        assert!(result.is_err());
-        let err = result.unwrap_err();
-        // Error message should indicate invalid value
-        assert!(err.message.to_lowercase().contains("invalid"));
-    }
-
-    #[test]
-    fn test_sec_rule_engine_no_argument() {
-        let mut parser = Parser::new();
-        let result = parser.from_string("SecRuleEngine");
-        assert!(result.is_err());
-        let err = result.unwrap_err();
-        assert!(err.message.contains("requires an argument"));
     }
 
     #[test]
@@ -2442,302 +2287,133 @@ UnknownDirective
         let result = parser.from_string(input);
         assert!(result.is_err());
         let err = result.unwrap_err();
-        assert_eq!(err.line, 4); // Comment is line 2, SecRuleEngine is line 3, Unknown is line 4
-    }
-
-    // ========================================================================
-    // SecRequestBodyAccess Tests
-    // ========================================================================
-
-    #[test]
-    fn test_sec_request_body_access_on() {
-        let mut parser = Parser::new();
-        assert!(parser.from_string("SecRequestBodyAccess On").is_ok());
-        assert!(parser.config().request_body_access);
+        assert_eq!(err.line, 4);
     }
 
     #[test]
-    fn test_sec_request_body_access_off() {
-        let mut parser = Parser::new();
-        assert!(parser.from_string("SecRequestBodyAccess Off").is_ok());
-        assert!(!parser.config().request_body_access);
-    }
+    fn config_directives_update_the_configuration() {
+        /// Whether a configuration holds what the directive sets.
+        type Updated = fn(&WafConfig) -> bool;
 
-    #[test]
-    fn test_sec_request_body_access_case_insensitive() {
-        let mut parser = Parser::new();
-        assert!(parser.from_string("SecRequestBodyAccess ON").is_ok());
-        assert!(parser.config().request_body_access);
-    }
+        let upload_directive = format!("SecUploadDir {}", std::env::temp_dir().display());
+        let accepted: &[(&str, Updated)] = &[
+            ("SecRuleEngine On", |c| c.rule_engine == RuleEngineStatus::On),
+            // Directive names and values are case-insensitive, and an argument may be quoted.
+            ("secruleengine On", |c| c.rule_engine == RuleEngineStatus::On),
+            ("SECRULEENGINE On", |c| c.rule_engine == RuleEngineStatus::On),
+            ("sEcRuLeEnGiNe On", |c| c.rule_engine == RuleEngineStatus::On),
+            ("SecRuleEngine \"On\"", |c| c.rule_engine == RuleEngineStatus::On),
+            ("SecRuleEngine Off", |c| c.rule_engine == RuleEngineStatus::Off),
+            ("SecRuleEngine DetectionOnly", |c| {
+                c.rule_engine == RuleEngineStatus::DetectionOnly
+            }),
+            ("SecRequestBodyAccess On", |c| c.request_body_access),
+            ("SecRequestBodyAccess Off", |c| !c.request_body_access),
+            ("SecRequestBodyAccess ON", |c| c.request_body_access),
+            ("SecResponseBodyAccess On", |c| c.response_body_access),
+            ("SecResponseBodyAccess Off", |c| !c.response_body_access),
+            ("SecRequestBodyLimit 1024", |c| c.request_body_limit == 1024),
+            ("SecRequestBodyLimit 134217728", |c| c.request_body_limit == 134_217_728),
+            ("SecRequestBodyLimitAction Reject", |c| {
+                c.request_body_limit_action == BodyLimitAction::Reject
+            }),
+            ("SecRequestBodyLimitAction ProcessPartial", |c| {
+                c.request_body_limit_action == BodyLimitAction::ProcessPartial
+            }),
+            ("SecRequestBodyLimitAction REJECT", |c| {
+                c.request_body_limit_action == BodyLimitAction::Reject
+            }),
+            ("SecWebAppId myapp", |c| c.web_app_id == "myapp"),
+            ("SecWebAppId my application", |c| c.web_app_id == "my application"),
+            ("SecComponentSignature \"OWASP_CRS/4.0.0\"", |c| {
+                c.component_names == ["OWASP_CRS/4.0.0"]
+            }),
+            (
+                "SecComponentSignature \"Component1\"\nSecComponentSignature \"Component2\"",
+                |c| c.component_names == ["Component1", "Component2"],
+            ),
+            ("SecServerSignature \"Apache/2.4.0\"", |c| {
+                c.server_signature == "Apache/2.4.0"
+            }),
+            ("SecSensorID sensor-01", |c| c.sensor_id == "sensor-01"),
+            ("SecResponseBodyLimit 524288", |c| c.response_body_limit == 524_288),
+            ("SecResponseBodyLimitAction ProcessPartial", |c| {
+                c.response_body_limit_action == BodyLimitAction::ProcessPartial
+            }),
+            ("SecRequestBodyInMemoryLimit 131072", |c| {
+                c.request_body_in_memory_limit == 131_072
+            }),
+            ("SecRequestBodyNoFilesLimit 65536", |c| {
+                c.request_body_no_files_limit == 65536
+            }),
+            ("SecArgumentsLimit 500", |c| c.argument_limit == 500),
+            (&upload_directive, |c| {
+                c.upload_dir == std::env::temp_dir().to_string_lossy()
+            }),
+            ("SecUploadFileLimit 50", |c| c.upload_file_limit == 50),
+            ("SecUploadFileMode 0644", |c| c.upload_file_mode == 0o644),
+            ("SecUploadKeepFiles On", |c| c.upload_keep_files == UploadKeepFiles::On),
+            ("SecUploadKeepFiles off", |c| {
+                c.upload_keep_files == UploadKeepFiles::Off
+            }),
+            ("SecUploadKeepFiles RelevantOnly", |c| {
+                c.upload_keep_files == UploadKeepFiles::RelevantOnly
+            }),
+            ("SecAuditEngine On", |c| c.audit_engine == AuditEngineStatus::On),
+            ("SecAuditEngine Off", |c| c.audit_engine == AuditEngineStatus::Off),
+            ("SecAuditEngine RelevantOnly", |c| {
+                c.audit_engine == AuditEngineStatus::RelevantOnly
+            }),
+            ("SecAuditLog /var/log/coraza/audit.log", |c| {
+                c.audit_log == "/var/log/coraza/audit.log"
+            }),
+            ("SecDataDir /var/cache/coraza", |c| c.data_dir == "/var/cache/coraza"),
+            ("SecCollectionTimeout 7200", |c| c.collection_timeout == 7200),
+        ];
 
-    #[test]
-    fn test_sec_request_body_access_invalid() {
-        let mut parser = Parser::new();
-        let result = parser.from_string("SecRequestBodyAccess Invalid");
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_sec_request_body_access_no_argument() {
-        let mut parser = Parser::new();
-        let result = parser.from_string("SecRequestBodyAccess");
-        assert!(result.is_err());
-    }
-
-    // ========================================================================
-    // SecResponseBodyAccess Tests
-    // ========================================================================
-
-    #[test]
-    fn test_sec_response_body_access_on() {
-        let mut parser = Parser::new();
-        assert!(parser.from_string("SecResponseBodyAccess On").is_ok());
-        assert!(parser.config().response_body_access);
-    }
-
-    #[test]
-    fn test_sec_response_body_access_off() {
-        let mut parser = Parser::new();
-        assert!(parser.from_string("SecResponseBodyAccess Off").is_ok());
-        assert!(!parser.config().response_body_access);
-    }
-
-    // ========================================================================
-    // SecRequestBodyLimit Tests
-    // ========================================================================
-
-    #[test]
-    fn test_sec_request_body_limit_valid() {
-        let mut parser = Parser::new();
-        assert!(parser.from_string("SecRequestBodyLimit 1024").is_ok());
-        assert_eq!(parser.config().request_body_limit, 1024);
-    }
-
-    #[test]
-    fn test_sec_request_body_limit_large() {
-        let mut parser = Parser::new();
-        assert!(parser.from_string("SecRequestBodyLimit 134217728").is_ok());
-        assert_eq!(parser.config().request_body_limit, 134_217_728);
-    }
-
-    #[test]
-    fn test_sec_request_body_limit_invalid() {
-        let mut parser = Parser::new();
-        let result = parser.from_string("SecRequestBodyLimit abc");
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_sec_request_body_limit_no_argument() {
-        let mut parser = Parser::new();
-        let result = parser.from_string("SecRequestBodyLimit");
-        assert!(result.is_err());
-    }
-
-    // ========================================================================
-    // SecRequestBodyLimitAction Tests
-    // ========================================================================
-
-    #[test]
-    fn test_sec_request_body_limit_action_reject() {
-        let mut parser = Parser::new();
-        assert!(parser.from_string("SecRequestBodyLimitAction Reject").is_ok());
-        assert_eq!(parser.config().request_body_limit_action, BodyLimitAction::Reject);
-    }
-
-    #[test]
-    fn test_sec_request_body_limit_action_process_partial() {
-        let mut parser = Parser::new();
-        assert!(parser.from_string("SecRequestBodyLimitAction ProcessPartial").is_ok());
-        assert_eq!(
-            parser.config().request_body_limit_action,
-            BodyLimitAction::ProcessPartial
-        );
-    }
-
-    #[test]
-    fn test_sec_request_body_limit_action_case_insensitive() {
-        let mut parser = Parser::new();
-        assert!(parser.from_string("SecRequestBodyLimitAction REJECT").is_ok());
-        assert_eq!(parser.config().request_body_limit_action, BodyLimitAction::Reject);
-    }
-
-    #[test]
-    fn test_sec_request_body_limit_action_invalid() {
-        let mut parser = Parser::new();
-        let result = parser.from_string("SecRequestBodyLimitAction Invalid");
-        assert!(result.is_err());
-    }
-
-    // ========================================================================
-    // SecDebugLogLevel Tests
-    // ========================================================================
-
-    #[test]
-    fn test_sec_debug_log_level_valid_range() {
-        let mut parser = Parser::new();
-        for level in 0..=9 {
-            let directive = format!("SecDebugLogLevel {level}");
-            assert!(parser.from_string(&directive).is_ok());
-            assert_eq!(parser.config().debug_log_level, level);
+        for (directive, updated) in accepted {
+            let mut parser = Parser::new();
+            let result = parser.from_string(directive);
+            assert!(result.is_ok(), "{directive}: {result:?}");
+            assert!(updated(parser.config()), "{directive}: {:?}", parser.config());
         }
     }
 
     #[test]
-    fn test_sec_debug_log_level_out_of_range() {
+    fn debug_log_level_accepts_zero_to_nine() {
         let mut parser = Parser::new();
-        let result = parser.from_string("SecDebugLogLevel 10");
-        assert!(result.is_err());
+        for level in 0..=9 {
+            let directive = format!("SecDebugLogLevel {level}");
+            assert!(parser.from_string(&directive).is_ok(), "{directive}");
+            assert_eq!(parser.config().debug_log_level, level, "{directive}");
+        }
     }
 
     #[test]
-    fn test_sec_debug_log_level_invalid() {
-        let mut parser = Parser::new();
-        let result = parser.from_string("SecDebugLogLevel abc");
-        assert!(result.is_err());
-    }
-
-    // ========================================================================
-    // SecWebAppId Tests
-    // ========================================================================
-
-    #[test]
-    fn test_sec_web_app_id() {
-        let mut parser = Parser::new();
-        assert!(parser.from_string("SecWebAppId myapp").is_ok());
-        assert_eq!(parser.config().web_app_id, "myapp");
-    }
-
-    #[test]
-    fn test_sec_web_app_id_with_spaces() {
-        let mut parser = Parser::new();
-        assert!(parser.from_string("SecWebAppId my application").is_ok());
-        assert_eq!(parser.config().web_app_id, "my application");
-    }
-
-    #[test]
-    fn test_sec_web_app_id_no_argument() {
-        let mut parser = Parser::new();
-        let result = parser.from_string("SecWebAppId");
-        assert!(result.is_err());
-    }
-
-    // ========================================================================
-    // SecComponentSignature Tests
-    // ========================================================================
-
-    #[test]
-    fn test_sec_component_signature() {
-        let mut parser = Parser::new();
-        assert!(parser.from_string("SecComponentSignature \"OWASP_CRS/4.0.0\"").is_ok());
-        assert_eq!(parser.config().component_names.len(), 1);
-        assert_eq!(parser.config().component_names[0], "OWASP_CRS/4.0.0");
-    }
-
-    #[test]
-    fn test_sec_component_signature_multiple() {
-        let mut parser = Parser::new();
-        assert!(parser.from_string("SecComponentSignature \"Component1\"").is_ok());
-        assert!(parser.from_string("SecComponentSignature \"Component2\"").is_ok());
-        assert_eq!(parser.config().component_names.len(), 2);
-        assert_eq!(parser.config().component_names[0], "Component1");
-        assert_eq!(parser.config().component_names[1], "Component2");
-    }
-
-    #[test]
-    fn test_sec_component_signature_no_argument() {
-        let mut parser = Parser::new();
-        let result = parser.from_string("SecComponentSignature");
-        assert!(result.is_err());
-    }
-
-    // ========================================================================
-    // Integration Tests (multiple directives)
-    // ========================================================================
-
-    #[test]
-    fn test_multiple_directives() {
-        let mut parser = Parser::new();
-        let input = "
-SecRuleEngine On
-SecRequestBodyAccess On
-SecResponseBodyAccess Off
-SecRequestBodyLimit 1048576
-SecDebugLogLevel 3
-SecWebAppId production
-";
-        assert!(parser.from_string(input).is_ok());
-        assert_eq!(parser.config().rule_engine, RuleEngineStatus::On);
-        assert!(parser.config().request_body_access);
-        assert!(!parser.config().response_body_access);
-        assert_eq!(parser.config().request_body_limit, 1_048_576);
-        assert_eq!(parser.config().debug_log_level, 3);
-        assert_eq!(parser.config().web_app_id, "production");
-    }
-
-    // ========================================================================
-    // Additional Configuration Directives Tests
-    // ========================================================================
-
-    #[test]
-    fn test_sec_server_signature() {
-        let mut parser = Parser::new();
-        assert!(parser.from_string("SecServerSignature \"Apache/2.4.0\"").is_ok());
-        assert_eq!(parser.config().server_signature, "Apache/2.4.0");
-    }
-
-    #[test]
-    fn test_sec_sensor_id() {
-        let mut parser = Parser::new();
-        assert!(parser.from_string("SecSensorID sensor-01").is_ok());
-        assert_eq!(parser.config().sensor_id, "sensor-01");
-    }
-
-    #[test]
-    fn test_sec_response_body_limit() {
-        let mut parser = Parser::new();
-        assert!(parser.from_string("SecResponseBodyLimit 524288").is_ok());
-        assert_eq!(parser.config().response_body_limit, 524_288);
-    }
-
-    #[test]
-    fn test_sec_response_body_limit_action() {
-        let mut parser = Parser::new();
-        assert!(parser.from_string("SecResponseBodyLimitAction ProcessPartial").is_ok());
-        assert_eq!(
-            parser.config().response_body_limit_action,
-            BodyLimitAction::ProcessPartial
-        );
-    }
-
-    #[test]
-    fn test_sec_request_body_in_memory_limit() {
-        let mut parser = Parser::new();
-        assert!(parser.from_string("SecRequestBodyInMemoryLimit 131072").is_ok());
-        assert_eq!(parser.config().request_body_in_memory_limit, 131_072);
-    }
-
-    #[test]
-    fn test_sec_request_body_no_files_limit() {
-        let mut parser = Parser::new();
-        assert!(parser.from_string("SecRequestBodyNoFilesLimit 65536").is_ok());
-        assert_eq!(parser.config().request_body_no_files_limit, 65536);
-    }
-
-    #[test]
-    fn test_sec_arguments_limit() {
-        let mut parser = Parser::new();
-        assert!(parser.from_string("SecArgumentsLimit 500").is_ok());
-        assert_eq!(parser.config().argument_limit, 500);
-    }
-
-    #[test]
-    fn test_sec_upload_dir() {
-        let mut parser = Parser::new();
-        let upload_dir = std::env::temp_dir();
-        let directive = format!("SecUploadDir {}", upload_dir.display());
-        assert!(parser.from_string(&directive).is_ok());
-        assert_eq!(parser.config().upload_dir, upload_dir.to_string_lossy());
+    fn invalid_config_directives_are_rejected_with_a_reason() {
+        for (directive, reason) in [
+            ("SecRuleEngine", "requires an argument"),
+            ("SecRuleEngine Invalid", "invalid rule engine status"),
+            ("SecRequestBodyAccess", "requires an argument"),
+            ("SecRequestBodyAccess Invalid", "expected On or Off"),
+            ("SecRequestBodyLimit", "requires an argument"),
+            ("SecRequestBodyLimit abc", "invalid limit value"),
+            (
+                "SecRequestBodyLimitAction Invalid",
+                "invalid SecRequestBodyLimitAction value",
+            ),
+            ("SecDebugLogLevel 10", "debug log level must be 0-9"),
+            ("SecDebugLogLevel abc", "invalid debug log level"),
+            ("SecWebAppId", "requires an argument"),
+            ("SecComponentSignature", "requires an argument"),
+            ("SecUploadKeepFiles Always", "expected On, Off, or RelevantOnly"),
+        ] {
+            let error = Parser::new().from_string(directive).err();
+            assert!(
+                error.as_ref().is_some_and(|error| error.message.contains(reason)),
+                "{directive}: expected an error containing {reason:?}, got {error:?}"
+            );
+        }
     }
 
     #[test]
@@ -2750,165 +2426,36 @@ SecWebAppId production
     }
 
     #[test]
-    fn test_sec_upload_file_limit() {
-        let mut parser = Parser::new();
-        assert!(parser.from_string("SecUploadFileLimit 50").is_ok());
-        assert_eq!(parser.config().upload_file_limit, 50);
-    }
-
-    #[test]
-    fn test_sec_upload_file_mode() {
-        let mut parser = Parser::new();
-        assert!(parser.from_string("SecUploadFileMode 0644").is_ok());
-        assert_eq!(parser.config().upload_file_mode, 0o644);
-    }
-
-    #[test]
-    fn test_sec_upload_keep_files() {
-        use crate::config::UploadKeepFiles;
+    fn from_file_applies_a_directive_and_the_file_it_includes() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("included.conf"), "SecWebAppId from_included\n").unwrap();
+        let main_file = dir.path().join("main.conf");
+        std::fs::write(&main_file, "SecRuleEngine DetectionOnly\nInclude included.conf\n").unwrap();
 
         let mut parser = Parser::new();
-        let result = parser.from_string("SecUploadKeepFiles On");
-        assert!(result.is_ok(), "{result:?}");
-        assert_eq!(parser.config().upload_keep_files, UploadKeepFiles::On);
-
-        let mut parser = Parser::new();
-        assert!(parser.from_string("SecUploadKeepFiles off").is_ok());
-        assert_eq!(parser.config().upload_keep_files, UploadKeepFiles::Off);
-
-        let mut parser = Parser::new();
-        assert!(parser.from_string("SecUploadKeepFiles RelevantOnly").is_ok());
-        assert_eq!(parser.config().upload_keep_files, UploadKeepFiles::RelevantOnly);
-
-        let mut parser = Parser::new();
-        let error = parser.from_string("SecUploadKeepFiles Always").unwrap_err();
-        assert!(error.message.contains("expected On, Off, or RelevantOnly"), "{error}");
-    }
-
-    #[test]
-    fn test_sec_audit_engine() {
-        use crate::types::AuditEngineStatus;
-
-        let mut parser = Parser::new();
-        assert!(parser.from_string("SecAuditEngine On").is_ok());
-        assert_eq!(parser.config().audit_engine, AuditEngineStatus::On);
-
-        let mut parser = Parser::new();
-        assert!(parser.from_string("SecAuditEngine Off").is_ok());
-        assert_eq!(parser.config().audit_engine, AuditEngineStatus::Off);
-
-        let mut parser = Parser::new();
-        assert!(parser.from_string("SecAuditEngine RelevantOnly").is_ok());
-        assert_eq!(parser.config().audit_engine, AuditEngineStatus::RelevantOnly);
-    }
-
-    #[test]
-    fn test_sec_audit_log() {
-        let mut parser = Parser::new();
-        assert!(parser.from_string("SecAuditLog /var/log/coraza/audit.log").is_ok());
-        assert_eq!(parser.config().audit_log, "/var/log/coraza/audit.log");
-    }
-
-    #[test]
-    fn test_sec_data_dir() {
-        let mut parser = Parser::new();
-        assert!(parser.from_string("SecDataDir /var/cache/coraza").is_ok());
-        assert_eq!(parser.config().data_dir, "/var/cache/coraza");
-    }
-
-    #[test]
-    fn test_sec_collection_timeout() {
-        let mut parser = Parser::new();
-        assert!(parser.from_string("SecCollectionTimeout 7200").is_ok());
-        assert_eq!(parser.config().collection_timeout, 7200);
-    }
-
-    // ========================================================================
-    // Include Directive Tests
-    // ========================================================================
-
-    #[test]
-    fn test_include_file() {
-        use std::{fs, io::Write as _};
-
-        // Create a temporary directory for test files
-        let temp_dir = std::env::temp_dir().join("coraza_include_test");
-        fs::create_dir_all(&temp_dir).unwrap();
-
-        // Create a test config file
-        let test_file = temp_dir.join("test_rules.conf");
-        let mut file = fs::File::create(&test_file).unwrap();
-        writeln!(file, "SecRuleEngine On").unwrap();
-        writeln!(file, "SecWebAppId included_file").unwrap();
-
-        // Parse with include
-        let mut parser = Parser::new();
-        parser.state.current_dir = temp_dir.to_string_lossy().into_owned();
-        assert!(parser.from_file(&test_file).is_ok());
-
-        assert_eq!(parser.config().rule_engine, RuleEngineStatus::On);
-        assert_eq!(parser.config().web_app_id, "included_file");
-
-        // Cleanup
-        assert!(fs::remove_dir_all(&temp_dir).is_ok());
-    }
-
-    #[test]
-    fn test_include_directive_from_string() {
-        use std::{fs, io::Write as _};
-
-        // Create a temporary directory
-        let temp_dir = std::env::temp_dir().join("coraza_include_directive_test");
-        fs::create_dir_all(&temp_dir).unwrap();
-
-        // Create included file
-        let included_file = temp_dir.join("included.conf");
-        let mut file = fs::File::create(&included_file).unwrap();
-        writeln!(file, "SecWebAppId from_included").unwrap();
-
-        // Create main file with Include directive
-        let main_file = temp_dir.join("main.conf");
-        let mut file = fs::File::create(&main_file).unwrap();
-        writeln!(file, "SecRuleEngine DetectionOnly").unwrap();
-        writeln!(file, "Include included.conf").unwrap();
-
-        // Parse main file
-        let mut parser = Parser::new();
-        parser.state.current_dir = temp_dir.to_string_lossy().into_owned();
+        parser.state.current_dir = dir.path().to_string_lossy().into_owned();
         assert!(parser.from_file(&main_file).is_ok());
 
         assert_eq!(parser.config().rule_engine, RuleEngineStatus::DetectionOnly);
         assert_eq!(parser.config().web_app_id, "from_included");
-
-        // Cleanup
-        assert!(fs::remove_dir_all(&temp_dir).is_ok());
     }
 
     #[test]
     fn test_include_glob_pattern() {
-        use std::{fs, io::Write as _};
-
-        // Create a temporary directory
-        let temp_dir = std::env::temp_dir().join("coraza_glob_test");
-        fs::create_dir_all(&temp_dir).unwrap();
-
-        // Create multiple .conf files
+        let dir = tempfile::tempdir().unwrap();
         for i in 1..=3 {
-            let file_path = temp_dir.join(format!("rules{i}.conf"));
-            let mut file = fs::File::create(&file_path).unwrap();
-            writeln!(file, "SecComponentSignature \"Component{i}\"").unwrap();
+            std::fs::write(
+                dir.path().join(format!("rules{i}.conf")),
+                format!("SecComponentSignature \"Component{i}\"\n"),
+            )
+            .unwrap();
         }
 
-        // Parse with glob pattern
         let mut parser = Parser::new();
-        let glob_pattern = temp_dir.join("*.conf").to_string_lossy().into_owned();
+        let glob_pattern = dir.path().join("*.conf").to_string_lossy().into_owned();
         assert!(parser.from_file(&glob_pattern).is_ok());
 
-        // Should have loaded all 3 components
         assert_eq!(parser.config().component_names.len(), 3);
-
-        // Cleanup
-        assert!(fs::remove_dir_all(&temp_dir).is_ok());
     }
 
     #[test]
@@ -2927,73 +2474,39 @@ SecWebAppId production
 
     #[test]
     fn test_include_recursion_limit() {
-        use std::{fs, io::Write as _};
+        let dir = tempfile::tempdir().unwrap();
+        let self_include = dir.path().join("self_include.conf");
+        std::fs::write(&self_include, "Include self_include.conf\n").unwrap();
 
-        // Create a temporary directory
-        let temp_dir = std::env::temp_dir().join("coraza_recursion_test");
-        fs::create_dir_all(&temp_dir).unwrap();
-
-        // Create file that includes itself (infinite recursion)
-        let self_include = temp_dir.join("self_include.conf");
-        let mut file = fs::File::create(&self_include).unwrap();
-        writeln!(file, "Include self_include.conf").unwrap();
-
-        // Try to parse - should hit recursion limit
         let mut parser = Parser::new();
-        parser.state.current_dir = temp_dir.to_string_lossy().into_owned();
-        let result = parser.from_file(&self_include);
+        parser.state.current_dir = dir.path().to_string_lossy().into_owned();
+        let error = parser.from_file(&self_include).unwrap_err();
 
-        // Should error due to recursion limit
-        assert!(result.is_err());
         assert_eq!(parser.include_count, 0);
-        if let Err(e) = result {
-            assert!(e.message.contains("include nesting exceeds"), "{e:?}");
-        }
-
-        // Cleanup
-        assert!(fs::remove_dir_all(&temp_dir).is_ok());
+        assert!(error.message.contains("include nesting exceeds"), "{error:?}");
     }
 
     #[test]
     fn test_include_relative_path() {
-        use std::{fs, io::Write as _};
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("subdir")).unwrap();
+        std::fs::write(dir.path().join("subdir/sub_rules.conf"), "SecWebAppId from_subdir\n").unwrap();
+        let main_file = dir.path().join("main.conf");
+        std::fs::write(&main_file, "Include subdir/*.conf\n").unwrap();
 
-        // Create a temporary directory structure
-        let temp_dir = std::env::temp_dir().join("coraza_relative_test");
-        let sub_dir = temp_dir.join("subdir");
-        fs::create_dir_all(&sub_dir).unwrap();
-
-        // Create file in subdirectory
-        let sub_file = sub_dir.join("sub_rules.conf");
-        let mut file = fs::File::create(&sub_file).unwrap();
-        writeln!(file, "SecWebAppId from_subdir").unwrap();
-
-        // Create main file with relative include
-        let main_file = temp_dir.join("main.conf");
-        let mut file = fs::File::create(&main_file).unwrap();
-        writeln!(file, "Include subdir/*.conf").unwrap();
-
-        // Parse main file
         let mut parser = Parser::new();
-        parser.state.current_dir = temp_dir.to_string_lossy().into_owned();
+        parser.state.current_dir = dir.path().to_string_lossy().into_owned();
         assert!(parser.from_file(&main_file).is_ok());
 
         assert_eq!(parser.config().web_app_id, "from_subdir");
-
-        // Cleanup
-        assert!(fs::remove_dir_all(&temp_dir).is_ok());
     }
 
     #[test]
     fn test_include_nonexistent_file() {
         let mut parser = Parser::new();
-        let result = parser.from_file("/nonexistent/path/to/file.conf");
+        let error = parser.from_file("/nonexistent/path/to/file.conf").unwrap_err();
 
-        // Should error
-        assert!(result.is_err());
-        if let Err(e) = result {
-            assert!(e.message.contains("failed to read file"));
-        }
+        assert!(error.message.contains("failed to read file"), "{error:?}");
     }
 
     #[test]
@@ -3073,39 +2586,44 @@ SecWebAppId production
     }
 
     #[test]
-    fn include_nesting_is_not_skipped_when_failed_directives_are_enabled() {
-        let data = Memory::new([("self.conf".to_owned(), b"Include self.conf\n".to_vec())]);
-        let mut parser = Parser::new().with_rule_data(Arc::new(data));
-        parser.skip_failed_directives();
+    fn include_recursion_limit_applies_through_memory_with_and_without_skipping() {
+        for skip_failed in [false, true] {
+            let data = Memory::new([("self.conf".to_owned(), b"Include self.conf\n".to_vec())]);
+            let mut parser = Parser::new().with_rule_data(Arc::new(data));
+            if skip_failed {
+                parser.skip_failed_directives();
+            }
 
-        let error = parser.from_file("self.conf").unwrap_err();
-        assert!(error.message.contains("include nesting exceeds"), "{error:?}");
+            let error = parser.from_file("self.conf").unwrap_err();
+            assert!(
+                error.message.contains("include nesting exceeds"),
+                "skip_failed={skip_failed}: {error:?}"
+            );
+            assert_eq!(parser.include_count, 0, "skip_failed={skip_failed}");
+        }
     }
 
-    #[test]
-    fn include_recursion_limit_applies_through_memory() {
-        let data = Memory::new([("self.conf".to_owned(), b"Include self.conf\n".to_vec())]);
-        let mut parser = Parser::new().with_rule_data(Arc::new(data));
-
-        let error = parser.from_file("self.conf").unwrap_err();
-        assert!(error.message.contains("include nesting exceeds"), "{error:?}");
-        assert_eq!(parser.include_count, 0);
+    /// A parser over memory rule data in which each `rules/{level}.conf` includes the next level twice, down to the
+    /// `leaf` file at `rules/{depth}.conf`.
+    fn fan_out_parser(depth: usize, leaf: &str) -> Parser {
+        let mut files: Vec<_> = (0..depth)
+            .map(|level| {
+                let next = level + 1;
+                (
+                    format!("rules/{level}.conf"),
+                    format!("Include {next}.conf\nInclude {next}.conf\n").into_bytes(),
+                )
+            })
+            .collect();
+        files.push((format!("rules/{depth}.conf"), leaf.as_bytes().to_vec()));
+        Parser::new().with_rule_data(Arc::new(Memory::new(files)))
     }
 
     #[test]
     fn include_budget_stops_a_fan_out_dag() {
         // Each level includes the next twice, so an unbounded parse reads
         // 2^11 - 1 files; the budget must stop it long before that.
-        let depth = 10;
-        let mut files = Vec::new();
-        for level in 0..depth {
-            files.push((
-                format!("rules/{level}.conf"),
-                format!("Include {}.conf\nInclude {}.conf\n", level + 1, level + 1).into_bytes(),
-            ));
-        }
-        files.push((format!("rules/{depth}.conf"), b"SecWebAppId end\n".to_vec()));
-        let mut parser = Parser::new().with_rule_data(Arc::new(Memory::new(files)));
+        let mut parser = fan_out_parser(10, "SecWebAppId end\n");
 
         let error = parser.from_file("rules/0.conf").unwrap_err();
         assert!(error.message.contains("cannot read more than 1024 files"), "{error:?}");
@@ -3114,16 +2632,7 @@ SecWebAppId production
 
     #[test]
     fn include_budget_is_not_skipped_when_failed_directives_are_enabled() {
-        let depth = 10;
-        let mut files = Vec::new();
-        for level in 0..depth {
-            files.push((
-                format!("rules/{level}.conf"),
-                format!("Include {}.conf\nInclude {}.conf\n", level + 1, level + 1).into_bytes(),
-            ));
-        }
-        files.push((format!("rules/{depth}.conf"), b"SecWebAppId end\n".to_vec()));
-        let mut parser = Parser::new().with_rule_data(Arc::new(Memory::new(files)));
+        let mut parser = fan_out_parser(10, "SecWebAppId end\n");
         parser.skip_failed_directives();
 
         let error = parser.from_file("rules/0.conf").unwrap_err();
@@ -3132,15 +2641,7 @@ SecWebAppId production
 
     #[test]
     fn include_budget_resets_after_a_failure() {
-        let mut files = Vec::new();
-        for level in 0..10 {
-            files.push((
-                format!("rules/{level}.conf"),
-                format!("Include {}.conf\nInclude {}.conf\n", level + 1, level + 1).into_bytes(),
-            ));
-        }
-        files.push(("rules/10.conf".to_owned(), b"SecWebAppId after_failure\n".to_vec()));
-        let mut parser = Parser::new().with_rule_data(Arc::new(Memory::new(files)));
+        let mut parser = fan_out_parser(10, "SecWebAppId after_failure\n");
 
         assert!(parser.from_file("rules/0.conf").is_err());
         // A new top-level parse starts a new budget.
@@ -3224,8 +2725,6 @@ SecWebAppId production
         assert_eq!(disk_error.line, 1);
     }
 
-    // ===== Rule directives =====
-
     #[test]
     fn test_rule_directives_compile() {
         let mut parser = Parser::new();
@@ -3253,17 +2752,6 @@ SecWebAppId production
 
         assert_eq!(err.line, 2);
         assert!(err.message.contains("unknown operator"), "{err:?}");
-    }
-
-    #[test]
-    fn test_duplicate_rule_id_rejected() {
-        let mut parser = Parser::new();
-        let err = parser
-            .from_string("SecAction \"id:1,pass\"\nSecAction \"id:1,pass\"")
-            .unwrap_err();
-
-        assert_eq!(err.line, 2);
-        assert!(err.message.contains("duplicated rule id 1"), "{err:?}");
     }
 
     #[test]
@@ -3336,6 +2824,9 @@ SecWebAppId production
         assert_eq!(parser.rules.find_by_id(1).unwrap().chain.len(), 1);
     }
 
+    /// The error for a disruptive action on a chain link: only the chain starter may carry one.
+    const CHAIN_LINK_DISRUPTIVE: &str = "failed to compile directive \"SecRule\": disruptive actions can only be specified in the chain starter rule (parent id: 1)";
+
     #[test]
     fn chain_disruptive_actions_match_go_acceptance_matrix() {
         let disruptive = [
@@ -3376,11 +2867,7 @@ SecWebAppId production
             ] {
                 let mut parser = Parser::new();
                 let error = parser.from_string(&links).unwrap_err();
-                assert_eq!(
-                    error.message,
-                    "failed to compile directive \"SecRule\": disruptive actions can only be specified in the chain starter rule (parent id: 1)",
-                    "{action} on {position} link"
-                );
+                assert_eq!(error.message, CHAIN_LINK_DISRUPTIVE, "{action} on {position} link");
             }
         }
 
@@ -3430,10 +2917,7 @@ SecWebAppId production
             )
             .unwrap_err();
 
-        assert_eq!(
-            error.message,
-            "failed to compile directive \"SecRule\": disruptive actions can only be specified in the chain starter rule (parent id: 1)"
-        );
+        assert_eq!(error.message, CHAIN_LINK_DISRUPTIVE);
     }
 
     #[test]
@@ -3446,10 +2930,7 @@ SecWebAppId production
             )
             .unwrap_err();
 
-        assert_eq!(
-            error.message,
-            "failed to compile directive \"SecRule\": disruptive actions can only be specified in the chain starter rule (parent id: 1)"
-        );
+        assert_eq!(error.message, CHAIN_LINK_DISRUPTIVE);
         assert!(parser.rules.find_by_id(1).is_none());
 
         parser
@@ -3489,9 +2970,7 @@ SecWebAppId production
         assert_eq!(parser.skipped().len(), 2);
         assert_eq!(
             parser.skipped().first().map(|error| error.message.as_str()),
-            Some(
-                "failed to compile directive \"SecRule\": disruptive actions can only be specified in the chain starter rule (parent id: 1)"
-            )
+            Some(CHAIN_LINK_DISRUPTIVE)
         );
 
         let waf = parser.compile().unwrap();
@@ -3788,115 +3267,80 @@ SecWebAppId production
         );
     }
 
-    #[test]
-    fn ignore_errors_drops_links_of_a_malformed_chain_starter() {
-        let mut parser = Parser::new();
-        parser
-            .from_string(
-                "SecRuleEngine On\n\
-                 SecIgnoreRuleCompilationErrors On\n\
-                 SecRule REQUEST_URI @beginsWith /partner/ \"id:130,phase:1,pass,nolog,chain\"\n\
-                     SecRule REQUEST_URI \"@beginsWith /partner/\" \"ctl:ruleEngine=Off\"\n\
-                 SecRule ARGS \"@contains attack\" \"id:200,phase:2,deny,status:403\"",
-            )
-            .unwrap();
+    /// The `(rule id, status)` of the interruption of a GET request for `uri` once `parser` is compiled.
+    fn interruption_of(parser: Parser, uri: &str) -> Option<(i32, u16)> {
         let waf = parser.compile().unwrap();
-        let mut tx = waf.new_transaction_with_id("malformed-chain-starter");
-        tx.process_uri("/partner/orders?q=attack", "GET", "HTTP/1.1");
+        let mut tx = waf.new_transaction();
+        tx.process_uri(uri, "GET", "HTTP/1.1");
         tx.process_request_headers();
         tx.process_request_body(b"");
+        tx.interruption()
+            .map(|interruption| (interruption.rule_id, interruption.status))
+    }
+
+    /// `interruption_of` for a new parser that read `directives`.
+    fn interruption_after(directives: &str, uri: &str) -> Option<(i32, u16)> {
+        let mut parser = Parser::new();
+        parser.from_string(directives).unwrap();
+        interruption_of(parser, uri)
+    }
+
+    /// Directives that ignore compilation errors, `malformed`, then a rule denying `attack`.
+    fn ignoring_errors_then_denying_attack(malformed: &str) -> String {
+        format!(
+            "SecRuleEngine On\n\
+             SecIgnoreRuleCompilationErrors On\n\
+             {malformed}\n\
+             SecRule ARGS \"@contains attack\" \"id:200,phase:1,deny,status:403\""
+        )
+    }
+
+    #[test]
+    fn ignore_errors_drops_links_of_a_malformed_chain_starter() {
+        let directives = "SecRuleEngine On\n\
+                          SecIgnoreRuleCompilationErrors On\n\
+                          SecRule REQUEST_URI @beginsWith /partner/ \"id:130,phase:1,pass,nolog,chain\"\n\
+                              SecRule REQUEST_URI \"@beginsWith /partner/\" \"ctl:ruleEngine=Off\"\n\
+                          SecRule ARGS \"@contains attack\" \"id:200,phase:2,deny,status:403\"";
 
         assert_eq!(
-            tx.interruption()
-                .map(|interruption| (interruption.rule_id, interruption.status)),
+            interruption_after(directives, "/partner/orders?q=attack"),
             Some((200, 403))
         );
     }
 
     #[test]
-    fn ignore_errors_does_not_invent_a_chain_when_options_have_no_space() {
-        // Go leaves the action list empty when a malformed rule's options contain no
-        // space (`LastIndexByte(' ') < 0`), so no chain is declared and the next rule
-        // loads standalone. Using the whole options as the last token instead set
-        // `dropping_chain`, which silently swallowed the following rule.
-        for malformed in ["SecRule id:1,phase:1,chain", "SecRule chain"] {
-            let mut parser = Parser::new();
-            parser
-                .from_string(&format!(
-                    "SecRuleEngine On\n\
-                     SecIgnoreRuleCompilationErrors On\n\
-                     {malformed}\n\
-                     SecRule ARGS \"@contains attack\" \"id:200,phase:1,deny,status:403\"",
-                ))
-                .unwrap();
-            let waf = parser.compile().unwrap();
-            let mut tx = waf.new_transaction_with_id("nospace-chain-options");
-            tx.process_uri("/?q=attack", "GET", "HTTP/1.1");
-            tx.process_request_headers();
-            tx.process_request_body(b"");
-
-            assert_eq!(
-                tx.interruption()
-                    .map(|interruption| (interruption.rule_id, interruption.status)),
-                Some((200, 403)),
-                "the rule after the malformed {malformed} starter must load and fire"
-            );
-        }
-    }
-
-    #[test]
     fn ignore_errors_chain_detection_matches_go_quoting_and_spacing() {
-        // Go strips wrapping quotes from a directive's options before chain detection
-        // and reads the last token without trimming leading spaces. Shapes whose
-        // options are wholly quoted have no last token, so the next rule loads and
-        // fires; extra unquoted spaces still leave one, so the next rule is
-        // swallowed as a link of the dropped chain, as in Go.
-        for standalone in [
-            "SecRule \"id:1,phase:1,chain\"",
-            "SecRule \"id:1,phase:1,chain \"",
-            "SecRule \"chain\"",
+        let loads = Some((200, 403));
+        for (malformed, expected) in [
+            // Go leaves the action list empty when a malformed rule's options contain no
+            // space (`LastIndexByte(' ') < 0`), so no chain is declared and the next rule
+            // loads standalone.
+            ("SecRule id:1,phase:1,chain", loads),
+            ("SecRule chain", loads),
+            // Go strips wrapping quotes from a directive's options before chain detection
+            // and reads the last token without trimming leading spaces. Shapes whose
+            // options are wholly quoted have no last token, so the next rule loads and
+            // fires.
+            ("SecRule \"id:1,phase:1,chain\"", loads),
+            ("SecRule \"id:1,phase:1,chain \"", loads),
+            ("SecRule \"chain\"", loads),
+            // Extra unquoted spaces still leave one, so the next rule is swallowed as a
+            // link of the dropped chain, as in Go.
+            ("SecRule  id:1,phase:1,chain", None),
+            ("SecRule   id:1,phase:1,chain  ", None),
+            // Go's MaybeRemoveQuotes strips one quote pair without trimming whitespace, so
+            // `SecAction " 'chain' "` keeps its single-quoted content quoted and does not
+            // declare a chain: the next rule loads and fires.
+            (
+                "SecRule ARGS \"@missing x\" \"id:130,phase:1,pass,chain\"\nSecAction \" 'chain' \"",
+                loads,
+            ),
         ] {
-            let mut parser = Parser::new();
-            parser
-                .from_string(&format!(
-                    "SecRuleEngine On\n\
-                     SecIgnoreRuleCompilationErrors On\n\
-                     {standalone}\n\
-                     SecRule ARGS \"@contains attack\" \"id:200,phase:1,deny,status:403\"",
-                ))
-                .unwrap();
-            let waf = parser.compile().unwrap();
-            let mut tx = waf.new_transaction_with_id("quoted-chain-options");
-            tx.process_uri("/?q=attack", "GET", "HTTP/1.1");
-            tx.process_request_headers();
-            tx.process_request_body(b"");
-
             assert_eq!(
-                tx.interruption()
-                    .map(|interruption| (interruption.rule_id, interruption.status)),
-                Some((200, 403)),
-                "the rule after the malformed {standalone} starter must load and fire"
-            );
-        }
-        for swallowed in ["SecRule  id:1,phase:1,chain", "SecRule   id:1,phase:1,chain  "] {
-            let mut parser = Parser::new();
-            parser
-                .from_string(&format!(
-                    "SecRuleEngine On\n\
-                     SecIgnoreRuleCompilationErrors On\n\
-                     {swallowed}\n\
-                     SecRule ARGS \"@contains attack\" \"id:200,phase:1,deny,status:403\"",
-                ))
-                .unwrap();
-            let waf = parser.compile().unwrap();
-            let mut tx = waf.new_transaction_with_id("spaced-chain-options");
-            tx.process_uri("/?q=attack", "GET", "HTTP/1.1");
-            tx.process_request_headers();
-            tx.process_request_body(b"");
-
-            assert!(
-                tx.interruption().is_none(),
-                "the rule after the malformed {swallowed} starter is a link of the dropped chain, as in Go"
+                interruption_after(&ignoring_errors_then_denying_attack(malformed), "/?q=attack"),
+                expected,
+                "the rule after the malformed {malformed:?}"
             );
         }
     }
@@ -3928,45 +3372,7 @@ SecWebAppId production
         parser
             .from_string("SecRule ARGS \"@contains attack\" \"id:300,phase:2,deny,status:403\"")
             .unwrap();
-        let waf = parser.compile().unwrap();
-        let mut tx = waf.new_transaction_with_id("off-mid-drop-reuse");
-        tx.process_uri("/?q=attack", "GET", "HTTP/1.1");
-        tx.process_request_headers();
-        tx.process_request_body(b"");
-        assert_eq!(
-            tx.interruption()
-                .map(|interruption| (interruption.rule_id, interruption.status)),
-            Some((300, 403))
-        );
-    }
-
-    #[test]
-    fn a_secaction_with_quoted_content_behind_spaces_does_not_invent_a_chain() {
-        // Go's MaybeRemoveQuotes strips one quote pair without trimming whitespace,
-        // so `SecAction " 'chain' "` keeps its single-quoted content quoted and does
-        // not declare a chain: the next rule loads and fires. Trimming before the
-        // unquote re-exposed the content and swallowed that rule.
-        let mut parser = Parser::new();
-        parser
-            .from_string(
-                "SecRuleEngine On\n\
-                 SecIgnoreRuleCompilationErrors On\n\
-                 SecRule ARGS \"@missing x\" \"id:130,phase:1,pass,chain\"\n\
-                 SecAction \" 'chain' \"\n\
-                 SecRule ARGS \"@contains attack\" \"id:200,phase:1,deny,status:403\"",
-            )
-            .unwrap();
-        let waf = parser.compile().unwrap();
-        let mut tx = waf.new_transaction_with_id("secaction-double-unquote");
-        tx.process_uri("/?q=attack", "GET", "HTTP/1.1");
-        tx.process_request_headers();
-        tx.process_request_body(b"");
-
-        assert_eq!(
-            tx.interruption()
-                .map(|interruption| (interruption.rule_id, interruption.status)),
-            Some((200, 403))
-        );
+        assert_eq!(interruption_of(parser, "/?q=attack"), Some((300, 403)));
     }
 
     #[test]
@@ -3999,26 +3405,15 @@ SecWebAppId production
 
     #[test]
     fn secmarker_ends_a_chain_dropped_for_an_ignored_compile_error() {
-        let mut parser = Parser::new();
-        parser
-            .from_string(
-                "SecRuleEngine On\n\
-                 SecIgnoreRuleCompilationErrors On\n\
-                 SecRule REQUEST_URI \"@noSuchOperator /partner/\" \
-                     \"id:130,phase:1,pass,nolog,chain\"\n\
-                 SecMarker END\n\
-                 SecRule ARGS \"@contains attack\" \"id:200,phase:2,deny,status:403\"",
-            )
-            .unwrap();
-        let waf = parser.compile().unwrap();
-        let mut tx = waf.new_transaction_with_id("marker-ends-dropped-chain");
-        tx.process_uri("/partner/orders?q=attack", "GET", "HTTP/1.1");
-        tx.process_request_headers();
-        tx.process_request_body(b"");
+        let directives = "SecRuleEngine On\n\
+                          SecIgnoreRuleCompilationErrors On\n\
+                          SecRule REQUEST_URI \"@noSuchOperator /partner/\" \
+                              \"id:130,phase:1,pass,nolog,chain\"\n\
+                          SecMarker END\n\
+                          SecRule ARGS \"@contains attack\" \"id:200,phase:2,deny,status:403\"";
 
         assert_eq!(
-            tx.interruption()
-                .map(|interruption| (interruption.rule_id, interruption.status)),
+            interruption_after(directives, "/partner/orders?q=attack"),
             Some((200, 403))
         );
     }
@@ -4045,12 +3440,17 @@ SecWebAppId production
         assert_eq!(parser.skipped().len(), 1);
     }
 
-    #[test]
-    fn rule_limit_accepts_the_boundary_and_rejects_one_more() {
-        let rules = (1..=3)
+    /// `count` `SecAction` directives with the ids `1..=count`, one per line.
+    fn sec_actions(count: usize) -> String {
+        (1..=count)
             .map(|id| format!("SecAction \"id:{id},pass\""))
             .collect::<Vec<_>>()
-            .join("\n");
+            .join("\n")
+    }
+
+    #[test]
+    fn rule_limit_accepts_the_boundary_and_rejects_one_more() {
+        let rules = sec_actions(3);
 
         let mut at_limit = Parser::new().with_rule_limit(3);
         at_limit.from_string(&rules).unwrap();
@@ -4067,40 +3467,31 @@ SecWebAppId production
 
     #[test]
     fn rule_limit_bounds_a_newline_packed_directive_string() {
-        let packed = (1..=100)
-            .map(|id| format!("SecAction \"id:{id},pass\""))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let mut parser = Parser::new().with_rule_limit(2);
-        let error = parser.from_string(&packed).unwrap_err();
-        assert!(error.message.contains("rule limit of 2 rules"), "{error:?}");
-        assert_eq!(parser.rule_count(), 3, "the packed string stops at limit + 1");
+        for skip_failed in [false, true] {
+            let mut parser = Parser::new().with_rule_limit(2);
+            if skip_failed {
+                parser.skip_failed_directives();
+            }
+            let error = parser.from_string(&sec_actions(100)).unwrap_err();
+            assert!(
+                error.message.contains("rule limit of 2 rules"),
+                "skip_failed={skip_failed}: {error:?}"
+            );
+            assert_eq!(
+                parser.rule_count(),
+                3,
+                "skip_failed={skip_failed}: the packed string stops at limit + 1"
+            );
+        }
     }
 
     #[test]
     fn rule_limit_bounds_an_include_expansion() {
-        let rules = (1..=100)
-            .map(|id| format!("SecAction \"id:{id},pass\""))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let data = Memory::new([("many.conf".to_owned(), rules.into_bytes())]);
+        let data = Memory::new([("many.conf".to_owned(), sec_actions(100).into_bytes())]);
         let mut parser = Parser::new().with_rule_data(Arc::new(data)).with_rule_limit(2);
         let error = parser.from_string("Include many.conf").unwrap_err();
         assert!(error.message.contains("rule limit of 2 rules"), "{error:?}");
         assert_eq!(parser.rule_count(), 3, "the included file stops at limit + 1");
-    }
-
-    #[test]
-    fn rule_limit_aborts_even_when_failed_directives_are_skipped() {
-        let packed = (1..=100)
-            .map(|id| format!("SecAction \"id:{id},pass\""))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let mut parser = Parser::new().with_rule_limit(2);
-        parser.skip_failed_directives();
-        let error = parser.from_string(&packed).unwrap_err();
-        assert!(error.message.contains("rule limit of 2 rules"), "{error:?}");
-        assert_eq!(parser.rule_count(), 3, "a skipped-directive parser still aborts");
     }
 
     #[test]
@@ -4217,12 +3608,8 @@ SecWebAppId production
 
     #[test]
     fn no_rule_limit_leaves_parsing_unlimited() {
-        let rules = (1..=100)
-            .map(|id| format!("SecAction \"id:{id},pass\""))
-            .collect::<Vec<_>>()
-            .join("\n");
         let mut parser = Parser::new();
-        parser.from_string(&rules).unwrap();
+        parser.from_string(&sec_actions(100)).unwrap();
         assert_eq!(parser.rule_count(), 100);
     }
 }

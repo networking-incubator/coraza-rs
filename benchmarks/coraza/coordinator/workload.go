@@ -157,7 +157,7 @@ func validateRelativePath(text string) error {
 	return nil
 }
 
-// workloadIdentity captures the workload fields recorded in artifacts.
+// workloadIdentityFrom captures the workload fields recorded in artifacts.
 func workloadIdentityFrom(workload *workload) workloadIdentity {
 	return workloadIdentity{
 		ID:             workload.ID,

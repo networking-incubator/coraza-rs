@@ -12,14 +12,31 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Preserve the public transaction's cross-thread sharing contract.
+//! Preserve the cross-thread sharing contract of the public transaction and of the traits a host implements.
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use coraza::{
+        BodyProcessor,
+        actions::{CustomAction, CustomActionFactory},
+        transaction::Transaction,
+        transformations::CustomTransformation,
+    };
+
+    fn assert_send_sync<T: Send + Sync>() {}
+
     #[test]
     fn transaction_remains_send_and_sync() {
-        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<Transaction>();
+    }
 
-        assert_send_sync::<coraza::transaction::Transaction>();
+    #[test]
+    fn custom_extension_trait_objects_remain_send_and_sync() {
+        assert_send_sync::<Arc<dyn CustomAction>>();
+        assert_send_sync::<CustomActionFactory>();
+        assert_send_sync::<Arc<dyn BodyProcessor>>();
+        assert_send_sync::<Arc<dyn CustomTransformation>>();
     }
 }

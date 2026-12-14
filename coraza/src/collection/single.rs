@@ -20,7 +20,6 @@
 
 //! Single-value collection implementation.
 
-use super::MatchData;
 use crate::{transformations::text_of, types::RuleVariable};
 
 /// A collection that holds a single byte value.
@@ -90,16 +89,6 @@ impl Single {
         text_of(&self.data)
     }
 
-    /// The value as match data, with no key.
-    pub fn find_all(&self) -> Vec<MatchData> {
-        vec![MatchData::without_key(self.variable, self.data.as_slice())]
-    }
-
-    /// Name of the variable this value holds (e.g. `REQUEST_URI`).
-    pub fn name(&self) -> &str {
-        self.variable.name()
-    }
-
     /// The variable this single value represents.
     pub fn variable(&self) -> RuleVariable {
         self.variable
@@ -111,29 +100,9 @@ impl Single {
     }
 }
 
-impl std::fmt::Display for Single {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}: {}", self.name(), text_of(&self.data))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_single_new() {
-        let single = Single::new(RuleVariable::RequestURI);
-        assert_eq!(single.get(), "");
-        assert_eq!(single.name(), "REQUEST_URI");
-    }
-
-    #[test]
-    fn test_single_set() {
-        let mut single = Single::new(RuleVariable::RequestMethod);
-        single.set("GET");
-        assert_eq!(single.get(), "GET");
-    }
 
     #[test]
     fn replacing_a_value_reuses_its_buffer() {
@@ -148,52 +117,11 @@ mod tests {
     }
 
     #[test]
-    fn test_single_find_all() {
-        let mut single = Single::new(RuleVariable::RequestURI);
-        single.set("/api/users");
-
-        let matches = single.find_all();
-        assert_eq!(matches.len(), 1);
-        assert_eq!(
-            matches.first().map(|matched| matched.variable),
-            Some(RuleVariable::RequestURI)
-        );
-        assert_eq!(matches.first().map(|matched| matched.key.as_str()), Some(""));
-        assert_eq!(
-            matches.first().map(|matched| matched.value.as_slice()),
-            Some(&b"/api/users"[..])
-        );
-    }
-
-    #[test]
     fn test_single_preserves_invalid_utf8_bytes() {
         let mut single = Single::new(RuleVariable::RequestURI);
         single.set(b"/\xff");
 
         assert_eq!(single.get_bytes(), b"/\xff");
         assert_eq!(single.get(), "/\u{fffd}");
-        let matches = single.find_all();
-        assert_eq!(
-            matches.first().map(|matched| matched.value.as_slice()),
-            Some(&b"/\xff"[..])
-        );
-        assert_eq!(single.to_string(), "REQUEST_URI: /\u{fffd}");
-    }
-
-    #[test]
-    fn test_single_display() {
-        let mut single = Single::new(RuleVariable::RequestURI);
-        single.set("/test");
-        assert_eq!(single.to_string(), "REQUEST_URI: /test");
-    }
-
-    /// The doc example of `collection::single::Single`, before it became internal.
-    #[test]
-    fn doc_single_type() {
-        use crate::{collection::Single, types::RuleVariable};
-
-        let mut single = Single::new(RuleVariable::RequestURI);
-        single.set("/api/users");
-        assert_eq!(single.get(), "/api/users");
     }
 }

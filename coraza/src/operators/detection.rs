@@ -37,14 +37,6 @@ use crate::{
 /// callers do not get this retry.
 /// Returns true if SQL injection patterns are detected in the input. When a match
 /// is found, the SQL fingerprint (such as `s&sos`) is captured in field 0.
-///
-/// # Arguments
-///
-/// None. Operates on the target variable specified in the rule.
-///
-/// # Returns
-///
-/// `true` if SQL injection detected, `false` otherwise.
 #[derive(Debug, Clone, Copy)]
 pub struct DetectSQLi;
 
@@ -107,14 +99,6 @@ pub fn detect_sqli() -> DetectSQLi {
 ///
 /// Detects cross-site scripting (XSS) attempts using libinjection's XSS detection
 /// algorithm. Returns true if XSS patterns are detected in the input.
-///
-/// # Arguments
-///
-/// None. Operates on the target variable specified in the rule.
-///
-/// # Returns
-///
-/// `true` if XSS detected, `false` otherwise.
 #[derive(Debug, Clone, Copy)]
 pub struct DetectXSS;
 
@@ -133,7 +117,7 @@ impl Operator for DetectXSS {
 }
 
 /// Creates a new `detectXSS` operator.
-pub fn detect_xss() -> DetectXSS {
+pub(crate) fn detect_xss() -> DetectXSS {
     DetectXSS
 }
 
@@ -221,7 +205,7 @@ mod tests {
     }
 
     #[test]
-    fn sqli_scans_an_input_past_the_wrapper_bound() {
+    fn sqli_scans_an_input_longer_than_max_input_len() {
         let tx = Transaction::new("operator-test");
         let input = padded(b"1' OR '1'='1", libperfusion::MAX_INPUT_LEN + 1);
 
@@ -232,7 +216,7 @@ mod tests {
     }
 
     #[test]
-    fn xss_scans_an_input_past_the_wrapper_bound() {
+    fn xss_scans_an_input_longer_than_max_input_len() {
         let tx = Transaction::new("operator-test");
         let input = padded(b"<script>alert(1)</script>", libperfusion::MAX_INPUT_LEN + 1);
 

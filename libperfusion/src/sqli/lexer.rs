@@ -5,7 +5,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // See the crate's LICENSE for the complete terms.
 //! The SQL tokenizer: a first-byte dispatch into one small scanner per
-
 //! token shape, kept function-for-function with upstream's `parse_*`.
 
 #![cfg_attr(
@@ -64,7 +63,6 @@ pub struct Stats {
 }
 
 /// The scanner a token's first byte selects (upstream's `char_parse_map`).
-/// The scanner selected for a token's first byte.
 #[cfg_attr(
     not(feature = "internals"),
     expect(

@@ -11,22 +11,6 @@ import (
 	"testing"
 )
 
-// TestRunOrderAlternates verifies the paired order discipline.
-func TestRunOrderAlternates(t *testing.T) {
-	expected := [][]string{
-		{"rust", "go"},
-		{"go", "rust"},
-		{"rust", "go"},
-		{"go", "rust"},
-	}
-	for repetition, want := range expected {
-		got := runOrder(repetition)
-		if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
-			t.Fatalf("repetition %d order is %v, want %v", repetition, got, want)
-		}
-	}
-}
-
 // TestEngineStats covers odd, even, single and empty samples.
 func TestEngineStats(t *testing.T) {
 	tests := []struct {

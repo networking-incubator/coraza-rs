@@ -47,7 +47,7 @@ sha2 = "0.11"
 
 [features]
 default = ["hash-transformations"]
-# Keep the existing t:md5 and t:sha1 implementations in the default build.
+# The `t:md5` and `t:sha1` transformations and their digest crates, on by default.
 hash-transformations = ["dep:md-5", "dep:sha1"]
 # Disable t:md5 and t:sha1 at compile time. Use with --no-default-features to
 # omit their digest crates from the dependency graph.
@@ -67,7 +67,7 @@ inspect-file = []
 # `@rbl`, which resolves a DNS blocklist. Split from `inspect-file` so an
 # embedder can allow DNS lookups without granting process execution.
 rbl = []
-# Both host operators; the umbrella name this crate started with.
+# Both host operators, `inspect-file` and `rbl`.
 host-operators = ["inspect-file", "rbl"]
 # `@validateSchema`, which compiles JSON Schema documents.
 validate-schema = ["dep:jsonschema"]

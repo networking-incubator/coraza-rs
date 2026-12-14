@@ -24,19 +24,22 @@
 //! * Blank, whitespace-only or missing input is rejected on every load. Envoy creates a fresh root context for each
 //!   configuration update and never calls `on_configure` twice on one root, so a load cannot tell a first load from a
 //!   reload; accepting blank input would let a cleared configuration be acknowledged as "inspect nothing". The
-//!   rejection makes Envoy keep the previous configuration. A document whose top level is not an object, or an object
-//!   with none of the recognised keys below (so `{}` or only misspelled keys), is rejected for the same reason, and so
-//!   is one whose recognised keys all hold settings (see [`POLICY_KEYS`]): a misspelled policy key beside
-//!   `missing_client_address` would otherwise load as a filter that inspects nothing. The one deliberate way to
+//!   rejection makes Envoy keep the previous configuration. Unlike upstream, a document whose top level is not an
+//!   object, or an object with none of the recognised keys below (so `{}` or only misspelled keys), is rejected for the
+//!   same reason, and so is one whose recognised keys all hold settings (see [`POLICY_KEYS`]): a misspelled policy key
+//!   beside `missing_client_address` would otherwise load as a filter that inspects nothing. The one deliberate way to
 //!   configure an uninspected filter is an explicit `{"directives_map": {}}`, which is accepted and logged as a
 //!   warning.
 //! * `directives_map` is an object of policy name to an array of directives, or to a single scalar, which becomes a
 //!   one-element list. Array elements are coerced with [`scalar_text`]: strings, numbers, booleans and `null`
-//!   contribute their text; an array or object anywhere in a policy's directive list is rejected, naming the policy and
-//!   the element index. A policy whose value is an object is rejected. Directives are ordered.
-//! * `default_directives` is the fallback policy name. It must be a string; a `null`, array or object is rejected. An
-//!   absent value selects no policy: the first configured policy is not used implicitly. The name is resolved during
-//!   compilation.
+//!   contribute their text (`null` the empty string, as upstream does). An array or object anywhere in a policy's
+//!   directive list is rejected, naming the policy and the element index, where upstream stringifies its raw JSON text
+//!   into one directive: a policy that silently loses a rule line is a fail-open, so the document is rejected. A policy
+//!   whose value is an object is rejected too, where upstream's `ForEach` reads it as a single stringified directive:
+//!   drifting into one opaque rule line is a silent fail-open. Directives are ordered.
+//! * `default_directives` is the fallback policy name. It must be a string; a `null`, array or object is rejected,
+//!   where upstream treats them as absent or stringifies them. An absent value selects no policy: the first configured
+//!   policy is not used implicitly. The name is resolved during compilation.
 //! * `per_authority_directives` maps an authority to a policy name. Every referenced policy must exist. An empty
 //!   authority or an empty policy name is rejected. A key must be in the normal form the request-time lookup uses
 //!   (`crate::stream::normalize_authority`): lowercase, a registered name of letters, digits, `-`, `.` and `_` without
@@ -46,13 +49,13 @@
 //!   are coerced and non-scalars are rejected. At most [`MAX_AUTHORITIES`] authorities are accepted.
 //! * `unmatched_authority` is `"reject"` (the default when absent) or `"allow"`; any other value or type is rejected.
 //!   It decides what happens to a request whose authority selects no policy when the configuration has policies:
-//!   `"reject"` answers 421, `"allow"` passes it uninspected. A configuration with policies and neither
+//!   `"reject"` answers 421, `"allow"` passes it uninspected. corazawaf/coraza-proxy-wasm logs a warning and continues
+//!   for such a request; the networking-incubator fork answers 500. A configuration with policies and neither
 //!   `default_directives` nor `per_authority_directives` is rejected at compile time unless it is `"allow"`.
 //! * `missing_client_address` is `"reject"` (the default when absent) or `"allow"`; any other value or type is
 //!   rejected. For a selected request, `"reject"` answers 503 before the policy's rules when `source.address` is absent
 //!   or is neither a socket address nor an IP address. This refusal applies regardless of `SecRuleEngine`, including
-//!   `DetectionOnly` and `Off`. `"allow"` preserves the previous behavior, passing an empty `REMOTE_ADDR`; property
-//!   hostcall failures still fail closed.
+//!   `DetectionOnly` and `Off`. `"allow"` passes an empty `REMOTE_ADDR`; property hostcall failures still fail closed.
 //! * Policy, authority and `rule_data` names are at most [`MAX_NAME_BYTES`] bytes; a configured name over the limit is
 //!   rejected rather than embedded in a log line.
 //! * The legacy flat `rules` key is unsupported. Its presence is rejected with guidance to use `directives_map` and
@@ -97,16 +100,6 @@
 //! bracketed IPv6 literals retain their brackets, and a non-default port remains part of the lookup key. A key carrying
 //! a default port can never be looked up, so it is rejected at parse time.
 //!
-//! A request whose authority selects no policy is refused with 421 when the configuration has policies, unless it sets
-//! `"unmatched_authority": "allow"`; a configuration with policies and no selector is rejected unless it does.
-//! corazawaf/coraza-proxy-wasm logs a warning and continues for such a request; the networking-incubator fork answers
-//! 500. `{"directives_map": {}}` stays the one explicit pass-through.
-//!
-//! A request that selects a policy is refused with 503 before its rules run when `source.address` is absent or is not
-//! a socket address or IP address, unless `"missing_client_address": "allow"` preserves the prior empty
-//! `REMOTE_ADDR`. The refusal applies regardless of `SecRuleEngine`, including `DetectionOnly` and `Off`; a property
-//! hostcall failure remains a separate fail-closed error.
-//!
 //! The connector publishes v1 terminal health for every stream pinned to a configured generation, including
 //! engine-off and allowed unmatched-authority bypasses before their request callback returns. Its connector-decision
 //! warnings use fixed outcome and phase strings, a numeric status, and power-of-two rate limiting per compiled
@@ -114,9 +107,9 @@
 //! in each generation are also logged when their counts fall between those samples. Without a pinned generation,
 //! terminal health cannot be published and connector-decision warnings cannot be emitted. The warnings contain no
 //! request data.
-//! Legacy interruption `status` is the validated local-reply status: the current adapter accepts 200 through 599,
-//! including 204. A policy using `deny,status:200` still blocks the request from upstream but returns a 2xx local
-//! reply that can look successful to clients.
+//! Legacy interruption `status` is the validated local-reply status: 200 through 599, including 204, are accepted. A
+//! policy using `deny,status:200` still blocks the request from upstream but returns a 2xx local reply that can look
+//! successful to clients.
 //!
 //! * Duplicate JSON keys collapse before this parser sees them, and `serde_json` keeps the last value, so every key
 //!   read through `Get` or `ForEach` keeps its last duplicate, where upstream keeps the first. That covers
@@ -125,26 +118,15 @@
 //!   `directives_map` entry can therefore drop an entire policy's rules.
 //! * `serde_json` renders a number with its shortest round-trip form, where `gjson`'s `String()` re-renders floats
 //!   through `strconv.FormatFloat`, so exponent notation can differ. `1e30` is frozen as `1e+30`.
-//! * An array or object inside a `directives_map` directive array is rejected, naming the policy and element index,
-//!   where upstream stringifies its raw JSON text into one directive. A policy that silently loses a rule line is a
-//!   fail-open, so the document is rejected. `null` becomes the empty string in both.
 //! * `SecIgnoreRuleCompilationErrors On` is accepted but ineffective: a policy that skips a rule directive, including
 //!   one skipped by an include budget, is rejected with the policy name and the first skipped diagnostic. Upstream
 //!   would compile the rest of the policy and serve it; a policy that silently loses a rule line is a fail-open, so
 //!   this build keeps strict compilation.
-//! * Unlike upstream, non-objects, objects with no recognised key and objects with no policy key are rejected so a
-//!   reload cannot replace an enforcing generation with an empty one.
 //! * A present `directives_map` or `per_authority_directives` that is not an object is rejected. Upstream's `ForEach`
 //!   on `null` iterates once and on an array iterates its elements, so such a document does something rather than
 //!   nothing; rejecting it is stricter, not "treating it as absent". A non-object `rule_data` is read as empty instead:
 //!   it is the one object-valued key where a wrong type is not rejected, because the key only supplies file bytes to
 //!   this connector's own rule-data sources.
-//! * A `directives_map` policy value that is an object is rejected, where upstream's `ForEach` reads it as a single
-//!   stringified directive. Drifting into one opaque rule line is a silent fail-open.
-//! * The legacy flat `rules` key is rejected for every value. Configurations must use `directives_map` and
-//!   `default_directives`.
-//! * `default_directives` must be a string; `null`, arrays and objects are rejected where upstream treats them as
-//!   absent or stringifies them.
 //! * `per_authority_directives` values must be scalars; a non-scalar is rejected where upstream stringifies it. The
 //!   document is rejected because an unusable authority entry would otherwise drop enforcement for that authority.
 //! * `serde_json` rejects JSON nested deeper than 128 levels, invalid UTF-8 and numbers outside its range, where
@@ -162,10 +144,7 @@
 //!   `MAX_REQUEST_BODY_LIMIT`/`MAX_RESPONSE_BODY_LIMIT`. The engine's `MAX_INCLUDED_FILES` is per top-level parse, so
 //!   here it applies per policy. CRS 4.31 sets no request-body limit; the engine default (128 `MiB`) is over the
 //!   `MAX_REQUEST_BODY_LIMIT` WASM ceiling, so every policy starts at that ceiling instead (see the body access entry
-//!   below) and a `SecRequestBodyLimit` above it is rejected. The rule caps are low because rule insertion scans for
-//!   duplicate ids, so collecting one policy is quadratic: 30,000 flat rules measured about 0.8 s natively (1.2 s with
-//!   a realistic shape) and 3.3 s of configure-plus-start in an Envoy 1.40 V8 worker, with 5.4 s at the generation cap.
-//!   Re-measure before raising them. Stock CRS is about 6,000 rules, so the cap is ample.
+//!   below) and a `SecRequestBodyLimit` above it is rejected.
 //! * The body ceilings are host policy, not policy syntax: they are installed as
 //!   `WafConfig::max_request_body_limit`/`max_response_body_limit` so a request-time `ctl:requestBodyLimit`,
 //!   `ctl:responseBodyLimit`, `ctl:requestBodyAccess=On` or `ctl:responseBodyAccess=On` cannot raise the effective
@@ -182,7 +161,7 @@
 //!   does for `application/*+json` and AWS JSON types), over `SecArgumentsLimit` fields, and refuses with 415 every
 //!   request whose `Content-Encoding` is not `identity`. `SecRequestBodyAccess Off`, or a phase-1
 //!   `ctl:requestBodyAccess=Off` rule scoped to the paths concerned, lets them through unread, and `SecArgumentsLimit`
-//!   reads larger forms (see the README's upgrade notes). The built-in `@recommended-conf` does not set
+//!   reads larger forms (see the README's "Request body access" section). The built-in `@recommended-conf` does not set
 //!   `SecRuleEngine`, so the engine default `On` applies where upstream's file starts in `DetectionOnly`.
 //! * A request body that a body processor stopped reading at the memory budget the root left it is refused with 503, in
 //!   every engine mode, unless a rule denied it first. Upstream has no such budget.
@@ -308,7 +287,7 @@ pub(crate) enum MissingClientAddress {
     /// Refuse with 503 before the policy's rules run.
     #[default]
     Reject,
-    /// Keep the legacy behavior and pass an empty `REMOTE_ADDR`.
+    /// Pass an empty `REMOTE_ADDR`.
     Allow,
 }
 
@@ -799,6 +778,18 @@ pub(crate) fn gzip_fixture(bytes: &[u8]) -> Vec<u8> {
     member
 }
 
+/// The plugin configuration that carries `encoded` as its `config_gzip_b64` value.
+#[cfg(test)]
+pub(crate) fn wrap_b64(encoded: &str) -> String {
+    format!(r#"{{"config_gzip_b64": "{encoded}"}}"#)
+}
+
+/// The plugin configuration an operator builds from `json` with `gzip -c config.json | base64 -w0`.
+#[cfg(test)]
+pub(crate) fn compressed(json: impl AsRef<[u8]>) -> String {
+    wrap_b64(&STANDARD.encode(gzip_fixture(json.as_ref())))
+}
+
 /// Renders a JSON scalar the way upstream's `gjson` `String()` reads it.
 ///
 /// Arrays and objects have no text form here and return `None`, so a directive
@@ -1099,10 +1090,10 @@ mod tests {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
 
     use super::{
-        add_rule_data, check_json_value_count, check_rule_data_name, crc32, display_name, gzip_fixture, Config,
-        ConfigError, MissingClientAddress, RuleDataLimits, UnmatchedAuthority, GZIP_HEADER_BYTES, GZIP_TRAILER_BYTES,
-        MAX_AUTHORITIES, MAX_CONFIGURATION_BYTES, MAX_DISPLAY_NAME_BYTES, MAX_JSON_VALUES, MAX_NAME_BYTES,
-        MAX_RULE_DATA_FILES, MAX_RULE_DATA_FILE_BYTES, RULE_DATA_LIMITS,
+        add_rule_data, check_json_value_count, check_rule_data_name, compressed, crc32, display_name, gzip_fixture,
+        wrap_b64, Config, ConfigError, MissingClientAddress, RuleDataLimits, UnmatchedAuthority, GZIP_HEADER_BYTES,
+        GZIP_TRAILER_BYTES, MAX_AUTHORITIES, MAX_CONFIGURATION_BYTES, MAX_DISPLAY_NAME_BYTES, MAX_JSON_VALUES,
+        MAX_NAME_BYTES, MAX_RULE_DATA_FILES, MAX_RULE_DATA_FILE_BYTES, RULE_DATA_LIMITS,
     };
 
     /// Parses a document that must be accepted.
@@ -1115,19 +1106,19 @@ mod tests {
         Config::parse(json.as_bytes()).unwrap_err().to_string()
     }
 
-    /// The plugin configuration an operator builds with `gzip -c config.json | base64 -w0`.
-    fn compressed(json: &str) -> String {
-        format!(
-            r#"{{"config_gzip_b64": "{}"}}"#,
-            STANDARD.encode(gzip_fixture(json.as_bytes()))
-        )
-    }
-
     /// The error parsing `bytes` as a `config_gzip_b64` payload produces.
     fn compressed_error(bytes: &[u8]) -> ConfigError {
-        let encoded = STANDARD.encode(bytes);
-        Config::parse(format!(r#"{{"config_gzip_b64": "{encoded}"}}"#).as_bytes()).unwrap_err()
+        Config::parse(wrap_b64(&STANDARD.encode(bytes)).as_bytes()).unwrap_err()
     }
+
+    /// A document with policies, a default, an authority, filter-state logs and a rule data file.
+    const ALL_KEYS: &str = r#"{
+        "directives_map": {"p1": ["SecRuleEngine On", "SecAction \"id:1\""], "p2": []},
+        "default_directives": "p2",
+        "per_authority_directives": {"a.example": "p1"},
+        "enable_filter_state_logs": true,
+        "rule_data": {"data.txt": "attack\n"}
+    }"#;
 
     /// A gzip member split into its header, deflate stream and trailer.
     fn gzip_parts(member: &[u8]) -> (&[u8], &[u8], &[u8]) {
@@ -1269,15 +1260,7 @@ mod tests {
 
     #[test]
     fn parses_all_keys() {
-        let config = parse(
-            r#"{
-                "directives_map": {"p1": ["SecRuleEngine On", "SecAction \"id:1\""], "p2": []},
-                "default_directives": "p2",
-                "per_authority_directives": {"a.example": "p1"},
-                "enable_filter_state_logs": true,
-                "rule_data": {"data.txt": "attack\n"}
-            }"#,
-        );
+        let config = parse(ALL_KEYS);
         assert_eq!(
             directives(&config, "p1"),
             ["SecRuleEngine On", "SecAction \"id:1\""],
@@ -1548,34 +1531,32 @@ mod tests {
     }
 
     #[test]
-    fn unmatched_authority_must_be_reject_or_allow() {
-        for value in [
-            r#""Allow""#,
-            r#""REJECT""#,
-            r#""""#,
-            r#""pass""#,
-            "true",
-            "1",
-            "null",
-            "[]",
-            "{}",
+    fn the_reject_or_allow_keys_accept_nothing_else() {
+        // The policy keys each document needs, and the key under test.
+        for (key, policy) in [
+            (
+                "unmatched_authority",
+                r#""directives_map": {"p": []}, "default_directives": "p""#,
+            ),
+            ("missing_client_address", r#""directives_map": {}"#),
         ] {
-            let error = parse_error(&format!(
-                r#"{{"directives_map": {{"p": []}}, "default_directives": "p", "unmatched_authority": {value}}}"#
-            ));
-            assert!(
-                error.starts_with("unmatched_authority must be \"reject\" or \"allow\""),
-                "{value} reported {error:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn missing_client_address_is_a_recognized_top_level_key() {
-        for value in [r#""reject""#, r#""allow""#] {
-            let config =
-                Config::parse(format!(r#"{{"directives_map": {{}}, "missing_client_address": {value}}}"#).as_bytes());
-            assert!(config.is_ok(), "{value} should be accepted: {config:?}");
+            for value in [
+                r#""Allow""#,
+                r#""REJECT""#,
+                r#""""#,
+                r#""pass""#,
+                "true",
+                "1",
+                "null",
+                "[]",
+                "{}",
+            ] {
+                let error = parse_error(&format!(r#"{{{policy}, "{key}": {value}}}"#));
+                assert!(
+                    error.starts_with(&format!("{key} must be \"reject\" or \"allow\"")),
+                    "{key} {value} reported {error:?}"
+                );
+            }
         }
     }
 
@@ -1648,29 +1629,6 @@ mod tests {
             parse(r#"{"directives_map": {}, "missing_client_address": "allow"}"#).missing_client_address,
             MissingClientAddress::Allow
         );
-    }
-
-    #[test]
-    fn missing_client_address_must_be_reject_or_allow() {
-        for value in [
-            r#""Allow""#,
-            r#""REJECT""#,
-            r#""""#,
-            r#""pass""#,
-            "true",
-            "1",
-            "null",
-            "[]",
-            "{}",
-        ] {
-            let error = parse_error(&format!(
-                r#"{{"directives_map": {{}}, "missing_client_address": {value}}}"#
-            ));
-            assert!(
-                error.starts_with("missing_client_address must be \"reject\" or \"allow\""),
-                "{value} reported {error:?}"
-            );
-        }
     }
 
     #[test]
@@ -2023,15 +1981,8 @@ mod tests {
 
     #[test]
     fn a_compressed_document_parses_like_the_plain_document() {
-        let plain_json = r#"{
-            "directives_map": {"p1": ["SecRuleEngine On", "SecAction \"id:1\""], "p2": []},
-            "default_directives": "p2",
-            "per_authority_directives": {"a.example": "p1"},
-            "enable_filter_state_logs": true,
-            "rule_data": {"data.txt": "attack\n"}
-        }"#;
-        let plain = parse(plain_json);
-        let compressed = Config::parse(compressed(plain_json).as_bytes()).unwrap();
+        let plain = parse(ALL_KEYS);
+        let compressed = parse(&compressed(ALL_KEYS));
         assert_eq!(compressed.directives_map, plain.directives_map, "policies");
         assert_eq!(
             compressed.default_directives, plain.default_directives,
@@ -2050,8 +2001,7 @@ mod tests {
 
     #[test]
     fn a_gzip_bomb_is_rejected_at_the_decompressed_cap() {
-        let bomb = STANDARD.encode(gzip_fixture(&vec![b'a'; MAX_CONFIGURATION_BYTES + 1]));
-        let error = Config::parse(format!(r#"{{"config_gzip_b64": "{bomb}"}}"#).as_bytes()).unwrap_err();
+        let error = compressed_error(&gzip_fixture(&vec![b'a'; MAX_CONFIGURATION_BYTES + 1]));
         assert!(
             matches!(error, ConfigError::DecompressedTooLarge),
             "message was {error:?}"
@@ -2115,7 +2065,7 @@ mod tests {
 
         let member = STANDARD.encode(gzip_fixture(br#"{"directives_map": {"p": []}}"#));
         for encoded in ["not base64!", "QQ"] {
-            let input = format!(r#"{{"config_gzip_b64": "{encoded}"}}"#);
+            let input = wrap_b64(encoded);
             let error = Config::parse(input.as_bytes()).unwrap_err();
             assert!(
                 matches!(error, ConfigError::InvalidBase64),
@@ -2126,14 +2076,13 @@ mod tests {
         // GNU base64's default column wrapping, as a JSON-escaped newline.
         let split = member.len() / 2;
         let wrapped = format!(r"{}\n{}", member.get(..split).unwrap(), member.get(split..).unwrap());
-        let error = Config::parse(format!(r#"{{"config_gzip_b64": "{wrapped}"}}"#).as_bytes()).unwrap_err();
+        let error = Config::parse(wrap_b64(&wrapped).as_bytes()).unwrap_err();
         assert!(
             matches!(error, ConfigError::InvalidBase64),
             "line-wrapped base64 reported {error:?}"
         );
 
-        let not_gzip = STANDARD.encode(b"not a gzip member");
-        let error = Config::parse(format!(r#"{{"config_gzip_b64": "{not_gzip}"}}"#).as_bytes()).unwrap_err();
+        let error = compressed_error(b"not a gzip member");
         assert!(matches!(error, ConfigError::InvalidGzip), "message was {error:?}");
 
         let member = gzip_fixture(br#"{"directives_map": {"p": []}}"#);
@@ -2261,7 +2210,7 @@ mod tests {
         // `printf '{"directives_map": {"p": []}}' | gzip -c | base64 -w0`, gzip 1.14.
         // Unlike the fixture, this header carries the file name `gzip -c` records.
         let encoded = "H4sICBuB4moAA2NvbmZpZy5qc29uAKtWSsksSk0uySxLLY7PTSxQslKoVgKR0bG1tQBDmca8HQAAAA==";
-        let config = Config::parse(format!(r#"{{"config_gzip_b64": "{encoded}"}}"#).as_bytes()).unwrap();
+        let config = parse(&wrap_b64(encoded));
         assert!(
             config.directives_map.contains_key("p"),
             "the operator's `gzip -c config.json | base64 -w0` output is accepted"
@@ -2278,8 +2227,7 @@ mod tests {
         flagged.extend_from_slice(b"comment\0");
         flagged.extend_from_slice(&[0, 0]);
         flagged.extend_from_slice(member.get(10..).unwrap());
-        let encoded = STANDARD.encode(flagged);
-        let config = Config::parse(format!(r#"{{"config_gzip_b64": "{encoded}"}}"#).as_bytes()).unwrap();
+        let config = parse(&wrap_b64(&STANDARD.encode(flagged)));
         assert!(
             config.directives_map.contains_key("p"),
             "optional header fields do not hide the document"

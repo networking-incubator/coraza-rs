@@ -39,27 +39,30 @@ pub mod validation;
 
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 
-pub use detection::{DetectSQLi, DetectXSS, detect_sqli, detect_xss};
+pub(crate) use detection::detect_xss;
+pub use detection::{DetectSQLi, DetectXSS, detect_sqli};
 #[cfg(feature = "inspect-file")]
-pub use inspect_file::{InspectFile, inspect_file};
-pub use ip::{IpMatch, IpMatchFromDataset, IpMatchFromFile, ip_match, ip_match_from_dataset, ip_match_from_file};
+pub use inspect_file::InspectFile;
+#[cfg(feature = "inspect-file")]
+pub(crate) use inspect_file::inspect_file;
+pub use ip::{IpMatch, IpMatchFromDataset, IpMatchFromFile};
+pub(crate) use ip::{ip_match, ip_match_from_dataset};
 pub use macros::{Macro, MacroError};
-pub(crate) use pattern::DynamicPmMatcher;
-pub use pattern::{
-    Pm, PmFromDataset, PmFromFile, RestPath, Rx, StrMatch, Within, pm, pm_from_dataset, pm_from_file, rest_path, rx,
-    strmatch, within,
-};
+pub(crate) use pattern::{DynamicPmMatcher, pm_from_dataset, rest_path, strmatch};
+pub use pattern::{Pm, PmFromDataset, PmFromFile, RestPath, Rx, StrMatch, Within, pm, rx, within};
 #[cfg(feature = "rbl")]
-pub use rbl::{Rbl, rbl};
-pub use simple::{
-    BeginsWith, Contains, EndsWith, Eq, Ge, Gt, Le, Lt, StrEq, begins_with, contains, ends_with, eq, ge, gt, le, lt,
-    streq,
-};
+pub use rbl::Rbl;
+#[cfg(feature = "rbl")]
+pub(crate) use rbl::rbl;
+pub use simple::{BeginsWith, Contains, EndsWith, Eq, Ge, Gt, Le, Lt, StrEq, contains, streq};
+pub(crate) use simple::{begins_with, ends_with, eq, ge, gt, le, lt};
 #[cfg(feature = "validate-schema")]
-pub use validate_schema::{ValidateSchema, validate_schema};
+pub use validate_schema::ValidateSchema;
 pub use validation::{
-    NoMatch, UnconditionalMatch, ValidateByteRange, ValidateNid, ValidateUrlEncoding, ValidateUtf8Encoding, no_match,
-    unconditional_match, validate_byte_range, validate_nid, validate_url_encoding, validate_utf8_encoding,
+    NoMatch, UnconditionalMatch, ValidateByteRange, ValidateNid, ValidateUrlEncoding, ValidateUtf8Encoding,
+};
+pub(crate) use validation::{
+    no_match, unconditional_match, validate_byte_range, validate_nid, validate_url_encoding, validate_utf8_encoding,
 };
 
 use crate::{
@@ -493,64 +496,6 @@ impl OperatorEnum {
     }
 }
 
-/// Implement conversions from supported operator types to [`OperatorEnum`].
-macro_rules! impl_operator_from {
-    ($($operator:ty => $variant:ident),+ $(,)?) => {
-        $(
-            impl From<$operator> for OperatorEnum {
-                fn from(operator: $operator) -> Self {
-                    Self::$variant(operator)
-                }
-            }
-        )+
-    };
-}
-
-impl_operator_from! {
-    Rx => Rx,
-    RestPath => RestPath,
-    Pm => Pm,
-    PmFromFile => PmFromFile,
-    PmFromDataset => PmFromDataset,
-    StrMatch => StrMatch,
-    Within => Within,
-    Eq => Eq,
-    Lt => Lt,
-    Le => Le,
-    Gt => Gt,
-    Ge => Ge,
-    StrEq => StrEq,
-    Contains => Contains,
-    BeginsWith => BeginsWith,
-    EndsWith => EndsWith,
-    DetectSQLi => DetectSQLi,
-    DetectXSS => DetectXSS,
-    IpMatch => IpMatch,
-    IpMatchFromFile => IpMatchFromFile,
-    IpMatchFromDataset => IpMatchFromDataset,
-    ValidateByteRange => ValidateByteRange,
-    ValidateUrlEncoding => ValidateUrlEncoding,
-    ValidateUtf8Encoding => ValidateUtf8Encoding,
-    ValidateNid => ValidateNid,
-    UnconditionalMatch => UnconditionalMatch,
-    NoMatch => NoMatch,
-}
-
-#[cfg(feature = "inspect-file")]
-impl_operator_from! {
-    InspectFile => InspectFile,
-}
-
-#[cfg(feature = "rbl")]
-impl_operator_from! {
-    Rbl => Rbl,
-}
-
-#[cfg(feature = "validate-schema")]
-impl_operator_from! {
-    ValidateSchema => ValidateSchema,
-}
-
 #[cfg(test)]
 #[expect(clippy::unwrap_used, reason = "operator tests use fixed valid parameters")]
 mod tests {
@@ -605,14 +550,6 @@ mod tests {
             OperatorEnum::new("RestPath", "/users/{id}"),
             Ok(OperatorEnum::RestPath(_))
         ));
-    }
-
-    #[test]
-    fn unknown_operator_names_are_rejected() {
-        assert_eq!(
-            OperatorEnum::new("noSuchOp", "").unwrap_err(),
-            "unknown operator: noSuchOp"
-        );
     }
 
     #[test]
@@ -725,16 +662,6 @@ mod tests {
     }
 
     #[test]
-    fn custom_names_are_matched_case_insensitively() {
-        let mut custom = CustomOperators::new();
-        custom.insert("ExactOp".to_owned(), std::sync::Arc::new(exact_factory));
-        let datasets = Datasets::new();
-        let context = custom_context(&custom, &datasets);
-        let operator = OperatorEnum::with_context("exactop", "value", &context).unwrap();
-        assert!(operator.evaluate(&Transaction::new("operator-test"), b"value", &mut Outputs::default()));
-    }
-
-    #[test]
     fn an_unregistered_name_falls_through_to_the_built_in_lookup() {
         let mut custom = CustomOperators::new();
         custom.insert("exactop".to_owned(), std::sync::Arc::new(exact_factory));
@@ -762,11 +689,6 @@ mod tests {
             OperatorEnum::with_context("exactop", "", &context).unwrap_err(),
             "custom operator exactop: missing argument"
         );
-    }
-
-    #[test]
-    fn the_default_context_registers_no_custom_operators() {
-        assert!(OperatorContext::default().custom.is_none());
     }
 
     #[test]

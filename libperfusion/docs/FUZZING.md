@@ -15,13 +15,33 @@ targets in `coraza/fuzz`.
 
 `coraza/fuzz`:
 
-- `coraza_variable_list` exercises SecLang variable-list parsing.
-- `seclang_operator` exercises operator parsing and evaluation.
-- `seclang_rule_compilation` exercises rule and action compilation.
-- `coraza_uri_parser` exercises the request-URI parser.
-- `coraza_json_body` exercises the JSON request body processor.
-- `coraza_multipart_body` exercises the multipart request body processor.
-- `coraza_xml_body` exercises the XML request body processor.
+- `coraza_variable_list` exercises SecLang variable-list parsing with UTF-8
+  text derived from arbitrary bytes; invalid sequences are replaced by U+FFFD.
+- `seclang_operator` exercises explicit, implicit, and negated operator
+  expressions. It only constructs `@rx` operators, so fuzz input cannot access
+  files or datasets.
+- `seclang_rule_compilation` exercises rule and configuration parsing. Its
+  first byte selects `SecRuleEngine <value>` or `SecRule <value>` with a fixed
+  operator and actions; the value is the rest of the input without whitespace
+  or quotes, cut at 4,096 characters, so it cannot start another directive.
+- `coraza_uri_parser` feeds each input as a raw request target to the URI
+  parser, its first byte choosing the method and protocol.
+- `coraza_json_body` feeds each input as a JSON request body.
+- `coraza_multipart_body` feeds each input as a multipart request body. Its
+  first byte selects one of four content types, including ones the parser must
+  reject, and the bytes before the first newline are the boundary.
+- `coraza_xml_body` feeds each input as an XML request body, with no memory
+  budget and under a small one, and again under
+  `SecRequestBodyLimitAction ProcessPartial` with body limits of 16, 64 and 256
+  bytes, which cut the input inside a token. It checks that `REQUEST_XML` holds
+  no more values than the default argument limit; that a body no longer than a
+  limit parses exactly as with no limit; that a cut body parses as its kept
+  bytes do without a limit when those parse cleanly; and that a cut body is not
+  refused where those bytes fail only with `unexpected EOF`, but for the
+  documented refusals (a CDATA section, UTF-8 of text or a value, and a cut
+  reference when the text it ends, the reference as written included, holds a
+  forbidden character or broken UTF-8). Such a refusal must repeat the message
+  the unlimited WAF gives the kept bytes plus one space.
 
 The libperfusion detector targets check parser progress and token/span bounds.
 Fuzz dependencies stay separate from the published library dependencies.

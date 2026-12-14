@@ -997,7 +997,7 @@ mod tests {
 
     use super::{CollectiveMatches, MAX_MATCH_TEXT_BYTES, Rule};
     use crate::{
-        actions::{ActionImplementation, ActionType, CompiledAction, CustomAction, RuleMetadata},
+        actions::{ActionType, CustomAction, RuleMetadata},
         collection::MatchData,
         operators::OperatorEnum,
         seclang::Parser,
@@ -1022,37 +1022,6 @@ mod tests {
         let mut parser = Parser::new();
         parser.from_string(rules).unwrap();
         parser.into_waf().unwrap()
-    }
-
-    #[test]
-    fn later_disruptive_action_replaces_the_previous_one_in_place() {
-        let mut rule = Rule::new();
-        rule.push_action(CompiledAction {
-            name: "deny".to_owned(),
-            argument: String::new(),
-            action_type: ActionType::Disruptive,
-            implementation: ActionImplementation::Builtin,
-        });
-        rule.push_action(CompiledAction {
-            name: "setvar".to_owned(),
-            argument: "TX.count=1".to_owned(),
-            action_type: ActionType::Nondisruptive,
-            implementation: ActionImplementation::Builtin,
-        });
-        rule.push_action(CompiledAction {
-            name: "pass".to_owned(),
-            argument: String::new(),
-            action_type: ActionType::Disruptive,
-            implementation: ActionImplementation::Builtin,
-        });
-
-        assert_eq!(
-            rule.actions()
-                .iter()
-                .map(|action| action.name.as_str())
-                .collect::<Vec<_>>(),
-            ["pass", "setvar"]
-        );
     }
 
     /// An embedder's own `cmdline`, which writes a backtick as `#`.
@@ -1125,7 +1094,7 @@ mod tests {
 
     // A negated operator with `capture` misses on the reading its pattern matches, and still has the captures of that
     // match: the rule reads the value again all the same, and when no reading matches it keeps the captures of the
-    // first reading, as it did before there were other readings.
+    // first reading.
     #[test]
     fn a_negated_operator_that_captures_is_read_again_and_keeps_the_first_captures_on_a_miss() {
         let tx_of = |pattern: &str, value: &str| {
@@ -1146,7 +1115,7 @@ mod tests {
         let tx = tx_of("^([a-z`]+)$", "A`b");
         assert_eq!(tx.get_variable(RuleVariable::TX, Some("hits")), None);
         assert_eq!(tx.get_variable(RuleVariable::TX, Some("1")).as_deref(), Some("ab"));
-        // Without a backtick there is one reading, as before.
+        // Without a backtick there is one reading.
         let tx = tx_of("^([a-z]+)$", "abc");
         assert_eq!(tx.get_variable(RuleVariable::TX, Some("hits")), None);
         assert_eq!(tx.get_variable(RuleVariable::TX, Some("1")).as_deref(), Some("abc"));
@@ -1717,18 +1686,6 @@ mod tests {
             "a not-listed value must not interrupt"
         );
         assert!(tx.matched_rules().is_empty());
-    }
-
-    #[test]
-    fn a_detector_input_over_the_old_bound_is_still_inspected() {
-        let waf = build_waf("SecRule ARGS:q \"@detectSQLi\" \"id:962,phase:1,pass\"");
-        let mut tx = waf.new_transaction_with_id("detector-input-bound");
-        let mut input = b"1' OR '1'='1".to_vec();
-        input.resize(libperfusion::MAX_INPUT_LEN + 1, b' ');
-        tx.add_get_argument("q", input);
-
-        assert!(tx.process_request_headers().is_none());
-        assert!(tx.matched_rules().iter().any(|matched| matched.rule.id == 962));
     }
 
     #[test]

@@ -50,7 +50,7 @@ jobs:
 
       # Pinned binaryen release (the same version the Istio demo validates
       # with) for the wasm-as/wasm-merge pair that links the WASI stubs into
-      # the published artifacts. Mirrors the lint-extra job: verify the
+      # the published artifacts. Mirrors the meta-lint job: verify the
       # tarball digest and install into $HOME/.local/bin (already on PATH,
       # not world-writable).
       - name: Install binaryen

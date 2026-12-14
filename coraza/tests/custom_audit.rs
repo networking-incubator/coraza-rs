@@ -124,28 +124,25 @@ mod tests {
 
     #[test]
     fn custom_json_and_text_formatters_reach_the_registered_sink() {
-        type FormatterCase = (&'static str, Arc<dyn AuditLogFormatter>, Vec<u8>);
+        type FormatterCase = (&'static str, &'static str, Arc<dyn AuditLogFormatter>, Vec<u8>);
         let cases: [FormatterCase; 2] = [
             (
                 "custom-json",
+                "audit-json",
                 Arc::new(JsonAuditFormatter),
                 br#"{"transaction_id":"audit-json"}"#.to_vec(),
             ),
             (
                 "custom-text",
+                "audit-text",
                 Arc::new(TextAuditFormatter),
                 b"audit:audit-text".to_vec(),
             ),
         ];
-        for (name, formatter, expected) in cases {
+        for (name, id, formatter, expected) in cases {
             let mime = formatter.mime();
             let (parser, entries) = capture_parser(name, formatter);
             let waf = parser.compile().unwrap();
-            let id = if name == "custom-json" {
-                "audit-json"
-            } else {
-                "audit-text"
-            };
             let mut transaction = waf.new_transaction_with_id(id);
             transaction.finish().unwrap();
 

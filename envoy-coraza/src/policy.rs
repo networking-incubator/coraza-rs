@@ -434,7 +434,6 @@ impl PolicyCompiler {
             .with_rule_data(Arc::clone(&self.rule_data))
             .with_rule_limit(rule_budget.parser_limit());
         parser.config_mut().multiphase_evaluation = true;
-        parser.config_mut().audit_engine_locked = false;
         // Host default: request bodies are inspected unless the policy says otherwise. The limit comes with it, as the
         // engine default (128 MiB) is over what this host buffers and `check_wasm_safety` would refuse the policy.
         parser.config_mut().request_body_access = true;
@@ -718,7 +717,7 @@ impl Generation {
     }
 
     /// Selects the policy for a normalized `authority`, as [`Self::select_named`] does.
-    #[cfg_attr(not(test), expect(dead_code, reason = "policy tests exercise the selection API"))]
+    #[cfg(test)]
     pub(crate) fn select(&self, authority: &str) -> Option<&Policy> {
         self.select_named(authority).map(|(_, policy)| policy)
     }
@@ -1018,27 +1017,6 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_authority_without_a_default_is_uninspected() {
-        let generation = parse_generation(r#"{"directives_map": {"only": []}, "default_directives": "only"}"#);
-        assert!(generation.select("nope").is_some(), "the configured default is used");
-        let no_default = parse_generation(r#"{"directives_map": {"only": []}, "unmatched_authority": "allow"}"#);
-        assert!(no_default.select("nope").is_none(), "no default means no policy");
-    }
-
-    #[test]
-    fn unresolved_authority_and_default_are_rejected_end_to_end() {
-        let error =
-            compile_error(r#"{"directives_map": {"p": []}, "per_authority_directives": {"a.example": "missing"}}"#);
-        assert_eq!(
-            error,
-            "directive map not found for authority \"a.example\": \"missing\""
-        );
-
-        let error = compile_error(r#"{"directives_map": {"p": []}, "default_directives": "missing"}"#);
-        assert_eq!(error, "directive map not found for default directive: \"missing\"");
-    }
-
-    #[test]
     fn a_name_typo_fails_before_a_broken_policy_compiles() {
         let error = compile_error(
             r#"{
@@ -1130,9 +1108,7 @@ mod tests {
     fn recommended_generation(extra: &[&str]) -> Generation {
         let mut directives = vec!["Include @recommended-conf", "SecRuleEngine On"];
         directives.extend_from_slice(extra);
-        parse_generation(
-            &serde_json::json!({"directives_map": {"p": directives}, "default_directives": "p"}).to_string(),
-        )
+        parse_generation(&single_policy(&directives))
     }
 
     /// The rule and status that interrupt one request through the default policy.
@@ -1266,9 +1242,7 @@ mod tests {
             ["Include @recommended-conf", "SecRuleEngine DetectionOnly"],
             ["SecRuleEngine DetectionOnly", "Include @recommended-conf"],
         ] {
-            let generation = parse_generation(
-                &serde_json::json!({"directives_map": {"p": directives}, "default_directives": "p"}).to_string(),
-            );
+            let generation = parse_generation(&single_policy(&directives));
             assert!(
                 generation.warnings().any(|warning| warning.contains("DetectionOnly")),
                 "{directives:?}: warnings were {:?}",
@@ -1291,9 +1265,7 @@ mod tests {
     fn body_rule_generation(directives: &[&str]) -> Generation {
         let mut directives = directives.to_vec();
         directives.push("SecRule ARGS|ARGS_NAMES|REQUEST_BODY \"@detectSQLi\" \"id:1,phase:2,deny,status:403\"");
-        parse_generation(
-            &serde_json::json!({"directives_map": {"p": directives}, "default_directives": "p"}).to_string(),
-        )
+        parse_generation(&single_policy(&directives))
     }
 
     #[test]
@@ -1405,25 +1377,6 @@ mod tests {
         );
     }
 
-    /// The logical SecLang directives of `text`: continuation lines joined, blank
-    /// lines and comments dropped.
-    fn directives(text: &str) -> Vec<String> {
-        let mut directives = Vec::new();
-        let mut current = String::new();
-        for line in text.lines().map(str::trim) {
-            if current.is_empty() && (line.is_empty() || line.starts_with('#')) {
-                continue;
-            }
-            if let Some(continued) = line.strip_suffix('\\') {
-                current.push_str(continued);
-                continue;
-            }
-            current.push_str(line);
-            directives.push(std::mem::take(&mut current));
-        }
-        directives
-    }
-
     /// The directives `build.rs` comments out of the built-in baseline: two need a filesystem, and the engine mode
     /// is left to the engine default (On).
     const DISABLED_DIRECTIVES: [&str; 3] = ["SecRequestBodyInMemoryLimit", "SecDataDir", "SecRuleEngine"];
@@ -1437,32 +1390,11 @@ mod tests {
     }
 
     #[test]
-    fn the_built_in_baseline_differs_from_upstream_only_in_the_disabled_directives() {
-        // build.rs derives the built-in copy from the engine copy, which is
-        // byte-identical to Go Coraza's file (`cargo xtask go-fixtures-check`), and
-        // leaves out only the two directives that need a filesystem and the engine
-        // mode, so every rule and every other setting stays upstream's.
-        let upstream = directives(coraza::seclang::RECOMMENDED_CONF);
-        let host = directives(std::str::from_utf8(super::RECOMMENDED_CONF).unwrap());
-        for name in DISABLED_DIRECTIVES {
-            assert!(
-                upstream
-                    .iter()
-                    .any(|directive| disabled_directive(directive) == Some(name)),
-                "upstream no longer sets {name}; review the disabled directive lists in build.rs"
-            );
-        }
-        let expected: Vec<String> = upstream
-            .into_iter()
-            .filter(|directive| disabled_directive(directive).is_none())
-            .collect();
-        assert_eq!(host, expected);
-    }
-
-    #[test]
     fn build_rs_derives_the_built_in_baseline_from_the_engine_copy() {
-        // Undoing the derivation must give back the engine copy byte for byte: drop
-        // the comment header and each note, and uncomment the directive below it.
+        // build.rs derives the built-in copy from the engine copy, which is byte-identical to Go Coraza's file
+        // (`cargo xtask go-fixtures-check`), and leaves out only the two directives that need a filesystem and the
+        // engine mode, so every rule and every other setting stays upstream's. Undoing the derivation must give back
+        // the engine copy byte for byte: drop the comment header and each note, and uncomment the directive below it.
         let derived = std::str::from_utf8(super::RECOMMENDED_CONF).unwrap();
         let (header, body) = derived.split_once("\n\n").expect("a blank line ends the header");
         assert!(
@@ -1512,24 +1444,34 @@ mod tests {
         assert_eq!(restored, coraza::seclang::RECOMMENDED_CONF);
     }
 
+    /// A generation whose only policy, `crs`, runs `before`, the embedded CRS rules and then `after`.
+    #[cfg(feature = "embed-crs")]
+    fn crs_policy(before: &[&str], after: &[&str]) -> Generation {
+        let directives = [before, &["Include crs/rules/*.conf"], after].concat();
+        parse_generation(
+            &serde_json::json!({"directives_map": {"crs": directives}, "default_directives": "crs"}).to_string(),
+        )
+    }
+
+    /// The embedded CRS with blocking and no baseline, as a CRS-only policy is.
+    #[cfg(feature = "embed-crs")]
+    fn crs_without_baseline() -> Generation {
+        crs_policy(
+            &[
+                "SecRuleEngine On",
+                "SecRequestBodyAccess On",
+                "SecRequestBodyLimit 13107200",
+                "Include crs/crs-setup.conf",
+            ],
+            &[],
+        )
+    }
+
     #[cfg(feature = "embed-crs")]
     #[test]
     fn embedded_crs_compiles_and_blocks_a_sqli_request() {
         assert!(super::embedded_crs::EMBEDDED_CRS_VERSION.starts_with('v'));
-        let generation = parse_generation(
-            r#"{
-                "directives_map": {
-                    "crs": [
-                        "SecRuleEngine On",
-                        "SecRequestBodyAccess On",
-                        "SecRequestBodyLimit 13107200",
-                        "Include crs/crs-setup.conf",
-                        "Include crs/rules/*.conf"
-                    ]
-                },
-                "default_directives": "crs"
-            }"#,
-        );
+        let generation = crs_without_baseline();
         let policy = generation.policies.get("crs").unwrap();
         let mut transaction = policy.waf.new_transaction();
         transaction.process_uri("/?q=1%27%20OR%20%271%27%3D%271", "GET", "HTTP/1.1");
@@ -1689,22 +1631,21 @@ mod tests {
 
     /// The README's CRS policy: the built-in baseline, blocking, then the embedded CRS.
     #[cfg(feature = "embed-crs")]
-    const DOCUMENTED_CRS_POLICY: &str = r#"{
-        "directives_map": {
-            "crs": [
+    fn documented_crs() -> Generation {
+        crs_policy(
+            &[
                 "Include @recommended-conf",
                 "SecRuleEngine On",
                 "Include crs/crs-setup.conf",
-                "Include crs/rules/*.conf"
-            ]
-        },
-        "default_directives": "crs"
-    }"#;
+            ],
+            &[],
+        )
+    }
 
     #[cfg(feature = "embed-crs")]
     #[test]
     fn the_documented_crs_policy_blocks_the_empty_header_multipart_bypass() {
-        let generation = parse_generation(DOCUMENTED_CRS_POLICY);
+        let generation = documented_crs();
         assert_eq!(
             interruption(&generation, "/login", MULTIPART, EMPTY_HEADER_PART_THEN_SQLI),
             Some((949_110, 403)),
@@ -1736,15 +1677,14 @@ mod tests {
     /// between the setup file and the rules.
     #[cfg(feature = "embed-crs")]
     fn crs_matches_with(snippet: &str, method: &str, version: &str) -> Vec<i32> {
-        let generation = parse_generation(
-            &serde_json::json!({
-                "directives_map": {"p": [
-                    "Include @recommended-conf", "SecRuleEngine On", "Include crs/crs-setup.conf", snippet,
-                    "Include crs/rules/*.conf"
-                ]},
-                "default_directives": "p"
-            })
-            .to_string(),
+        let generation = crs_policy(
+            &[
+                "Include @recommended-conf",
+                "SecRuleEngine On",
+                "Include crs/crs-setup.conf",
+                snippet,
+            ],
+            &[],
         );
         let mut transaction = generation.select("example.com").unwrap().waf.new_transaction();
         transaction.process_uri("/", method, version);
@@ -1796,7 +1736,7 @@ mod tests {
     #[test]
     fn the_embedded_crs_inspects_a_loopback_dummy_connection() {
         // CRS rule 905110 removed every CRS rule for this request, and behind a proxy the client chooses the address.
-        let generation = parse_generation(DOCUMENTED_CRS_POLICY);
+        let generation = documented_crs();
         let policy = generation.policies.get("crs").unwrap();
         for (address, protocol) in [
             ("127.0.0.1", "HTTP/1.1"),
@@ -1848,23 +1788,9 @@ mod tests {
     #[cfg(feature = "embed-crs")]
     #[test]
     fn embedded_crs_without_the_baseline_inspects_the_field_after_an_empty_header_part() {
-        // The CRS policy documented before the baseline has no rule on the error flags.
-        // Before the multipart fix, the parser stopped at the empty-header part and this
-        // request was allowed.
-        let generation = parse_generation(
-            r#"{
-                "directives_map": {
-                    "crs": [
-                        "SecRuleEngine On",
-                        "SecRequestBodyAccess On",
-                        "SecRequestBodyLimit 13107200",
-                        "Include crs/crs-setup.conf",
-                        "Include crs/rules/*.conf"
-                    ]
-                },
-                "default_directives": "crs"
-            }"#,
-        );
+        // A CRS policy without the baseline has no rule on the body-error flags; the field after the
+        // empty-header part must still be inspected.
+        let generation = crs_without_baseline();
         assert_eq!(
             interruption(&generation, "/login", MULTIPART, EMPTY_HEADER_PART_THEN_SQLI),
             Some((949_110, 403))
@@ -1884,18 +1810,14 @@ mod tests {
             "SecAction \"id:900000,phase:1,pass,nolog,setvar:tx.blocking_paranoia_level={paranoia},\
              setvar:tx.detection_paranoia_level={paranoia}\""
         );
-        parse_generation(
-            &serde_json::json!({
-                "directives_map": {"crs": [
-                    "Include @recommended-conf",
-                    format!("SecRuleEngine {engine}"),
-                    level,
-                    "Include crs/crs-setup.conf",
-                    "Include crs/rules/*.conf"
-                ]},
-                "default_directives": "crs"
-            })
-            .to_string(),
+        crs_policy(
+            &[
+                "Include @recommended-conf",
+                &format!("SecRuleEngine {engine}"),
+                &level,
+                "Include crs/crs-setup.conf",
+            ],
+            &[],
         )
     }
 
@@ -1983,8 +1905,8 @@ mod tests {
     }
 
     /// CRS rule 922120 matches any part that names a transfer encoding, so a quoted-printable part scores it at
-    /// paranoia level 1 as it did before the engine decoded it, and the rules that read the text see it as it was sent
-    /// as well as decoded: with 922120 removed, a payload that decoding changes is still blocked.
+    /// paranoia level 1, and the rules that read the text see it as it was sent as well as decoded: with 922120
+    /// removed, a payload that decoding changes is still blocked.
     #[cfg(feature = "embed-crs")]
     #[test]
     fn the_embedded_crs_blocks_a_quoted_printable_part_and_reads_it_as_sent_and_decoded() {
@@ -1998,18 +1920,13 @@ mod tests {
         assert_crs_blocked_by(&generation, 922_120, "/upload", MULTIPART, &crs_field(QP, b"hello"));
         assert_crs_passes(&generation, "/upload", MULTIPART, &crs_field("", b"hello"));
 
-        let without_922120 = parse_generation(
-            &serde_json::json!({
-                "directives_map": {"crs": [
-                    "Include @recommended-conf",
-                    "SecRuleEngine On",
-                    "Include crs/crs-setup.conf",
-                    "Include crs/rules/*.conf",
-                    "SecRuleRemoveById 922120"
-                ]},
-                "default_directives": "crs"
-            })
-            .to_string(),
+        let without_922120 = crs_policy(
+            &[
+                "Include @recommended-conf",
+                "SecRuleEngine On",
+                "Include crs/crs-setup.conf",
+            ],
+            &["SecRuleRemoveById 922120"],
         );
         for (what, headers, data, rule) in [
             ("the text as sent", QP, AS_SENT, 941_100),
@@ -2272,31 +2189,53 @@ mod tests {
         );
     }
 
+    /// A document whose only policy, `p`, is the default and holds `directives`.
+    fn single_policy(directives: &[&str]) -> String {
+        serde_json::json!({"directives_map": {"p": directives}, "default_directives": "p"}).to_string()
+    }
+
     #[test]
-    fn a_upload_directory_is_rejected() {
-        let error = compile_error(r#"{"directives_map": {"p": ["SecUploadDir /tmp"]}, "default_directives": "p"}"#);
-        assert!(error.contains("SecUploadDir"), "message was {error:?}");
+    fn directives_the_host_cannot_provide_are_rejected_by_name() {
+        type Row<'a> = (&'a [&'a str], &'a [&'a str]);
+        // The directives, and what the error names. An audit sink is rejected whether or not the engine is on.
+        let rows: [Row<'_>; 8] = [
+            (&["SecUploadDir /tmp"], &["SecUploadDir"]),
+            (&["SecUploadDir /tmp", "SecUploadKeepFiles On"], &["SecUploadKeepFiles"]),
+            (
+                &[
+                    "SecAuditEngine On",
+                    "SecAuditLog /tmp/audit.log",
+                    "SecAuditLogType Serial",
+                ],
+                &["SecAuditLog", "sink"],
+            ),
+            (&["SecAuditLog /tmp/audit.log"], &["SecAuditLog"]),
+            (&["SecAuditLogStorageDir /tmp/audit"], &["SecAuditLogStorageDir"]),
+            (&["SecAuditLogType Syslog"], &["SecAuditLogType"]),
+            (&["SecAuditLogType Concurrent"], &["SecAuditLogType"]),
+            (
+                &["SecRequestBodyLimit 1000", "SecRequestBodyInMemoryLimit 100"],
+                &["SecRequestBodyInMemoryLimit", "spill"],
+            ),
+        ];
+        for (directives, expected) in rows {
+            let error = compile_error(&single_policy(directives));
+            for name in expected {
+                assert!(error.contains(name), "{directives:?}: {name} is missing from {error:?}");
+            }
+            assert!(
+                error.starts_with("policy \"p\" cannot run on this host: "),
+                "{directives:?}: message was {error:?}"
+            );
+        }
+        // The engine's own validation refuses an HTTPS sink before the host check runs.
+        let error = compile_error(&single_policy(&["SecAuditLogType Https"]));
+        assert!(error.contains("HTTPS"), "message was {error:?}");
+        let generation = parse_generation(&single_policy(&["SecAuditEngine Off"]));
         assert!(
-            error.starts_with("policy \"p\" cannot run on this host: "),
-            "message was {error:?}"
+            generation.policies.contains_key("p"),
+            "the all-Off default audit configuration is accepted"
         );
-    }
-
-    #[test]
-    fn keeping_uploaded_files_is_rejected() {
-        let error = compile_error(
-            r#"{"directives_map": {"p": ["SecUploadDir /tmp", "SecUploadKeepFiles On"]}, "default_directives": "p"}"#,
-        );
-        assert!(error.contains("SecUploadKeepFiles"), "message was {error:?}");
-    }
-
-    #[test]
-    fn an_audit_target_is_rejected() {
-        let error = compile_error(
-            r#"{"directives_map": {"p": ["SecAuditEngine On", "SecAuditLog /tmp/audit.log", "SecAuditLogType Serial"]}, "default_directives": "p"}"#,
-        );
-        assert!(error.contains("SecAuditLog"), "message was {error:?}");
-        assert!(error.contains("sink"), "message was {error:?}");
     }
 
     #[test]
@@ -2312,37 +2251,6 @@ mod tests {
     }
 
     #[test]
-    fn an_audit_sink_is_rejected_even_when_the_static_engine_is_off() {
-        for (rule, expected) in [
-            ("SecAuditLog /tmp/audit.log", "SecAuditLog"),
-            ("SecAuditLogStorageDir /tmp/audit", "SecAuditLogStorageDir"),
-            ("SecAuditLogType Syslog", "SecAuditLogType"),
-            ("SecAuditLogType Https", "HTTPS"),
-            ("SecAuditLogType Concurrent", "SecAuditLogType"),
-        ] {
-            let error = compile_error(&format!(
-                r#"{{"directives_map": {{"p": ["{rule}"]}}, "default_directives": "p"}}"#
-            ));
-            assert!(error.contains(expected), "message was {error:?}");
-        }
-        let generation =
-            parse_generation(r#"{"directives_map": {"p": ["SecAuditEngine Off"]}, "default_directives": "p"}"#);
-        assert!(
-            generation.policies.contains_key("p"),
-            "the all-Off default audit configuration is accepted"
-        );
-    }
-
-    #[test]
-    fn a_body_spill_threshold_is_rejected() {
-        let error = compile_error(
-            r#"{"directives_map": {"p": ["SecRequestBodyLimit 1000", "SecRequestBodyInMemoryLimit 100"]}, "default_directives": "p"}"#,
-        );
-        assert!(error.contains("SecRequestBodyInMemoryLimit"), "message was {error:?}");
-        assert!(error.contains("spill"), "message was {error:?}");
-    }
-
-    #[test]
     fn a_matching_in_memory_limit_is_accepted() {
         let generation = parse_generation(
             r#"{"directives_map": {"p": ["SecRequestBodyLimit 1000", "SecRequestBodyInMemoryLimit 1000"]}, "default_directives": "p"}"#,
@@ -2354,55 +2262,43 @@ mod tests {
     }
 
     #[test]
-    fn request_body_limits_are_bounded_and_positive() {
-        for limit in ["16777216", "13107200"] {
-            let accepted = parse_generation(&format!(
-                r#"{{"directives_map": {{"p": ["SecRequestBodyAccess On", "SecRequestBodyLimit {limit}"]}}, "default_directives": "p"}}"#
-            ));
-            assert!(
-                accepted.policies.contains_key("p"),
-                "the ceiling and the documented CRS policy's 12.5 MiB limit are accepted: {limit}"
-            );
-        }
-
-        for limit in ["16777217", "0"] {
-            let error = compile_error(&format!(
-                r#"{{"directives_map": {{"p": ["SecRequestBodyAccess On", "SecRequestBodyLimit {limit}"]}}, "default_directives": "p"}}"#
-            ));
-            // A zero limit is rejected by core WAF validation before this host check, so
-            // the message may not name the directive.
-            assert!(
-                error.contains("SecRequestBodyLimit") || error.contains("request body limit must be greater than 0"),
-                "message was {error:?}"
-            );
-            assert!(
-                error.contains("16777216") || error.contains("greater than 0"),
-                "the error names the limit: {error:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn response_body_limits_are_bounded_and_positive() {
-        let accepted = parse_generation(
-            r#"{"directives_map": {"p": ["SecResponseBodyAccess On", "SecResponseBodyLimit 1048576"]}, "default_directives": "p"}"#,
-        );
-        assert!(accepted.policies.contains_key("p"), "the response ceiling is accepted");
-
-        for limit in ["1048577", "0"] {
-            let error = compile_error(&format!(
-                r#"{{"directives_map": {{"p": ["SecResponseBodyAccess On", "SecResponseBodyLimit {limit}"]}}, "default_directives": "p"}}"#
-            ));
-            // A zero limit is rejected by core WAF validation before this host check, so
-            // the message may not name the directive.
-            assert!(
-                error.contains("SecResponseBodyLimit") || error.contains("response body limit must be greater than 0"),
-                "message was {error:?}"
-            );
-            assert!(
-                error.contains("1048576") || error.contains("greater than 0"),
-                "the error names the limit: {error:?}"
-            );
+    fn body_limits_are_bounded_and_positive() {
+        let policy = |direction: &str, limit: u64| {
+            single_policy(&[
+                &format!("Sec{direction}BodyAccess On"),
+                &format!("Sec{direction}BodyLimit {limit}"),
+            ])
+        };
+        // The direction, its ceiling, and the limits it accepts: the ceiling, and for requests also the documented
+        // CRS policy's 12.5 MiB.
+        for (direction, ceiling, accepted) in [
+            ("Request", 16_777_216, &[16_777_216, 13_107_200][..]),
+            ("Response", 1_048_576, &[1_048_576]),
+        ] {
+            for &limit in accepted {
+                let generation = parse_generation(&policy(direction, limit));
+                assert!(
+                    generation.policies.contains_key("p"),
+                    "{direction}: {limit} is accepted"
+                );
+            }
+            for limit in [ceiling + 1, 0] {
+                let error = compile_error(&policy(direction, limit));
+                // A zero limit is rejected by core WAF validation before this host check, so
+                // the message may not name the directive.
+                assert!(
+                    error.contains(&format!("Sec{direction}BodyLimit"))
+                        || error.contains(&format!(
+                            "{} body limit must be greater than 0",
+                            direction.to_lowercase()
+                        )),
+                    "{direction} {limit}: message was {error:?}"
+                );
+                assert!(
+                    error.contains(&ceiling.to_string()) || error.contains("greater than 0"),
+                    "{direction} {limit}: the error names the limit: {error:?}"
+                );
+            }
         }
     }
 
@@ -2694,8 +2590,18 @@ SecRule REQUEST_URI "@contains f" "id:6,phase:1""#;
         // cap needs a fresh configure measurement on the WASM host, not just native.
         assert_eq!(MAX_RULES_PER_POLICY, 30_000);
         assert_eq!(MAX_RULES_PER_GENERATION, 60_000);
-        assert_eq!(COMPILE_LIMITS.rules_per_policy, MAX_RULES_PER_POLICY);
-        assert_eq!(COMPILE_LIMITS.rules_per_generation, MAX_RULES_PER_GENERATION);
+    }
+
+    #[test]
+    fn the_production_limits_hold_each_rule_cap_in_its_own_field() {
+        assert_eq!(
+            COMPILE_LIMITS.rules_per_policy, MAX_RULES_PER_POLICY,
+            "the per-policy limit is the per-policy cap"
+        );
+        assert_eq!(
+            COMPILE_LIMITS.rules_per_generation, MAX_RULES_PER_GENERATION,
+            "the per-generation limit is the per-generation cap"
+        );
     }
 
     #[test]

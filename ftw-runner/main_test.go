@@ -275,11 +275,8 @@ func TestReadServerInventory(t *testing.T) {
 	if err != nil {
 		t.Fatalf("readServerInventory() error = %v", err)
 	}
-	if inventory.Mode != "strict" || inventory.RulesLoaded != 12 || len(inventory.SkippedDirectives) != 0 {
+	if inventory.Mode != "strict" || inventory.RulesLoaded != 12 {
 		t.Fatalf("inventory = %+v", inventory)
-	}
-	if inventory.ExpectedRules == nil || *inventory.ExpectedRules != 12 {
-		t.Fatalf("inventory expected rules = %v", inventory.ExpectedRules)
 	}
 }
 

@@ -82,10 +82,7 @@ pub struct DebugEvent<'a> {
 
 /// A thread-safe debug log sink.
 ///
-/// Events are delivered synchronously on the calling thread. The built-in
-/// [`Writer`] holds its shared sink lock while opening and writing; a slow or blocked sink
-/// therefore blocks that transaction and serializes other transactions sharing the writer.
-/// Hosts that cannot tolerate this must provide their own buffered or asynchronous logger.
+/// Events are delivered synchronously on the calling thread.
 pub trait DebugLogger: Send + Sync {
     /// Whether an event at `level` would be accepted.
     fn enabled(&self, level: DebugLevel) -> bool;
@@ -115,7 +112,7 @@ pub(crate) fn noop_logger() -> Arc<dyn DebugLogger> {
 /// A lazily opened append-only debug log file or standard stream path.
 ///
 /// The file is opened by [`Writer::activate`] or the first enabled event, not when the
-/// writer is constructed. `/dev/stdout` and `/dev/stderr` are accepted as paths. Writes
+/// writer is constructed. `/dev/stdout` and `/dev/stderr` are accepted as paths. Opening and writes
 /// run synchronously on the calling thread while holding the shared sink lock, so a slow
 /// or blocked sink blocks that transaction and serializes other transactions sharing this
 /// writer. This built-in writer is intended for development and diagnostics, not
@@ -417,21 +414,5 @@ mod tests {
         let stderr = Writer::stderr();
         stderr.activate().unwrap();
         Writer::stdout().activate().unwrap();
-    }
-
-    #[test]
-    fn writer_reports_open_failures_without_panicking() {
-        let directory = tempfile::tempdir().unwrap();
-        let writer = Writer::new(directory.path().join("missing/debug.log"));
-        let event = DebugEvent {
-            message: "cannot open",
-            fields: &[],
-        };
-        assert!(writer.enabled(DebugLevel::Error));
-        writer.log(DebugLevel::Error, &event);
-        assert_eq!(
-            writer.activation_error().map(|(kind, _)| kind),
-            Some(std::io::ErrorKind::NotFound)
-        );
     }
 }

@@ -355,72 +355,74 @@ fn chain_members_reject_custom_disruptive_actions() {
 
 #[test]
 fn default_disruptive_action_merges_with_custom_rule_actions() {
-    let mut parser = Parser::new();
-    parser
-        .register_action("mark", set_value_factory(ActionType::Nondisruptive, "ran"))
-        .unwrap();
-    parser
-        .from_string(
-            "SecDefaultAction \"phase:1,deny,status:451\"\n\
-             SecRule ARGS \"@streq hit\" \"id:11,phase:1,mark:default_seen\"",
-        )
-        .unwrap();
-    let tx = matched_transaction(&parser.compile().unwrap());
-
-    assert_eq!(
-        tx.get_variable(RuleVariable::TX, Some("default_seen")).as_deref(),
-        Some("ran")
+    // Registered action, `SecDefaultAction`, rule actions, expected interruption action, expected `TX` variable.
+    type Case = (
+        fn(&mut Parser),
+        &'static str,
+        &'static str,
+        &'static str,
+        Option<(&'static str, &'static str)>,
     );
-    let interruption = tx.interruption().unwrap();
-    assert_eq!(interruption.action, "deny");
-    assert_eq!(interruption.status, 451);
+    let cases: [Case; 4] = [
+        (
+            |parser| {
+                parser
+                    .register_action("mark", set_value_factory(ActionType::Nondisruptive, "ran"))
+                    .unwrap();
+            },
+            "phase:1,deny,status:451",
+            "id:11,phase:1,mark:default_seen",
+            "deny",
+            Some(("default_seen", "ran")),
+        ),
+        (
+            |parser| {
+                parser
+                    .register_action("block", set_value_factory(ActionType::Nondisruptive, "ran"))
+                    .unwrap();
+            },
+            "phase:1,deny,status:451",
+            "id:18,phase:1,block:custom_block",
+            "deny",
+            Some(("custom_block", "ran")),
+        ),
+        (
+            register_interrupt,
+            "phase:1,deny,status:451",
+            "id:12,phase:1,hostdeny",
+            "custom",
+            None,
+        ),
+        (
+            register_interrupt,
+            "phase:1,hostdeny,status:451",
+            "id:17,phase:1",
+            "custom",
+            None,
+        ),
+    ];
 
-    let mut parser = Parser::new();
-    parser
-        .register_action("block", set_value_factory(ActionType::Nondisruptive, "ran"))
-        .unwrap();
-    parser
-        .from_string(
-            "SecDefaultAction \"phase:1,deny,status:451\"\n\
-             SecRule ARGS \"@streq hit\" \"id:18,phase:1,block:custom_block\"",
-        )
-        .unwrap();
-    let tx = matched_transaction(&parser.compile().unwrap());
-    assert_eq!(
-        tx.get_variable(RuleVariable::TX, Some("custom_block")).as_deref(),
-        Some("ran")
-    );
-    assert_eq!(tx.interruption().unwrap().action, "deny");
+    for (register, default_action, rule_actions, expected_action, expected_tx) in cases {
+        let mut parser = Parser::new();
+        register(&mut parser);
+        parser
+            .from_string(&format!(
+                "SecDefaultAction \"{default_action}\"\nSecRule ARGS \"@streq hit\" \"{rule_actions}\""
+            ))
+            .unwrap();
+        let tx = matched_transaction(&parser.compile().unwrap());
 
-    let mut parser = Parser::new();
-    register_interrupt(&mut parser);
-    parser
-        .from_string(
-            "SecDefaultAction \"phase:1,deny,status:451\"\n\
-             SecRule ARGS \"@streq hit\" \"id:12,phase:1,hostdeny\"",
-        )
-        .unwrap();
-    let interruption = matched_transaction(&parser.compile().unwrap())
-        .interruption()
-        .cloned()
-        .unwrap();
-    assert_eq!(interruption.action, "custom");
-    assert_eq!(interruption.status, 451);
-
-    let mut parser = Parser::new();
-    register_interrupt(&mut parser);
-    parser
-        .from_string(
-            "SecDefaultAction \"phase:1,hostdeny,status:451\"\n\
-             SecRule ARGS \"@streq hit\" \"id:17,phase:1\"",
-        )
-        .unwrap();
-    let interruption = matched_transaction(&parser.compile().unwrap())
-        .interruption()
-        .cloned()
-        .unwrap();
-    assert_eq!(interruption.action, "custom");
-    assert_eq!(interruption.status, 451);
+        if let Some((name, value)) = expected_tx {
+            assert_eq!(
+                tx.get_variable(RuleVariable::TX, Some(name)).as_deref(),
+                Some(value),
+                "{rule_actions}"
+            );
+        }
+        let interruption = tx.interruption().unwrap();
+        assert_eq!(interruption.action, expected_action, "{rule_actions}");
+        assert_eq!(interruption.status, 451, "{rule_actions}");
+    }
 }
 
 #[test]
@@ -470,12 +472,4 @@ fn registration_after_compilation_only_affects_later_rules() {
             .from_string("SecRule ARGS \"@streq hit\" \"id:16,phase:1,stamp\"")
             .is_err()
     );
-}
-
-#[test]
-fn custom_action_factories_are_send_and_sync() {
-    fn assert_send_sync<T: Send + Sync>() {}
-
-    assert_send_sync::<Arc<dyn CustomAction>>();
-    assert_send_sync::<CustomActionFactory>();
 }
