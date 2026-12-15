@@ -78,7 +78,7 @@ const CONFIGURE_RULES: usize = 30_000;
 const EARLY_MATCH_ARGUMENTS: usize = 1_000;
 /// Size of each non-matching value in the early-hit workload.
 const EARLY_MATCH_VALUE_BYTES: usize = 8 * 1024;
-/// Size of the long benign `SQLi` fallback miss: one `envoy-libperfusion` inspection window.
+/// Size of the long benign `SQLi` fallback miss workload.
 const LONG_SQLI_MISS_BYTES: usize = 64 * 1024;
 
 /// One benchmark row: ns per iteration, median over the repetitions.
@@ -752,8 +752,7 @@ fn bench_operators(args: &Args, rows: &mut Vec<(&'static str, Timings)>) -> Resu
 /// Times the default-plus-strict `SQLi` API without weakening its detection union.
 fn bench_sqli_fallback(args: &Args, rows: &mut Vec<(&'static str, Timings)>) -> Result<(), String> {
     // A long benign value without control bytes. The detector stops after a few tokens, so this miss costs mostly the
-    // scan for control bytes over the whole value, which a direct caller such as `envoy-libperfusion` pays on every
-    // inspection window.
+    // scan for control bytes over the whole value.
     let long_benign_miss: Vec<u8> = b"hello world "
         .iter()
         .copied()

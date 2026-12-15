@@ -286,4 +286,4 @@ A same-source ablation of the cache prototype measured cached 157.5 µs against 
 - `make lint`, `make test`, and `make audit` passed.
 - `make parity-differential` passed: 869 pinned C results, 17,380 Go-oracle comparisons with zero oracle errors, and 770 generated differential cases. The one token-stream difference is diagnostic-only; 20 XSS differences are reviewed. The default-plus-strict SQLi union regression test passed.
 - Focused fuzz: `seclang_rule_compilation` completed 441,807 runs and `seclang_operator` 173,300 runs (60 seconds each; seed `20261007`, max length 4,096, timeout 5 seconds); no crashes were found.
-- `make build-envoy-wasm` passed using the candidate worktree's target directory; `bash examples/envoy-libperfusion/test-envoy.sh` passed against Envoy 1.40.0.
+- `make build-envoy-wasm` passed using the candidate worktree's target directory.

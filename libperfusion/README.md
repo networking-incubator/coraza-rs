@@ -57,7 +57,7 @@ Server is reported to read as blanks, is read the same two ways once more with
 those bytes ending words, so `1<0x01>or<0x01>1=1` is caught; upstream reads it
 as one word. It scans the input at most four times (twice without such a byte)
 and has no bounded variant, so callers that need a work limit must pre-slice.
-Coraza's `@detectSQLi` and the `envoy-libperfusion` filter use this function.
+Coraza's `@detectSQLi` uses this function.
 
 Run the usual checks from the repository root. The parity target needs Go
 1.27.1 and `LIBINJECTION_DIR` set to the C revision pinned in

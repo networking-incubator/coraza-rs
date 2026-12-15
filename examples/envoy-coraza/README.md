@@ -11,7 +11,7 @@ The host needs Docker Compose, curl, and Python 3. The runner uses Python's
 standard library to send request trailers, so curl does not need optional
 `--trailer` support.
 
-The runner builds both Envoy Wasm artifacts, validates the HCM configuration,
+The runner builds the Envoy Wasm artifact, validates the HCM configuration,
 starts Envoy and the backend, then removes its containers, image, and temporary
 files. Both configurations have a `recommended.local` policy that loads the
 built-in `@recommended-conf` baseline before a `@detectSQLi` rule; the runner

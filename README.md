@@ -13,9 +13,7 @@ detecting.
 | `coraza/` | Separate Rust Coraza implementation with SecLang rule compilation, request and response phases, transaction storage, operators, transformations, custom host extension seams, and audit logging. Optional features gate host operators, schema validation, HTTPS audit, and FIPS hash behavior; multiphase evaluation is selected per WAF at runtime. Request bodies support RAW, URLENCODED, JSON, XML, and multipart processing; response bodies support raw storage and JSON arguments. The `exec`, `initcol`, and `expirevar` effects remain unimplemented. |
 | `ftw-runner/` | Optional Go FTW integration harness for the Coraza crate. |
 | `libperfusion/` | Reusable SQLi/XSS library, parser APIs, tests, reference corpora, and benchmarks. |
-| `envoy-libperfusion/` | Envoy Proxy-Wasm HTTP filter backed by `libperfusion`; this adapter is not published as a crate. |
 | [`envoy-coraza/`](envoy-coraza/README.md) | Envoy Proxy-Wasm HTTP filter backed by the `coraza` crate. Every build embeds Go Coraza's recommended fail-closed baseline as `@recommended-conf`; an optional build also embeds a pinned OWASP CRS release. |
-| `examples/envoy-libperfusion/` | Local Envoy and Istio examples for the filter. |
 | `examples/envoy-coraza/` | Standalone Envoy lifecycle harness for the Coraza filter, including an embedded-CRS run. |
 | `e2e/` | Runs the upstream Coraza e2e suite against the `envoy-coraza` filter in Envoy and httpbin through `docker compose`; run it with `make coraza-e2e`. |
 | `xtask/` | Internal commands for checking and refreshing pinned corpora and generated tables. |
@@ -115,13 +113,9 @@ references. It needs the C checkout selected by
 [CI guide](docs/ci.md) for all checks and prerequisites, the
 [performance records](docs/performance.md) for dated benchmark results,
 and the [fuzzing guide](libperfusion/docs/FUZZING.md) for local fuzzing.
-The [Envoy Wasm coverage contract](examples/envoy-libperfusion/README.md#coverage-and-limits)
-records adapter limitations and supported inspection paths.
 
 The [library README](libperfusion/README.md) has crate-specific compatibility,
-corpus, and development details. The
-[Envoy example guide](examples/envoy-libperfusion/README.md) explains how to
-build and run the optional filter.
+corpus, and development details.
 
 The [Coraza crate guide](coraza/README.md) describes SecLang processing and
 audit logging. Its [extension-seam index](coraza/README.md#extension-seams)

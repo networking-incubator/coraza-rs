@@ -10,14 +10,6 @@
   `cargo test -p coraza` pass with the `host-operators,validate-schema` umbrella
   feature set, so the feature-gated operators keep their tests. It ends with a
   `--release` test that fails if the release profile turns overflow checks off.
-- `envoy-wasm`: builds the `wasm32-wasip1` filter and runs its shell-based
-  integration checks against the Envoy image pinned by digest in the compose
-  files. The harness fails when the example configuration lacks a setting that the connector README's
-  "Required Envoy configuration" table marks as set, and checks that a
-  client-supplied `X-Forwarded-For` does not reach `REMOTE_ADDR`, that
-  respelled hosts keep their policy, that invalid authorities are refused with
-  400, that dot segments and doubled slashes are resolved before the rules see
-  the path, and that a header name with an underscore is refused.
 - `envoy-wasm-crs`: fetches the CRS release pinned in `envoy-coraza/crs.pin`
   (verifying its SHA-256), builds the filter with the non-default `embed-crs`
   feature, and runs `make test-envoy-wasm-crs`. It also runs the Envoy lifecycle
@@ -32,10 +24,9 @@
   injection, sent from inside the Envoy container so that `REMOTE_ADDR` is
   127.0.0.1, is denied before the backend and rule 107 logs the loopback
   address, and the same request claiming 127.0.0.1 in `X-Forwarded-For` from
-  outside is denied too. The default `envoy-wasm` run and this one both check
-  the same multipart cases against a `recommended.local` policy that loads the
-  baseline without the CRS, and the same Envoy settings and request
-  normalization cases.
+  outside is denied too. The run also checks the multipart cases against a
+  `recommended.local` policy that loads the baseline without the CRS, plus the
+  Envoy settings and request normalization cases.
 - Meta-lint: `make lint-extra` (typos, taplo over `**/*.toml`, actionlint,
   shellcheck, and the release tag test); the downloaded tools are version- and checksum-pinned, see
   [Lint tool trust](#lint-tool-trust).

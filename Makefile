@@ -5,7 +5,6 @@
 V ?=
 NIGHTLY ?= nightly
 CARGO_TARGET_DIR ?= target
-ENVOY_WASM_IMAGE ?= coraza-rs/envoy-libperfusion:dev
 FTW_MANIFEST ?= target/ftw-smoke-result.json
 CORAZA_WORKLOADS ?= benchmarks/coraza/workloads
 BENCH_OUT ?= target/coraza-bench
@@ -28,7 +27,7 @@ ifneq ($(V),)
   _NOCAPTURE := -- --nocapture
 endif
 
-.PHONY: all build build-envoy-wasm build-envoy-wasm-crs test-envoy-wasm-crs run-envoy-crs build-envoy-wasm-image crs-fetch crs-clean crs-restamp check clean test conformance-check conformance-refresh parity-manifest-check parity-differential go-lint go-harness-check coraza-coordinator-check coraza-parity coraza-bench ftw-runner-check coraza-example-test ftw-smoke coraza-e2e lint lint-extra audit coverage-check fmt doc setup-hooks help
+.PHONY: all build build-envoy-wasm build-envoy-wasm-crs test-envoy-wasm-crs run-envoy-crs crs-fetch crs-clean crs-restamp check clean test conformance-check conformance-refresh parity-manifest-check parity-differential go-lint go-harness-check coraza-coordinator-check coraza-parity coraza-bench ftw-runner-check coraza-example-test ftw-smoke coraza-e2e lint lint-extra audit coverage-check fmt doc setup-hooks help
 
 all: build fmt lint lint-extra test audit coverage-check
 
@@ -44,11 +43,11 @@ check:
 
 build-envoy-wasm:
 	rustup target add wasm32-wasip1
-	CARGO_TARGET_DIR="$(CARGO_TARGET_DIR)" cargo build --locked --release --target wasm32-wasip1 -p envoy-libperfusion -p envoy-coraza
+	CARGO_TARGET_DIR="$(CARGO_TARGET_DIR)" cargo build --locked --release --target wasm32-wasip1 -p envoy-coraza
 
 build-envoy-wasm-crs: crs-fetch
 	rustup target add wasm32-wasip1
-	CARGO_TARGET_DIR="$(CARGO_TARGET_DIR)" cargo build --locked --release --target wasm32-wasip1 -p envoy-libperfusion -p envoy-coraza --features envoy-coraza/embed-crs
+	CARGO_TARGET_DIR="$(CARGO_TARGET_DIR)" cargo build --locked --release --target wasm32-wasip1 -p envoy-coraza --features envoy-coraza/embed-crs
 
 test-envoy-wasm-crs: crs-fetch
 	cargo test -p envoy-coraza --features embed-crs $(_NOCAPTURE)
@@ -71,9 +70,6 @@ crs-restamp:
 
 crs-clean:
 	@./envoy-coraza/crs-fetch.sh clean
-
-build-envoy-wasm-image:
-	docker build --file envoy-libperfusion/Dockerfile --tag "$(ENVOY_WASM_IMAGE)" .
 
 clean:
 	cargo clean
@@ -200,9 +196,9 @@ audit:
 coverage-check:
 	mkdir -p target/llvm-cov
 	cargo llvm-cov nextest --workspace --lcov --output-path target/llvm-cov/lcov.info \
-		--ignore-filename-regex 'envoy-libperfusion/src/lib\.rs|src/main\.rs|xtask/src/corpus\.rs|xtask/src/tables\.rs|xtask/src/conformance\.rs|xtask/src/go_fixtures\.rs'
+		--ignore-filename-regex 'src/main\.rs|xtask/src/corpus\.rs|xtask/src/tables\.rs|xtask/src/conformance\.rs|xtask/src/go_fixtures\.rs'
 	cargo llvm-cov report --summary-only --fail-under-lines 90 --fail-under-regions 80 \
-		--ignore-filename-regex 'envoy-libperfusion/src/lib\.rs|src/main\.rs|xtask/src/corpus\.rs|xtask/src/tables\.rs|xtask/src/conformance\.rs|xtask/src/go_fixtures\.rs'
+		--ignore-filename-regex 'src/main\.rs|xtask/src/corpus\.rs|xtask/src/tables\.rs|xtask/src/conformance\.rs|xtask/src/go_fixtures\.rs'
 	cargo llvm-cov nextest -p coraza --all-features --summary-only \
 		--fail-under-lines 90 --fail-under-regions 80
 
@@ -253,8 +249,6 @@ help:
 	@echo "  crs-fetch              download and verify the CRS release pinned in envoy-coraza/crs.pin"
 	@echo "  crs-restamp            accept a locally modified CRS tree (see envoy-coraza/README.md)"
 	@echo "  crs-clean              remove envoy-coraza/crs"
-	@echo "  build-envoy-wasm-image build/tag a scratch OCI image using Docker's Rust build stage"
-	@echo "    ENVOY_WASM_IMAGE=...  image tag (default: $(ENVOY_WASM_IMAGE))"
 	@echo "  check      cargo check --workspace"
 	@echo "  clean      cargo clean"
 	@echo ""
