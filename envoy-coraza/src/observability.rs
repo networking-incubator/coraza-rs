@@ -32,6 +32,8 @@ const MAX_ERROR_LOG_BYTES: usize = 4096;
 const MAX_AUDIT_LOG_BYTES: usize = 16 * 1024;
 /// Marker appended when a published log message was truncated.
 const TRUNCATION_MARKER: &str = " [truncated]";
+/// Namespace of every filter-state property the filter publishes.
+const FILTER_STATE_PREFIX: &str = "io.coraza.waf.v1";
 
 /// Fixed values for one connector-originated guard, bypass or partial-inspection decision.
 #[derive(Clone, Copy)]
@@ -109,7 +111,7 @@ impl Diagnostics {
     }
 }
 
-/// One of the four legacy interruption phases.
+/// One of the four interruption phases.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InterruptionPhase {
     /// Request headers are being inspected.
@@ -123,7 +125,7 @@ pub(crate) enum InterruptionPhase {
 }
 
 impl InterruptionPhase {
-    /// Returns the legacy filter-state value for this phase.
+    /// Returns the filter-state value for this phase.
     fn state(self) -> &'static str {
         match self {
             Self::RequestHeaders => "http_request_headers",
@@ -134,7 +136,7 @@ impl InterruptionPhase {
     }
 }
 
-/// Publishes the `io.coraza.waf.*` interruption properties before the local reply.
+/// Publishes the `io.coraza.waf.v1.*` interruption properties before the local reply.
 pub(crate) fn interruption(
     transaction: &Transaction,
     interruption: &Interruption,
@@ -168,8 +170,7 @@ pub(crate) fn interruption(
         if value.is_empty() {
             continue;
         }
-        let path = format!("io.coraza.waf.{field}");
-        if hostcalls::set_property(vec![path.as_str()], Some(value.as_bytes())).is_err() {
+        if publish_property(field, &value).is_err() {
             failed = true;
             diagnostics.hostcall_failure("filter state property");
         }
@@ -177,7 +178,7 @@ pub(crate) fn interruption(
     failed
 }
 
-/// Additive health fields with only bounded values and closed outcome strings.
+/// Health fields with only bounded values and closed outcome strings.
 #[expect(
     clippy::struct_excessive_bools,
     reason = "These fields mirror the approved v1 health property schema and stay independently observable."
@@ -200,7 +201,7 @@ pub(crate) struct HealthState<'a> {
     pub(crate) telemetry_publish_failed: bool,
 }
 
-/// Publishes the additive v1 fields; failures do not affect enforcement.
+/// Publishes the v1 health fields; failures do not affect enforcement.
 pub(crate) fn health(state: HealthState<'_>, diagnostics: &Diagnostics) -> bool {
     let mut failed = state.telemetry_publish_failed;
     let fields = [
@@ -212,21 +213,21 @@ pub(crate) fn health(state: HealthState<'_>, diagnostics: &Diagnostics) -> bool 
         ("terminal_outcome", state.terminal_outcome.to_owned()),
     ];
     for (field, value) in fields {
-        if publish_property("io.coraza.waf.v1", field, &value).is_err() {
+        if publish_property(field, &value).is_err() {
             failed = true;
             diagnostics.hostcall_failure("health state property");
         }
     }
-    if publish_property("io.coraza.waf.v1", "telemetry_publish_failed", &failed.to_string()).is_err() {
+    if publish_property("telemetry_publish_failed", &failed.to_string()).is_err() {
         failed = true;
         diagnostics.hostcall_failure("telemetry failure property");
     }
     failed
 }
 
-/// Sets one filter-state property under a fixed namespace.
-fn publish_property(prefix: &str, field: &str, value: &str) -> Result<(), proxy_wasm::types::Status> {
-    let path = format!("{prefix}.{field}");
+/// Sets one filter-state property under [`FILTER_STATE_PREFIX`].
+fn publish_property(field: &str, value: &str) -> Result<(), proxy_wasm::types::Status> {
+    let path = format!("{FILTER_STATE_PREFIX}.{field}");
     hostcalls::set_property(vec![path.as_str()], Some(value.as_bytes()))
 }
 

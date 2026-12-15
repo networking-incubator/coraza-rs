@@ -1413,6 +1413,9 @@ impl CorazaHttp {
         let (Some(generation), Some(final_outcome)) = (self.generation.clone(), self.final_outcome.clone()) else {
             return;
         };
+        if !generation.enable_filter_state_logs() {
+            return;
+        }
         // A request body the filter released unread was not inspected, whatever ended the stream, as a truncated one
         // is; "released" is not "delivered", since a later Envoy filter could still hold the bytes, so this reports
         // conservatively. One that had not come yet can still be released only after a response that completed: a
@@ -3436,7 +3439,7 @@ mod scripted_host_tests {
     #[test]
     fn unmatched_authority_passes_publish_early_and_log_at_powers_of_two() {
         let config = r#"{"directives_map": {"p": ["SecRuleEngine On"]},
-            "per_authority_directives": {"known.example": "p"}, "unmatched_authority": "allow"}"#;
+            "per_authority_directives": {"known.example": "p"}, "unmatched_authority": "allow", "enable_filter_state_logs": true}"#;
         let generation = generation(config);
         let root = Rc::new(Cell::new(0));
         let mut warnings = Vec::new();
@@ -3523,7 +3526,9 @@ mod scripted_host_tests {
 
     #[test]
     fn engine_off_publishes_and_logs_before_the_request_callback_returns() {
-        let mut engine_off = stream(r#"{"directives_map": {"p": ["SecRuleEngine Off"]}, "default_directives": "p"}"#);
+        let mut engine_off = stream(
+            r#"{"directives_map": {"p": ["SecRuleEngine Off"]}, "default_directives": "p", "enable_filter_state_logs": true}"#,
+        );
         let count = script_request("a.example", "http");
 
         assert_eq!(engine_off.on_http_request_headers(count, false), Action::Continue);
@@ -3550,7 +3555,9 @@ mod scripted_host_tests {
 
     #[test]
     fn a_failed_connector_log_sets_the_published_telemetry_flag_without_property_failures() {
-        let mut stream = stream(r#"{"directives_map": {"p": ["SecRuleEngine Off"]}, "default_directives": "p"}"#);
+        let mut stream = stream(
+            r#"{"directives_map": {"p": ["SecRuleEngine Off"]}, "default_directives": "p", "enable_filter_state_logs": true}"#,
+        );
         let count = script_request("a.example", "http");
         test_hostcalls::set_property_success(true);
 
@@ -4663,7 +4670,7 @@ mod scripted_host_tests {
 
     #[test]
     fn an_unstarted_stream_is_incomplete_on_done_and_drop() {
-        let config = r#"{"directives_map": {"p": ["SecRuleEngine On"]}, "default_directives": "p"}"#;
+        let config = r#"{"directives_map": {"p": ["SecRuleEngine On"]}, "default_directives": "p", "enable_filter_state_logs": true}"#;
         let mut on_done = stream(config);
         test_hostcalls::reset();
         assert_eq!(on_done.lifecycle.request, RequestStage::New);
@@ -4704,9 +4711,31 @@ mod scripted_host_tests {
         );
     }
 
+    /// Every filter-state field the filter can publish: the health fields, then the interruption fields.
+    const FILTER_STATE_FIELDS: [&str; 15] = [
+        "inspection_complete",
+        "inspection_reason",
+        "policy_generation",
+        "request_body_truncated",
+        "response_body_truncated",
+        "terminal_outcome",
+        "telemetry_publish_failed",
+        "event",
+        "rule_id",
+        "phase",
+        "action",
+        "status",
+        "severity",
+        "category",
+        "client_ip",
+    ];
+
     #[test]
-    fn additive_health_is_published_without_the_legacy_switch() {
-        let mut stream = stream(r#"{"directives_map": {"p": ["SecRuleEngine On"]}, "default_directives": "p"}"#);
+    fn health_is_published_on_a_pass_when_the_switch_is_on() {
+        let mut stream = stream(
+            r#"{"directives_map": {"p": ["SecRuleEngine On"]}, "default_directives": "p",
+                "enable_filter_state_logs": true}"#,
+        );
         let count = script_request("a.example", "http");
         assert_eq!(stream.on_http_request_headers(count, true), Action::Continue);
         test_hostcalls::set_response_headers(&[(":status", b"200")]);
@@ -4735,15 +4764,32 @@ mod scripted_host_tests {
         }
         for field in ["event", "rule_id", "phase", "action", "status"] {
             assert_eq!(
-                test_hostcalls::published_property(&format!("io.coraza.waf.{field}")),
+                test_hostcalls::published_property(&format!("io.coraza.waf.v1.{field}")),
                 None,
-                "legacy {field} remains absent"
+                "a pass has no interruption {field}"
             );
         }
     }
 
     #[test]
-    fn a_disabled_legacy_switch_does_not_suppress_health_on_a_refusal() {
+    fn a_disabled_switch_publishes_no_filter_state_on_a_pass() {
+        let mut stream = stream(r#"{"directives_map": {"p": ["SecRuleEngine On"]}, "default_directives": "p"}"#);
+        let count = script_request("a.example", "http");
+        assert_eq!(stream.on_http_request_headers(count, true), Action::Continue);
+        test_hostcalls::set_response_headers(&[(":status", b"200")]);
+        assert_eq!(stream.on_http_response_headers(1, true), Action::Continue);
+
+        for field in FILTER_STATE_FIELDS {
+            assert_eq!(
+                test_hostcalls::published_property(&format!("io.coraza.waf.v1.{field}")),
+                None,
+                "{field} is not published with the switch off"
+            );
+        }
+    }
+
+    #[test]
+    fn a_disabled_switch_publishes_no_filter_state_on_a_refusal_and_still_refuses() {
         let mut stream = stream(
             r#"{"directives_map": {"p": ["SecRuleEngine On",
                 "SecAction \"id:1,phase:1,deny,status:403\""]}, "default_directives": "p"}"#,
@@ -4752,11 +4798,13 @@ mod scripted_host_tests {
 
         assert_eq!(stream.on_http_request_headers(count, true), Action::Pause);
         assert_eq!(test_hostcalls::local_reply_statuses(), [403]);
-        assert_eq!(
-            test_hostcalls::published_property("io.coraza.waf.v1.terminal_outcome").as_deref(),
-            Some("denied")
-        );
-        assert_eq!(test_hostcalls::published_property("io.coraza.waf.status"), None);
+        for field in FILTER_STATE_FIELDS {
+            assert_eq!(
+                test_hostcalls::published_property(&format!("io.coraza.waf.v1.{field}")),
+                None,
+                "{field} is not published with the switch off"
+            );
+        }
     }
 
     /// [`BODY_OFF`]'s phase-3 rule, on a policy that inspects only a 1-byte prefix of the request body.
@@ -4826,11 +4874,11 @@ mod scripted_host_tests {
             };
             assert_eq!(post.final_outcome, Some(denied.clone()));
             assert_eq!(
-                test_hostcalls::published_property("io.coraza.waf.phase").as_deref(),
+                test_hostcalls::published_property("io.coraza.waf.v1.phase").as_deref(),
                 Some("http_response_headers")
             );
             assert_eq!(
-                test_hostcalls::published_property("io.coraza.waf.status").as_deref(),
+                test_hostcalls::published_property("io.coraza.waf.v1.status").as_deref(),
                 Some("502")
             );
 
@@ -4874,7 +4922,7 @@ mod scripted_host_tests {
     #[test]
     fn a_partial_request_pass_can_end_upstream_failed_without_a_local_reply_or_duplicate_log() {
         let config = r#"{"directives_map": {"p": ["SecRuleEngine On", "SecRequestBodyAccess On",
-            "SecRequestBodyLimit 1", "SecRequestBodyLimitAction ProcessPartial"]}, "default_directives": "p"}"#;
+            "SecRequestBodyLimit 1", "SecRequestBodyLimitAction ProcessPartial"]}, "default_directives": "p", "enable_filter_state_logs": true}"#;
         let mut post = stream(config);
         let count = script_request_with(
             "a.example",
@@ -4920,7 +4968,7 @@ mod scripted_host_tests {
     fn an_xml_processor_failure_pass_keeps_its_reason_when_upstream_ends_later() {
         let config = r#"{"directives_map": {"p": ["SecRuleEngine On",
             "SecRule REQUEST_HEADERS:Content-Type \"@contains xml\" \"id:1,phase:1,pass,nolog,ctl:requestBodyProcessor=XML\"",
-            "SecRequestBodyLimit 24", "SecRequestBodyLimitAction ProcessPartial"]}, "default_directives": "p"}"#;
+            "SecRequestBodyLimit 24", "SecRequestBodyLimitAction ProcessPartial"]}, "default_directives": "p", "enable_filter_state_logs": true}"#;
         let mut post = stream(config);
         let count = script_request_with(
             "a.example",
@@ -4969,7 +5017,7 @@ mod scripted_host_tests {
     fn partially_inspected_response_pass() -> (CorazaHttp, Rc<Cell<usize>>) {
         let config = r#"{"directives_map": {"p": ["SecRuleEngine On", "SecRequestBodyAccess Off",
             "SecResponseBodyAccess On", "SecResponseBodyMimeType text/plain", "SecResponseBodyLimit 3",
-            "SecResponseBodyLimitAction ProcessPartial"]}, "default_directives": "p"}"#;
+            "SecResponseBodyLimitAction ProcessPartial"]}, "default_directives": "p", "enable_filter_state_logs": true}"#;
         let (mut stream, root) = stream_beside(config, 0);
         let count = script_request("a.example", "http");
         assert_eq!(stream.on_http_request_headers(count, true), Action::Continue);
@@ -5251,7 +5299,7 @@ mod scripted_host_tests {
             refused(413, "denied", "denied", "true")
         );
         assert_eq!(
-            ["rule_id", "status"].map(|name| test_hostcalls::published_property(&format!("io.coraza.waf.{name}"))),
+            ["rule_id", "status"].map(|name| test_hostcalls::published_property(&format!("io.coraza.waf.v1.{name}"))),
             [Some("0".to_owned()), Some("413".to_owned())]
         );
         assert_eq!(
@@ -5417,7 +5465,7 @@ mod scripted_host_tests {
             refused(400, "denied", "denied", "true")
         );
         assert_eq!(
-            test_hostcalls::published_property("io.coraza.waf.rule_id").as_deref(),
+            test_hostcalls::published_property("io.coraza.waf.v1.rule_id").as_deref(),
             Some("200004")
         );
         assert_eq!(get_with_cookies(WITH_BASELINE, &[1000]), within_limit);
@@ -6059,13 +6107,13 @@ mod scripted_host_tests {
         (only_reply(target), stream.final_outcome.take())
     }
 
-    /// The legacy interruption properties the stream published: rule, phase, action and status.
-    fn legacy_interruption() -> [Option<String>; 4] {
+    /// The interruption properties the stream published: rule, phase, action and status.
+    fn interruption_state() -> [Option<String>; 4] {
         ["rule_id", "phase", "action", "status"]
-            .map(|name| test_hostcalls::published_property(&format!("io.coraza.waf.{name}")))
+            .map(|name| test_hostcalls::published_property(&format!("io.coraza.waf.v1.{name}")))
     }
 
-    /// The legacy interruption properties of rule 1 redirecting with `status` in `phase`.
+    /// The interruption properties of rule 1 redirecting with `status` in `phase`.
     fn redirect_properties_with_status(phase: &str, status: &str) -> [Option<String>; 4] {
         [
             "1".to_owned(),
@@ -6098,7 +6146,7 @@ mod scripted_host_tests {
                 "status {configured_status}"
             );
             assert_eq!(
-                test_hostcalls::published_property("io.coraza.waf.status").as_deref(),
+                test_hostcalls::published_property("io.coraza.waf.v1.status").as_deref(),
                 Some(reply_status.to_string().as_str()),
                 "status {configured_status}"
             );
@@ -6123,7 +6171,7 @@ mod scripted_host_tests {
             })
         );
         assert_eq!(
-            legacy_interruption(),
+            interruption_state(),
             redirect_properties_with_status("http_request_headers", "302")
         );
         for target in [
@@ -6150,7 +6198,7 @@ mod scripted_host_tests {
                 "{target:?}: the record names the status the client got"
             );
             assert_eq!(
-                legacy_interruption(),
+                interruption_state(),
                 redirect_properties_with_status("http_request_headers", "403"),
                 "{target:?}: the interruption properties report the local reply status"
             );
@@ -6198,7 +6246,7 @@ mod scripted_host_tests {
                 "the record names the status the client got"
             );
             assert_eq!(
-                legacy_interruption(),
+                interruption_state(),
                 redirect_properties_with_status("http_response_headers", &status.to_string()),
                 "{target:?}: the interruption properties report the local reply status"
             );

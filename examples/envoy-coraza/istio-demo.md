@@ -163,7 +163,7 @@ spec:
                   path: /dev/stdout
                   log_format:
                     text_format_source:
-                      inline_string: "path=%REQ(:PATH)% event=%FILTER_STATE(wasm.io.coraza.waf.event:PLAIN)% rule_id=%FILTER_STATE(wasm.io.coraza.waf.rule_id:PLAIN)% phase=%FILTER_STATE(wasm.io.coraza.waf.phase:PLAIN)% action=%FILTER_STATE(wasm.io.coraza.waf.action:PLAIN)% status=%FILTER_STATE(wasm.io.coraza.waf.status:PLAIN)%\n"
+                      inline_string: "path=%REQ(:PATH)% event=%FILTER_STATE(wasm.io.coraza.waf.v1.event:PLAIN)% rule_id=%FILTER_STATE(wasm.io.coraza.waf.v1.rule_id:PLAIN)% phase=%FILTER_STATE(wasm.io.coraza.waf.v1.phase:PLAIN)% action=%FILTER_STATE(wasm.io.coraza.waf.v1.action:PLAIN)% status=%FILTER_STATE(wasm.io.coraza.waf.v1.status:PLAIN)%\n"
     # Legacy rewrite headers that would select a path no path rule saw.
     - applyTo: ROUTE_CONFIGURATION
       match:

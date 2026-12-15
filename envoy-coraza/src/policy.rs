@@ -246,7 +246,7 @@ pub(crate) struct Generation {
     authority_policies: BTreeMap<String, String>,
     /// Fallback policy name, absent when the configuration names none.
     default_policy: Option<String>,
-    /// Whether legacy interruption filter-state properties are enabled.
+    /// Whether the interruption and health filter-state properties are published.
     enable_filter_state_logs: bool,
     /// Shared rate-limited diagnostics for telemetry failures and connector decisions.
     diagnostics: Arc<Diagnostics>,
@@ -747,7 +747,7 @@ impl Generation {
         !self.missing_client_address_reported.replace(true)
     }
 
-    /// Whether the legacy interruption filter-state fields are enabled.
+    /// Whether the interruption and health filter-state properties are published.
     pub(crate) fn enable_filter_state_logs(&self) -> bool {
         self.enable_filter_state_logs
     }
