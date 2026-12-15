@@ -100,8 +100,8 @@ adding them requires a shared-corpus fixture first.
   as spaces would, so `@detectSQLi` matches `1<0x01>or<0x01>1=1` and
   `admin"--<0x01>`; Go Coraza and libinjection read the first as one word. This
   was an engine retry on a copy of the value; it is now part of
-  `sqli_with_strict_fallback()`, so a direct `libperfusion` caller of it, such as
-  `envoy-libperfusion`, gives the same verdict, and nothing is copied. Unlike the
+  `sqli_with_strict_fallback()`, so a direct `libperfusion` caller of it gives
+  the same verdict, and nothing is copied. Unlike the
   copy, a control byte inside a backtick identifier stays part of it, so
   `` 1 or `if<0x01>exists`(1) ``, which the copy read as the function `IF EXISTS`,
   is not matched; no database reads a control byte inside a quoted identifier as

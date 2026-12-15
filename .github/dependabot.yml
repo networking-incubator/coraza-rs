@@ -36,25 +36,10 @@ updates:
         patterns:
           - "*"
 
-  - package-ecosystem: "docker"
-    directory: "/envoy-libperfusion"
-    cooldown:
-      default-days: 7
-    schedule:
-      interval: "weekly"
-    open-pull-requests-limit: 5
-    labels:
-      - "dependencies"
-      - "docker"
-    commit-message:
-      prefix: "deps"
-      include: "scope"
-
   - package-ecosystem: "docker-compose"
     directories:
       - "/e2e"
       - "/examples/envoy-coraza"
-      - "/examples/envoy-libperfusion"
     cooldown:
       default-days: 7
     schedule:

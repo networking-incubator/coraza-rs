@@ -326,7 +326,7 @@ fn sqli_dash_comment_opens_on_a_control_byte_as_in_mysql() {
     // Known gap: after a double quote the input is read as MySQL only, and
     // there the lexer opens a "--" comment on white space alone, so `sqli()`
     // does not see the control-byte form. `sqli_with_strict_fallback()`, behind
-    // `@detectSQLi` and `envoy-libperfusion`, reads a value that missed once
+    // `@detectSQLi`, reads a value that missed once
     // more with 0x01 to 0x08 and 0x0E to 0x1F as blanks, which opens the
     // comment there; 0x7F is a miss everywhere.
     for known_miss in [b"admin\"--\x01".as_slice(), b"admin\"--\x01x", b"admin\"--\x7f"] {
