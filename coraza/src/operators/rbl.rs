@@ -26,7 +26,8 @@
 //! nor normalised, so an IPv6 value yields a name a blocklist does not publish.
 //! The lookup is bounded by Go's 500ms deadline and a resolver failure is no
 //! match, as in Go, where `LookupHost` returns an error and the rule does not
-//! match.
+//! match. Refusal at the in-flight cap is reported as uninspected and fails
+//! closed in the rule engine when it is `On`.
 //!
 //! Divergences from Go:
 //!
@@ -47,7 +48,10 @@
 //! runs on its own thread with [`LOOKUP_STACK`] of stack and the operator gives
 //! up after [`LOOKUP_TIMEOUT`], abandoning that thread until the resolver
 //! returns. At most [`MAX_IN_FLIGHT`] lookups run at once in a process. A
-//! thread-spawn failure or resolver failure stays a plain miss, as in Go.
+//! saturated cap reports [`OperatorOutcome::NotInspected`] and the rule engine,
+//! when `On`, interrupts with status 500 (`DetectionOnly` records a would-be
+//! interruption); a thread-spawn failure or resolver failure stays
+//! a plain miss, as in Go.
 
 #[cfg(test)]
 use std::cell::Cell;

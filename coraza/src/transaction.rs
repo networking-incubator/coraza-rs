@@ -3836,6 +3836,37 @@ Content-Disposition: form-data; name=\"text\"; filename=\"ok.txt\"\r\n\
     }
 
     #[test]
+    fn case_folding_keeps_invalid_utf8_keys_distinct() {
+        let mut tx = Transaction::new("invalid-utf8-case");
+        tx.add_get_argument(b"Id\xff", b"one");
+        tx.add_get_argument(b"ID\xff", b"two");
+        tx.add_get_argument(b"Id\xfe", b"three");
+
+        let entries = byte_entries(&tx, RuleVariable::ArgsGet);
+        assert_eq!(
+            entries,
+            [
+                (b"ID\xff".to_vec(), b"two".to_vec()),
+                (b"Id\xfe".to_vec(), b"three".to_vec()),
+                (b"Id\xff".to_vec(), b"one".to_vec()),
+            ]
+        );
+
+        let map = match tx.collection(RuleVariable::ArgsGet) {
+            Some(VariableCollection::Map(map)) => Some(map),
+            _ => None,
+        }
+        .unwrap();
+        // The two ASCII case variants fold into one lookup bucket but stay separate entries.
+        assert_eq!(map.len(), 2);
+        assert_eq!(map.values(b"id\xff").count(), 2);
+        assert_eq!(map.values(b"ID\xff").count(), 2);
+        assert_eq!(map.values(b"id\xfe").count(), 1);
+        // Distinct invalid byte sequences are not merged by lowercasing.
+        assert_eq!(map.values(b"id\xfd").count(), 0);
+    }
+
+    #[test]
     fn stores_and_matches_byte_arguments() {
         let mut tx = Transaction::new("tx-1");
         tx.add_get_argument("id", b"\xff");
@@ -4125,6 +4156,46 @@ Content-Disposition: form-data; name=\"text\"; filename=\"ok.txt\"\r\n\
         tx.set_tx_variable("0", "next-rule");
         tx.reset_matched_vars();
         assert_eq!(tx.get_variable(RuleVariable::TX, Some("0")).as_deref(), Some(""));
+    }
+
+    #[test]
+    fn headers_are_case_insensitive_and_name_variables_select_keys() {
+        let mut tx = Transaction::new("tx-3");
+        tx.add_request_header("X-Trace", b"\xff");
+        let spec = VariableSpec::new_string(RuleVariable::RequestHeaders, "x-trace".to_owned());
+        let names_spec = VariableSpec::new_string(RuleVariable::RequestHeadersNames, "x-trace".to_owned());
+
+        assert_eq!(
+            tx.find_matches(&spec).first().map(|matched| matched.value.as_slice()),
+            Some(&b"\xff"[..])
+        );
+        assert_eq!(
+            tx.get_variable(RuleVariable::RequestHeadersNames, Some("x-trace"))
+                .as_deref(),
+            Some("X-Trace")
+        );
+        assert_eq!(
+            tx.get_variable(RuleVariable::RequestHeadersNames, Some("missing")),
+            None
+        );
+        assert_eq!(
+            tx.find_matches(&names_spec)
+                .first()
+                .map(|matched| matched.value.as_slice()),
+            Some(&b"X-Trace"[..])
+        );
+        assert!(matches!(
+            tx.collection(RuleVariable::RequestHeaders),
+            Some(VariableCollection::Map(_))
+        ));
+        assert!(matches!(
+            tx.collection(RuleVariable::RequestBody),
+            Some(VariableCollection::Single(_))
+        ));
+        assert_eq!(
+            tx.get_variable(RuleVariable::RequestBodyLength, None).as_deref(),
+            Some("0")
+        );
     }
 
     #[test]
@@ -4642,6 +4713,10 @@ payload\r\n\
         assert_eq!(
             tx.get_variable(RuleVariable::RequestBody, None).as_deref(),
             Some("abcd")
+        );
+        assert_eq!(
+            tx.get_variable(RuleVariable::RequestBodyLength, None).as_deref(),
+            Some("4")
         );
         assert_eq!(tx.request_body_stats().supplied, 5);
         assert_eq!(tx.request_body_stats().retained, 4);
@@ -5355,6 +5430,29 @@ payload\r\n\
     }
 
     #[test]
+    fn malformed_urlencoded_content_type_still_parses_arguments() {
+        // Go selects on the prefix (`internal/corazawaf/transaction.go:412`), so a
+        // Content-Type that a strict MIME parser rejects still selects URLENCODED.
+        let config = WafConfig {
+            request_body_access: true,
+            ..WafConfig::default()
+        };
+        let mut tx = Transaction::with_config("urlencoded-suffix", Arc::new(config));
+        tx.add_request_header("Content-Type", b"application/x-www-form-urlencoded\xff");
+        tx.process_request_headers();
+
+        assert_eq!(tx.process_request_body(b"key=value"), None);
+        assert_eq!(
+            tx.get_variable(RuleVariable::ReqbodyProcessor, None).as_deref(),
+            Some("URLENCODED")
+        );
+        assert_eq!(
+            tx.get_variable(RuleVariable::ArgsPost, Some("key")).as_deref(),
+            Some("value")
+        );
+    }
+
+    #[test]
     fn ctl_selects_the_multipart_processor_for_a_multipart_mixed_body() {
         // Go recognizes only the `multipart/form-data` prefix
         // (`internal/corazawaf/transaction.go:414`), while its multipart processor
@@ -5365,6 +5463,14 @@ Content-Disposition: form-data; name=\"k\"\r\n\
 \r\n\
 v\r\n\
 --b--";
+
+        let waf = build_waf("SecRequestBodyAccess On");
+        let mut tx = waf.new_transaction_with_id("multipart-mixed-auto");
+        tx.add_request_header("Content-Type", b"multipart/mixed; boundary=b");
+        tx.process_request_headers();
+
+        assert_eq!(tx.process_request_body(body), None);
+        assert_eq!(tx.get_variable(RuleVariable::ArgsPost, Some("k")), None);
 
         let waf = build_waf(
             "SecRequestBodyAccess On\n\
@@ -6500,6 +6606,24 @@ v\r\n\
         assert!(!log.contains("tx-benign"), "{log}");
         assert!(log.contains("tx-evil"), "{log}");
         assert!(log.contains("[id \"81\"]"), "{log}");
+    }
+
+    #[test]
+    fn logging_phase_runs_after_a_disruptive_request_match() {
+        let waf = build_waf(
+            "SecRule ARGS \"@contains attack\" \"id:72,phase:1,deny\"\n\
+             SecRule ARGS \"@contains attack\" \"id:73,phase:5,setvar:TX.logged=yes,pass\"",
+        );
+        let mut tx = waf.new_transaction_with_id("logging-after-deny");
+        tx.add_get_argument("q", "attack");
+
+        assert_eq!(tx.process_request_headers().unwrap().rule_id, 72);
+        tx.process_logging().unwrap();
+
+        assert_eq!(
+            tx.get_variable(RuleVariable::TX, Some("logged")).as_deref(),
+            Some("yes")
+        );
     }
 
     #[test]
@@ -8608,6 +8732,21 @@ content\r\n\
             assert!(tx.process_request_headers().is_none());
             assert!(tx.matched_rules().iter().any(|matched| matched.rule.id == rule_id));
         }
+    }
+
+    #[test]
+    fn detector_inputs_leave_no_inspection_variable() {
+        let waf = build_waf(
+            "SecRule ARGS \"@detectSQLi\" \"id:614,phase:1,pass\"\n\
+             SecRule ARGS \"@detectXSS\" \"id:615,phase:1,pass\"",
+        );
+        let mut tx = waf.new_transaction_with_id("detector-in-bounds");
+        tx.add_get_argument("q", detector_input(b"1' OR '1'='1", libperfusion::MAX_INPUT_LEN));
+        tx.add_get_argument("r", detector_input(b"<script>alert(1)</script>", 1024));
+
+        tx.process_request_headers();
+        assert_eq!(tx.get_variable(RuleVariable::TX, Some("inspection_incomplete")), None);
+        assert_eq!(tx.matched_rules().len(), 2);
     }
 
     #[test]

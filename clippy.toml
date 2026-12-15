@@ -21,3 +21,7 @@ doc-valid-idents = [
   "gRPC",
   "regex",
 ]
+# No methods are banned yet; add entries here as concrete needs arise
+# (mirrors praxis's pattern, but this is a library, not a proxy, so their
+# thread::sleep/stdin bans don't apply out of the box).
+disallowed-methods = []

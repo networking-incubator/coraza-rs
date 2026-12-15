@@ -201,6 +201,16 @@ fn check_unavailable_entries_have_a_go_reference(manifest: &Value) {
     }
 }
 
+fn check_entries_use_the_pinned_revision(manifest: &Value, go_commit: &str) {
+    let groups = manifest.get("capability_groups").and_then(Value::as_object).unwrap();
+    for (group, entries) in groups {
+        for entry in entries.as_array().unwrap() {
+            let revision = entry.get("reference_revision").and_then(Value::as_str).unwrap();
+            assert_eq!(revision, go_commit, "{group} entry has a different reference revision");
+        }
+    }
+}
+
 fn check_variables(manifest: &Value) {
     let stored = stored_variants();
     let variants = variable_variants();
@@ -237,6 +247,7 @@ fn manifest_is_pinned_and_classifies_capabilities() {
         .unwrap();
     assert_eq!(go_commit, GO_COMMIT);
     check_unavailable_entries_have_a_go_reference(&manifest);
+    check_entries_use_the_pinned_revision(&manifest, go_commit);
     check_variables(&manifest);
 }
 

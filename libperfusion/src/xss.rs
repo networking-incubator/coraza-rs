@@ -726,6 +726,20 @@ mod tests {
     }
 
     #[test]
+    fn embedded_nuls_are_removed_before_name_classification() {
+        assert!(is_xss(b"<a on\0error=1>", Context::Data, None));
+        assert!(is_xss(b"<sv\0gload>", Context::Data, None));
+        assert!(is_xss(b"<a xm\0lns=1>", Context::Data, None));
+        assert!(is_xss(b"href=ja\0va:", Context::ValueNoQuote, None));
+        assert!(is_xss(b"<?im\0port namespace=\"t\">", Context::Data, None));
+        assert!(is_xss(
+            b"<!EN\0TITY x SYSTEM \"file:///etc/passwd\">",
+            Context::Data,
+            None
+        ));
+    }
+
+    #[test]
     fn decodes_numeric_entities() {
         assert_eq!(html_decode_char_at(b""), None);
         assert_eq!(html_decode_char_at(b"a"), Some((u32::from(b'a'), 1)));

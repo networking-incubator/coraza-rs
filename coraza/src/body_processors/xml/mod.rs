@@ -552,6 +552,21 @@ mod tests {
     }
 
     #[test]
+    fn a_document_refused_for_an_entity_leaves_the_collection_as_it_was() {
+        for body in [
+            &b"<r a=\"1\"><i b=\"2\">x</i>&p;</r>"[..],
+            b"<r a=\"1\"><i b=\"&p;\"/></r>",
+            b"<r a=\"1\">x<!DOCTYPE r SYSTEM \"http://x/\"></r>",
+        ] {
+            let mut map = collection();
+            map.add("/*", "earlier");
+            let before = entries(&map);
+            assert!(parse_into(body, MemoryBudget::default(), LIMIT, false, &mut map).is_err());
+            assert_eq!(entries(&map), before, "{}", String::from_utf8_lossy(body));
+        }
+    }
+
+    #[test]
     fn the_host_budget_stops_the_parse_with_the_values_before_it_and_names_its_size() {
         let body = format!("<r>{}</r>", "<i>12345678</i>".repeat(1000));
         let mut map = collection();
