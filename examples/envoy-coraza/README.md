@@ -118,9 +118,9 @@ the same schema as the plain form.
 
 ## Observability
 
-The harness explicitly enables `enable_filter_state_logs`. Its access logger
-reads the legacy interruption properties through the exact one-element paths
-`wasm.io.coraza.waf.<field>` and the additive health properties through
+The harness explicitly enables `enable_filter_state_logs`, without which the
+filter publishes no filter state. Its access logger reads the interruption and
+the health properties through the exact one-element paths
 `wasm.io.coraza.waf.v1.<field>`. The connector's
 [Observability](../../envoy-coraza/README.md#observability) section describes
 what the filter publishes and logs.
@@ -141,8 +141,8 @@ failure/cancellation endings, so they share the stable value
 `upstream_failure_or_cancellation`.
 
 This build does not publish Envoy/Prometheus counters or gauges. It publishes
-only the optional legacy interruption filter-state properties, additive bounded
-health filter-state properties, and bounded error/audit/decision log lines. The
+only the optional interruption and bounded health filter-state properties, and
+bounded error/audit/decision log lines. The
 standalone harness checks the formatted health state and audit/error logs;
 there is no `stats_tags` configuration or Prometheus metric assertion.
 `test-envoy.sh` checks that an engine-off pass has
@@ -152,7 +152,7 @@ access-log line.
 
 The harness asserts an access-log line for two allowed streams only: a
 pass-through with a partially inspected body, and the engine-off pass. Nothing
-shows that a log formatter sees the legacy interruption properties of a denied
+shows that a log formatter sees the interruption properties of a denied
 stream, or that denied and allowed streams keep those properties apart. The
 harness runs the standalone Envoy 1.40 image, so it does not prove the Istio
 1.30.5 or 1.30.7 proxy configuration.

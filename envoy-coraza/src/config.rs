@@ -62,8 +62,10 @@
 //!   `default_directives`; it is never silently ignored.
 //! * `metric_labels` is accepted and ignored for upstream configuration compatibility; this build publishes no
 //!   Prometheus metrics.
-//! * `enable_filter_state_logs` is a boolean, `false` by default; any other type also reads as `false`. It gates only
-//!   the legacy interruption filter-state properties; the additive v1 health properties are always published.
+//! * `enable_filter_state_logs` is a boolean, `false` by default; any other type is rejected, since a value read as
+//!   `false` would hide every property without a warning. It gates every filter-state property the filter publishes,
+//!   the interruption and the health properties under `io.coraza.waf.v1`; with it off, the filter makes no filter-state
+//!   hostcalls.
 //! * `rule_data` is this connector's additive map of file name to file bytes for the file-based operators and
 //!   `Include`. Names are bounded like the engine's in-memory rule data source: see [`RULE_DATA_LIMITS`]. A non-string
 //!   value is ignored, but its name is still validated. Every build seeds the recommended baseline as
@@ -300,7 +302,7 @@ pub(crate) struct Config {
     pub(crate) default_directives: Option<String>,
     /// Authority to policy name.
     pub(crate) per_authority_directives: BTreeMap<String, String>,
-    /// Whether legacy interruption filter-state properties are enabled.
+    /// Whether the interruption and health filter-state properties are published.
     pub(crate) enable_filter_state_logs: bool,
     /// File name to file bytes, for file-based rule operators.
     pub(crate) rule_data: BTreeMap<String, Vec<u8>>,
@@ -377,6 +379,11 @@ pub(crate) enum ConfigError {
     },
     /// `unmatched_authority` is neither `"reject"` nor `"allow"`.
     InvalidUnmatchedAuthority,
+    /// `enable_filter_state_logs` is present but not a boolean.
+    FilterStateLogsNotBoolean {
+        /// JSON type that was found.
+        found: &'static str,
+    },
     /// `missing_client_address` is neither `"reject"` nor `"allow"`.
     InvalidMissingClientAddress,
     /// A `rule_data` entry breaks a bound.
@@ -507,6 +514,9 @@ impl Display for ConfigError {
                 )
             },
             Self::InvalidUnmatchedAuthority => f.write_str("unmatched_authority must be \"reject\" or \"allow\""),
+            Self::FilterStateLogsNotBoolean { found } => {
+                write!(f, "enable_filter_state_logs must be a boolean, not {found}")
+            },
             Self::InvalidMissingClientAddress => f.write_str("missing_client_address must be \"reject\" or \"allow\""),
             Self::RuleData { name, reason } => write!(f, "rule_data {}: {reason}", display_name(name)),
             Self::EmptyBase64 => f.write_str("config_gzip_b64 must be a non-empty base64 string"),
@@ -602,10 +612,11 @@ impl Config {
             directives_map: parse_directives_map(object)?,
             default_directives: parse_default_directives(object)?,
             per_authority_directives: parse_per_authority_directives(object)?,
-            enable_filter_state_logs: object
-                .get("enable_filter_state_logs")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
+            enable_filter_state_logs: match object.get("enable_filter_state_logs") {
+                None => false,
+                Some(Value::Bool(enabled)) => *enabled,
+                Some(other) => return Err(ConfigError::FilterStateLogsNotBoolean { found: kind(other) }),
+            },
             rule_data: parse_rule_data(object)?,
             unmatched_authority: match object.get("unmatched_authority").map(Value::as_str) {
                 None | Some(Some("reject")) => UnmatchedAuthority::Reject,
@@ -1281,7 +1292,7 @@ mod tests {
     }
 
     #[test]
-    fn enable_filter_state_logs_defaults_to_false_and_tolerates_other_types() {
+    fn enable_filter_state_logs_defaults_to_false_and_rejects_other_types() {
         assert!(
             !parse(r#"{"directives_map": {}}"#).enable_filter_state_logs,
             "absent is false"
@@ -1291,13 +1302,22 @@ mod tests {
             "true"
         );
         assert!(
-            !parse(r#"{"directives_map": {}, "enable_filter_state_logs": "true"}"#).enable_filter_state_logs,
-            "a string is not a boolean, so the switch stays off"
+            !parse(r#"{"directives_map": {}, "enable_filter_state_logs": false}"#).enable_filter_state_logs,
+            "false"
         );
-        assert!(
-            !parse(r#"{"directives_map": {}, "enable_filter_state_logs": 1}"#).enable_filter_state_logs,
-            "a number is not a boolean"
-        );
+        for (value, found) in [
+            ("\"true\"", "string"),
+            ("1", "number"),
+            ("null", "null"),
+            ("[]", "array"),
+        ] {
+            let parsed =
+                Config::parse(format!(r#"{{"directives_map": {{}}, "enable_filter_state_logs": {value}}}"#).as_bytes());
+            assert!(
+                matches!(&parsed, Err(ConfigError::FilterStateLogsNotBoolean { found: kind }) if *kind == found),
+                "{value} is rejected as a {found}"
+            );
+        }
     }
 
     #[test]

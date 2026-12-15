@@ -130,14 +130,17 @@ which does not distinguish a missing address from a malformed one.
 
 ## Observability
 
-The additive `io.coraza.waf.v1.*` health properties are published for every
-stream pinned to a configured generation; a context without one cannot publish
-terminal health or emit generation-scoped connector-decision warnings. The
-harness's [observability notes](../examples/envoy-coraza/README.md#observability)
-list the health fields and the closed sets of their values.
-`enable_filter_state_logs` (false by default) gates only the legacy
-`io.coraza.waf.*` interruption properties. The filter finalizes and publishes
-the allowed `SecRuleEngine Off` and `unmatched_authority=allow` bypasses before
+With `enable_filter_state_logs` on (it is off by default), the filter publishes
+two sets of filter-state properties, both under `io.coraza.waf.v1`: the health
+properties, for every stream pinned to a configured generation, and the
+interruption properties, when a rule interrupts the stream. With it off, the
+filter publishes no filter state and makes no filter-state hostcalls; the
+connector-decision log lines below are written either way. A context without a
+generation cannot publish terminal health or emit generation-scoped
+connector-decision warnings. The harness's
+[observability notes](../examples/envoy-coraza/README.md#observability) list
+the health fields and the closed sets of their values. The filter finalizes and
+publishes the allowed `SecRuleEngine Off` and `unmatched_authority=allow` bypasses before
 their request-header callbacks return, so their state is available to Envoy's
 access logger. A context finalized before request headers reach this filter is
 reported as `inspection_complete=false`, `inspection_reason=incomplete`,
@@ -146,6 +149,16 @@ infers no reply status. A reset or other stream ending that reaches `on_done`
 still publishes terminal state there, after Envoy has written its access-log
 line; those late properties cannot appear in that line. No `on_log` hook is
 used.
+
+The filter publishes no Envoy or Prometheus counters or gauges, by design: a
+counter costs a hostcall on every request, and per-rule stat names give the
+proxy's stats one series per rule. Time series come from access-log records
+instead: point an Envoy access logger at the `wasm.io.coraza.waf.v1.<field>`
+filter state and count the records outside the proxy, as the Coraza Kubernetes
+Operator does with an OpenTelemetry collector. Every health value except
+`policy_generation` comes from a closed set and can be a metric label;
+`inspection_reason` tells apart the cases of an incomplete inspection. The
+upstream connector's `metric_labels` key is accepted and ignored.
 
 Connector decisions are written at `Warn` using fixed values only:
 `envoy-coraza: <passed|refused> (outcome=<reason> phase=<phase> status=<status> count=<n> [hint=<fixed-hint>])`.
@@ -175,14 +188,13 @@ no authority, path, header, body or other request data. A failing telemetry
 hostcall does not change enforcement; its diagnostic names a fixed operation and
 is logged at failure counts 1, 2, 4, 8, and so on.
 
-With `enable_filter_state_logs` on, the legacy interruption properties are
-published before the local reply: `event`, `rule_id`, `phase`, `action`,
+The interruption properties are published before the local reply: `event`, `rule_id`, `phase`, `action`,
 `status` and, when the matched rule is available, `severity`, `category` and
 `client_ip`. Their values come from the Coraza interruption and the matched
 rule; no request body or matched variable is exported. The `category` is the
 lowercased suffix of the first tag that starts with `attack-` (case-sensitive)
 and whose suffix is 1 to 63 letters, digits or `-` beginning with a letter, or
-`other`. `io.coraza.waf.status` reports the validated status passed to Envoy
+`other`. `io.coraza.waf.v1.status` reports the validated status passed to Envoy
 for the local reply, not the raw configured interruption status: a status
 outside 200 to 599 (for example 100), or a redirect whose target cannot form a
 `Location` value, falls back to 403 and reports 403, and 204 is accepted. A rule
@@ -432,7 +444,7 @@ macro brings into a target (see
 [Behavior changes](../coraza/README.md#behavior-changes)), so a target such as
 `/login?next=%{ARGS_GET.next}` cannot split the reply's headers, and an empty
 target is what a macro that expands to nothing leaves. For such a target the
-client gets 403 while the legacy interruption properties keep the engine's
+client gets 403 while the interruption properties keep the engine's
 `action=redirect` and report the actual reply `status=403`.
 
 Envoy's own reply to a request the filter still holds, such as the 408 of
