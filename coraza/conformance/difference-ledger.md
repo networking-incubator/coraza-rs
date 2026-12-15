@@ -64,7 +64,7 @@ case ID and fixture hash are kept so the case stays traceable.
 
 ## Deliberate deviation classes without engine case IDs yet
 
-The detector ledger also records seven deliberate classes. They have no Coraza
+The detector ledger also records eight deliberate classes. They have no Coraza
 engine case ID or fixture hash yet, so they are not rows in the table above;
 adding them requires a shared-corpus fixture first.
 
@@ -75,8 +75,8 @@ adding them requires a shared-corpus fixture first.
 - `--` comment whitelist narrowed: a `--` comment that ends the value is flagged when
   its body is white space, or when white space or a control byte follows the `--`
   and it follows a string the value closed, so `@detectSQLi` flags `admin'-- ` and
-  `admin'-- -`, however long the comment is (a control byte after `--` is not seen
-  after a double quote),
+  `admin'-- -`, however long the comment is (after a double quote only the
+  control-byte reading below sees a control byte after `--`, and never `0x7F`),
   including the false positives `the Smiths' -- see note`, `Size 27" -- monitor` and
   `6' -- tall`. `admin'--x` and a quoted flag such as `'--force' option` are not
   flagged. Cases are pinned in `libperfusion/tests/regressions.rs`.
@@ -94,14 +94,21 @@ adding them requires a shared-corpus fixture first.
   `@detectSQLi` flags short numeric booleans such as `1 or id`, `1 or 1` and
   `1 or 2`, including the false positives `5 or more` and `2019 or 2020`. Cases are
   pinned in `libperfusion/tests/regressions.rs`.
-- `@detectSQLi` control bytes. This one is an engine deviation, not a detector
-  class: a value the detector misses that holds `0x01` to `0x08` or `0x0E` to `0x1F`
-  is checked once more with those bytes read as spaces, so `1<0x01>or<0x01>1=1`
-  matches; Go Coraza and libinjection read it as one word. Only the operator
-  retries: a direct `libperfusion` caller, such as `envoy-libperfusion`, still
-  misses it. That SQL Server reads these bytes as blanks was not confirmed on a
-  database: sqlmap's `space2mssqlblank` tamper script uses `0x01` to `0x0F`, and
-  `0x10` to `0x1F` rest on secondary sources. Cases are pinned in
+- Control bytes read as blanks after a miss. A value the detector still misses
+  that holds `0x01` to `0x08` or `0x0E` to `0x1F` is read once more by its lexer
+  with those bytes ending words and variables and opening a MySQL `--` comment,
+  as spaces would, so `@detectSQLi` matches `1<0x01>or<0x01>1=1` and
+  `admin"--<0x01>`; Go Coraza and libinjection read the first as one word. This
+  was an engine retry on a copy of the value; it is now part of
+  `sqli_with_strict_fallback()`, so a direct `libperfusion` caller of it, such as
+  `envoy-libperfusion`, gives the same verdict, and nothing is copied. Unlike the
+  copy, a control byte inside a backtick identifier stays part of it, so
+  `` 1 or `if<0x01>exists`(1) ``, which the copy read as the function `IF EXISTS`,
+  is not matched; no database reads a control byte inside a quoted identifier as
+  a blank. Default `sqli()` is unchanged. That SQL Server reads these bytes as
+  blanks was not confirmed on a database: sqlmap's `space2mssqlblank` tamper
+  script uses `0x01` to `0x0F`, and `0x10` to `0x1F` rest on secondary sources.
+  Cases are pinned in `libperfusion/tests/regressions.rs` and
   `coraza/src/operators/detection.rs`.
 - Body-limit `Reject` under `SecRuleEngine DetectionOnly`. Go Coraza sets a blocking
   interruption even in detection-only mode; this port records

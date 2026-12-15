@@ -49,12 +49,15 @@ can improve function-call detection but can reclassify UNION column names, so
 the default builtin lookup preserves upstream denylist coverage.
 `sqli_with_strict_fallback()` uses the default lookup first and retries with
 the dialect identifiers only after a miss that saw a strict-only identifier.
-It scans the input at most twice and has no bounded variant, so callers that
-need a work limit must pre-slice. Of those identifiers, `ATTACH`, `COPY`,
-`DETACH` and `VACUUM` are ordinary English words: they count (as a `Tsql`
-statement) only directly after a `;`, in both passes, and never cause a retry
-on their own. Coraza's `@detectSQLi` and the `envoy-libperfusion` filter use
-this lookup.
+Of those identifiers, `ATTACH`, `COPY`, `DETACH` and `VACUUM` are ordinary
+English words: they count (as a `Tsql` statement) only directly after a `;`,
+in every pass, and never cause a retry on their own. An input that still
+misses and holds `0x01` to `0x08` or `0x0E` to `0x1F`, control bytes SQL
+Server is reported to read as blanks, is read the same two ways once more with
+those bytes ending words, so `1<0x01>or<0x01>1=1` is caught; upstream reads it
+as one word. It scans the input at most four times (twice without such a byte)
+and has no bounded variant, so callers that need a work limit must pre-slice.
+Coraza's `@detectSQLi` and the `envoy-libperfusion` filter use this function.
 
 Run the usual checks from the repository root. The parity target needs Go
 1.27.1 and `LIBINJECTION_DIR` set to the C revision pinned in

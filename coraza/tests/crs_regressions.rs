@@ -407,7 +407,8 @@ fn crs_942100_sees_a_mariadb_executable_comment() {
 }
 
 /// Control bytes that SQL Server reads as blanks did not end a word in the detector, so `1<0x01>or<0x01>1=1`
-/// passed every CRS rule at PL1. `@detectSQLi` reads a missed value again with them as spaces.
+/// passed every CRS rule at PL1. The detector's lexer reads a missed value again with them ending words, and
+/// `@detectSQLi` gets that from `libperfusion::sqli_with_strict_fallback`; the operator no longer retries itself.
 #[test]
 fn crs_942100_sees_control_bytes_used_as_blanks() {
     for value in [

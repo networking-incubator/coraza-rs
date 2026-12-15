@@ -78,6 +78,8 @@ const CONFIGURE_RULES: usize = 30_000;
 const EARLY_MATCH_ARGUMENTS: usize = 1_000;
 /// Size of each non-matching value in the early-hit workload.
 const EARLY_MATCH_VALUE_BYTES: usize = 8 * 1024;
+/// Size of the long benign `SQLi` fallback miss: one `envoy-libperfusion` inspection window.
+const LONG_SQLI_MISS_BYTES: usize = 64 * 1024;
 
 /// One benchmark row: ns per iteration, median over the repetitions.
 struct Timings {
@@ -749,8 +751,18 @@ fn bench_operators(args: &Args, rows: &mut Vec<(&'static str, Timings)>) -> Resu
 
 /// Times the default-plus-strict `SQLi` API without weakening its detection union.
 fn bench_sqli_fallback(args: &Args, rows: &mut Vec<(&'static str, Timings)>) -> Result<(), String> {
+    // A long benign value without control bytes. The detector stops after a few tokens, so this miss costs mostly the
+    // scan for control bytes over the whole value, which a direct caller such as `envoy-libperfusion` pays on every
+    // inspection window.
+    let long_benign_miss: Vec<u8> = b"hello world "
+        .iter()
+        .copied()
+        .cycle()
+        .take(LONG_SQLI_MISS_BYTES)
+        .collect();
     let cases = [
         ("sqli/plain_miss", b"ordinary request parameter".as_slice(), false),
+        ("sqli/long_benign_miss_64k", long_benign_miss.as_slice(), false),
         (
             "sqli/strict_word_prose_miss",
             b"the JSON_EXTRACT function returns a value",
@@ -789,8 +801,8 @@ fn bench_sqli_fallback(args: &Args, rows: &mut Vec<(&'static str, Timings)>) -> 
         ));
     }
 
-    // `@detectSQLi` itself: a miss pays one scan for control bytes, and a miss that holds one pays a copy
-    // and a second detector pass.
+    // `@detectSQLi` itself: a miss pays one scan for control bytes, and a miss that holds one pays a second
+    // detector pass, which the lexer runs on the same bytes with those control bytes ending words.
     let tx = Transaction::new("micro-bench-detect-sqli");
     let operator_cases = [
         ("sqli/operator_plain_miss", b"ordinary request parameter".as_slice()),
