@@ -74,8 +74,19 @@ struct Host {
     response_rewrites: Vec<&'static str>,
     /// Proxy-Wasm log calls, captured even though this stub reports the host as unavailable.
     logs: Vec<(LogLevel, String)>,
+    /// Log and local-response hostcalls in the order the filter made them.
+    events: Vec<HostcallEvent>,
     /// How many serialized maps the filter sent that did not decode.
     malformed_maps: usize,
+}
+
+/// An externally visible hostcall relevant to response ordering.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum HostcallEvent {
+    /// The filter called `proxy_log`.
+    Log { level: LogLevel, message: String },
+    /// The filter called `proxy_send_local_response`.
+    LocalReply { status: u32 },
 }
 
 /// A local reply the filter sent.
@@ -104,6 +115,7 @@ thread_local! {
             local_replies: Vec::new(),
             response_rewrites: Vec::new(),
             logs: Vec::new(),
+            events: Vec::new(),
             malformed_maps: 0,
         })
     };
@@ -124,6 +136,7 @@ pub(crate) fn reset() {
         host.local_replies.clear();
         host.response_rewrites.clear();
         host.logs.clear();
+        host.events.clear();
         host.malformed_maps = 0;
     });
 }
@@ -229,6 +242,11 @@ pub(crate) fn log_messages() -> Vec<(LogLevel, String)> {
     observed(|host| host.logs.clone())
 }
 
+/// Log and local-response hostcalls in the order the filter made them.
+pub(crate) fn events() -> Vec<HostcallEvent> {
+    observed(|host| host.events.clone())
+}
+
 /// Hands `data` to the SDK the way a host does: a heap allocation whose capacity equals its
 /// length, which the SDK takes ownership of with `Vec::from_raw_parts`. Empty data is left
 /// as the null pointer the SDK reads as an empty result.
@@ -267,7 +285,10 @@ fn serialize_map(map: &[(String, Vec<u8>)]) -> Vec<u8> {
 #[no_mangle]
 extern "C" fn proxy_log(level: LogLevel, message_data: *const u8, message_size: usize) -> Status {
     let message = String::from_utf8_lossy(&copied(message_data, message_size)).into_owned();
-    HOST.with_borrow_mut(|host| host.logs.push((level, message)));
+    HOST.with_borrow_mut(|host| {
+        host.logs.push((level, message.clone()));
+        host.events.push(HostcallEvent::Log { level, message });
+    });
     Status::NotFound
 }
 
@@ -415,6 +436,7 @@ extern "C" fn proxy_send_local_response(
     HOST.with_borrow_mut(|host| {
         host.malformed_maps += usize::from(malformed);
         host.local_replies.push(reply);
+        host.events.push(HostcallEvent::LocalReply { status: status_code });
     });
     Status::NotFound
 }
