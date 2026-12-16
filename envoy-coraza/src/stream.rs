@@ -1234,6 +1234,7 @@ impl CorazaHttp {
             self.outcome
                 .get_or_insert(TerminalOutcome::BodyPartiallyInspected { phase: "response-body" });
         }
+        // Keep finalization in this callback: Envoy releases the completed response only after it returns.
         self.finish_once(TerminalOutcome::Completed);
         Action::Continue
     }
@@ -2770,14 +2771,18 @@ mod scripted_host_tests {
 
     use proxy_wasm::{
         traits::{Context as _, HttpContext as _},
-        types::{Action, Status},
+        types::{Action, LogLevel, Status},
     };
 
     use super::{
         CorazaHttp, Interruption, InterruptionPhase, RequestStage, ResponseStage, TerminalOutcome, MAX_HEADER_COUNT,
         MAX_REQUEST_BODY_BYTES, MAX_RESPONSE_BODY_BYTES, MAX_ROOT_RETAINED_BODY_BYTES,
     };
-    use crate::{config::Config, policy::Generation, test_hostcalls};
+    use crate::{
+        config::Config,
+        policy::Generation,
+        test_hostcalls::{self, HostcallEvent},
+    };
 
     /// One mebibyte.
     const MIB: usize = 1024 * 1024;
@@ -2847,9 +2852,136 @@ mod scripted_host_tests {
     fn warning_messages() -> Vec<String> {
         test_hostcalls::log_messages()
             .into_iter()
-            .filter(|(level, _)| *level == proxy_wasm::types::LogLevel::Warn)
+            .filter(|(level, _)| *level == LogLevel::Warn)
             .map(|(_, message)| message)
             .collect()
+    }
+
+    /// The critical audit-log hostcall and its position for `rule_id`.
+    fn audit_log_event<'a>(events: &'a [HostcallEvent], rule_id: &str) -> (usize, &'a str) {
+        events
+            .iter()
+            .enumerate()
+            .find_map(|(index, event)| match event {
+                HostcallEvent::Log { level, message } if *level == LogLevel::Critical && message.contains(rule_id) => {
+                    Some((index, message.as_str()))
+                },
+                _ => None,
+            })
+            .expect("matching audit log is present")
+    }
+
+    /// Position of the local-response hostcall with `status`.
+    fn local_reply_position(events: &[HostcallEvent], status: u32) -> usize {
+        events
+            .iter()
+            .position(|event| matches!(event, HostcallEvent::LocalReply { status: actual } if *actual == status))
+            .expect("local reply is present")
+    }
+
+    #[test]
+    fn request_audit_hostcall_precedes_the_local_403_reply() {
+        let config = r#"{"directives_map": {"p": ["SecRuleEngine On", "SecAuditEngine On", "SecAuditLogParts ABHKZ",
+            "SecRule REQUEST_URI \"@streq /blocked\" \"id:200001,phase:1,deny,status:403,log,auditlog,msg:'request blocked'\""]},
+            "default_directives": "p"}"#;
+        let mut stream = stream(config);
+        let count = script_request_with("a.example", "http", "GET", "/blocked", &[]);
+
+        assert_eq!(stream.on_http_request_headers(count, true), Action::Pause);
+        let events = test_hostcalls::events();
+        assert!(
+            audit_log_event(&events, "200001").0 < local_reply_position(&events, 403),
+            "the audit hostcall must precede the local reply: {events:?}"
+        );
+    }
+
+    #[test]
+    fn response_phase_audit_hostcall_precedes_the_local_reply() {
+        let config = r#"{"directives_map": {"p": ["SecRuleEngine On", "SecAuditEngine On", "SecAuditLogParts ABHKZ",
+            "SecRule RESPONSE_STATUS \"@streq 200\" \"id:200002,phase:3,deny,status:502,log,auditlog,msg:'response blocked'\""]},
+            "default_directives": "p"}"#;
+        let mut stream = stream(config);
+        let count = script_request("a.example", "http");
+        assert_eq!(stream.on_http_request_headers(count, true), Action::Continue);
+        test_hostcalls::set_response_headers(&[(":status", b"200")]);
+
+        assert_eq!(stream.on_http_response_headers(1, true), Action::Pause);
+        let events = test_hostcalls::events();
+        assert!(
+            audit_log_event(&events, "200002").0 < local_reply_position(&events, 502),
+            "the response-rule audit hostcall must precede its local reply: {events:?}"
+        );
+    }
+
+    #[test]
+    fn pass_audit_hostcall_precedes_response_release_and_keeps_all_phase_matches() {
+        let config = r#"{"directives_map": {"p": ["SecRuleEngine On", "SecAuditEngine On", "SecAuditLogParts ABHKZ",
+            "SecResponseBodyAccess On", "SecResponseBodyMimeType text/plain",
+            "SecRule REQUEST_URI \"@streq /\" \"id:200011,phase:1,pass,log,auditlog,msg:'request match'\"",
+            "SecRule RESPONSE_STATUS \"@streq 200\" \"id:200013,phase:3,pass,log,auditlog,msg:'response headers match'\"",
+            "SecRule RESPONSE_BODY \"@contains hit\" \"id:200014,phase:4,pass,log,auditlog,msg:'response body match'\"",
+            "SecRule REQUEST_URI \"@streq /\" \"id:200015,phase:5,pass,log,auditlog,msg:'logging phase match'\""]},
+            "default_directives": "p"}"#;
+
+        // A bodyless response finalizes from its response-headers callback.
+        test_hostcalls::reset();
+        let mut bodyless = stream(config);
+        let count = script_request("a.example", "http");
+        assert_eq!(bodyless.on_http_request_headers(count, true), Action::Continue);
+        assert!(test_hostcalls::log_messages()
+            .iter()
+            .all(|(level, _)| *level != LogLevel::Critical));
+        test_hostcalls::set_response_headers(&[(":status", b"200")]);
+        assert_eq!(bodyless.on_http_response_headers(1, true), Action::Continue);
+        let events = test_hostcalls::events();
+        let (_, message) = audit_log_event(&events, "200013");
+        assert!(message.contains("200011"), "phase 1 match stays in the audit record");
+        assert!(message.contains("200015"), "phase 5 still runs at finalization");
+        assert!(
+            !message.contains("200014"),
+            "an empty response has no phase 4 body match"
+        );
+
+        // An inspected response keeps phase 3 pending until phase 4 has seen its last body chunk.
+        test_hostcalls::reset();
+        let mut with_body = stream(config);
+        let count = script_request("a.example", "http");
+        assert_eq!(with_body.on_http_request_headers(count, true), Action::Continue);
+        test_hostcalls::set_response_headers(&[(":status", b"200"), ("content-type", b"text/plain")]);
+        assert_eq!(with_body.on_http_response_headers(2, false), Action::Pause);
+        assert!(
+            test_hostcalls::log_messages()
+                .iter()
+                .all(|(level, _)| *level != LogLevel::Critical),
+            "the audit entry waits for phase 4"
+        );
+        test_hostcalls::set_response_body(b"hit");
+        assert_eq!(with_body.on_http_response_body(3, true), Action::Continue);
+        let events = test_hostcalls::events();
+        let (_, message) = audit_log_event(&events, "200014");
+        for rule_id in ["200011", "200013", "200014", "200015"] {
+            assert!(
+                message.contains(rule_id),
+                "audit entry lost phase match {rule_id}: {message}"
+            );
+        }
+        assert!(test_hostcalls::local_reply_statuses().is_empty());
+
+        // An interrupted upstream still gets its request and logging-phase audit on on_done.
+        test_hostcalls::reset();
+        let mut incomplete = stream(config);
+        let count = script_request("a.example", "http");
+        assert_eq!(incomplete.on_http_request_headers(count, true), Action::Continue);
+        assert!(incomplete.on_done());
+        let events = test_hostcalls::events();
+        let (_, message) = audit_log_event(&events, "200011");
+        assert!(message.contains("200015"));
+        assert!(!message.contains("200013"));
+        assert!(!message.contains("200014"));
+        assert_eq!(
+            incomplete.final_outcome,
+            Some(TerminalOutcome::UpstreamFailureOrCancellation)
+        );
     }
 
     /// Asserts that `on_done` and then dropping `stream` log nothing the stream had not logged already.
