@@ -24,13 +24,14 @@ use crate::bytes::{byte_set, cspan, find_byte};
 pub enum TokenKind {
     /// Text outside a tag.
     DataText,
-    /// The name after an opening `<`.
+    /// A tag name emitted separately from its closing delimiter, including `p` in `</p >`.
     TagNameOpen,
-    /// The greater-than sign ending a start tag.
+    /// The `>` ending a start tag or a spaced end tag such as `</p >`.
     TagNameClose,
     /// The `/>` ending a self-closing tag.
     TagNameSelfClose,
-    /// The name of an end tag, after the closing slash.
+    /// A name followed immediately by `>` while the tokenizer is in end-tag mode.
+    /// Whitespace in `</p >` leaves that mode active, so `</p ><b>` yields this token for `b`.
     TagClose,
     /// An attribute name.
     AttrName,
@@ -67,6 +68,14 @@ pub struct Token<'a> {
 ///         (TagNameClose, b">"),
 ///         (DataText, b"Hello"),
 ///         (TagClose, b"p"),
+///     ]
+/// );
+/// assert_eq!(
+///     tokens(b"</p ><b>", HtmlContext::Data),
+///     [
+///         (TagNameOpen, b"p".as_slice()),
+///         (TagNameClose, b">"),
+///         (TagClose, b"b"),
 ///     ]
 /// );
 /// assert_eq!(
