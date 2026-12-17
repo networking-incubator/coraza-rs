@@ -73,6 +73,9 @@ type Logfile = Arc<Mutex<std::fs::File>>;
 /// Read deadline, kept below FTW's 30-second client timeout.
 const REQUEST_BODY_READ_TIMEOUT: Duration = Duration::from_secs(25);
 
+/// Maximum JSON request retained for the reflect backend, independent of inspection.
+const REFLECT_LIMIT: usize = 16 * 1024 * 1024;
+
 /// Server startup options, parsed from the command line.
 struct Options {
     /// Port to listen on.
@@ -1079,13 +1082,18 @@ async fn handle_request(
         let max_body_bytes = usize::try_from(tx.request_body_limit())
             .unwrap_or(usize::MAX)
             .saturating_add(1);
+        let retained = if path == b"/reflect" {
+            max_body_bytes.max(REFLECT_LIMIT + 1)
+        } else {
+            max_body_bytes
+        };
         match tokio::time::timeout(
             REQUEST_BODY_READ_TIMEOUT,
-            collect_body_prefix(req.into_body(), max_body_bytes),
+            collect_body_prefix(req.into_body(), retained),
         )
         .await
         {
-            Ok(Ok(body)) => run_transaction(&mut tx, path, &body),
+            Ok(Ok(body)) => run_transaction(&mut tx, path, &body, max_body_bytes),
             Ok(Err(error)) => {
                 eprintln!("Error reading body: {error}");
                 create_error_response(500, "Internal Server Error")
@@ -1159,8 +1167,13 @@ fn add_request_headers(tx: &mut coraza::transaction::Transaction, headers: &[(St
 
 /// Runs the request body and response phases after request headers were processed.
 /// The backend answers between them, as CRS's albedo test backend does for `/reflect`.
-fn run_transaction(tx: &mut coraza::transaction::Transaction, path: &[u8], body: &[u8]) -> Response<Full<Bytes>> {
-    if let Some(interruption) = tx.process_request_body(body) {
+fn run_transaction(
+    tx: &mut coraza::transaction::Transaction,
+    path: &[u8],
+    body: &[u8],
+    max_body_bytes: usize,
+) -> Response<Full<Bytes>> {
+    if let Some(interruption) = tx.process_request_body(body.get(..max_body_bytes).unwrap_or(body)) {
         return create_blocking_response(&interruption);
     }
 
@@ -1197,6 +1210,13 @@ impl BackendResponse {
     /// `OK`; for `/reflect`, what the JSON request body asks for, as albedo answers:
     /// `status`, `headers` and `body` (or base64 `encodedBody`).
     fn for_request(path: &[u8], body: &[u8]) -> Self {
+        if path == b"/reflect" && body.len() > REFLECT_LIMIT {
+            return Self {
+                status: 413,
+                headers: Vec::new(),
+                body: b"Content Too Large".to_vec(),
+            };
+        }
         let ok = Self {
             status: 200,
             headers: Vec::new(),
@@ -2187,6 +2207,49 @@ SecRule &REQUEST_HEADERS:Content-Length \"@eq 1\" \"id:998229,phase:1,deny,statu
 SecRule &REQUEST_HEADERS:Content-Length \"@eq 2\" \"id:998230,phase:1,deny,status:418\"\n";
         let request = b"POST /x HTTP/1.1\r\nHost: localhost\r\nContent-Length: 3\r\nContent-Length: 3\r\n\r\nfoo";
         assert_status(rules, request, "HTTP/1.1 403").await;
+    }
+
+    #[tokio::test]
+    async fn reflect_keeps_the_full_request_after_partial_inspection() {
+        let body = r#"{"status":201,"body":"reflected data"}"#;
+        let request = format!(
+            "POST /reflect HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let rules = "SecRuleEngine On\nSecRequestBodyAccess On\nSecRequestBodyLimit 16\nSecRequestBodyLimitAction ";
+        let partial = format!("{rules}ProcessPartial");
+        let response = exchange(&partial, request.as_bytes()).await;
+        assert!(
+            response.starts_with("HTTP/1.1 201") && response.ends_with("reflected data"),
+            "{response}"
+        );
+        let inspect = format!("{partial}\nSecRule RESPONSE_STATUS \"@streq 201\" \"id:100,phase:3,deny,status:409\"");
+        assert_status(&inspect, request.as_bytes(), "HTTP/1.1 409").await;
+        assert_status(&format!("{rules}Reject"), request.as_bytes(), "HTTP/1.1 413").await;
+    }
+
+    #[test]
+    fn oversized_reflect_response_reaches_audit_and_logging() {
+        let mut parser = Parser::new();
+        parser
+            .from_string(
+                "SecRuleEngine On\nSecAuditLogParts ABFZ\nSecRequestBodyAccess On\n\
+             SecRequestBodyLimit 16\nSecRequestBodyLimitAction ProcessPartial\n\
+             SecRule RESPONSE_STATUS \"@streq 413\" \"id:100,phase:5,pass,log\"",
+            )
+            .unwrap();
+        let waf = parser.compile().unwrap();
+        let mut tx = waf.new_transaction();
+        tx.process_uri("/reflect", "POST", "HTTP/1.1");
+        assert!(tx.process_request_headers().is_none());
+        let body = vec![b' '; super::REFLECT_LIMIT + 1];
+        let response = super::run_transaction(&mut tx, b"/reflect", &body, 17);
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        tx.process_logging().unwrap();
+        let logged = tx.audit_log().transaction.response.unwrap();
+        assert_eq!(logged.status, 413);
+        assert_eq!(logged.protocol, "HTTP/1.1");
+        assert!(tx.matched_rules().iter().any(|matched| matched.rule.id() == 100));
     }
 
     #[tokio::test]
