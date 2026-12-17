@@ -45,6 +45,9 @@
     reason = "the driver prints the timing table and errors to the console"
 )]
 
+#[path = "micro/timing.rs"]
+mod timing;
+
 use std::{env, fmt::Write as _, fs, hint::black_box, path::PathBuf, process::ExitCode, time::Instant};
 
 use coraza::{
@@ -166,7 +169,7 @@ fn time_repetitions_with_warmup(
         samples.push(u64::try_from(elapsed).unwrap_or(u64::MAX) / u64::try_from(iterations).unwrap_or(1));
     }
     samples.sort_unstable();
-    let median = samples.get(samples.len() / 2).copied().unwrap_or_default();
+    let median = timing::median_ns(&samples);
     Timings {
         iterations,
         ns_min: samples.first().copied().unwrap_or_default(),
