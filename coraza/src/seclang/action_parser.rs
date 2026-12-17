@@ -39,7 +39,7 @@ use crate::seclang::CompileError;
 /// Fallible result returned by the action parser.
 type ParseResult<T> = Result<T, CompileError>;
 
-/// One action of a rule's action list, as written; see [`crate::actions::Action::parse`].
+/// One action from the rule's action list, before compilation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ParsedAction {
     /// Action key/name (lowercase, trimmed)
