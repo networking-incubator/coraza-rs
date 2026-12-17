@@ -22,6 +22,67 @@
 
 use std::fmt::Write as _;
 
+/// Trim the Unicode whitespace Go's `strings.TrimSpace` removes from both ends.
+pub(crate) fn trim_space(value: &[u8]) -> &[u8] {
+    let mut start = 0_usize;
+    while let Some((character, len)) = decode_first(value.get(start..).unwrap_or_default()) {
+        if !character.is_whitespace() {
+            break;
+        }
+        start = start.saturating_add(len);
+    }
+    let mut end = value.len();
+    while let Some((character, len)) = decode_last(value.get(..end).unwrap_or_default()) {
+        if !character.is_whitespace() {
+            break;
+        }
+        end = end.saturating_sub(len);
+    }
+    if start > end {
+        return &[];
+    }
+    value.get(start..end).unwrap_or_default()
+}
+
+/// Decode the first UTF-8 character of `value`, if it starts with a valid one.
+fn decode_first(value: &[u8]) -> Option<(char, usize)> {
+    if let Some(&byte) = value.first()
+        && byte.is_ascii()
+    {
+        return Some((char::from(byte), 1));
+    }
+    for len in 1..=value.len().min(4) {
+        if let Some(character) = value
+            .get(..len)
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            .and_then(|text| text.chars().next())
+        {
+            return Some((character, len));
+        }
+    }
+    None
+}
+
+/// Decode the last UTF-8 character of `value`, if it ends with a valid one.
+fn decode_last(value: &[u8]) -> Option<(char, usize)> {
+    if let Some(&byte) = value.last()
+        && byte.is_ascii()
+    {
+        return Some((char::from(byte), 1));
+    }
+    for len in 1..=value.len().min(4) {
+        let start = value.len().saturating_sub(len);
+        if let Some(character) = value
+            .get(start..)
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            .and_then(|text| text.chars().next())
+        {
+            return Some((character, len));
+        }
+    }
+    None
+}
+
 /// Converts exactly two ASCII hexadecimal bytes to their value.
 pub fn x2c(input: &[u8]) -> Option<u8> {
     if input.len() != 2 {

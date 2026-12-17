@@ -473,10 +473,11 @@ impl Transaction {
     /// Replace the first stored path argument and its corresponding ARGS value.
     fn set_path_argument(&mut self, key: &str, value: impl AsRef<[u8]>) {
         let value = value.as_ref();
+        let lookup = self.args_path.lookup_key(key.as_bytes());
         let args_index = self
             .args_path_indices
             .iter()
-            .find(|(path_key, _)| path_key.as_slice() == key.as_bytes())
+            .find(|(path_key, _)| self.args_path.files_under(path_key, &lookup))
             .map(|(_, index)| *index);
         // What a rule writes is charged before it is, nothing is written when it does not fit.
         if self.computed.rule_budget.is_armed() && !self.charge_path_argument(key, value.len(), args_index) {

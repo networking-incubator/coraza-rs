@@ -752,8 +752,8 @@ impl Rule {
     /// with it its captures, which a negated operator leaves where its pattern matched. Each reading has its argument
     /// and its outcome in the log, the outcome of the last being the caller's to log.
     ///
-    /// The readings are not charged to the rule's memory budget, which charges what a match keeps: each lives for one
-    /// operator call, and the match of one, `new_match`, is charged as any.
+    /// The two alternatives can converge after a later transformation. Keep the first until the second has been
+    /// compared. Only what a match keeps, `new_match`, is charged as any.
     #[cold]
     fn evaluate_readings(
         &self,
@@ -763,7 +763,11 @@ impl Rule {
         readings: impl Iterator<Item = Vec<u8>>,
     ) -> Option<Verdict> {
         let ValueRef { rule_id, variable, key } = target;
+        let mut previous = None;
         for reading in readings {
+            if previous.as_ref() == Some(&reading) {
+                continue;
+            }
             // The one before it missed.
             Self::log_operator_outcome(tx, rule_id, variable, OperatorOutcome::NotMatched);
             Self::log_operator_argument(tx, rule_id, variable, &reading);
@@ -775,6 +779,7 @@ impl Rule {
                     .flatten();
                 return Some((outputs, outcome, matched));
             }
+            previous = Some(reading);
         }
         None
     }

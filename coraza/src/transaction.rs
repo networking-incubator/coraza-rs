@@ -7295,6 +7295,28 @@ payload\r\n\
     }
 
     #[test]
+    fn route_replacements_update_the_same_slot_in_both_collections() {
+        for second in [false, true] {
+            let mut tx = Transaction::new("args-path");
+            tx.add_get_argument("id", "query");
+            tx.add_path_argument("id", "first");
+            if second {
+                tx.add_path_argument("Id", "second");
+            }
+            let mut out = Outputs::default();
+            out.add_path_argument("Id", "42");
+            tx.store_operator_outputs(&mut out);
+            let mut expected = vec!["42"];
+            if second {
+                expected.push("second");
+            }
+            assert_eq!(tx.args_path.get("id"), expected);
+            expected.insert(0, "query");
+            assert_eq!(tx.args.get("id"), expected);
+        }
+    }
+
+    #[test]
     fn rewriting_a_path_argument_under_a_new_spelling_of_its_name_is_charged_for_the_spelling() {
         let name = "x".repeat(10_000);
         let (lower, upper) = (format!("route{name}"), format!("Route{name}"));

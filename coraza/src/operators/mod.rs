@@ -134,13 +134,17 @@ impl CustomOperators {
     /// Register `factory` under `name`, replacing any factory registered for
     /// the same name in any letter case, and return the one it replaced.
     pub fn insert(&mut self, mut name: String, factory: CustomOperatorFactory) -> Option<CustomOperatorFactory> {
-        name.make_ascii_lowercase();
+        if name.is_ascii() {
+            name.make_ascii_lowercase();
+        } else {
+            name = crate::utils::lowercase_like_go(&name);
+        }
         self.0.insert(name, factory)
     }
 
     /// The factory registered for `name`, matched case-insensitively.
     pub fn get(&self, name: &str) -> Option<&CustomOperatorFactory> {
-        self.0.get(&name.to_ascii_lowercase())
+        self.0.get(&crate::utils::lowercase_like_go(name))
     }
 
     /// Whether no factory is registered.
