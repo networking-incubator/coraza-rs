@@ -258,6 +258,7 @@ fn workspace_member_dirs(root: &Path) -> Result<Vec<PathBuf>, LintLicenseError> 
         message: format!("failed to canonicalize workspace root {}: {err}", root.display()),
     })?;
 
+    let literal_root = PathBuf::from(glob::Pattern::escape(&canonical_root.to_string_lossy()));
     let mut member_dirs = Vec::with_capacity(members.len());
     for member in members {
         if !is_safe_workspace_member(&member) {
@@ -268,7 +269,7 @@ fn workspace_member_dirs(root: &Path) -> Result<Vec<PathBuf>, LintLicenseError> 
             });
         }
 
-        let member_pattern = canonical_root.join(&member);
+        let member_pattern = literal_root.join(&member);
         let member_pattern = member_pattern.to_string_lossy();
         let matches = glob(&member_pattern).map_err(|err| LintLicenseError::Workspace {
             message: format!("failed to expand workspace member {member:?}: {err}"),
@@ -637,7 +638,7 @@ mod tests {
 
     #[test]
     fn workspace_member_dirs_expands_member_globs() {
-        let root = tempfile_dir();
+        let root = tempfile_dir().join("clone [review]");
         fs::create_dir_all(root.join("crates/crate-a")).unwrap();
         fs::create_dir_all(root.join("crates/crate-b")).unwrap();
         fs::write(root.join("Cargo.toml"), "[workspace]\nmembers = [\"crates/*\"]\n").unwrap();
