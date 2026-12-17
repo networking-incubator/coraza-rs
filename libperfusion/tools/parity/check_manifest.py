@@ -134,21 +134,6 @@ def parse_rust_keywords(path: Path) -> dict[str, str]:
     return entries
 
 
-def extract_keywords(source: Path, version: str) -> None:
-    entries = parse_go_keywords(source)
-    if len(entries) != EXPECTED_KEYWORDS:
-        fail(f"expected {EXPECTED_KEYWORDS} upstream SQL entries, found {len(entries)}")
-    if any(not value.isascii() for value in entries.values()):
-        fail("the pinned SQL keyword table contains a non-ASCII value")
-    output = [
-        f"# Auto-extracted from libinjection-go {version} sqli_data.go",
-        f"# Total entries: {len(entries)}",
-        "# Format: KEY<TAB>VALUE_BYTE",
-    ]
-    output.extend(f"{key}\t{entries[key]}" for key in sorted(entries))
-    (ROOT / "data/sqli_keywords.txt").write_text("\n".join(output) + "\n", encoding="ascii")
-
-
 def parse_go_dispatch(source: Path) -> list[str]:
     text = (source / "sqli_data.go").read_text(encoding="utf-8")
     body_match = re.search(r"func buildByteParsers\(\) \[\]\w+\s*\{(.*?)\n\treturn parsers", text, re.S)
@@ -508,17 +493,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--go-source", help="module cache path selected by xtask/tools/go.mod")
     parser.add_argument("--update", action="store_true", help="write tests/parity/differential.json from the selected module")
-    parser.add_argument("--extract-keywords", action="store_true", help="recreate the checked-in SQL keyword table from the selected module")
     args = parser.parse_args()
 
     source = pinned_source(args.go_source)
-    if args.extract_keywords:
-        if source is None:
-            fail("--extract-keywords requires --go-source")
-        extract_keywords(source, module_pin()[0])
-        if not args.update:
-            print("extracted data/sqli_keywords.txt from the selected module")
-            return
     current = expected_differential(source)
     if args.update:
         # Without the module source the Go hashes would be dropped, not refreshed.
