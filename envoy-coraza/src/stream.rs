@@ -561,14 +561,16 @@ impl CorazaHttp {
         end_of_stream: bool,
     ) -> Action {
         // A host failure on a property that feeds inspection must not read as an absent value.
-        let fallback_authority = match find_header(headers, ":authority") {
-            Some(_) => None,
-            None => match property(vec!["request", "host"]) {
+        let authority_header = find_header(headers, ":authority");
+        let fallback_authority = if authority_header.is_some() {
+            None
+        } else {
+            match property(vec!["request", "host"]) {
                 Ok(host) => host,
                 Err(error) => return self.reject_property_hostcall(&error),
-            },
+            }
         };
-        let raw_authority = request_authority(headers, fallback_authority.as_deref());
+        let authority = authority_header.or(fallback_authority.as_deref()).unwrap_or_default();
         let scheme = match find_header(headers, ":scheme") {
             Some(scheme) => scheme.to_vec(),
             None => match property(vec!["request", "scheme"]) {
@@ -576,7 +578,6 @@ impl CorazaHttp {
                 Err(error) => return self.reject_property_hostcall(&error),
             },
         };
-        let authority = raw_authority.as_slice();
         let Some(authority_text) = str::from_utf8(authority).ok() else {
             return self.reject_request(400, TerminalOutcome::InvalidAuthority { status: 400 });
         };
@@ -603,10 +604,12 @@ impl CorazaHttp {
             },
         };
         metadata.protocol.clone_into(&mut self.request_protocol);
+        // An empty `:authority` is an empty Host header (Envoy moved it there), not a missing one.
+        let request_host = (authority_header.is_some() || !authority_text.is_empty()).then_some(authority_text);
         let prepared = prepare_transaction(
             tx,
             generation.rejects_missing_client_address(),
-            authority_text,
+            request_host,
             headers,
             &metadata,
         );
@@ -1711,13 +1714,6 @@ fn find_header<'a>(headers: &'a [(String, Vec<u8>)], name: &str) -> Option<&'a [
         .map(|(_, value)| value.as_slice())
 }
 
-fn request_authority(headers: &[(String, Vec<u8>)], fallback: Option<&[u8]>) -> Vec<u8> {
-    find_header(headers, ":authority")
-        .or(fallback)
-        .unwrap_or_default()
-        .to_vec()
-}
-
 /// Reads the request line fields.
 ///
 /// `Ok(None)` means a field is missing or malformed; `Err` means a property hostcall failed.
@@ -1755,17 +1751,21 @@ fn request_metadata(headers: &[(String, Vec<u8>)]) -> Result<Option<RequestMetad
 fn prepare_transaction(
     transaction: &mut Transaction,
     reject_missing_client_address: bool,
-    authority: &str,
+    request_host: Option<&str>,
     headers: &[(String, Vec<u8>)],
     metadata: &RequestMetadata,
 ) -> Result<(Option<Interruption>, bool, bool), ConnectionMetadataError> {
-    apply_connection_metadata(transaction, authority, reject_missing_client_address)?;
+    apply_connection_metadata(
+        transaction,
+        request_host.unwrap_or_default(),
+        reject_missing_client_address,
+    )?;
     transaction.process_uri(&metadata.uri, &metadata.method, &metadata.protocol);
     for (name, value) in headers {
         transaction.add_request_header(name, value);
     }
-    if !metadata.has_host && !authority.is_empty() {
-        transaction.add_request_header("host", authority.as_bytes());
+    if let (false, Some(host)) = (metadata.has_host, request_host) {
+        transaction.add_request_header("host", host.as_bytes());
     }
     let interruption = transaction.process_request_headers();
     let engine_off = transaction.rule_engine() == RuleEngineStatus::Off;
@@ -1999,9 +1999,9 @@ mod tests {
     use proxy_wasm::types::Action;
 
     use super::{
-        normalize_authority, request_authority, scripted_host_tests::generation, CorazaHttp, Cow, Ipv4Addr, Lifecycle,
-        RequestMode, RequestStage, ResponseMode, ResponseStage, TerminalOutcome, MAX_HEADER_COUNT,
-        MAX_REQUEST_BODY_BYTES, MAX_ROOT_RETAINED_BODY_BYTES,
+        normalize_authority, scripted_host_tests::generation, CorazaHttp, Cow, Ipv4Addr, Lifecycle, RequestMode,
+        RequestStage, ResponseMode, ResponseStage, TerminalOutcome, MAX_HEADER_COUNT, MAX_REQUEST_BODY_BYTES,
+        MAX_ROOT_RETAINED_BODY_BYTES,
     };
     use crate::policy::split_port;
 
@@ -2360,17 +2360,6 @@ mod tests {
         ] {
             assert_eq!(normalize_authority(authority.as_bytes(), b"http"), None, "{authority}");
         }
-
-        let headers = vec![(":method".to_owned(), b"GET".to_vec())];
-        assert_eq!(
-            request_authority(&headers, Some(b"fallback.example")),
-            b"fallback.example"
-        );
-        assert_eq!(
-            request_authority(&headers, None),
-            b"",
-            "an absent authority stays empty"
-        );
     }
 
     /// A xorshift64 generator with a fixed seed, so that a failing input reproduces.
@@ -3937,6 +3926,54 @@ mod scripted_host_tests {
                 [403],
                 "{property} is not consulted: the IP rule decides"
             );
+        }
+    }
+
+    #[test]
+    fn host_is_synthesized_from_a_present_authority_even_when_empty() {
+        let generation = generation(
+            r#"{"directives_map":{"p":["SecRuleEngine On",
+            "SecRule &REQUEST_HEADERS:Host \"@eq 0\" \"id:201,phase:1,deny,status:422\"",
+            "SecRule &REQUEST_HEADERS:Host \"!@eq 1\" \"id:202,phase:1,deny,status:421\"",
+            "SecRule REQUEST_HEADERS:Host \"@rx ^$\" \"id:203,phase:1,deny,status:420\"",
+            "SecRule REQUEST_HEADERS:Host \"@streq a.example\" \"id:204,phase:1,deny,status:418\"",
+            "SecRule REQUEST_HEADERS:Host \"@streq client.example\" \"id:205,phase:1,deny,status:419\""]},
+            "default_directives":"p"}"#,
+        );
+        // (`:authority` header, `request.host` property, client `host` header, expected status)
+        let cases = [
+            (Some("a.example"), None, None, 418),
+            (Some("a.example"), None, Some("client.example"), 419),
+            // An empty client Host is still the Host: the authority must not add a second one.
+            (Some("a.example"), None, Some(""), 420),
+            (Some(""), None, None, 420),
+            (Some(""), None, Some("client.example"), 419),
+            (None, None, None, 422),
+            (None, Some(""), None, 422),
+            (None, Some("a.example"), None, 418),
+        ];
+        for (authority, fallback, client_host, expected) in cases {
+            let mut headers: Vec<(&str, &[u8])> = vec![(":scheme", b"http"), (":method", b"GET"), (":path", b"/")];
+            if let Some(authority) = authority {
+                headers.push((":authority", authority.as_bytes()));
+            }
+            if let Some(client_host) = client_host {
+                headers.push(("host", client_host.as_bytes()));
+            }
+            test_hostcalls::reset();
+            test_hostcalls::set_request_headers(&headers);
+            script_connection_properties();
+            if let Some(fallback) = fallback {
+                test_hostcalls::set_property("request.host", fallback.as_bytes());
+            }
+            let case = format!("authority={authority:?} fallback={fallback:?} client_host={client_host:?}");
+            let mut stream = CorazaHttp::new(Some(Rc::clone(&generation)), Rc::new(Cell::new(0)));
+            assert_eq!(
+                stream.on_http_request_headers(headers.len(), true),
+                Action::Pause,
+                "{case}"
+            );
+            assert_eq!(test_hostcalls::local_reply_statuses(), [expected], "{case}");
         }
     }
     /// The rule that denies a failed parse, as CRS rule 200002 does.
