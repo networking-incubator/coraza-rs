@@ -1012,6 +1012,9 @@ impl CorazaHttp {
             // The filter still holds the request, so no upstream saw it: this is Envoy's own reply, such as the 408 of
             // a timeout. It reaches the client as Envoy wrote it, and the held request stays held.
             self.request_mode = RequestMode::Replied;
+            if let Some(tx) = self.tx.as_deref_mut() {
+                tx.set_response_status(status);
+            }
             self.finish_once(self.incomplete_outcome());
             return Action::Continue;
         }
@@ -1233,7 +1236,11 @@ impl CorazaHttp {
         {
             return self.refuse_response_budget_stopped();
         }
-        if self.tx.as_ref().is_some_and(|tx| tx.response_body_stats().truncated) {
+        if self
+            .tx
+            .as_ref()
+            .is_some_and(|tx| tx.response_body_stats().truncated || tx.response_arguments_dropped())
+        {
             self.outcome
                 .get_or_insert(TerminalOutcome::BodyPartiallyInspected { phase: "response-body" });
         }
@@ -1431,6 +1438,7 @@ impl CorazaHttp {
             TerminalOutcome::Completed | TerminalOutcome::Denied { .. }
         ) && !self.request_body_truncated
             && !self.response_body_truncated
+            && !matches!(self.outcome, Some(TerminalOutcome::BodyPartiallyInspected { .. }))
             && !request_body_unread;
         let reason = if self.finalization_failed {
             "finalization_error"
@@ -5229,6 +5237,37 @@ mod scripted_host_tests {
     }
 
     #[test]
+    fn response_argument_limit_reports_partial_inspection_without_byte_truncation() {
+        for (body, complete) in [
+            (br#"{"name":"pear"}"#.as_slice(), "true"),
+            (br#"{"name":"pear","count":2}"#, "false"),
+        ] {
+            let config = response_policy(
+                r#", "SecArgumentsLimit 1", "SecAction \"id:901,phase:3,pass,ctl:responseBodyProcessor=JSON\"""#,
+            );
+            let mut stream = stream(&config);
+            let count = script_request("a.example", "http");
+            assert_eq!(stream.on_http_request_headers(count, true), Action::Continue);
+            test_hostcalls::set_response_headers(&[(":status", b"200"), ("content-type", b"text/plain")]);
+            assert_eq!(stream.on_http_response_headers(2, false), Action::Pause);
+            test_hostcalls::set_response_body(body);
+            assert_eq!(stream.on_http_response_body(body.len(), true), Action::Continue);
+            assert_eq!(stream.final_outcome, Some(TerminalOutcome::Completed));
+            assert!(!stream.response_body_truncated);
+            assert_eq!(
+                test_hostcalls::published_property("io.coraza.waf.v1.inspection_complete").as_deref(),
+                Some(complete)
+            );
+            if complete == "false" {
+                assert_eq!(
+                    test_hostcalls::published_property("io.coraza.waf.v1.inspection_reason").as_deref(),
+                    Some("body_partially_inspected")
+                );
+            }
+        }
+    }
+
+    #[test]
     fn a_response_process_partial_pass_logs_and_finalizes_once_before_on_done_or_drop() {
         let (mut stream, root) = partially_inspected_response_pass();
         let logs = test_hostcalls::log_messages();
@@ -6418,6 +6457,25 @@ mod scripted_host_tests {
                 interruption_state(),
                 redirect_properties_with_status("http_response_headers", &status.to_string()),
                 "{target:?}: the interruption properties report the local reply status"
+            );
+        }
+    }
+
+    #[test]
+    fn held_upload_audit_selects_the_status_envoy_sent() {
+        for (pattern, count) in [("408", 1), ("404", 0)] {
+            let config = response_policy(&format!(
+                r#", "SecAuditEngine RelevantOnly", "SecAuditLogRelevantStatus ^{pattern}$", "SecAuditLogParts ABFZ", "SecAuditLogFormat JSON""#
+            ));
+            let mut stream = stream(&config);
+            begin_post(&mut stream, FORM, b"x=fruit");
+            test_hostcalls::set_response_headers(&[(":status", b"408")]);
+            assert_eq!(stream.on_http_response_headers(1, true), Action::Continue);
+            let messages = test_hostcalls::log_messages();
+            assert_eq!(
+                messages.iter().filter(|(_, message)| message.contains("408")).count(),
+                count,
+                "{messages:?}"
             );
         }
     }
