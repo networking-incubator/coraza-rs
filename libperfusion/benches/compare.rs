@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Compare capped and caller-bounded libperfusion APIs on the repository corpus:
+//! Compare full and with-limit libperfusion APIs on the repository corpus:
 //! `cargo bench -p libperfusion --bench compare`.
 
 #![expect(
@@ -165,38 +165,39 @@ fn median(samples: &mut [f64]) -> f64 {
 fn benchmark_pair<T, U>(
     name: &str,
     inputs: &[Vec<u8>],
-    capped_detect: impl Fn(&[u8]) -> T,
-    caller_bounded_detect: impl Fn(&[u8]) -> U,
+    full_detect: impl Fn(&[u8]) -> T,
+    with_limit_detect: impl Fn(&[u8]) -> U,
 ) -> (f64, f64) {
-    let mut capped_samples = Vec::with_capacity(SAMPLE_COUNT);
-    let mut caller_bounded_samples = Vec::with_capacity(SAMPLE_COUNT);
+    let mut full_samples = Vec::with_capacity(SAMPLE_COUNT);
+    let mut with_limit_samples = Vec::with_capacity(SAMPLE_COUNT);
 
     for sample in 0..SAMPLE_COUNT {
-        let (capped, caller_bounded, order) = if sample % 2 == 0 {
-            let capped = measure(inputs, &capped_detect);
-            let caller_bounded = measure(inputs, &caller_bounded_detect);
-            (capped, caller_bounded, "capped-first")
+        let (full, with_limit, order) = if sample % 2 == 0 {
+            let full = measure(inputs, &full_detect);
+            let with_limit = measure(inputs, &with_limit_detect);
+            (full, with_limit, "full-first")
         } else {
-            let caller_bounded = measure(inputs, &caller_bounded_detect);
-            let capped = measure(inputs, &capped_detect);
-            (capped, caller_bounded, "caller-bounded-first")
+            let with_limit = measure(inputs, &with_limit_detect);
+            let full = measure(inputs, &full_detect);
+            (full, with_limit, "with-limit-first")
         };
         println!(
-            "{name:<10} sample={:>2}/{SAMPLE_COUNT} order={order} | capped {:>8.1} ns/input | caller-bounded {:>8.1} ns/input",
+            "{name:<10} sample={:>2}/{SAMPLE_COUNT} order={order} | full {:>8.1} ns/input | with-limit {:>8.1} ns/input",
             sample + 1,
-            capped,
-            caller_bounded,
+            full,
+            with_limit,
         );
-        capped_samples.push(capped);
-        caller_bounded_samples.push(caller_bounded);
+        full_samples.push(full);
+        with_limit_samples.push(with_limit);
     }
 
-    (median(&mut capped_samples), median(&mut caller_bounded_samples))
+    (median(&mut full_samples), median(&mut with_limit_samples))
 }
 
 fn main() {
+    println!("full = sqli/xss, with-limit = sqli_with_limit/xss_with_limit with input.len() bytes");
     for workload in workloads() {
-        let (capped, caller_bounded) = match workload.detector {
+        let (full, with_limit) = match workload.detector {
             Detector::Sqli => benchmark_pair(workload.name, &workload.inputs, libperfusion::sqli, |input| {
                 libperfusion::sqli_with_limit(input, input.len())
             }),
@@ -205,11 +206,11 @@ fn main() {
             }),
         };
         println!(
-            "{:<10} {:>5} inputs | capped {:>8.1} ns/input | caller-bounded {:>8.1} ns/input",
+            "{:<10} {:>5} inputs | full {:>8.1} ns/input | with-limit {:>8.1} ns/input",
             workload.name,
             workload.inputs.len(),
-            capped,
-            caller_bounded
+            full,
+            with_limit
         );
     }
 }
