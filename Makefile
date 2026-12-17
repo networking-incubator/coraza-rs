@@ -153,8 +153,8 @@ coraza-example-test:
 	cargo test -p coraza --example ftw_server_async --features async-server $(_NOCAPTURE)
 
 ftw-smoke:
-	cargo build --release -p coraza --example ftw_server_async --features async-server
-	cd ftw-runner && GOWORK=off GOTOOLCHAIN=local go run . \
+	CARGO_TARGET_DIR="$(CARGO_TARGET_DIR)" cargo build --release -p coraza --example ftw_server_async --features async-server
+	cd ftw-runner && FTW_SERVER_BINARY="$(abspath $(CARGO_TARGET_DIR))/release/examples/ftw_server_async" GOWORK=off GOTOOLCHAIN=local go run . \
 		--rules testdata/smoke/rules.conf \
 		--test-dir testdata/smoke \
 		--expected-rules 1 \
