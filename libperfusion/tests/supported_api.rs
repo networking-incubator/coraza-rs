@@ -79,7 +79,7 @@ impl SqlLookup for CustomLookup {
     }
 
     fn lookup_operator(&self, operator: &[u8]) -> Option<SqlTokenType> {
-        if operator == b"<=" {
+        if matches!(operator, b"<=" | b"<=>") {
             Some(SqlTokenType::LogicOperator)
         } else {
             BuiltinSqlLookup.lookup_operator(operator)
@@ -99,6 +99,12 @@ fn custom_lookup_controls_words_operators_phrases_and_fingerprints_after_reset()
     let tokens: Vec<_> = SqlTokenizer::with_lookup(b"XOR <= value", Quote::None, Dialect::Ansi, CustomLookup).collect();
     assert_eq!(tokens[0].kind(), SqlTokenType::LogicOperator);
     assert_eq!(tokens[1].kind(), SqlTokenType::LogicOperator);
+
+    let mut custom = SqlTokenizer::with_lookup(b" <=>", Quote::None, Dialect::Ansi, &CustomLookup);
+    let token = custom.next().unwrap();
+    assert_eq!(token.kind(), SqlTokenType::LogicOperator);
+    assert_eq!((token.pos(), token.len(), token.value()), (1, 3, b"<=>".as_slice()));
+    assert!(custom.next().is_none());
 
     let mut phrase = SqlState::with_lookup(b"PRIVATE PHRASE", CustomLookup);
     assert_eq!(phrase.fingerprint(Quote::None, Dialect::Ansi).as_str(), "U");

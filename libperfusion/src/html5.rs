@@ -26,11 +26,11 @@ pub enum TokenKind {
     DataText,
     /// The name after an opening `<`.
     TagNameOpen,
-    /// The name after a closing `</`.
+    /// The greater-than sign ending a start tag.
     TagNameClose,
     /// The `/>` ending a self-closing tag.
     TagNameSelfClose,
-    /// The `>` ending a tag.
+    /// The name of an end tag, after the closing slash.
     TagClose,
     /// An attribute name.
     AttrName,
@@ -52,11 +52,37 @@ pub struct Token<'a> {
 }
 
 /// Where in a document the input is assumed to start.
+///
+/// ```
+/// use libperfusion::{HtmlContext, HtmlTokenKind::*, HtmlTokenizer};
+/// let tokens = |s, context| {
+///     HtmlTokenizer::new(s, context)
+///         .map(|token| (token.kind, token.text))
+///         .collect::<Vec<_>>()
+/// };
+/// assert_eq!(
+///     tokens(b"<p>Hello</p>", HtmlContext::Data),
+///     [
+///         (TagNameOpen, b"p".as_slice()),
+///         (TagNameClose, b">"),
+///         (DataText, b"Hello"),
+///         (TagClose, b"p"),
+///     ]
+/// );
+/// assert_eq!(
+///     tokens(b"id=42>", HtmlContext::ValueNoQuote),
+///     [
+///         (AttrName, b"id".as_slice()),
+///         (AttrValue, b"42"),
+///         (TagNameClose, b">"),
+///     ]
+/// );
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Context {
     /// Between tags.
     Data,
-    /// Inside a tag, in an unquoted attribute value.
+    /// Inside a tag, before the next attribute name.
     ValueNoQuote,
     /// Inside an attribute value quoted with `'`.
     ValueSingleQuote,
