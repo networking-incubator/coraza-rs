@@ -25,9 +25,9 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     args = parse_args()
     artifact = args.artifact.read_bytes()
-    name = args.id or f"fuzz-{hashlib.sha256(artifact).hexdigest()[:12]}"
-    if not name or name.strip().startswith("#") or any(char in name for char in "\t\r\n"):
-        raise SystemExit("regression ID must be non-empty, not start with #, and contain no tabs or newlines")
+    name = args.id if args.id is not None else f"fuzz-{hashlib.sha256(artifact).hexdigest()[:12]}"
+    if not name or not name.isascii() or not name.isprintable() or name.strip() != name or name.startswith("#"):
+        raise SystemExit("regression ID must be printable ASCII without surrounding spaces or a leading #")
 
     manifest_contents = args.manifest.read_text(encoding="ascii")
     lines = manifest_contents.splitlines()
