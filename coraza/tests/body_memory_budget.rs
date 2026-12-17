@@ -231,6 +231,33 @@ fn an_xml_document_stops_at_the_budget_with_its_values_before_it_and_the_same_ke
 }
 
 #[test]
+fn xml_rules_see_the_parent_attribute_when_the_child_exceeds_the_budget() {
+    let waf = waf("SecRule XML://@* \"@streq parent\" \"id:1,phase:2,pass,log\"\n\
+         SecRule XML://@* \"@streq child\" \"id:2,phase:2,deny,status:403\"\n\
+         SecRule REQBODY_ERROR \"!@eq 0\" \"id:200002,phase:2,deny,status:400\"");
+    let body = br#"<root a="parent"><item b="child"></item></root>"#;
+    let fits = smallest_budget(1 << 16, |budget| {
+        let mut tx = request(&waf, "text/xml", Some(budget));
+        tx.process_request_body(body);
+        !tx.request_body_stopped_by_memory_budget()
+    });
+
+    let mut tx = request(&waf, "text/xml", Some(fits - 1));
+    let stop = tx.process_request_body(body).unwrap();
+    assert_eq!((stop.rule_id, stop.status), (200_002, 400));
+    assert!(tx.request_body_stopped_by_memory_budget());
+    assert!(request_body_errored(&tx));
+    assert!(tx.matched_rules().iter().any(|rule| rule.rule.id() == 1));
+
+    for budget in [None, Some(1 << 16)] {
+        let mut tx = request(&waf, "text/xml", budget);
+        let stop = tx.process_request_body(body).unwrap();
+        assert_eq!((stop.rule_id, stop.status), (2, 403));
+        assert!(!request_body_errored(&tx));
+    }
+}
+
+#[test]
 fn an_xml_syntax_error_still_discards_every_value_under_a_budget() {
     let waf = waf("");
     for budget in [None, Some(1_000_000)] {
