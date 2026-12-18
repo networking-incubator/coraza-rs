@@ -1427,6 +1427,42 @@ fn an_argument_flood_under_a_raised_limit_stops_with_an_error_inside_the_allowan
 
 #[cfg(not(target_os = "wasi"))]
 #[test]
+fn custom_response_files_count_a_quoted_printable_part_as_one_upload() {
+    for (limit, file_count, strict_error) in [(3, 4, "0"), (2, 3, "1")] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut parser = Parser::new();
+        parser.config_mut().upload_file_limit = limit;
+        parser.config_mut().upload_dir = dir.path().display().to_string();
+        parser.register_body_processor(
+            "twofiles",
+            Arc::new(|| {
+                Box::new(Emit(Arc::new(|out| {
+                    out.add_file(b"first", b"first.txt", b"text/plain", b"first");
+                    out.add_file(b"second", b"second.txt", b"text/plain", b"second");
+                })))
+            }),
+        );
+        parser.from_string("SecRequestBodyAccess On\nSecResponseBodyAccess On\nSecResponseBodyMimeType text/plain\nSecAction \"id:1,phase:3,ctl:responseBodyProcessor=twofiles,pass\"").unwrap();
+        let mut tx = request_transaction(
+            &parser.compile().unwrap(),
+            b"--b\r\nContent-Disposition: form-data; name=\"upload\"; filename=\"payload.txt\"\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nh=65llo\r\n--b--\r\n",
+            b"multipart/form-data; boundary=b",
+        );
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+        tx.add_response_header("Content-Type", "text/plain");
+        tx.process_response_headers(200, "HTTP/1.1");
+        tx.process_response_body(b"ok");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), file_count, "limit {limit}");
+        assert_eq!(
+            tx.get_variable(RuleVariable::MultipartStrictError, None).as_deref(),
+            Some(strict_error),
+            "limit {limit}"
+        );
+    }
+}
+
+#[cfg(not(target_os = "wasi"))]
+#[test]
 fn multipart_twins_share_one_slot_and_a_later_custom_file_replaces_both_sizes() {
     let dir = tempfile::tempdir().unwrap();
     let mut parser = Parser::new();

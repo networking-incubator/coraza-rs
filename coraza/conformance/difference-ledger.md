@@ -334,6 +334,16 @@ adding them requires a shared-corpus fixture first.
   kept, the ones that fit the limit included, so the collection can end below
   the limit: at a limit of two, a text value and then a start tag with two
   attributes leave just the text value (`coraza/src/body_processors/xml/mod.rs`).
+- Audit request length. This engine reports the byte length of the retained
+  request body (0 without part `C` or if the body cannot be read). Go parses
+  `fullRequestLength` as a 32-bit decimal integer and reports 0
+  (`internal/corazawaf/transaction.go`; initialized to `"0"` in `internal/corazawaf/waf.go`).
+- Audit response protocol. This engine reports the connector-supplied protocol in the JSON
+  record and the native status line. Go leaves the audit response protocol empty, so its
+  native formatter writes `HTTP/1.1` (`internal/corazawaf/transaction.go`, `internal/auditlog/formats.go`).
+- Audit file sizes (part `J`). This engine reports each upload's own decoded
+  size in upload order. Go looks up the latest size by filename for every
+  occurrence (`auditLogCollectFiles` in `internal/corazawaf/transaction.go`).
 - Error line match pairs and URI. Go Coraza's `MatchedRule.ErrorLog` appends a
   `[msg_match_N ...] [data_match_N ...]` pair for every match after the first
   that has a message or data (`internal/corazarules/rule_match.go`,
@@ -464,7 +474,10 @@ connector refuses it with 503 rather than letting it through uninspected.
     with `tx.max_num_args`) sees the second values too.
   - a file part is two temporary uploads in `FILES_TMPNAMES`, the decoded one first,
     and two values of its name in `FILES_SIZES`; the second upload does not count
-    against `SecUploadFileLimit` and is written when the first is.
+    against `SecUploadFileLimit` and is written when the first is. Files added later by a
+    custom body processor also count as one slot per upload. A transaction can therefore
+    write one temporary upload file beyond the limit for each quoted-printable file part
+    written twice, but never more than twice the limit in total.
   - `FILES_COMBINED_SIZE` counts the part as it was sent, the larger of the two
     sizes, so a limit on it sees the larger size.
   A part that decoding does not change is published once, as Go publishes it.
@@ -508,6 +521,10 @@ renamed (no part decoded), and nothing else.
 (`internal/bodyprocessors/multipart.go`, go-coraza 1cfa4f955a19); a part decoded
 from quoted-printable counts as it was sent, which is Go's number for the body
 with the header renamed. It is `0` when no part was read, where Go leaves it empty.
+
+If writing a temporary file fails, this engine includes the file in
+`FILES_COMBINED_SIZE` because it has already published it in `FILES`. Go
+returns before adding the file or updating the total (`internal/bodyprocessors/multipart.go`).
 
 ## Row format
 

@@ -206,7 +206,8 @@ pub struct AuditRequest {
     pub body: String,
     /// The uploaded files, with part `J`
     pub files: Option<Vec<AuditFile>>,
-    /// `FULL_REQUEST_LENGTH`.
+    /// Request body bytes retained for the audit record, or 0 if the body part is not selected or the retained
+    /// body cannot be read. Go reports 0.
     pub length: i32,
     /// ARGS, as key and value pairs
     pub args: Vec<(String, String)>,
@@ -226,7 +227,7 @@ pub struct AuditFile {
 /// The response of an [`AuditTransaction`].
 #[derive(Debug, Clone, Default)]
 pub struct AuditResponse {
-    /// Protocol supplied by the connector. The native format writes HTTP/1.1.
+    /// Connector-supplied protocol. The native format defaults to `HTTP/1.1` when empty. Go leaves it empty.
     pub protocol: String,
     /// `RESPONSE_STATUS`, with part `F`; 0 otherwise.
     pub status: u16,

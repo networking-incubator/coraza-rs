@@ -367,7 +367,7 @@ impl Transaction {
             self.multipart_strict_error.set("1");
         }
         let mut total_size = 0_u64;
-        let mut file_count = self.files_names.value_count();
+        let mut file_count = self.uploaded_paths.len();
         // The values published a second time, which `SecArgumentsLimit` does not count: see [`Part::as_sent`].
         let mut repeated_fields = 0_usize;
 

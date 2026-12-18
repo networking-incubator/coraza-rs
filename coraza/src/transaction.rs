@@ -246,8 +246,6 @@ pub struct TransactionInner {
     started: SystemTime,
     /// The last phase evaluated.
     last_phase: Option<RulePhase>,
-    /// Response metadata is accepted once even when the engine skips the phase.
-    response_headers_seen: bool,
     /// Whether the audit write was attempted; an attempt is never repeated.
     audit_attempted: bool,
     /// The terminal audit outcome, returned by every later `finish`.
@@ -566,7 +564,6 @@ impl TransactionInner {
         self.engine_events_omitted = 0;
         self.started = std::time::UNIX_EPOCH;
         self.last_phase = None;
-        self.response_headers_seen = false;
         self.audit_attempted = false;
         self.audit_error = None;
         self.uploads_closed = false;
@@ -1030,7 +1027,6 @@ impl Transaction {
             config,
             rules,
             last_phase: None,
-            response_headers_seen: false,
             audit_attempted: false,
             audit_error: None,
             uploads_closed: false,
@@ -1869,18 +1865,12 @@ impl Transaction {
 
     /// Evaluate response-header rules once after all response headers are stored.
     pub fn process_response_headers(&mut self, status_code: u16, protocol: &str) -> Option<Interruption> {
-        if self.response_headers_seen
-            || self.interruption.is_some()
-            || self.last_phase.is_some_and(|phase| phase >= RulePhase::ResponseHeaders)
-        {
+        if !self.begin_phase(RulePhase::ResponseHeaders) {
             return self.interruption.clone();
         }
-        self.response_headers_seen = true;
         self.response_status.set(status_code.to_string());
         self.response_protocol.set(protocol);
-        if self.begin_phase(RulePhase::ResponseHeaders) {
-            self.run_phase(RulePhase::ResponseHeaders);
-        }
+        self.run_phase(RulePhase::ResponseHeaders);
         self.interruption.clone()
     }
 
@@ -2187,7 +2177,7 @@ impl Transaction {
                 protocol: self.request_protocol.get().into_owned(),
                 uri: self.request_uri.get().into_owned(),
                 http_version: self.request_protocol.get().into_owned(),
-                length: self.computed.full_request_length.get().parse().unwrap_or_default(),
+                length: i32::try_from(request_body.map_or(0, <[u8]>::len)).unwrap_or(i32::MAX),
                 args: self
                     .args
                     .iter()

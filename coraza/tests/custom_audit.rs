@@ -143,8 +143,8 @@ mod tests {
     }
 
     #[test]
-    fn request_length_is_independent_of_retained_audit_body() {
-        for (parts, expected_body) in [("ABZ", ""), ("ABCZ", "hello")] {
+    fn request_length_counts_the_retained_audit_body() {
+        for (parts, expected_body, expected_length) in [("ABZ", "", 0), ("ABCZ", "hello", 5)] {
             let mut parser = Parser::new();
             parser
                 .from_string(&format!(
@@ -156,33 +156,80 @@ mod tests {
             tx.process_request_headers();
             tx.process_request_body(b"hello");
             let request = tx.audit_log().transaction.request;
-            let length = tx.get_variable(coraza::RuleVariable::FullRequestLength, None).unwrap();
-            assert_eq!(request.length.to_string(), length, "parts {parts}");
+            assert_eq!(request.length, expected_length, "parts {parts}");
             assert_eq!(request.body, expected_body, "parts {parts}");
         }
     }
 
     #[test]
-    fn audit_uses_the_first_response_even_after_the_engine_is_switched_off() {
-        let mut parser = Parser::new();
-        let entries = Arc::new(Mutex::new(Vec::new()));
-        let captured = Arc::clone(&entries);
-        parser.on_audit_log(move |entry| captured.lock().unwrap().push(entry.transaction.clone()));
-        parser.from_string("SecAuditEngine RelevantOnly\nSecAuditLogRelevantStatus ^404$\nSecAuditLogParts ABFZ\nSecAction \"id:1,phase:1,pass,ctl:ruleEngine=Off\"\nSecAction \"id:2,phase:3,pass\"").unwrap();
-        let mut tx = parser.compile().unwrap().new_transaction();
-        tx.process_request_headers();
-        let last = tx.last_phase();
-        tx.process_response_headers(404, "HTTP/2.0");
-        tx.process_response_headers(200, "HTTP/1.1");
-        assert_eq!(tx.last_phase(), last);
-        assert_eq!(tx.matched_rules().len(), 1);
-        tx.finish().unwrap();
-        tx.finish().unwrap();
-        let logged = std::mem::take(&mut *entries.lock().unwrap());
-        assert_eq!(logged.len(), 1);
-        let response = logged.first().unwrap().response.as_ref().unwrap();
-        assert_eq!(response.status, 404);
-        assert_eq!(response.protocol, "HTTP/2.0");
+    fn engine_off_leaves_response_metadata_empty_and_skips_status_filtered_audit() {
+        for rules in [
+            "SecRuleEngine Off",
+            "SecAction \"id:1,phase:1,pass,ctl:ruleEngine=Off\"",
+        ] {
+            let mut parser = Parser::new();
+            let entries = Arc::new(Mutex::new(0));
+            let captured = Arc::clone(&entries);
+            parser.on_audit_log(move |_| *captured.lock().unwrap() += 1);
+            parser
+                .from_string(&format!(
+                    "SecAuditEngine RelevantOnly\nSecAuditLogRelevantStatus ^404$\n{rules}"
+                ))
+                .unwrap();
+            let mut tx = parser.compile().unwrap().new_transaction();
+            tx.process_request_headers();
+            tx.process_response_headers(404, "HTTP/2.0");
+            for variable in [
+                coraza::RuleVariable::ResponseStatus,
+                coraza::RuleVariable::ResponseProtocol,
+            ] {
+                assert_eq!(tx.get_variable(variable, None).as_deref(), Some(""), "{rules}");
+            }
+            tx.finish().unwrap();
+            assert_eq!(*entries.lock().unwrap(), 0, "{rules}");
+        }
+    }
+
+    #[test]
+    fn audit_keeps_the_first_response_when_the_engine_is_enabled() {
+        for mode in ["On", "DetectionOnly"] {
+            let mut parser = Parser::new();
+            parser
+                .from_string(&format!("SecRuleEngine {mode}\nSecAuditLogParts ABFZ"))
+                .unwrap();
+            let mut tx = parser.compile().unwrap().new_transaction();
+            tx.process_response_headers(404, "HTTP/2.0");
+            tx.process_response_headers(200, "HTTP/1.1");
+            let response = tx.audit_log().transaction.response.unwrap();
+            assert_eq!(response.status, 404, "{mode}");
+            assert_eq!(response.protocol, "HTTP/2.0", "{mode}");
+        }
+    }
+
+    #[test]
+    fn finish_writes_only_matching_response_statuses_and_only_once() {
+        for (filter, expected) in [("^404$", &[404][..]), ("^500$", &[][..])] {
+            let mut parser = Parser::new();
+            let statuses = Arc::new(Mutex::new(Vec::new()));
+            let captured = Arc::clone(&statuses);
+            parser.on_audit_log(move |entry| {
+                captured
+                    .lock()
+                    .unwrap()
+                    .push(entry.transaction.response.as_ref().unwrap().status);
+            });
+            parser
+                .from_string(&format!(
+                    "SecRuleEngine On\nSecAuditEngine RelevantOnly\nSecAuditLogRelevantStatus {filter}\nSecAuditLogParts ABFZ"
+                ))
+                .unwrap();
+            let mut tx = parser.compile().unwrap().new_transaction();
+            tx.process_response_headers(404, "HTTP/2.0");
+            for _ in 0..2 {
+                tx.finish().unwrap();
+                assert_eq!(statuses.lock().unwrap().as_slice(), expected, "{filter}");
+            }
+        }
     }
 
     #[test]
