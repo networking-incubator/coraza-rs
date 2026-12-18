@@ -372,6 +372,8 @@ impl<'a> Decoder<'a> {
                     name: name.clone(),
                     auto_close,
                 });
+                // Only a start tag admitted to the stack owns its attributes.
+                self.tag_attributes = 0;
                 Token::Start { name }
             },
             Token::End(name) => Token::End(self.pop_element(name)?),
@@ -728,7 +730,6 @@ impl<'a> Decoder<'a> {
             sink.attribute(value);
             self.release(cost.freed);
         }
-        self.tag_attributes = 0;
         Ok(Token::Start { name })
     }
 
