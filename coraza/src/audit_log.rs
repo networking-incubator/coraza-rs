@@ -3648,6 +3648,12 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn upload_mime_types_recognize_csv_and_plain_text() {
+        assert_eq!(super::mime_type_of("data.CSV"), "text/csv; charset=utf-8");
+        assert_eq!(super::mime_type_of("notes.txt"), "text/plain; charset=utf-8");
+    }
+
+    #[test]
     fn concurrent_file_components_reject_paths_and_long_ids() {
         assert_eq!(safe_file_component("request-1"), "request-1");
         assert_eq!(safe_file_component("../../audit"), "transaction");
