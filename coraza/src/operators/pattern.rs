@@ -700,7 +700,7 @@ impl PmFromFile {
             .map_err(|error| format!("failed to read {}: {error}", file_path.display()))?;
         let patterns = content
             .split(|byte| *byte == b'\n')
-            .map(<[u8]>::trim_ascii)
+            .map(crate::utils::strings::trim_space)
             .filter(|line| !line.is_empty() && !line.starts_with(b"#"))
             .map(|line| lowercase(line).0)
             .collect();
@@ -813,6 +813,8 @@ impl Operator for RestPath {
                 let range = text.original_range(segment.start(), segment.end());
                 let value = String::from_utf8_lossy(input.get(range).unwrap_or_default());
                 out.add_path_argument(name, &value);
+            } else {
+                out.add_path_argument(name, "");
             }
         }
         true
@@ -1365,9 +1367,13 @@ mod tests {
         assert!(operator.evaluate(&tx, b"a NEEDLE here", &mut Outputs::default()));
 
         let empty = directory.path().join("empty.data");
-        std::fs::write(&empty, b"# only comments\n\n").unwrap();
+        std::fs::write(&empty, " \u{2003}# only comments\n\u{a0}\n").unwrap();
         let operator = super::PmFromFile::new(&empty).unwrap();
-        assert!(!operator.evaluate(&tx, b"anything", &mut Outputs::default()));
+        assert!(!operator.evaluate(
+            &tx,
+            " \u{2003}# only comments\n\u{a0}\n".as_bytes(),
+            &mut Outputs::default()
+        ));
     }
 
     #[test]
@@ -1436,6 +1442,14 @@ mod tests {
             ]
         );
         assert!(!operator.evaluate(&tx, b"/groups/42/Alice", &mut Outputs::default()));
+    }
+
+    #[test]
+    fn a_missing_optional_segment_publishes_an_empty_route_value() {
+        let mut out = Outputs::default();
+        let op = rest_path("^/items(?:/{id})?$").unwrap();
+        assert!(op.evaluate(&Transaction::new("optional"), b"/items", &mut out));
+        assert_eq!(out.take_path_arguments().next(), Some(("id".to_owned(), String::new())));
     }
 
     #[test]
