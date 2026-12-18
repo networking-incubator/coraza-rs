@@ -535,7 +535,9 @@ reported as for a body released unread (`inspection_reason=request_body_not_insp
 baseline](#recommended-baseline-recommended-conf)).
 
 When a response processor drops fields at `SecArgumentsLimit`, a permitted response still completes.
-Filter state reports `inspection_complete=false` and `inspection_reason=body_partially_inspected`.
+Filter state reports `inspection_complete=false`. The reason follows the precedence above. A finalization error
+or an unread or failed request body takes priority over `body_partially_inspected`. For example, a request body
+released unread keeps `inspection_reason=request_body_not_inspected` even if the response processor drops fields.
 The `response_body_truncated` flag describes a byte limit only.
 
 A body that `SecRequestBodyLimitAction ProcessPartial` cut is reported `inspection_reason=body_partially_inspected`,
