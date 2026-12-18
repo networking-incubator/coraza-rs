@@ -802,6 +802,7 @@ fn process_custom_body_in(
     }
     if output.argument_limit_reached {
         tx.arguments_limit_reached.set("1");
+        tx.computed.response_arguments_dropped |= matches!(direction, BodyDirection::Response);
     }
     if output.file_limit_reached {
         tx.multipart_strict_error.set("1");
@@ -850,6 +851,7 @@ fn publish_custom_xml(
     for (path, value) in values {
         if xml.value_count() >= limit {
             tx.arguments_limit_reached.set("1");
+            tx.computed.response_arguments_dropped |= matches!(direction, BodyDirection::Response);
             return Some(format!(
                 "custom body processor XML output exceeded the {limit} value argument limit"
             ));
@@ -891,6 +893,7 @@ fn add_response_body_argument(tx: &mut Transaction, name: &[u8], value: &[u8]) {
         tx.response_args.add_bytes(name, value);
     } else {
         tx.arguments_limit_reached.set("1");
+        tx.computed.response_arguments_dropped = true;
     }
 }
 
@@ -1001,7 +1004,7 @@ enum JsonFlattenError {
 pub(super) struct JsonBody {
     /// Dot-separated paths, in first-discovery order.
     pub(super) arguments: JsonArguments,
-    /// Whether the argument or array-length cap stopped the walk.
+    /// Whether the argument or array-length cap omitted any entries.
     pub(super) truncated: bool,
     /// The parser error message, after any best-effort arguments were collected.
     pub(super) error: Option<String>,
@@ -1344,6 +1347,8 @@ struct JsonFlattener<'m> {
     argument_count: usize,
     /// Array-length entries counted against their own cap.
     length_count: usize,
+    /// A later parse error must not hide entries already dropped at either cap.
+    truncated: bool,
     /// Configured argument limit; zero means unlimited.
     argument_limit: usize,
     /// Maximum key and value bytes the flattened form may retain.
@@ -1442,18 +1447,19 @@ impl<'m> JsonFlattener<'m> {
             used_bytes: 0,
             argument_count: 0,
             length_count: 0,
+            truncated: false,
             argument_limit,
             byte_budget,
         }
     }
 
-    /// Flatten `root`, returning whether the argument or length cap was hit.
+    /// Flatten `root`, retaining the arguments collected before any error.
     fn flatten<'a>(
         &mut self,
         root: Option<JsonValue<'a>>,
         max_recursion: usize,
         containers: &ContainerIndex,
-    ) -> Result<bool, JsonFlattenError> {
+    ) -> Result<(), JsonFlattenError> {
         if max_recursion == 0 {
             return Err(JsonFlattenError::Recursion);
         }
@@ -1470,7 +1476,6 @@ impl<'m> JsonFlattener<'m> {
             depth_remaining: max_recursion,
             array_len: 0,
         }];
-        let mut truncated = false;
         loop {
             // With the argument limit full all that matters is whether another member follows, and that is read
             // without unescaping it: a member the scratch could not hold must still end the walk as one past the limit.
@@ -1478,7 +1483,7 @@ impl<'m> JsonFlattener<'m> {
             self.scratch.materialize = !capped;
             let next = match frames.last_mut() {
                 Some(frame) => frame.scanner.next(containers, &mut self.scratch),
-                None => return Ok(truncated),
+                None => return Ok(()),
             };
             match next {
                 None => {
@@ -1486,13 +1491,13 @@ impl<'m> JsonFlattener<'m> {
                         return Err(JsonFlattenError::Memory);
                     }
                     let Some(frame) = frames.pop() else {
-                        return Ok(truncated);
+                        return Ok(());
                     };
                     if frame.array_len > 0 {
                         // Go checks the length cap only when this level was not
                         // already truncated by a nested call.
                         if self.argument_limit > 0 && self.length_count >= self.argument_limit {
-                            truncated = true;
+                            self.truncated = true;
                         } else {
                             self.write_array_length(&path, &frame)?;
                         }
@@ -1505,7 +1510,8 @@ impl<'m> JsonFlattener<'m> {
                     // truncation. Once it is hit no level writes anything more
                     // (json.go:254-257), so ending the walk is equivalent.
                     if self.argument_limit > 0 && self.argument_count >= self.argument_limit {
-                        return Ok(true);
+                        self.truncated = true;
+                        return Ok(());
                     }
                     self.flatten_item(&mut frames, &mut path, key, value)?;
                     self.scratch.release();
@@ -2541,24 +2547,18 @@ fn read_json_budgeted(
     // A document that is one string with an escape unescapes it into a buffer, which is reserved first.
     let root = parse_json_root(body, &mut flattener.scratch);
     let walked = flattener.flatten(root, max_recursion, containers);
-    let (truncated, error) = match walked {
-        Ok(truncated) => (truncated, json_error_after_walk(body, max_recursion)),
-        Err(JsonFlattenError::Recursion) => (
-            false,
-            Some("max recursion reached while reading json object".to_owned()),
-        ),
-        Err(JsonFlattenError::Budget) => (
-            false,
-            Some(format!(
-                "flattened form exceeds the {byte_budget} byte budget for a {} byte body",
-                body.len()
-            )),
-        ),
-        Err(JsonFlattenError::Memory) => (false, Some(memory_budget_message(flattener.scratch.memory.limit()))),
+    let error = match walked {
+        Ok(()) => json_error_after_walk(body, max_recursion),
+        Err(JsonFlattenError::Recursion) => Some("max recursion reached while reading json object".to_owned()),
+        Err(JsonFlattenError::Budget) => Some(format!(
+            "flattened form exceeds the {byte_budget} byte budget for a {} byte body",
+            body.len()
+        )),
+        Err(JsonFlattenError::Memory) => Some(memory_budget_message(flattener.scratch.memory.limit())),
     };
     JsonBody {
         arguments: flattener.values,
-        truncated,
+        truncated: flattener.truncated,
         error,
         memory_stopped: walked == Err(JsonFlattenError::Memory),
     }
@@ -4124,6 +4124,19 @@ mod json_tests {
             assert_eq!(parsed.error, None);
             assert_eq!(parsed.truncated, truncated);
             assert_eq!(total_values(&parsed), expected_values);
+        }
+    }
+
+    #[test]
+    fn a_later_depth_error_preserves_earlier_array_length_drops() {
+        for (body, dropped) in [(b"[[[]],[[[]]]]".as_slice(), false), (b"[[[]],[[]],[[[]]]]", true)] {
+            let parsed = read_json_body(body, 3, 1);
+            assert_eq!(
+                parsed.error.as_deref(),
+                Some("max recursion reached while reading json object")
+            );
+            assert_eq!(text(&parsed, "json.0"), ["1"]);
+            assert_eq!(parsed.truncated, dropped);
         }
     }
 

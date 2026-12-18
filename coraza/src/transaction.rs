@@ -132,6 +132,8 @@ struct ComputedVariables {
     body_memory_budget: Option<usize>,
     /// Whether a request and a response body processor stopped on that budget.
     body_budget_stopped: [bool; 2],
+    /// A response body processor omitted values at the configured argument limit.
+    response_arguments_dropped: bool,
     /// What the rules of a body phase may still hold under that budget, see [`RuleBudget`].
     rule_budget: RuleBudget,
     /// Whether a multipart parser stopped before the end of a body where uploads are refused, which leaves parts it
@@ -701,6 +703,7 @@ impl TransactionInner {
         self.computed.custom_body_processors = None;
         self.computed.body_memory_budget = None;
         self.computed.body_budget_stopped = [false; 2];
+        self.computed.response_arguments_dropped = false;
         self.computed.rule_budget.reset();
         self.computed.unchecked_multipart_upload = false;
     }
@@ -1096,6 +1099,7 @@ impl Transaction {
                 custom_body_processors: None,
                 body_memory_budget: None,
                 body_budget_stopped: [false; 2],
+                response_arguments_dropped: false,
                 rule_budget: RuleBudget::default(),
                 unchecked_multipart_upload: false,
             }),
@@ -2794,6 +2798,24 @@ impl Transaction {
     /// Whether an argument was dropped because the configured limit was reached.
     pub fn arguments_limit_reached(&self) -> bool {
         self.arguments_limit_reached.get_bytes() == b"1"
+    }
+
+    /// Whether response processing discarded arguments at the configured limit.
+    /// Request arguments have a separate allowance.
+    ///
+    /// ```
+    /// use coraza::seclang::Parser;
+    /// let mut parser = Parser::new();
+    /// parser.from_string("SecArgumentsLimit 1\nSecResponseBodyAccess On\nSecResponseBodyMimeType application/json\nSecAction \"id:1,phase:3,pass,ctl:responseBodyProcessor=JSON\"").unwrap();
+    /// let mut tx = parser.compile().unwrap().new_transaction();
+    /// tx.add_response_header("Content-Type", "application/json");
+    /// tx.process_response_headers(200, "HTTP/1.1");
+    /// assert!(!tx.response_arguments_dropped());
+    /// tx.process_response_body(br#"{"a":1,"b":2}"#);
+    /// assert!(tx.response_arguments_dropped());
+    /// ```
+    pub fn response_arguments_dropped(&self) -> bool {
+        self.computed.response_arguments_dropped
     }
 
     /// Check the per-collection argument limit and set its flag when reached.
@@ -8646,7 +8668,9 @@ content\r\n\
         tx.add_response_header("Content-Type", "application/json");
         tx.process_response_headers(200, "HTTP/1.1");
         tx.set_response_body_processor("JSON");
+        assert!(!tx.response_arguments_dropped());
         assert_eq!(tx.process_response_body(b"[1,1,1,1,1,1,1]"), None);
+        assert!(tx.response_arguments_dropped());
         assert!(tx.arguments_limit_reached());
         assert_eq!(
             tx.get_variable(RuleVariable::TX, Some("json_response_body")).as_deref(),
