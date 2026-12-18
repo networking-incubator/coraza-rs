@@ -452,7 +452,9 @@ impl<'a, L: SqlLookup> Lexer<'a, L> {
         }
 
         if s[pos..].starts_with(b"<=>") {
-            cur.assign(TokenType::Operator, pos, &s[pos..pos + 3]);
+            let operator = &s[pos..pos + 3];
+            let kind = self.lookup.lookup_operator(operator).unwrap_or(TokenType::Operator);
+            cur.assign(kind, pos, operator);
             return pos + 3;
         }
 
@@ -892,6 +894,17 @@ impl<L: SqlLookup> Iterator for Lexer<'_, L> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn three_byte_operator_preserves_the_default_span() {
+        let mut lexer = Lexer::new(b" <=> ", Quote::None, Dialect::Ansi);
+        assert!(
+            lexer
+                .next()
+                .is_some_and(|token| token.ty == TokenType::Operator && token.value() == b"<=>")
+        );
+        assert!(lexer.next().is_none());
+    }
 
     #[test]
     fn parse_string_skips_escaped_and_doubled_delimiters() {

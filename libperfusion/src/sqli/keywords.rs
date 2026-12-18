@@ -27,7 +27,28 @@ pub trait SqlLookup {
     fn lookup_word(&self, word: &[u8]) -> Option<TokenType>;
 
     /// Classify a multi-byte SQL operator. By default, operators use the same
-    /// table as words.
+    /// table as words. The three-byte comparison defaults to an operator when
+    /// the lookup declines to classify it.
+    ///
+    /// ```
+    /// use libperfusion::{Dialect, Quote, SqlLookup, SqlTokenType, SqlTokenizer};
+    /// struct AllComparisons;
+    /// impl SqlLookup for AllComparisons {
+    ///     fn lookup_word(&self, _: &[u8]) -> Option<SqlTokenType> {
+    ///         None
+    ///     }
+    ///
+    ///     fn lookup_operator(&self, bytes: &[u8]) -> Option<SqlTokenType> {
+    ///         (bytes == b"<=>").then_some(SqlTokenType::LogicOperator)
+    ///     }
+    ///
+    ///     fn is_fingerprint(&self, _: &[u8]) -> bool {
+    ///         false
+    ///     }
+    /// }
+    /// let mut tokens = SqlTokenizer::with_lookup(b"<=>", Quote::None, Dialect::Ansi, AllComparisons);
+    /// assert_eq!(tokens.next().unwrap().kind(), SqlTokenType::LogicOperator);
+    /// ```
     fn lookup_operator(&self, operator: &[u8]) -> Option<TokenType> {
         self.lookup_word(operator)
     }
