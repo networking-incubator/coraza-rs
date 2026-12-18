@@ -367,7 +367,7 @@ impl Transaction {
             self.multipart_strict_error.set("1");
         }
         let mut total_size = 0_u64;
-        let mut file_count = self.uploaded_paths.len();
+        let mut file_count = self.files_names.value_count();
         // The values published a second time, which `SecArgumentsLimit` does not count: see [`Part::as_sent`].
         let mut repeated_fields = 0_usize;
 
@@ -432,10 +432,12 @@ impl Transaction {
                     self.multipart_strict_error.set("1");
                 }
                 self.files.add("", filename);
+                self.audit_file_sizes.push(size);
                 let second_size = second.map(<[u8]>::len);
                 set_file_sizes(&mut self.files_sizes, filename, size, second_size);
                 if let Some(alt_filename) = alt_filename.filter(|&alt| alt != filename) {
                     self.files.add("", alt_filename);
+                    self.audit_file_sizes.push(size);
                     set_file_sizes(&mut self.files_sizes, alt_filename, size, second_size);
                 }
                 self.files_names.add("", &part.name);
@@ -451,8 +453,10 @@ impl Transaction {
                     continue;
                 };
                 for content in std::iter::once(first).chain(second) {
-                    let path =
-                        save_to_temp(&upload_dir, content).inspect_err(|_| self.multipart_strict_error.set("1"))?;
+                    let path = save_to_temp(&upload_dir, content).inspect_err(|_| {
+                        self.multipart_strict_error.set("1");
+                        self.files_combined_size.set(total_size.to_string());
+                    })?;
                     self.files_tmp_names.add("", path.to_string_lossy().as_bytes());
                     self.uploaded_paths.push(path);
                 }
@@ -583,6 +587,14 @@ impl Transaction {
         };
         let filenames = filename.into_iter().chain(alt_filename).map(<[u8]>::len);
         let files = [Some(file), alt_filename.filter(|&alt| alt != file)];
+        for (added, _) in files.into_iter().flatten().enumerate() {
+            cost = cost.plus(budget::list_growth(
+                (self.audit_file_sizes.len(), self.audit_file_sizes.capacity()),
+                added,
+                size_of::<u64>(),
+                vec_grown_capacity,
+            ));
+        }
         cost = cost
             .plus(budget::values_growth(&self.multipart_filename, name, filenames))
             .plus(budget::values_growth(
@@ -751,7 +763,7 @@ fn process_custom_body_in(
     };
     let mut output = BodyProcessorOutput::new(
         tx.config.argument_limit.saturating_sub(current_argument_count),
-        tx.config.upload_file_limit.saturating_sub(tx.uploaded_paths.len()),
+        tx.config.upload_file_limit.saturating_sub(tx.files_names.value_count()),
         byte_capacity,
         !cfg!(target_os = "wasi"),
     )
@@ -933,11 +945,12 @@ fn add_body_processor_file(tx: &mut Transaction, upload_dir: &Path, file: &BodyP
     tx.files.add_bytes(b"", &file.filename);
     tx.multipart_name.add_bytes(&file.name, &file.name);
     tx.multipart_filename.add_bytes(&file.name, &file.filename);
-    tx.files_sizes.set_index(&file.filename, 0, size.to_string());
+    set_file_sizes(&mut tx.files_sizes, &file.filename, size, None);
+    tx.audit_file_sizes.push(size);
     tx.files_names.add_bytes(b"", &file.name);
     tx.files_combined_size.set(total_size.to_string());
 
-    if tx.uploaded_paths.len() >= tx.config.upload_file_limit {
+    if tx.files_names.value_count() > tx.config.upload_file_limit {
         tx.multipart_strict_error.set("1");
         return Ok(());
     }
@@ -3050,6 +3063,22 @@ mod multipart_tests {
     }
 
     #[test]
+    fn failed_upload_preserves_the_total_of_published_parts() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tx = multipart_tx("SecRequestBodyAccess On", "b", |config| {
+            config.upload_dir = dir.path().join("missing").display().to_string();
+        });
+        let mut body = part_body("name=title", &[], b"hello");
+        body.truncate(body.len() - CLOSE.len());
+        body.extend_from_slice(&part_body("name=f; filename=report.txt", &[], b"data"));
+        tx.process_request_body(&body);
+        assert_eq!(tx.multipart_strict_error.get(), "1");
+        assert_eq!(tx.files_combined_size.get(), "9");
+        assert_eq!(tx.files_sizes.get("report.txt"), ["4"]);
+        assert!(tx.uploaded_paths.is_empty());
+    }
+
+    #[test]
     fn a_later_upload_with_the_same_filename_replaces_both_sizes() {
         // The decoded upload leaves two sizes; the plain one after it, with the same filename and alternate name,
         // must not keep the earlier part's second size beside its own.
@@ -3057,7 +3086,9 @@ mod multipart_tests {
         let mut body = part_body(disposition, &[QP], b"=41");
         body.truncate(body.len() - CLOSE.len());
         body.extend_from_slice(&part_body(disposition, &[], b"BBBB"));
-        let tx = process_with_rules(&body, "SecRequestBodyAccess On");
+        let tx = process_with_rules(&body, "SecRequestBodyAccess On\nSecAuditLogParts AJZ");
+        let files = tx.audit_log().transaction.request.files.unwrap();
+        assert_eq!(files.iter().map(|file| file.size).collect::<Vec<_>>(), [1, 1, 4, 4]);
 
         for name in ["r.php", "d.txt"] {
             assert_eq!(values(&tx.files_sizes, name), [b"4".to_vec()], "{name}");

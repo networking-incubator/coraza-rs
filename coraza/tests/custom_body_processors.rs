@@ -1424,3 +1424,28 @@ fn an_argument_flood_under_a_raised_limit_stops_with_an_error_inside_the_allowan
         tx.body_memory_bytes()
     );
 }
+
+#[cfg(not(target_os = "wasi"))]
+#[test]
+fn multipart_twins_share_one_slot_and_a_later_custom_file_replaces_both_sizes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut parser = Parser::new();
+    parser.config_mut().upload_file_limit = 2;
+    parser.config_mut().upload_dir = dir.path().display().to_string();
+    parser.register_body_processor("report", Arc::new(|| Box::new(Emit(file_and_xml()))));
+    parser.from_string("SecRequestBodyAccess On\nSecResponseBodyAccess On\nSecResponseBodyMimeType text/plain\nSecAuditLogParts AJZ\nSecAction \"id:1,phase:3,ctl:responseBodyProcessor=report,pass\"\nSecRule &FILES_SIZES:payload.txt \"@eq 2\" \"id:2,phase:4,pass\"").unwrap();
+    let mut tx = parser.compile().unwrap().new_transaction();
+    tx.add_request_header("Content-Type", "multipart/form-data; boundary=b");
+    tx.process_request_headers();
+    tx.process_request_body(b"--b\r\nContent-Disposition: form-data; name=\"upload\"; filename=\"payload.txt\"\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nh=65llo\r\n--b--\r\n");
+    tx.add_response_header("Content-Type", "text/plain");
+    tx.process_response_headers(200, "HTTP/1.1");
+    tx.process_response_body(b"ok");
+    assert!(!tx.matched_rules().iter().any(|m| m.rule.id() == 2));
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
+    let files = tx.audit_log().transaction.request.files.unwrap();
+    assert_eq!(files.iter().map(|f| f.size).collect::<Vec<_>>(), [5, 10]);
+    assert!(files.iter().all(|f| f.mime == "text/plain; charset=utf-8"));
+    tx.finish().unwrap();
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+}

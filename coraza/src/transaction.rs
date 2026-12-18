@@ -246,6 +246,8 @@ pub struct TransactionInner {
     started: SystemTime,
     /// The last phase evaluated.
     last_phase: Option<RulePhase>,
+    /// Response metadata is accepted once even when the engine skips the phase.
+    response_headers_seen: bool,
     /// Whether the audit write was attempted; an attempt is never repeated.
     audit_attempted: bool,
     /// The terminal audit outcome, returned by every later `finish`.
@@ -303,6 +305,8 @@ pub struct TransactionInner {
     files_names: Map,
     /// Uploaded file sizes indexed by file name.
     files_sizes: Map,
+    /// Decoded byte count for each uploaded filename in order. The size map keeps only the latest by name.
+    audit_file_sizes: Vec<u64>,
     /// Temporary paths exposed through `FILES_TMPNAMES`.
     files_tmp_names: Map,
     /// Native paths for uploads, retained so cleanup also works with non-UTF-8 paths.
@@ -562,6 +566,7 @@ impl TransactionInner {
         self.engine_events_omitted = 0;
         self.started = std::time::UNIX_EPOCH;
         self.last_phase = None;
+        self.response_headers_seen = false;
         self.audit_attempted = false;
         self.audit_error = None;
         self.uploads_closed = false;
@@ -624,6 +629,10 @@ impl TransactionInner {
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         drop(dynamic_pm_matcher.take());
+        self.audit_file_sizes.clear();
+        if self.audit_file_sizes.capacity() > 256 {
+            self.audit_file_sizes = Vec::new();
+        }
         self.uploaded_paths.clear();
         if self.uploaded_paths.capacity() > 256 {
             self.uploaded_paths = Vec::new();
@@ -817,6 +826,7 @@ impl TransactionInner {
                     .capacity()
                     .saturating_mul(size_of::<RangeInclusive<i32>>()),
             )
+            .saturating_add(self.audit_file_sizes.capacity().saturating_mul(size_of::<u64>()))
             .saturating_add(self.uploaded_paths.capacity().saturating_mul(size_of::<PathBuf>()))
             .saturating_add(
                 self.args_path_indices
@@ -1020,6 +1030,7 @@ impl Transaction {
             config,
             rules,
             last_phase: None,
+            response_headers_seen: false,
             audit_attempted: false,
             audit_error: None,
             uploads_closed: false,
@@ -1048,6 +1059,7 @@ impl Transaction {
             files: map(RuleVariable::Files),
             files_names: map(RuleVariable::FilesNames),
             files_sizes: map(RuleVariable::FilesSizes),
+            audit_file_sizes: Vec::new(),
             files_tmp_names: map(RuleVariable::FilesTmpNames),
             uploaded_paths: Vec::new(),
             files_combined_size: flag(RuleVariable::FilesCombinedSize),
@@ -1536,7 +1548,10 @@ impl Transaction {
         maps.into_iter()
             .map(Map::allocated_bytes)
             .chain(errors.into_iter().map(Single::allocated_bytes))
-            .chain([self.uploaded_paths_bytes()])
+            .chain([
+                self.uploaded_paths_bytes(),
+                allocation_bytes(self.audit_file_sizes.capacity().saturating_mul(size_of::<u64>())),
+            ])
             .fold(0_usize, usize::saturating_add)
     }
 
@@ -1854,12 +1869,18 @@ impl Transaction {
 
     /// Evaluate response-header rules once after all response headers are stored.
     pub fn process_response_headers(&mut self, status_code: u16, protocol: &str) -> Option<Interruption> {
-        if !self.begin_phase(RulePhase::ResponseHeaders) {
+        if self.response_headers_seen
+            || self.interruption.is_some()
+            || self.last_phase.is_some_and(|phase| phase >= RulePhase::ResponseHeaders)
+        {
             return self.interruption.clone();
         }
+        self.response_headers_seen = true;
         self.response_status.set(status_code.to_string());
         self.response_protocol.set(protocol);
-        self.run_phase(RulePhase::ResponseHeaders);
+        if self.begin_phase(RulePhase::ResponseHeaders) {
+            self.run_phase(RulePhase::ResponseHeaders);
+        }
         self.interruption.clone()
     }
 
@@ -2166,7 +2187,7 @@ impl Transaction {
                 protocol: self.request_protocol.get().into_owned(),
                 uri: self.request_uri.get().into_owned(),
                 http_version: self.request_protocol.get().into_owned(),
-                length: i32::try_from(request_body.map_or(0, <[u8]>::len)).unwrap_or(i32::MAX),
+                length: self.computed.full_request_length.get().parse().unwrap_or_default(),
                 args: self
                     .args
                     .iter()
@@ -2195,14 +2216,14 @@ impl Transaction {
             transaction.request.files = Some(
                 self.files
                     .iter()
-                    .map(|(_, filename)| {
+                    .enumerate()
+                    .map(|(index, (_, filename))| {
                         let name = text_of(filename).into_owned();
                         AuditFile {
                             size: self
-                                .files_sizes
-                                .get(filename)
-                                .first()
-                                .and_then(|size| size.parse().ok())
+                                .audit_file_sizes
+                                .get(index)
+                                .and_then(|&size| i64::try_from(size).ok())
                                 .unwrap_or(0),
                             mime: mime_type_of(&name).to_owned(),
                             name,

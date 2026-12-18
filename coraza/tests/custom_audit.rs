@@ -123,6 +123,69 @@ mod tests {
     }
 
     #[test]
+    fn native_audit_totals_the_occurrences_of_a_reused_filename() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut parser = Parser::new();
+        parser.config_mut().upload_dir = dir.path().display().to_string();
+        parser
+            .from_string("SecRequestBodyAccess On\nSecAuditLogParts AJZ")
+            .unwrap();
+        let mut tx = parser.compile().unwrap().new_transaction();
+        tx.add_request_header("Content-Type", "multipart/form-data; boundary=b");
+        tx.process_request_headers();
+        let part = "--b\r\nContent-Disposition: form-data; name=\"data\"; filename=\"data.CSV\"\r\n\r\n";
+        tx.process_request_body(format!("{part}a\r\n{part}abcd\r\n--b--\r\n").as_bytes());
+        let log = tx.audit_log();
+        let files = log.transaction.request.files.as_ref().unwrap();
+        assert_eq!(files.iter().map(|file| file.size).collect::<Vec<_>>(), [1, 4]);
+        assert!(files.iter().all(|file| file.mime == "text/csv; charset=utf-8"));
+        assert!(log.format(coraza::types::AuditLogFormat::Native).contains("Total,5\n"));
+    }
+
+    #[test]
+    fn request_length_is_independent_of_retained_audit_body() {
+        for (parts, expected_body) in [("ABZ", ""), ("ABCZ", "hello")] {
+            let mut parser = Parser::new();
+            parser
+                .from_string(&format!(
+                    "SecRequestBodyAccess On\nSecAuditEngine On\nSecAuditLogParts {parts}"
+                ))
+                .unwrap();
+            let mut tx = parser.compile().unwrap().new_transaction();
+            tx.process_uri("/", "POST", "HTTP/1.1");
+            tx.process_request_headers();
+            tx.process_request_body(b"hello");
+            let request = tx.audit_log().transaction.request;
+            let length = tx.get_variable(coraza::RuleVariable::FullRequestLength, None).unwrap();
+            assert_eq!(request.length.to_string(), length, "parts {parts}");
+            assert_eq!(request.body, expected_body, "parts {parts}");
+        }
+    }
+
+    #[test]
+    fn audit_uses_the_first_response_even_after_the_engine_is_switched_off() {
+        let mut parser = Parser::new();
+        let entries = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&entries);
+        parser.on_audit_log(move |entry| captured.lock().unwrap().push(entry.transaction.clone()));
+        parser.from_string("SecAuditEngine RelevantOnly\nSecAuditLogRelevantStatus ^404$\nSecAuditLogParts ABFZ\nSecAction \"id:1,phase:1,pass,ctl:ruleEngine=Off\"\nSecAction \"id:2,phase:3,pass\"").unwrap();
+        let mut tx = parser.compile().unwrap().new_transaction();
+        tx.process_request_headers();
+        let last = tx.last_phase();
+        tx.process_response_headers(404, "HTTP/2.0");
+        tx.process_response_headers(200, "HTTP/1.1");
+        assert_eq!(tx.last_phase(), last);
+        assert_eq!(tx.matched_rules().len(), 1);
+        tx.finish().unwrap();
+        tx.finish().unwrap();
+        let logged = std::mem::take(&mut *entries.lock().unwrap());
+        assert_eq!(logged.len(), 1);
+        let response = logged.first().unwrap().response.as_ref().unwrap();
+        assert_eq!(response.status, 404);
+        assert_eq!(response.protocol, "HTTP/2.0");
+    }
+
+    #[test]
     fn custom_json_and_text_formatters_reach_the_registered_sink() {
         type FormatterCase = (&'static str, &'static str, Arc<dyn AuditLogFormatter>, Vec<u8>);
         let cases: [FormatterCase; 2] = [

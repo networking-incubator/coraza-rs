@@ -226,7 +226,7 @@ pub struct AuditFile {
 /// The response of an [`AuditTransaction`].
 #[derive(Debug, Clone, Default)]
 pub struct AuditResponse {
-    /// Empty, as in Go Coraza, which never sets it; the native format writes `HTTP/1.1`
+    /// Protocol supplied by the connector. The native format writes HTTP/1.1.
     pub protocol: String,
     /// `RESPONSE_STATUS`, with part `F`; 0 otherwise.
     pub status: u16,
@@ -1882,6 +1882,8 @@ pub(crate) fn mime_type_of(name: &str) -> &'static str {
     let extension = name.rsplit_once('.').map(|(_, ext)| ext.to_ascii_lowercase());
     match extension.as_deref() {
         Some("avif") => "image/avif",
+        Some("txt") => "text/plain; charset=utf-8",
+        Some("csv") => "text/csv; charset=utf-8",
         Some("css") => "text/css; charset=utf-8",
         Some("gif") => "image/gif",
         Some("htm" | "html") => "text/html; charset=utf-8",
