@@ -5241,9 +5241,11 @@ mod scripted_host_tests {
         for (body, complete) in [
             (br#"{"name":"pear"}"#.as_slice(), "true"),
             (br#"{"name":"pear","count":2}"#, "false"),
+            (b"[[[]],[[]]]", "false"),
+            (b"[[[]],[[]],[[[]]]]", "false"),
         ] {
             let config = response_policy(
-                r#", "SecArgumentsLimit 1", "SecAction \"id:901,phase:3,pass,ctl:responseBodyProcessor=JSON\"""#,
+                r#", "SecArgumentsLimit 1", "SecResponseBodyJsonDepthLimit 3", "SecAction \"id:901,phase:3,pass,ctl:responseBodyProcessor=JSON\"""#,
             );
             let mut stream = stream(&config);
             let count = script_request("a.example", "http");
