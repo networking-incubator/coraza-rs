@@ -2783,15 +2783,17 @@ impl Syslog {
             #[cfg(unix)]
             (_, "") => return Self::connect_local(target, write_timeout),
             ("udp" | "udp4" | "udp6", address) => {
-                let socket = std::net::UdpSocket::bind(if address.starts_with('[') {
-                    "[::]:0"
-                } else {
-                    "0.0.0.0:0"
-                })?;
-                socket.connect(address)?;
-                SyslogSocket::Udp(socket)
+                let mut result = Err(no_syslog_address());
+                for peer in syslog_addresses(network, address)? {
+                    result = std::net::UdpSocket::bind(if peer.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" })
+                        .and_then(|socket| socket.connect(peer).map(|()| socket));
+                    if result.is_ok() {
+                        break;
+                    }
+                }
+                SyslogSocket::Udp(result?)
             },
-            ("tcp" | "tcp4" | "tcp6", address) => SyslogSocket::Tcp(connect_tcp(address, connect_timeout)?),
+            ("tcp" | "tcp4" | "tcp6", address) => SyslogSocket::Tcp(connect_tcp(network, address, connect_timeout)?),
             #[cfg(unix)]
             ("unix", path) => SyslogSocket::UnixStream(std::os::unix::net::UnixStream::connect(path)?),
             #[cfg(unix)]
@@ -2818,8 +2820,14 @@ impl Syslog {
     /// to TCP only, and a local reconnect ignores it.
     #[cfg(unix)]
     fn connect_local(target: &str, write_timeout: Option<Duration>) -> io::Result<Self> {
+        Self::discover_local(target, write_timeout, &["/dev/log", "/var/run/syslog", "/var/run/log"])
+    }
+
+    /// Probe each location for a datagram socket first, then a stream.
+    #[cfg(unix)]
+    fn discover_local(target: &str, write_timeout: Option<Duration>, paths: &[&str]) -> io::Result<Self> {
         let mut last_error = io::Error::new(io::ErrorKind::NotFound, "no local syslog");
-        for path in ["/dev/log", "/var/run/syslog", "/var/run/log"] {
+        for path in paths {
             let datagram =
                 std::os::unix::net::UnixDatagram::unbound().and_then(|socket| socket.connect(path).map(|()| socket));
             let socket = match datagram {
@@ -2834,7 +2842,11 @@ impl Syslog {
             };
             // Applied only after a candidate answered, so a timeout error cannot abort
             // the search through the remaining paths.
-            socket.set_write_timeout(write_timeout)?;
+            let effective = match socket {
+                SyslogSocket::UnixStream(_) => write_timeout.or(Some(DEFAULT_SYSLOG_WRITE_TIMEOUT)),
+                _ => write_timeout,
+            };
+            socket.set_write_timeout(effective)?;
             return Ok(Self {
                 socket,
                 target: target.to_owned(),
@@ -2907,25 +2919,48 @@ impl Syslog {
     }
 }
 
+/// Only resolve peers in the address family selected by the syslog network.
+fn syslog_addresses(network: &str, address: &str) -> io::Result<impl Iterator<Item = std::net::SocketAddr>> {
+    use std::net::ToSocketAddrs as _;
+    let family = network.as_bytes().last().copied();
+    Ok(address.to_socket_addrs()?.filter(move |peer| match family {
+        Some(b'4') => peer.is_ipv4(),
+        Some(b'6') => peer.is_ipv6(),
+        _ => true,
+    }))
+}
+
+/// No resolved address matched the requested family.
+fn no_syslog_address() -> io::Error {
+    io::Error::new(io::ErrorKind::AddrNotAvailable, "no matching syslog address")
+}
+
 /// Connects to a TCP syslog address, bounding the whole attempt when `timeout` is set.
 ///
 /// DNS resolution is not bounded. Go's `net.DialTimeout` includes it, but bounding it
 /// needs a resolver thread; the deadline starts once addresses are known.
-fn connect_tcp(address: &str, timeout: Option<Duration>) -> io::Result<std::net::TcpStream> {
-    use std::net::{TcpStream, ToSocketAddrs as _};
-    let Some(timeout) = timeout else {
-        return TcpStream::connect(address);
-    };
-    let deadline = Instant::now()
-        .checked_add(timeout)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "TCP connect timeout overflows the clock"))?;
-    let mut last_error = io::Error::new(io::ErrorKind::TimedOut, "TCP connect timed out");
-    for address in address.to_socket_addrs()? {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            break;
-        }
-        match TcpStream::connect_timeout(&address, remaining) {
+fn connect_tcp(network: &str, address: &str, timeout: Option<Duration>) -> io::Result<std::net::TcpStream> {
+    use std::net::TcpStream;
+    let addresses = syslog_addresses(network, address)?;
+    let deadline = timeout
+        .map(|limit| {
+            Instant::now()
+                .checked_add(limit)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "TCP connect timeout overflows the clock"))
+        })
+        .transpose()?;
+    let mut last_error = no_syslog_address();
+    for address in addresses {
+        let attempt = if let Some(end) = deadline {
+            let remaining = end.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "TCP connect timed out"));
+            }
+            TcpStream::connect_timeout(&address, remaining)
+        } else {
+            TcpStream::connect(address)
+        };
+        match attempt {
             Ok(stream) => return Ok(stream),
             Err(error) => last_error = error,
         }
@@ -3450,6 +3485,45 @@ pub(crate) mod tests {
         types::{AuditEngineStatus, AuditLogFormat, AuditLogType, RulePhase, parse_audit_log_parts},
         utils::strings::go_quote,
     };
+
+    #[test]
+    fn explicit_network_families_filter_syslog_peers() {
+        for scheme in ["tcp6", "udp6"] {
+            assert!(
+                Syslog::connect(&format!("{scheme}://127.0.0.1:514"), None, None)
+                    .is_err_and(|err| err.kind() == std::io::ErrorKind::AddrNotAvailable)
+            );
+        }
+        for scheme in ["tcp4", "udp4"] {
+            assert!(
+                Syslog::connect(&format!("{scheme}://[::1]:514"), None, None)
+                    .is_err_and(|err| err.kind() == std::io::ErrorKind::AddrNotAvailable)
+            );
+        }
+        assert!(Syslog::connect("udp4://127.0.0.1:514", None, None).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discovered_stream_gets_a_write_deadline_and_datagram_keeps_the_override() {
+        use std::os::unix::net::{UnixDatagram, UnixListener};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log");
+        let paths = [path.to_str().unwrap()];
+        let listener = UnixListener::bind(&path).unwrap();
+        for configured in [None, Some(std::time::Duration::from_secs(2))] {
+            let local = Syslog::discover_local("", configured, &paths).unwrap();
+            assert_eq!(local.write_timeout, configured);
+            assert!(matches!(local.socket, SyslogSocket::UnixStream(stream)
+                if stream.write_timeout().unwrap() == configured.or(Some(DEFAULT_SYSLOG_WRITE_TIMEOUT))));
+        }
+        drop(listener);
+        std::fs::remove_file(&path).unwrap();
+        let _listener = UnixDatagram::bind(&path).unwrap();
+        let local = Syslog::discover_local("", None, &paths).unwrap();
+        assert!(matches!(local.socket, SyslogSocket::UnixDatagram(socket)
+            if socket.write_timeout().unwrap().is_none()));
+    }
 
     #[test]
     fn stream_syslog_targets_get_a_default_write_timeout() {
@@ -4816,7 +4890,7 @@ pub(crate) mod tests {
         // without a default route rejects it at once instead; either way the attempt stays
         // bounded, so only the upper bound is asserted.
         let started = Instant::now();
-        let result = connect_tcp("192.0.2.1:9", Some(Duration::from_millis(10)));
+        let result = connect_tcp("tcp", "192.0.2.1:9", Some(Duration::from_millis(10)));
         let elapsed = started.elapsed();
 
         assert!(result.is_err(), "a non-routable target must not connect");
@@ -4828,7 +4902,7 @@ pub(crate) mod tests {
 
     #[test]
     fn tcp_connect_rejects_a_deadline_that_overflows_the_clock() {
-        let error = connect_tcp("127.0.0.1:1", Some(std::time::Duration::MAX)).unwrap_err();
+        let error = connect_tcp("tcp", "127.0.0.1:1", Some(std::time::Duration::MAX)).unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{error}");
     }
 

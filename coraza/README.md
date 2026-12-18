@@ -243,6 +243,11 @@ the writer call blocked. File writes have no deadline, because a regular file
 write cannot time out, and neither Go nor this crate adds one. HTTPS keeps its
 one-second whole-request timeout regardless of these settings.
 
+TCP and Unix stream writes default to five seconds, including streams discovered
+through the local syslog path. Datagram sockets keep the configured timeout.
+The `tcp4`, `tcp6`, `udp4` and `udp6` schemes restrict address resolution to the
+requested family.
+
 An unset connect deadline means two different things. `Waf::activate` is the
 explicit path and keeps Go's unbounded dial. Activation triggered by
 `Transaction::finish` is on a request thread, so it applies five seconds when
