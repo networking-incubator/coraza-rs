@@ -156,6 +156,7 @@ impl Transaction {
             publish_json_arguments(self, &parsed.arguments, true);
             if parsed.truncated {
                 self.arguments_limit_reached.set("1");
+                self.computed.response_arguments_dropped = true;
             }
             match parsed.error {
                 Some(message) => self.report_body_error(false, "JSON", message, parsed.memory_stopped),

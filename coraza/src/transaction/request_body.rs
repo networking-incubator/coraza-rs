@@ -802,6 +802,7 @@ fn process_custom_body_in(
     }
     if output.argument_limit_reached {
         tx.arguments_limit_reached.set("1");
+        tx.computed.response_arguments_dropped |= matches!(direction, BodyDirection::Response);
     }
     if output.file_limit_reached {
         tx.multipart_strict_error.set("1");
@@ -850,6 +851,7 @@ fn publish_custom_xml(
     for (path, value) in values {
         if xml.value_count() >= limit {
             tx.arguments_limit_reached.set("1");
+            tx.computed.response_arguments_dropped |= matches!(direction, BodyDirection::Response);
             return Some(format!(
                 "custom body processor XML output exceeded the {limit} value argument limit"
             ));
@@ -891,6 +893,7 @@ fn add_response_body_argument(tx: &mut Transaction, name: &[u8], value: &[u8]) {
         tx.response_args.add_bytes(name, value);
     } else {
         tx.arguments_limit_reached.set("1");
+        tx.computed.response_arguments_dropped = true;
     }
 }
 
