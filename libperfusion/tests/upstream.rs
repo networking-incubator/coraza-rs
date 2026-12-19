@@ -250,9 +250,13 @@ fn edge_cases() {
 fn driver_cleanup_is_isolated() -> std::io::Result<()> {
     let first = common::Driver::reserve("collision")?;
     let second = common::Driver::reserve("collision")?;
-    std::fs::write(&first.0, b"first")?;
-    std::fs::write(&second.0, b"second")?;
+    std::fs::write(first.executable(), b"first")?;
+    std::fs::write(second.executable(), b"second")?;
+    let mut directory = first.executable();
+    assert!(directory.pop());
+    std::fs::write(directory.join("driver.gcno"), b"coverage")?;
     drop(first);
-    assert_eq!(std::fs::read(&second.0)?, b"second");
+    assert!(!directory.try_exists()?);
+    assert_eq!(std::fs::read(second.executable())?, b"second");
     Ok(())
 }

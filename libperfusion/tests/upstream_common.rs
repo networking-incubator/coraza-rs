@@ -85,16 +85,21 @@ pub(crate) fn c_flags(default: &str) -> String {
 }
 
 /// A process-private C executable kept until its last invocation.
-pub(crate) struct Driver(pub(crate) PathBuf);
+pub(crate) struct Driver(PathBuf);
 
 impl Driver {
+    /// Executable within the reserved build directory.
+    pub(crate) fn executable(&self) -> PathBuf {
+        self.0.join("driver")
+    }
+
     /// Reserve a directory even when containers share a target and PID.
     pub(crate) fn reserve(name: &str) -> std::io::Result<Self> {
         let tmp = Path::new(env!("CARGO_TARGET_TMPDIR"));
         for attempt in 0_u64.. {
             let dir = tmp.join(format!("libinjection-{name}.{}.{attempt}", std::process::id()));
             match fs::create_dir(&dir) {
-                Ok(()) => return Ok(Self(dir.join("driver"))),
+                Ok(()) => return Ok(Self(dir)),
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {},
                 Err(error) => return Err(error),
             }
@@ -105,8 +110,7 @@ impl Driver {
 
 impl Drop for Driver {
     fn drop(&mut self) {
-        drop(fs::remove_file(&self.0));
-        drop(fs::remove_dir(self.0.parent().unwrap()));
+        drop(fs::remove_dir_all(&self.0));
     }
 }
 
@@ -131,7 +135,7 @@ pub(crate) fn build_with_libinjection(program: &str, default_flags: &str) -> Dri
         .arg(&program)
         .args(["libinjection_sqli.c", "libinjection_html5.c", "libinjection_xss.c"].map(|source| sources.join(source)))
         .arg("-o")
-        .arg(&binary.0)
+        .arg(binary.executable())
         .status();
     assert!(status.is_ok(), "cannot run the C compiler `{cc}` (set CC): {status:?}");
     assert!(status.unwrap().success(), "`{cc}` failed to build {name}");
