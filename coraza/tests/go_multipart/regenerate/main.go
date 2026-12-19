@@ -28,7 +28,6 @@ import (
 	"io"
 	"mime/multipart"
 	"os"
-	"regexp"
 	"sort"
 
 	"github.com/corazawaf/coraza/v3/collection"
@@ -62,8 +61,32 @@ type fixtureCase struct {
 	Raw published `json:"raw"`
 }
 
-// encodingHeader matches the name of the header that selects a part's transfer encoding, in any case.
-var encodingHeader = regexp.MustCompile(`(?i)content-transfer-encoding`)
+// rawParts disables decoding only in part header names. The fixture uses
+// boundary b and cutting the message must preserve all original offsets.
+func rawParts(body []byte) []byte {
+	raw := bytes.Clone(body)
+	headers := false
+	for line := range bytes.Lines(raw) {
+		line = bytes.TrimSuffix(bytes.TrimSuffix(line, []byte("\n")), []byte("\r"))
+		switch string(bytes.TrimRight(line, " \t")) {
+		case "--b":
+			headers = true
+			continue
+		case "--b--":
+			return raw
+		}
+		if len(line) == 0 {
+			headers = false
+		}
+		if headers {
+			name, _, ok := bytes.Cut(line, []byte(":"))
+			if ok && bytes.EqualFold(name, []byte("Content-Transfer-Encoding")) {
+				copy(name, "Content-Transfer-Encodinx")
+			}
+		}
+	}
+	return raw
+}
 
 func main() {
 	if len(os.Args) != 3 {
@@ -84,7 +107,7 @@ func main() {
 		check(err)
 		cases[i].Go = run(processor, body, cases[i].Cut, os.Args[2])
 		// Same length, so no offset in the body moves, and a name that is no header Go decodes by.
-		cases[i].Raw = run(processor, encodingHeader.ReplaceAll(body, []byte("Content-Transfer-Encodinx")), cases[i].Cut, os.Args[2])
+		cases[i].Raw = run(processor, rawParts(body), cases[i].Cut, os.Args[2])
 		line, err := json.Marshal(cases[i])
 		check(err)
 		out.Write(line)
