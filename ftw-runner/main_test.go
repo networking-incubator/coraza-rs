@@ -7,11 +7,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/coreruleset/go-ftw/v2/config"
+	"github.com/coreruleset/go-ftw/v2/output"
+	"io"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -412,5 +416,65 @@ func newIPv4TestServer(t *testing.T, handler http.Handler) *localTestServer {
 		url:    fmt.Sprintf("http://127.0.0.1:%d", port),
 		port:   port,
 		client: &http.Client{},
+	}
+}
+
+func TestInventoryRejectsEmptyCoverage(t *testing.T) {
+	for _, tc := range []struct{ tests, want string }{
+		{"[]", "no tests"},
+		{"[{test_id: 1, stages: []}]", "1002-1"},
+	} {
+		dir := t.TempDir()
+		writeTestFile(t, dir, "valid.yaml", oneTestYAML)
+		writeTestFile(t, dir, "empty.yaml", "meta: {name: empty}\nrule_id: 1002\ntests: "+tc.tests+"\n")
+		if _, err := loadInventory(dir); err == nil || !strings.Contains(err.Error(), tc.want) || !strings.Contains(err.Error(), "empty.yaml") {
+			t.Fatalf("empty inventory %s: %v, want file and %s", tc.tests, err, tc.want)
+		}
+	}
+}
+
+func TestStageResultsCountEachCaseOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name                            string
+		first, second, failed, requests int
+	}{
+		{"first fails", 418, 200, 1, 2}, {"last fails", 200, 418, 1, 2}, {"both fail", 418, 418, 1, 2},
+		{"both pass", 200, 200, 0, 2}, {"retry succeeds", 200, 200, 0, 3}, {"retry fails", 200, 200, 1, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var requests atomic.Int32
+			server := newIPv4TestServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if int(requests.Add(1)) <= 1+tc.failed && tc.requests == 3 {
+					w.WriteHeader(418)
+				}
+			}))
+			yaml := strings.ReplaceAll(oneTestYAML, "          method:", "          headers: {Host: localhost}\n          method:")
+			yaml = strings.Replace(yaml, "status: 200", fmt.Sprintf("status: %d", tc.first), 1)
+			if tc.second == 418 {
+				i := strings.LastIndex(yaml, "status: 200")
+				yaml = yaml[:i] + "status: 418\n"
+			}
+			if tc.requests == 3 {
+				yaml = strings.Replace(yaml, "status: 200", "status: 200\n          retry_once: true", 1)
+			}
+			dir := t.TempDir()
+			writeTestFile(t, dir, "test.yaml", yaml)
+			inv, err := loadInventory(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := config.NewConfigFromString(fmt.Sprintf("mode: cloud\ntestoverride:\n  input:\n    dest_addr: 127.0.0.1\n    port: %d\n", server.port))
+			if err != nil {
+				t.Fatal(err)
+			}
+			res, err := runCases(config.NewRunnerConfiguration(cfg), inv.TestFiles, output.NewOutput("normal", io.Discard))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res.Stats.Run != 1 || len(res.Stats.Success) != 1-tc.failed || len(res.Stats.Failed) != tc.failed ||
+				(tc.failed == 1 && res.Stats.Failed[0] != "1001-1") || int(requests.Load()) != tc.requests {
+				t.Fatalf("results %+v after %d requests", res.Stats, requests.Load())
+			}
+		})
 	}
 }
