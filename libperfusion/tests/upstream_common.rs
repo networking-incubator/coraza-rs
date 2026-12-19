@@ -87,9 +87,26 @@ pub(crate) fn c_flags(default: &str) -> String {
 /// A process-private C executable kept until its last invocation.
 pub(crate) struct Driver(pub(crate) PathBuf);
 
+impl Driver {
+    /// Reserve a directory even when containers share a target and PID.
+    pub(crate) fn reserve(name: &str) -> std::io::Result<Self> {
+        let tmp = Path::new(env!("CARGO_TARGET_TMPDIR"));
+        for attempt in 0_u64.. {
+            let dir = tmp.join(format!("libinjection-{name}.{}.{attempt}", std::process::id()));
+            match fs::create_dir(&dir) {
+                Ok(()) => return Ok(Self(dir.join("driver"))),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {},
+                Err(error) => return Err(error),
+            }
+        }
+        unreachable!()
+    }
+}
+
 impl Drop for Driver {
     fn drop(&mut self) {
         drop(fs::remove_file(&self.0));
+        drop(fs::remove_dir(self.0.parent().unwrap()));
     }
 }
 
@@ -99,8 +116,7 @@ pub(crate) fn build_with_libinjection(program: &str, default_flags: &str) -> Dri
     let sources = upstream().join("src");
     let program = Path::new(env!("CARGO_MANIFEST_DIR")).join(program);
     let name = program.file_stem().unwrap().to_str().unwrap();
-    let tmp = Path::new(env!("CARGO_TARGET_TMPDIR"));
-    let binary = Driver(tmp.join(format!("libinjection-{name}.{}", std::process::id())));
+    let binary = Driver::reserve(name).unwrap();
 
     let cc = c_compiler();
     let status = Command::new(&cc)
