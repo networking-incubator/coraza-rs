@@ -494,3 +494,23 @@ fn the_readings_of_a_cmd_line_rule_are_logged_in_pairs_and_its_warnings_once() {
         assert!(order.chunks(2).all(|pair| pair == [true, false]), "{value}: {order:?}");
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_writer_can_recover_after_the_file_is_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sink");
+    std::os::unix::fs::symlink("/dev/full", &path).unwrap();
+    let writer = Writer::new(&path);
+    let event = DebugEvent {
+        message: "event",
+        fields: &[],
+    };
+    writer.log(DebugLevel::Info, &event);
+    assert!(writer.activation_error().is_some());
+    std::fs::remove_file(&path).unwrap();
+    writer.activate().unwrap();
+    writer.log(DebugLevel::Info, &event);
+    assert!(writer.activation_error().is_none());
+    assert!(std::fs::read_to_string(&path).unwrap().contains("event"));
+}

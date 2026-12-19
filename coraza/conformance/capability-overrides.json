@@ -897,20 +897,18 @@
         "differences": []
       },
       "SecDebugLog": {
-        "state": "accepted_without_effect",
+        "state": "implemented",
+        "evaluator": "coraza/src/seclang/parser.rs:directive_sec_debug_log",
         "go_reference": null,
         "fixtures": [],
-        "differences": [
-          "Stored for the embedder; the library writes no debug log."
-        ]
+        "differences": []
       },
       "SecDebugLogLevel": {
-        "state": "accepted_without_effect",
+        "state": "implemented",
+        "evaluator": "coraza/src/seclang/parser.rs:directive_sec_debug_log_level",
         "go_reference": null,
         "fixtures": [],
-        "differences": [
-          "Validated and stored, but the debug logger is not driven by the library. Go applies the level."
-        ]
+        "differences": []
       },
       "SecDefaultAction": {
         "state": "implemented",
@@ -2211,12 +2209,10 @@
         "differences": []
       },
       "debugLogLevel": {
-        "state": "accepted_without_effect",
+        "state": "implemented",
         "go_reference": null,
         "fixtures": [],
-        "differences": [
-          "Validated only; Go applies the debug log level."
-        ]
+        "differences": []
       },
       "forceRequestBodyVariable": {
         "state": "implemented",
