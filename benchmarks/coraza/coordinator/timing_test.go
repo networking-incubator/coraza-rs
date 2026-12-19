@@ -43,7 +43,7 @@ func TestReadTimingRejectsBadDocuments(t *testing.T) {
 			"manifest_sha256": workload.ManifestSHA256,
 			"iterations":      5,
 			"cases": []map[string]any{
-				{"case_id": "case-a", "samples_ns": []int64{1, 2, 3}},
+				{"case_id": "case-a", "samples_ns": []int64{0, 2, 3}},
 				{"case_id": "case-b", "samples_ns": []int64{4, 5, 6}},
 			},
 		}
@@ -100,6 +100,12 @@ func TestReadTimingRejectsBadDocuments(t *testing.T) {
 			},
 		},
 		{
+			name: "null sample",
+			mutate: func(document map[string]any) {
+				document["cases"].([]map[string]any)[0]["samples_ns"] = []any{nil, 100, 200}
+			},
+		},
+		{
 			name: "negative sample",
 			mutate: func(document map[string]any) {
 				document["cases"] = []map[string]any{
@@ -133,6 +139,7 @@ func TestReadTimingRejectsBadDocuments(t *testing.T) {
 				requireEqual(t, len(cases), 2)
 				requireEqual(t, cases[0].CaseID, "case-a")
 				requireEqual(t, len(cases[0].SamplesNS), 3)
+				requireEqual(t, cases[0].SamplesNS[0], int64(0))
 				return
 			}
 			requireError(t, err)
