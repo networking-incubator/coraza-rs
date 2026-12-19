@@ -31,13 +31,35 @@ struct Regression<'a> {
 #[test]
 fn promoted_fuzz_findings_preserve_parser_safety_and_expected_verdicts() {
     let manifest = include_str!("fuzz_regressions/inputs.hex");
+    let regressions = parse_regressions(manifest);
+    assert!(!regressions.is_empty(), "fuzz regression manifest is empty");
+    for regression in regressions {
+        safety::exercise(&regression.input, regression.name);
+        check_verdicts(&regression);
+    }
+}
+
+#[test]
+fn an_empty_artifact_needs_no_verdict() {
+    let rows = parse_regressions("empty\t\n");
+    assert_eq!(rows.len(), 1);
+    assert!(rows.first().is_some_and(|row| row.input.is_empty()));
+}
+
+#[test]
+#[should_panic(expected = "invalid regression name")]
+fn regression_names_must_have_canonical_spelling() {
+    drop(parse_regressions(" entry\t00\n"));
+}
+
+/// Read each row without discarding the separator before an empty input.
+fn parse_regressions(manifest: &str) -> Vec<Regression<'_>> {
     let mut seen = HashSet::new();
-    let regressions = manifest
+    manifest
         .lines()
         .enumerate()
         .filter_map(|(line_index, line)| {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
+            if line.trim().is_empty() || line.trim_start().starts_with('#') {
                 return None;
             }
             let fields: Vec<_> = line.split('\t').collect();
@@ -47,7 +69,11 @@ fn promoted_fuzz_findings_preserve_parser_safety_and_expected_verdicts() {
                 line_index + 1
             );
             let name = fields.first().copied().unwrap_or_default();
-            assert!(!name.is_empty(), "line {}: empty regression name", line_index + 1);
+            assert!(
+                !name.is_empty() && name.trim() == name && name.bytes().all(|byte| matches!(byte, b' '..=b'~')),
+                "line {}: invalid regression name",
+                line_index + 1
+            );
             assert!(
                 seen.insert(name),
                 "line {}: duplicate regression name {name:?}",
@@ -87,27 +113,26 @@ fn promoted_fuzz_findings_preserve_parser_safety_and_expected_verdicts() {
             }
             Some(regression)
         })
-        .collect::<Vec<_>>();
+        .collect()
+}
 
-    assert!(!regressions.is_empty(), "fuzz regression manifest is empty");
-    for regression in regressions {
-        safety::exercise(&regression.input, regression.name);
-        if let Some(expected) = regression.expected_sqli {
-            assert_eq!(
-                libperfusion::sqli(&regression.input).is_some(),
-                expected,
-                "{} SQL verdict",
-                regression.name
-            );
-        }
-        if let Some(expected) = regression.expected_xss {
-            assert_eq!(
-                libperfusion::xss(&regression.input),
-                expected,
-                "{} XSS verdict",
-                regression.name
-            );
-        }
+/// Verify the optional expectations on one input.
+fn check_verdicts(regression: &Regression<'_>) {
+    if let Some(expected) = regression.expected_sqli {
+        assert_eq!(
+            libperfusion::sqli(&regression.input).is_some(),
+            expected,
+            "{} SQL verdict",
+            regression.name
+        );
+    }
+    if let Some(expected) = regression.expected_xss {
+        assert_eq!(
+            libperfusion::xss(&regression.input),
+            expected,
+            "{} XSS verdict",
+            regression.name
+        );
     }
 }
 
