@@ -473,3 +473,38 @@ fn registration_after_compilation_only_affects_later_rules() {
             .is_err()
     );
 }
+
+#[test]
+fn registered_disruptive_block_is_never_a_default_placeholder() {
+    for default in ["", "SecDefaultAction \"phase:1,pass\"\n"] {
+        let mut parser = Parser::new();
+        parser
+            .register_action("block", set_value_factory(ActionType::Disruptive, "ran"))
+            .unwrap();
+        parser
+            .from_string(&format!("{default}SecAction \"id:1,phase:1,block:marker\""))
+            .unwrap();
+        assert!(parser.warnings().is_empty(), "{:?}", parser.warnings());
+        let mut tx = parser.compile().unwrap().new_transaction();
+        tx.process_request_headers();
+        assert_eq!(
+            tx.get_variable(RuleVariable::TX, Some("marker")).as_deref(),
+            Some("ran"),
+            "{default}"
+        );
+    }
+}
+
+#[test]
+fn logging_pass_reports_its_name_without_disruption() {
+    let mut parser = Parser::new();
+    parser.on_error_log(|m| {
+        assert_eq!(m.disruptive_action, Some("pass"));
+        assert!(!m.disruptive, "pass did not interrupt the transaction");
+    });
+    parser.from_string("SecAction \"id:1,phase:1,pass,log\"").unwrap();
+    let mut tx = parser.compile().unwrap().new_transaction();
+    assert!(tx.process_request_headers().is_none());
+    assert_eq!(tx.matched_rules().len(), 1);
+    assert!(tx.matched_rules().iter().all(|m| !m.disruptive));
+}

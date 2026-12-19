@@ -24,13 +24,14 @@ use crate::bytes::{byte_set, cspan, find_byte};
 pub enum TokenKind {
     /// Text outside a tag.
     DataText,
-    /// The name after an opening `<`.
+    /// A tag name emitted separately from its closing delimiter, including `p` in `</p >`.
     TagNameOpen,
-    /// The name after a closing `</`.
+    /// The `>` ending a start tag or a spaced end tag such as `</p >`.
     TagNameClose,
     /// The `/>` ending a self-closing tag.
     TagNameSelfClose,
-    /// The `>` ending a tag.
+    /// A name followed immediately by `>` while the tokenizer is in end-tag mode.
+    /// Whitespace in `</p >` leaves that mode active, so `</p ><b>` yields this token for `b`.
     TagClose,
     /// An attribute name.
     AttrName,
@@ -52,11 +53,45 @@ pub struct Token<'a> {
 }
 
 /// Where in a document the input is assumed to start.
+///
+/// ```
+/// use libperfusion::{HtmlContext, HtmlTokenKind::*, HtmlTokenizer};
+/// let tokens = |s, context| {
+///     HtmlTokenizer::new(s, context)
+///         .map(|token| (token.kind, token.text))
+///         .collect::<Vec<_>>()
+/// };
+/// assert_eq!(
+///     tokens(b"<p>Hello</p>", HtmlContext::Data),
+///     [
+///         (TagNameOpen, b"p".as_slice()),
+///         (TagNameClose, b">"),
+///         (DataText, b"Hello"),
+///         (TagClose, b"p"),
+///     ]
+/// );
+/// assert_eq!(
+///     tokens(b"</p ><b>", HtmlContext::Data),
+///     [
+///         (TagNameOpen, b"p".as_slice()),
+///         (TagNameClose, b">"),
+///         (TagClose, b"b"),
+///     ]
+/// );
+/// assert_eq!(
+///     tokens(b"id=42>", HtmlContext::ValueNoQuote),
+///     [
+///         (AttrName, b"id".as_slice()),
+///         (AttrValue, b"42"),
+///         (TagNameClose, b">"),
+///     ]
+/// );
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Context {
     /// Between tags.
     Data,
-    /// Inside a tag, in an unquoted attribute value.
+    /// Inside a tag, before the next attribute name.
     ValueNoQuote,
     /// Inside an attribute value quoted with `'`.
     ValueSingleQuote,

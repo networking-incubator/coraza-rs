@@ -206,7 +206,8 @@ pub struct AuditRequest {
     pub body: String,
     /// The uploaded files, with part `J`
     pub files: Option<Vec<AuditFile>>,
-    /// `FULL_REQUEST_LENGTH`.
+    /// Request body bytes retained for the audit record, or 0 if the body part is not selected or the retained
+    /// body cannot be read. Go reports 0.
     pub length: i32,
     /// ARGS, as key and value pairs
     pub args: Vec<(String, String)>,
@@ -226,7 +227,7 @@ pub struct AuditFile {
 /// The response of an [`AuditTransaction`].
 #[derive(Debug, Clone, Default)]
 pub struct AuditResponse {
-    /// Empty, as in Go Coraza, which never sets it; the native format writes `HTTP/1.1`
+    /// Connector-supplied protocol. The native format defaults to `HTTP/1.1` when empty. Go leaves it empty.
     pub protocol: String,
     /// `RESPONSE_STATUS`, with part `F`; 0 otherwise.
     pub status: u16,
@@ -1882,6 +1883,8 @@ pub(crate) fn mime_type_of(name: &str) -> &'static str {
     let extension = name.rsplit_once('.').map(|(_, ext)| ext.to_ascii_lowercase());
     match extension.as_deref() {
         Some("avif") => "image/avif",
+        Some("txt") => "text/plain; charset=utf-8",
+        Some("csv") => "text/csv; charset=utf-8",
         Some("css") => "text/css; charset=utf-8",
         Some("gif") => "image/gif",
         Some("htm" | "html") => "text/html; charset=utf-8",
@@ -3643,6 +3646,12 @@ pub(crate) mod tests {
             logger.expire_backoff();
         }
         assert_eq!(logger.attempts(), 4);
+    }
+
+    #[test]
+    fn upload_mime_types_recognize_csv_and_plain_text() {
+        assert_eq!(super::mime_type_of("data.CSV"), "text/csv; charset=utf-8");
+        assert_eq!(super::mime_type_of("notes.txt"), "text/plain; charset=utf-8");
     }
 
     #[test]

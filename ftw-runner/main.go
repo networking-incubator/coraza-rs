@@ -22,15 +22,17 @@ import (
 	"time"
 
 	"github.com/coreruleset/go-ftw/v2/config"
+	"github.com/coreruleset/go-ftw/v2/ftwhttp"
 	"github.com/coreruleset/go-ftw/v2/output"
 	"github.com/coreruleset/go-ftw/v2/runner"
 	"github.com/coreruleset/go-ftw/v2/test"
+	"github.com/coreruleset/go-ftw/v2/waflog"
 	"github.com/rs/zerolog"
 )
 
 const (
-	serverPort       = 8080
-	serverBinaryPath = "../target/release/examples/ftw_server_async"
+	serverPort          = 8080
+	defaultServerBinary = "../target/release/examples/ftw_server_async"
 )
 
 type runMode string
@@ -148,6 +150,10 @@ func runHealthOnly(opts options) error {
 
 // startServer builds and starts the Rust server, preserving token-based readiness.
 func startServer(opts options) (*Server, func(), error) {
+	serverBinaryPath := os.Getenv("FTW_SERVER_BINARY")
+	if serverBinaryPath == "" {
+		serverBinaryPath = defaultServerBinary
+	}
 	if _, err := os.Stat(serverBinaryPath); err != nil {
 		return nil, nil, fmt.Errorf("server binary not found at %s; build it with cargo build --release -p coraza --example ftw_server_async --features async-server: %w", serverBinaryPath, err)
 	}
@@ -165,6 +171,7 @@ func startServer(opts options) (*Server, func(), error) {
 
 	fmt.Println("Starting FTW server...")
 	server := &Server{
+		binary:        serverBinaryPath,
 		port:          serverPort,
 		logfile:       filepath.Join(auditDir, "audit.log"),
 		rulesFile:     opts.rulesFile,
@@ -194,6 +201,7 @@ func startServer(opts options) (*Server, func(), error) {
 
 // Server represents the Rust FTW server process
 type Server struct {
+	binary         string
 	cmd            *exec.Cmd
 	port           int
 	logfile        string
@@ -233,7 +241,7 @@ func (s *Server) Start() error {
 		args = append(args, "--inventory-file", s.inventoryPath)
 	}
 
-	s.cmd = exec.Command(serverBinaryPath, args...)
+	s.cmd = exec.Command(s.binary, args...)
 	s.cmd.Stdout = os.Stdout
 	s.cmd.Stderr = os.Stderr
 
@@ -411,6 +419,14 @@ func loadInventory(testDir string) (inventory, error) {
 		if err != nil {
 			return fmt.Errorf("parse test file %s: %w", path, err)
 		}
+		if len(ftwTest.Tests) == 0 {
+			return fmt.Errorf("test file %s contains no tests", path)
+		}
+		for _, tc := range ftwTest.Tests {
+			if len(tc.Stages) == 0 {
+				return fmt.Errorf("test file %s case %s has no stages", path, tc.IdString())
+			}
+		}
 		testFiles = append(testFiles, ftwTest)
 		return nil
 	})
@@ -564,11 +580,58 @@ func runFTWTests(tests []*test.FTWTest, out *output.Output, logfile string) (*ru
 	fmt.Printf("   Read Timeout: %v\n", runnerConfig.ReadTimeout)
 	fmt.Printf("   Rate Limit: %v (sequential execution)\n\n", runnerConfig.RateLimit)
 
-	res, err := runner.Run(runnerConfig, tests, out)
+	return runCases(runnerConfig, tests, out)
+}
+
+// runCases shares one client and log reader across stages. go-ftw v2.1.0
+// records only the last stage at EndTest, so retain earlier failures here.
+func runCases(cfg *config.RunnerConfig, files []*test.FTWTest, out *output.Output) (*runner.TestRunContext, error) {
+	client, err := ftwhttp.NewClient(cfg)
 	if err != nil {
-		return nil, fmt.Errorf("test execution failed: %w", err)
+		return nil, fmt.Errorf("create FTW client: %w", err)
 	}
-	return res, nil
+	lines, err := waflog.NewFTWLogLines(cfg)
+	if err != nil {
+		return nil, fmt.Errorf("open FTW log: %w", err)
+	}
+	defer func() {
+		if err := lines.Cleanup(); err != nil {
+			fmt.Fprintf(os.Stderr, "clean up FTW log: %v\n", err)
+		}
+	}()
+	ctx := &runner.TestRunContext{RunnerConfig: cfg, Client: client, LogLines: lines,
+		Output: out, ShowTime: cfg.ShowTime, Stats: runner.NewRunStats()}
+	for _, file := range files {
+		out.Println(out.Message("=> executing tests in file %s"), file.Meta.Name)
+		for _, tc := range file.Tests {
+			ctx.StartTest()
+			test.ApplyPlatformOverrides(cfg, &tc)
+			out.Printf("\trunning %s: ", tc.IdString())
+			result := runner.Success
+			for _, stage := range tc.Stages {
+				check, err := runner.NewCheck(ctx)
+				if err != nil {
+					return nil, fmt.Errorf("prepare %s: %w", tc.IdString(), err)
+				}
+				err = runner.RunStage(ctx, check, tc, stage)
+				// The pinned runner signals a single retry with this sentinel.
+				if err != nil && err.Error() == "retry-once" {
+					// A second miss must be a recorded failure, even if a later stage passes.
+					stage.Output.RetryOnce = nil
+					err = runner.RunStage(ctx, check, tc, stage)
+				}
+				if err != nil {
+					return nil, fmt.Errorf("execute %s: %w", tc.IdString(), err)
+				}
+				if result != runner.Failed && result != runner.ForceFail && ctx.Result != runner.Success {
+					result = ctx.Result
+				}
+			}
+			ctx.Result = result
+			ctx.EndTest(&tc)
+		}
+	}
+	return ctx, nil
 }
 
 // checkCount compares an optional expected count with the observed value.

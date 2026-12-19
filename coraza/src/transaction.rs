@@ -132,6 +132,8 @@ struct ComputedVariables {
     body_memory_budget: Option<usize>,
     /// Whether a request and a response body processor stopped on that budget.
     body_budget_stopped: [bool; 2],
+    /// A response body processor omitted values at the configured argument limit.
+    response_arguments_dropped: bool,
     /// What the rules of a body phase may still hold under that budget, see [`RuleBudget`].
     rule_budget: RuleBudget,
     /// Whether a multipart parser stopped before the end of a body where uploads are refused, which leaves parts it
@@ -301,6 +303,8 @@ pub struct TransactionInner {
     files_names: Map,
     /// Uploaded file sizes indexed by file name.
     files_sizes: Map,
+    /// Decoded byte count for each uploaded filename in order. The size map keeps only the latest by name.
+    audit_file_sizes: Vec<u64>,
     /// Temporary paths exposed through `FILES_TMPNAMES`.
     files_tmp_names: Map,
     /// Native paths for uploads, retained so cleanup also works with non-UTF-8 paths.
@@ -622,6 +626,10 @@ impl TransactionInner {
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         drop(dynamic_pm_matcher.take());
+        self.audit_file_sizes.clear();
+        if self.audit_file_sizes.capacity() > 256 {
+            self.audit_file_sizes = Vec::new();
+        }
         self.uploaded_paths.clear();
         if self.uploaded_paths.capacity() > 256 {
             self.uploaded_paths = Vec::new();
@@ -701,6 +709,7 @@ impl TransactionInner {
         self.computed.custom_body_processors = None;
         self.computed.body_memory_budget = None;
         self.computed.body_budget_stopped = [false; 2];
+        self.computed.response_arguments_dropped = false;
         self.computed.rule_budget.reset();
         self.computed.unchecked_multipart_upload = false;
     }
@@ -814,6 +823,7 @@ impl TransactionInner {
                     .capacity()
                     .saturating_mul(size_of::<RangeInclusive<i32>>()),
             )
+            .saturating_add(self.audit_file_sizes.capacity().saturating_mul(size_of::<u64>()))
             .saturating_add(self.uploaded_paths.capacity().saturating_mul(size_of::<PathBuf>()))
             .saturating_add(
                 self.args_path_indices
@@ -1045,6 +1055,7 @@ impl Transaction {
             files: map(RuleVariable::Files),
             files_names: map(RuleVariable::FilesNames),
             files_sizes: map(RuleVariable::FilesSizes),
+            audit_file_sizes: Vec::new(),
             files_tmp_names: map(RuleVariable::FilesTmpNames),
             uploaded_paths: Vec::new(),
             files_combined_size: flag(RuleVariable::FilesCombinedSize),
@@ -1096,6 +1107,7 @@ impl Transaction {
                 custom_body_processors: None,
                 body_memory_budget: None,
                 body_budget_stopped: [false; 2],
+                response_arguments_dropped: false,
                 rule_budget: RuleBudget::default(),
                 unchecked_multipart_upload: false,
             }),
@@ -1288,7 +1300,7 @@ impl Transaction {
             // An action counts as enforced only if it can take effect: `interrupt` keeps the first interruption
             // and ignores the logging phase, so a disruptive rule after one, or in phase 5 at all, is logged as a
             // match, not as a denial.
-            disruptive: disruptive_action.is_some()
+            disruptive: disruptive_action.is_some_and(|name| name != "pass")
                 && self.rule_engine == RuleEngineStatus::On
                 && self.interruption.is_none()
                 && self.last_phase != Some(RulePhase::Logging),
@@ -1532,7 +1544,10 @@ impl Transaction {
         maps.into_iter()
             .map(Map::allocated_bytes)
             .chain(errors.into_iter().map(Single::allocated_bytes))
-            .chain([self.uploaded_paths_bytes()])
+            .chain([
+                self.uploaded_paths_bytes(),
+                allocation_bytes(self.audit_file_sizes.capacity().saturating_mul(size_of::<u64>())),
+            ])
             .fold(0_usize, usize::saturating_add)
     }
 
@@ -2191,14 +2206,14 @@ impl Transaction {
             transaction.request.files = Some(
                 self.files
                     .iter()
-                    .map(|(_, filename)| {
+                    .enumerate()
+                    .map(|(index, (_, filename))| {
                         let name = text_of(filename).into_owned();
                         AuditFile {
                             size: self
-                                .files_sizes
-                                .get(filename)
-                                .first()
-                                .and_then(|size| size.parse().ok())
+                                .audit_file_sizes
+                                .get(index)
+                                .and_then(|&size| i64::try_from(size).ok())
                                 .unwrap_or(0),
                             mime: mime_type_of(&name).to_owned(),
                             name,
@@ -2794,6 +2809,24 @@ impl Transaction {
     /// Whether an argument was dropped because the configured limit was reached.
     pub fn arguments_limit_reached(&self) -> bool {
         self.arguments_limit_reached.get_bytes() == b"1"
+    }
+
+    /// Whether response processing discarded arguments at the configured limit.
+    /// Request arguments have a separate allowance.
+    ///
+    /// ```
+    /// use coraza::seclang::Parser;
+    /// let mut parser = Parser::new();
+    /// parser.from_string("SecArgumentsLimit 1\nSecResponseBodyAccess On\nSecResponseBodyMimeType application/json\nSecAction \"id:1,phase:3,pass,ctl:responseBodyProcessor=JSON\"").unwrap();
+    /// let mut tx = parser.compile().unwrap().new_transaction();
+    /// tx.add_response_header("Content-Type", "application/json");
+    /// tx.process_response_headers(200, "HTTP/1.1");
+    /// assert!(!tx.response_arguments_dropped());
+    /// tx.process_response_body(br#"{"a":1,"b":2}"#);
+    /// assert!(tx.response_arguments_dropped());
+    /// ```
+    pub fn response_arguments_dropped(&self) -> bool {
+        self.computed.response_arguments_dropped
     }
 
     /// Check the per-collection argument limit and set its flag when reached.
@@ -7273,6 +7306,28 @@ payload\r\n\
     }
 
     #[test]
+    fn route_replacements_update_the_same_slot_in_both_collections() {
+        for second in [false, true] {
+            let mut tx = Transaction::new("args-path");
+            tx.add_get_argument("id", "query");
+            tx.add_path_argument("id", "first");
+            if second {
+                tx.add_path_argument("Id", "second");
+            }
+            let mut out = Outputs::default();
+            out.add_path_argument("Id", "42");
+            tx.store_operator_outputs(&mut out);
+            let mut expected = vec!["42"];
+            if second {
+                expected.push("second");
+            }
+            assert_eq!(tx.args_path.get("id"), expected);
+            expected.insert(0, "query");
+            assert_eq!(tx.args.get("id"), expected);
+        }
+    }
+
+    #[test]
     fn rewriting_a_path_argument_under_a_new_spelling_of_its_name_is_charged_for_the_spelling() {
         let name = "x".repeat(10_000);
         let (lower, upper) = (format!("route{name}"), format!("Route{name}"));
@@ -8646,7 +8701,9 @@ content\r\n\
         tx.add_response_header("Content-Type", "application/json");
         tx.process_response_headers(200, "HTTP/1.1");
         tx.set_response_body_processor("JSON");
+        assert!(!tx.response_arguments_dropped());
         assert_eq!(tx.process_response_body(b"[1,1,1,1,1,1,1]"), None);
+        assert!(tx.response_arguments_dropped());
         assert!(tx.arguments_limit_reached());
         assert_eq!(
             tx.get_variable(RuleVariable::TX, Some("json_response_body")).as_deref(),

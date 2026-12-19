@@ -245,6 +245,7 @@ impl Writer {
             return;
         };
         if let Err(error) = output.write_all(line) {
+            state.output = None;
             state.failure = Some(Failure::new(&error));
         }
     }
@@ -391,6 +392,23 @@ mod tests {
             filter.log(DebugLevel::Debug, &event);
         }
         assert_eq!(logged.load(Ordering::Relaxed), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn explicit_activation_reopens_a_failed_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("recover.log");
+        std::os::unix::fs::symlink("/dev/full", &path).unwrap();
+        let writer = Writer::new(&path);
+        writer.log_line(b"failed");
+        assert!(writer.activation_error().is_some());
+        std::fs::remove_file(&path).unwrap();
+        writer.log_line(b"still suppressed");
+        assert!(!path.exists());
+        writer.activate().unwrap();
+        writer.log_line(b"recovered");
+        assert_eq!(std::fs::read(&path).unwrap(), b"recovered");
     }
 
     #[cfg(unix)]

@@ -183,6 +183,11 @@ impl PartialEq for CompiledAction {
 impl Eq for CompiledAction {}
 
 impl CompiledAction {
+    /// Whether a built-in action was selected instead of a registered override.
+    pub(crate) fn is_builtin(&self, name: &str) -> bool {
+        matches!(self.implementation, ActionImplementation::Builtin) && self.name == name
+    }
+
     /// Returns when the action runs.
     pub(crate) fn action_type(&self) -> ActionType {
         self.action_type

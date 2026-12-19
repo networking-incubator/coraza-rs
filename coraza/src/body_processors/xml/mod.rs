@@ -567,6 +567,29 @@ mod tests {
     }
 
     #[test]
+    fn an_uncommitted_start_tag_leaves_no_attributes() {
+        let mut admitted = false;
+        for budget in 0..4096 {
+            let mut map = collection();
+            let stop = parse_into(
+                br#"<r a="1"></r>"#,
+                MemoryBudget::new(Some(budget)),
+                LIMIT,
+                false,
+                &mut map,
+            )
+            .unwrap();
+            if stop.is_none() {
+                assert_eq!(map.value_count(), 1);
+                admitted = true;
+                break;
+            }
+            assert_eq!(map.value_count(), 0, "budget {budget}");
+        }
+        assert!(admitted, "test must reach a complete document");
+    }
+
+    #[test]
     fn the_host_budget_stops_the_parse_with_the_values_before_it_and_names_its_size() {
         let body = format!("<r>{}</r>", "<i>12345678</i>".repeat(1000));
         let mut map = collection();

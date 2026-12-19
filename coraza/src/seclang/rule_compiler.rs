@@ -162,11 +162,7 @@ pub(crate) fn warn_block_without_default(rule: &mut Rule, defaults: &DefaultActi
     if defaults.for_phase(rule.metadata().phase).is_some() {
         return;
     }
-    if rule
-        .actions()
-        .iter()
-        .any(|action| action.name == "block" && action.action_type() == ActionType::Disruptive)
-    {
+    if rule.actions().iter().any(|action| action.is_builtin("block")) {
         rule.metadata_mut().warnings.push(
             "block has no SecDefaultAction for this phase and does nothing; use deny, drop or a \
              phase default"
@@ -189,7 +185,7 @@ pub(crate) fn apply_actions(
             if explicit && action.action_type() == ActionType::Disruptive {
                 rule.explicit_disruptive = true;
             }
-            if defer_block && parsed.key == "block" && action.action_type() == ActionType::Disruptive {
+            if defer_block && action.is_builtin("block") {
                 continue;
             }
             rule.push_action(action);

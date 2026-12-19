@@ -191,3 +191,90 @@ fn an_uninspected_step_of_a_multi_match_rule_is_not_read_again() {
     // The original value and the step of `t:cmdLine`: two values, one call each.
     assert_eq!(calls, 2);
 }
+
+#[test]
+fn unicode_names_resolve_to_the_last_registered_operator() {
+    let mut parser = Parser::new();
+    let calls = Arc::new(AtomicUsize::new(0));
+    parser.register_operator("Åfoo", Arc::new(|_| Err("replaced".to_owned())));
+    let seen = Arc::clone(&calls);
+    parser.register_operator("åFOO", Arc::new(move |_| Ok(Box::new(Always(Arc::clone(&seen))))));
+    parser
+        .from_string("SecRule ARGS:q \"@Åfoo\" \"id:1,phase:1,pass\"")
+        .unwrap();
+    let mut tx = parser.compile().unwrap().new_transaction();
+    tx.add_get_argument("q", "value");
+    tx.process_request_headers();
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn converging_alternatives_are_evaluated_once() {
+    struct Group;
+    impl coraza::transformations::CustomTransformation for Group {
+        fn transform(&self, input: &[u8]) -> coraza::transformations::TransformationResult {
+            let grouped = match input {
+                b"a`nb" | b"a b" => b"alternative".as_slice(),
+                _ => input,
+            };
+            (grouped.to_vec(), grouped != input, None)
+        }
+    }
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut parser = Parser::new();
+    let seen = Arc::clone(&calls);
+    parser.register_operator(
+        "observe",
+        Arc::new(move |_| Ok(Box::new(ContainsHit(Arc::clone(&seen))))),
+    );
+    parser.register_transformation("group", Arc::new(Group));
+    parser
+        .from_string("SecRule ARGS:q \"@observe\" \"id:1,phase:1,pass,t:cmdLine,t:group\"")
+        .unwrap();
+    let mut tx = parser.compile().unwrap().new_transaction();
+    tx.add_get_argument("q", "A`nb");
+    tx.process_request_headers();
+    assert_eq!(
+        calls.load(Ordering::Relaxed),
+        2,
+        "one primary and one distinct alternative"
+    );
+}
+
+#[test]
+fn route_updates_respect_key_identity_and_clear_omitted_segments() {
+    use coraza::RuleVariable::{Args, ArgsPath};
+    for strict in [false, true] {
+        let mut parser = Parser::new();
+        parser.config_mut().case_sensitive_args_keys = strict;
+        parser
+            .from_string(r#"SecRule ARGS:q "@restpath ^/items(?:/{Id})?$" "id:1,phase:1,pass""#)
+            .unwrap();
+        let waf = parser.compile().unwrap();
+        for omit in [false, true] {
+            let mut tx = waf.new_transaction();
+            tx.add_get_argument("id", "query");
+            tx.add_path_argument("id", "first");
+            tx.add_path_argument("Id", "second");
+            tx.add_get_argument("q", "/items/42");
+            if omit {
+                tx.add_get_argument("q", "/items");
+            }
+            tx.process_request_headers();
+            let want = if omit { "" } else { "42" };
+            if let Some(coraza::transaction::VariableCollection::Map(args)) = tx.collection(Args) {
+                if strict {
+                    assert_eq!(args.get("id"), ["query", "first"]);
+                    assert_eq!(args.get("Id"), [want]);
+                } else {
+                    assert_eq!(args.get("id"), ["query", want, "second"]);
+                }
+            }
+            assert_eq!(tx.get_variable(ArgsPath, Some("Id")).as_deref(), Some(want));
+            assert_eq!(
+                tx.get_variable(Args, Some("Id")).as_deref(),
+                Some(if strict { want } else { "query" })
+            );
+        }
+    }
+}

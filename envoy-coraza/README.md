@@ -534,6 +534,12 @@ reported as for a body released unread (`inspection_reason=request_body_not_insp
 `terminal_outcome` and the status as for any request; see [Request body access](#request-body-access) and [Recommended
 baseline](#recommended-baseline-recommended-conf)).
 
+When a response processor drops fields at `SecArgumentsLimit`, a permitted response still completes.
+Filter state reports `inspection_complete=false`. The reason follows the precedence above. A finalization error
+or an unread or failed request body takes priority over `body_partially_inspected`. For example, a request body
+released unread keeps `inspection_reason=request_body_not_inspected` even if the response processor drops fields.
+The `response_body_truncated` flag describes a byte limit only.
+
 A body that `SecRequestBodyLimitAction ProcessPartial` cut is reported `inspection_reason=body_partially_inspected`,
 also when its parse error comes from the cut, as a JSON body's does, since what the processor read before the error
 stays inspected. An XML document that the parser refuses is dropped whole, so one that fails in the retained prefix, or

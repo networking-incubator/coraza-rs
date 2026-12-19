@@ -44,7 +44,11 @@ result manifest, and it fails the run when any of these hold:
   write a strict startup inventory.
 - The configured `--expected-*` counts do not match.
 - go-ftw reports fewer test cases than the inventory selected.
-- Any test or forced-fail result remains.
+- A file has no tests, a test has no stages, or any stage still fails after
+  its permitted retry. Each case appears once in the totals and failed IDs.
+
+`make ftw-smoke` uses the server in the configured `CARGO_TARGET_DIR`.
+For standalone runs, `FTW_SERVER_BINARY` selects a different executable.
 
 The server is started with `--strict`, which disables skip-on-failure loading
 and requires `--rules`. A readiness token proves that the process answering on
@@ -106,7 +110,11 @@ counts), without a live backend:
 cargo test -p coraza --example ftw_server_async --features async-server
 ```
 
-The server implements the `/reflect` endpoint used by CRS tests and records
+The `/reflect` endpoint accepts up to 16 MiB of JSON, even when the policy
+inspects a shorter prefix. The server honors a policy rejection first and
+returns HTTP 413 for larger reflect requests.
+
+The server records
 matched rule messages in the format expected by go-ftw. It splits the raw
 request line itself and parses the header block with `httparse`, then applies
 the checks Go's `net/http` server applies before its handler: duplicate or
