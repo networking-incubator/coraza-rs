@@ -272,7 +272,7 @@ impl Rule {
                     "allow" => "allow",
                     "deny" => "deny",
                     "drop" => "drop",
-                    "pass" => "pass",
+                    "pass" if action.is_builtin("pass") => "pass",
                     "redirect" => "redirect",
                     "block" => "block",
                     _ => "custom",

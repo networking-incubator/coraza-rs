@@ -1300,7 +1300,7 @@ impl Transaction {
             // An action counts as enforced only if it can take effect: `interrupt` keeps the first interruption
             // and ignores the logging phase, so a disruptive rule after one, or in phase 5 at all, is logged as a
             // match, not as a denial.
-            disruptive: disruptive_action.is_some()
+            disruptive: disruptive_action.is_some_and(|name| name != "pass")
                 && self.rule_engine == RuleEngineStatus::On
                 && self.interruption.is_none()
                 && self.last_phase != Some(RulePhase::Logging),
