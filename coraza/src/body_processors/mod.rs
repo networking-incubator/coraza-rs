@@ -245,6 +245,8 @@ fn file_metadata_bytes(name: usize, filename: usize, content_type: usize, upload
         // The `PathBuf` kept for cleanup: its bytes, and its slot in a list that may have doubled.
         .saturating_add(upload_path)
         .saturating_add(2 * size_of::<PathBuf>())
+        // Per-occurrence audit sizes, including the initial four slots.
+        .saturating_add(4 * size_of::<u64>())
 }
 
 /// 256 bytes preserves useful diagnostic context while bounding transaction and log storage.
