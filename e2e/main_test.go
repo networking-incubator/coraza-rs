@@ -6,6 +6,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"os/exec"
@@ -28,7 +29,15 @@ func TestInterruptedStartup(t *testing.T) {
 			dir := t.TempDir()
 			// No Docker daemon or fixed host port is needed. Begin a long wait only after
 			// recording the up invocation so the parent can interrupt the child reliably.
-			stub := "#!/bin/sh\necho \"$*\" >> calls\nif [ \"$2\" = up ]; then exec sleep 30; fi\n"
+			stub := `#!/bin/sh
+if [ "$2" = up ]; then
+    sleep 5 &
+    echo "$*" >> calls
+    wait
+else
+    echo "$*" >> calls
+fi
+`
 			if err := os.WriteFile(filepath.Join(dir, "docker"), []byte(stub), 0o755); err != nil {
 				t.Fatal(err)
 			}
@@ -41,6 +50,10 @@ func TestInterruptedStartup(t *testing.T) {
 			cmd := exec.CommandContext(ctx, binary, "-test.run=^TestInterruptedStartup$")
 			cmd.Dir = dir
 			cmd.Env = append(os.Environ(), "CORAZA_TEST_INTERRUPT="+mode, "PATH="+dir+":"+os.Getenv("PATH"), wasmEnv+"="+binary)
+			// The fake plugin inherits stdout. Wait reports ErrWaitDelay if it
+			// survives cancellation and keeps the pipe open.
+			cmd.Stdout = &bytes.Buffer{}
+			cmd.WaitDelay = time.Second
 			cmd.Stderr = os.Stderr
 			if err := cmd.Start(); err != nil {
 				t.Fatal(err)
