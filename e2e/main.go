@@ -123,6 +123,7 @@ func render(out string) error {
 
 func docker(ctx context.Context, args ...string) error {
 	cmd := exec.CommandContext(ctx, "docker", append([]string{"compose"}, args...)...)
+	setComposeCancellation(cmd)
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	return cmd.Run()
 }
