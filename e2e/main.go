@@ -59,6 +59,8 @@ func run(renderOnly, keep bool) (err error) {
 		return fmt.Errorf("%w (set %s or run `make build-envoy-wasm` in the repo root)", err, wasmEnv)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	// Keep signal handling active through the bounded teardown so a second
+	// interrupt cannot cut short removal of the stack.
 	defer stop()
 	// Deferred calls run last-in first-out: the logs print before down removes the containers,
 	// and a failed startup is covered as well.
