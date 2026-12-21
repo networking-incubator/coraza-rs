@@ -1268,6 +1268,55 @@ mod tests {
     }
 
     #[test]
+    fn a_declaration_is_accepted_only_for_utf_8_and_when_well_formed() {
+        for declaration in [
+            r#"<?xml version="1.0"?>"#,
+            "<?xml version='1.0' encoding='utf-8'?>",
+            "<?xml version = \"1.0\"\tencoding\n=\r\n\"UTF-8\" standalone = 'yes' ?>",
+            "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+            r#"<?xml-stylesheet href="a.xsl" encoding = "UTF-7"?>"#,
+        ] {
+            assert_eq!(verdict(&format!("{declaration}<a>x</a>")), None, "{declaration}");
+        }
+        for declaration in [
+            r#"<?xml version="1.0" encoding="UTF-7"?>"#,
+            r#"<?xml version="1.0" encoding = "UTF-7"?>"#,
+            r#"<?xml version="1.0" encoding ="UTF-7"?>"#,
+            r#"<?xml version="1.0" encoding= 'UTF-7'?>"#,
+            "<?xml version=\"1.0\" encoding\t=\n\"UTF-7\"?>",
+            r#"<?xml encoding = "UTF-7" version="1.0"?>"#,
+            r#"<?xml version="1.0" junk='encoding="utf-8"' encoding="UTF-7"?>"#,
+            r#"<?xml version="1.0" encoding="UTF-8" encoding="UTF-7"?>"#,
+            r#"<?xml version="1.0" encoding="UTF-8"?><?xml version="1.0" encoding = "UTF-7"?>"#,
+            r#"<?xml version="1.0" encoding = "UTF-16"?>"#,
+            r#"<?xml version="1.0" encoding = ""?>"#,
+            r#"<?xml version="1.0" encoding = UTF-7?>"#,
+            r#"<?xml version="1.0" encoding = "UTF-7?>"#,
+            r#"<?xml version="1.0" junk encoding = "UTF-7"?>"#,
+            r#"<?xml version="1.0" ENCODING="UTF-7"?>"#,
+            r#"<?XML version="1.0" encoding = "UTF-7"?>"#,
+            r#"<?xml version = "1.1"?>"#,
+            r#"<?xml version="1.0" standalone="maybe"?>"#,
+            r#"<?xml version="1.0" standalone="x><a>/etc/passwd</a>"?>"#,
+        ] {
+            let body = format!("{declaration}<a>+AC8-etc+AC8-passwd</a>");
+            assert_eq!(verdict(&body), Some((200_002, 400)), "{declaration}");
+        }
+        // UTF-16, with and without a byte order mark, whatever it declares.
+        let text = "<?xml version=\"1.0\"?><a>x</a>";
+        let little: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let big: Vec<u8> = text.encode_utf16().flat_map(u16::to_be_bytes).collect();
+        for body in [
+            [&b"\xff\xfe"[..], &little].concat(),
+            [&b"\xfe\xff"[..], &big].concat(),
+            little,
+            big,
+        ] {
+            assert!(parse(&body).is_err(), "{body:?}");
+        }
+    }
+
+    #[test]
     fn an_element_name_stays_reserved_while_the_attributes_of_its_tag_are_read() {
         // A 1 MiB name, a short attribute, then a 2.5 MiB one: the name is held to the end of the tag, so the three
         // do not fit 3 MiB however the first attribute gave its own buffers back.

@@ -552,7 +552,9 @@ Coraza.
   directive, such as `<!ENTITY ...>` outside a DOCTYPE, and any directive
   after the first element; a control character other than tab and line ends,
   U+FFFE or U+FFFF in a comment or processing instruction, and a `--` inside a
-  comment in a DOCTYPE (Go refuses one between tags too); and a body that ends
+  comment in a DOCTYPE (Go refuses one between tags too); an XML declaration
+  with an encoding other than UTF-8, blanks around its `=` or not, or with
+  anything but a quoted `version`, `encoding` or `standalone`; and a body that ends
   inside a tag, a reference, a comment, an instruction or a directive
   (`unexpected EOF`) when no body limit cut it there. libxml2 in recover mode reads
   the subset of `<!DOCTYPEa [...]>`; before 2.15 it skips just the quote of

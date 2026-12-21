@@ -472,15 +472,14 @@ impl<'a> Decoder<'a> {
         Ok(Some(token))
     }
 
-    /// Reads a processing instruction, after its `<?`, rejecting an `xml` declaration of a
-    /// version other than 1.0 or an encoding other than UTF-8.
+    /// Reads a processing instruction, after its `<?`, and checks it if it is an `xml` declaration, in any case.
     fn processing_instruction(&mut self) -> Result<(), DecodeError> {
         let target = self
             .name()?
             .ok_or_else(|| self.syntax_error("expected target name after <?"))?;
         self.space();
         // Only the declaration's content is read, so any other instruction is skipped without buffering it.
-        let keep = target == "xml";
+        let keep = target.eq_ignore_ascii_case("xml");
         let mut content = Vec::new();
         if keep {
             content.reserve_exact(self.scratch_for(|decoder| decoder.through(b"?>"))?);
@@ -498,24 +497,42 @@ impl<'a> Decoder<'a> {
             (b0, b1) = (b1, b);
         }
         content.pop();
-        if !keep {
-            return Ok(());
-        }
-        // Quoted as Go's %q quotes, but for unprintable characters, escaped as Rust escapes
-        // them, and bytes that aren't UTF-8, replaced
-        let version = proc_inst("version", &content);
-        if !version.is_empty() && version != b"1.0" {
-            let shown = self.excerpt(version)?;
-            return Err(DecodeError::Declaration(format!(
-                "xml: unsupported version {shown:?}; only version 1.0 is supported",
-            )));
-        }
-        let encoding = proc_inst("encoding", &content);
-        if !encoding.is_empty() && !encoding.eq_ignore_ascii_case(b"utf-8") {
-            let shown = self.excerpt(encoding)?;
-            return Err(DecodeError::Declaration(format!(
-                "xml: encoding {shown:?} declared but Decoder.CharsetReader is nil",
-            )));
+        self.declaration(&content)
+    }
+
+    /// Checks every pseudo-attribute of an `xml` declaration's `content`, which is empty for any other instruction.
+    ///
+    /// # Errors
+    ///
+    /// A version other than 1.0, an encoding other than UTF-8, which a backend may decode into text this parser never
+    /// sees, a `standalone` other than `yes` or `no`, and anything else that is not one of these with a quoted value.
+    fn declaration(&mut self, content: &[u8]) -> Result<(), DecodeError> {
+        let mut rest = content.trim_ascii();
+        while !rest.is_empty() {
+            let Some([name, value, after]) = pseudo_attribute(rest) else {
+                return Err(self.syntax_error("malformed XML declaration"));
+            };
+            // Quoted as Go's %q quotes, but for unprintable characters, escaped as Rust escapes
+            // them, and bytes that aren't UTF-8, replaced
+            match name {
+                b"version" if value != b"1.0" => {
+                    let shown = self.excerpt(value)?;
+                    return Err(DecodeError::Declaration(format!(
+                        "xml: unsupported version {shown:?}; only version 1.0 is supported",
+                    )));
+                },
+                b"encoding" if !value.eq_ignore_ascii_case(b"utf-8") => {
+                    let shown = self.excerpt(value)?;
+                    return Err(DecodeError::Declaration(format!(
+                        "xml: encoding {shown:?} declared but Decoder.CharsetReader is nil",
+                    )));
+                },
+                b"version" | b"encoding" => {},
+                // Any other value could hold a `>`, where libxml2 in recover mode ends the declaration.
+                b"standalone" if matches!(value, b"yes" | b"no") => {},
+                _ => return Err(self.syntax_error("malformed XML declaration")),
+            }
+            rest = after.trim_ascii_start();
         }
         Ok(())
     }
@@ -1141,45 +1158,16 @@ fn entity(name: &[u8]) -> Option<char> {
     }
 }
 
-/// Go's `procInst`: the value of `param="..."` or `param='...'` in a processing
-/// instruction's `content`, empty if there's none.
-fn proc_inst<'c>(param: &str, content: &'c [u8]) -> &'c [u8] {
-    let param = format!("{param}=");
-    let param = param.as_bytes();
-    let mut i = 0;
-    let mut quote = None;
-    while i < content.len() {
-        let Some(rest) = content.get(i..) else {
-            return b"";
-        };
-        let Some(k) = rest.windows(param.len()).position(|w| w == param) else {
-            return b"";
-        };
-        let Some(value_offset) = param.len().checked_add(k) else {
-            return b"";
-        };
-        if value_offset >= rest.len() {
-            return b"";
-        }
-        let Some(c) = rest.get(value_offset).copied() else {
-            return b"";
-        };
-        i = i.saturating_add(value_offset).saturating_add(1);
-        if c == b'\'' || c == b'"' {
-            quote = Some(c);
-            break;
-        }
+/// Splits the first `name = "value"` off an `xml` declaration: its name, its value, and what follows. `None` if there
+/// is none.
+fn pseudo_attribute(declaration: &[u8]) -> Option<[&[u8]; 3]> {
+    let (name, rest) = declaration.split_at_checked(memchr::memchr(b'=', declaration)?)?;
+    let (&quote, rest) = rest.get(1..)?.trim_ascii_start().split_first()?;
+    if !matches!(quote, b'"' | b'\'') {
+        return None;
     }
-    let Some(quote) = quote else {
-        return b"";
-    };
-    let Some(rest) = content.get(i..) else {
-        return b"";
-    };
-    match rest.iter().position(|&b| b == quote) {
-        Some(j) => rest.get(..j).unwrap_or_default(),
-        None => b"",
-    }
+    let (value, rest) = rest.split_at_checked(memchr::memchr(quote, rest)?)?;
+    Some([name.trim_ascii_end(), value, rest.get(1..)?])
 }
 
 /// Go's `strings.EqualFold(ascii, name)` for an ASCII `ascii`: besides ASCII letters
