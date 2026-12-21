@@ -389,7 +389,9 @@
         "evaluator": "coraza/src/transformations/complex.rs:normalise_path",
         "go_reference": "internal/transformations/normalise_path.go",
         "fixtures": [],
-        "differences": [],
+        "differences": [
+          "Ends a relative path in a slash when it ends in /. or /.., as Go does a rooted one only."
+        ],
         "aliases": [
           "normalizePath"
         ]
@@ -399,7 +401,11 @@
         "evaluator": "coraza/src/transformations/complex.rs:normalise_path_win",
         "go_reference": "internal/transformations/normalise_path_win.go",
         "fixtures": [],
-        "differences": [],
+        "differences": [
+          "Ends a relative path in a slash when it ends in /. or /.., as Go does a rooted one only.",
+          "Reads the path after a leading drive as rooted, also after ./ unless a leading .. is left.",
+          "Removes NTFS directory index stream suffixes, drops an element that is empty or . without one, and keeps a slash after a last element that had one."
+        ],
         "aliases": [
           "normalizePathWin"
         ]

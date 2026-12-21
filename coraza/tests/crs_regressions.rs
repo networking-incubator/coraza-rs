@@ -186,6 +186,21 @@ fn crs_sees_the_name_of_a_json_member_with_an_empty_value() {
     }
 }
 
+#[test]
+fn crs_path_rules_see_through_windows_path_forms() {
+    assert_blocked_by(1, 930_130, "/.git::$INDEX_ALLOCATION", None, b"");
+    for value in [
+        "/etc/.::$INDEX_ALLOCATION/passwd",
+        "C:%5cwindows%5c.::$INDEX_ALLOCATION%5crepair%5csetup.log",
+        "./C:boot.ini",
+        "C:/windows/win.ini/..:x",
+        "C:.//.history",
+        "x%5c.git%5c.",
+    ] {
+        assert_blocked_by(1, 930_120, &format!("/?x={value}"), None, b"");
+    }
+}
+
 /// A negated anchored `@rx` must see the whole value, not one of its lines.
 #[test]
 fn negated_anchored_rx_rules_see_the_whole_value() {
