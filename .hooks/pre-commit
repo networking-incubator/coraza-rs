@@ -11,7 +11,7 @@ if [[ -n "$previous_hooks_path" && -x "$previous_pre_commit" ]]; then
     "$previous_pre_commit" "$@"
 fi
 
-if [ "$(git config --get commit.gpgsign 2>/dev/null)" != "true" ]; then
+if [ "$(git config --type=bool --get commit.gpgsign 2>/dev/null)" != "true" ]; then
     echo "pre-commit: commit signing is not enabled"
     echo "pre-commit: run: git config --global commit.gpgsign true"
     exit 1

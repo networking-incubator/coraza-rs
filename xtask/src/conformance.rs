@@ -247,33 +247,18 @@ fn read_source(root: &Path, file: &str) -> Result<String, String> {
 
 /// Returns the braced body following `signature`.
 fn function_body<'a>(source: &'a str, signature: &str) -> Result<&'a str, String> {
-    let start = source
+    let code = mask_non_code(source);
+    let start = code
         .find(signature)
         .ok_or_else(|| format!("missing source symbol {signature}"))?;
-    let rest = source
+    let open = code
         .get(start..)
-        .ok_or_else(|| format!("{signature} is not on a character boundary"))?;
-    let open = start
-        .checked_add(rest.find('{').ok_or_else(|| format!("missing body for {signature}"))?)
-        .ok_or_else(|| format!("body offset overflows for {signature}"))?;
-    let mut depth = 0_usize;
-    let mut end = None;
-    for (offset, ch) in source.get(open..).unwrap_or_default().char_indices() {
-        match ch {
-            '{' => depth = depth.saturating_add(1),
-            '}' => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    end = open
-                        .checked_add(offset)
-                        .and_then(|value| value.checked_add(ch.len_utf8()));
-                    break;
-                }
-            },
-            _ => {},
-        }
-    }
-    let end = end.ok_or_else(|| format!("unterminated body for {signature}"))?;
+        .and_then(|rest| rest.find('{'))
+        .and_then(|offset| start.checked_add(offset))
+        .ok_or_else(|| format!("missing body for {signature}"))?;
+    let end = matching_brace(&code, open)
+        .and_then(|last| last.checked_add(1))
+        .ok_or_else(|| format!("unterminated body for {signature}"))?;
     source
         .get(open..end)
         .ok_or_else(|| format!("invalid body range for {signature}"))
@@ -409,9 +394,13 @@ fn has_boundary_after(text: &str, index: usize) -> bool {
         .is_none_or(|ch| !is_identifier_char(ch))
 }
 
-/// Appends one masked character, keeping line breaks so the text stays line-shaped.
+/// Appends one masked character, keeping line breaks and byte offsets into the original source.
 fn push_masked(out: &mut String, ch: char) {
-    out.push(if ch == '\n' { '\n' } else { ' ' });
+    if ch == '\n' {
+        out.push(ch);
+    } else {
+        out.extend(std::iter::repeat_n(' ', ch.len_utf8()));
+    }
 }
 
 /// Returns the number of `#` characters in a raw string prefix at `index`.
@@ -421,7 +410,7 @@ fn raw_string_hashes(chars: &[char], index: usize) -> Option<usize> {
     }
     if index > 0 {
         let previous = chars.get(index.checked_sub(1)?)?;
-        let prefixed = if *previous == 'b' {
+        let prefixed = if matches!(*previous, 'b' | 'c') {
             index < 2 || chars.get(index - 2).is_none_or(|ch| !is_identifier_char(*ch))
         } else {
             !is_identifier_char(*previous)
@@ -1536,10 +1525,24 @@ fn check_phase_calls(case: &Value) -> Result<(), String> {
             .get("call")
             .and_then(Value::as_str)
             .ok_or("phase call has no name")?;
-        if matches!(name, "append_request_body" | "append_response_body")
-            && call.get("chunk_index").and_then(Value::as_u64).is_none()
+        let direction = match name {
+            "append_request_body" => "request",
+            "append_response_body" => "response",
+            _ => continue,
+        };
+        let index = call
+            .get("chunk_index")
+            .and_then(Value::as_u64)
+            .and_then(|index| usize::try_from(index).ok())
+            .ok_or_else(|| format!("{name} requires an integer chunk_index"))?;
+        if case
+            .get(direction)
+            .and_then(|body| body.get("chunks"))
+            .and_then(Value::as_array)
+            .and_then(|chunks| chunks.get(index))
+            .is_none()
         {
-            return Err(format!("{name} requires an integer chunk_index"));
+            return Err(format!("{name} refers to missing chunk {index}"));
         }
     }
     Ok(())
@@ -1676,6 +1679,45 @@ mod tests {
         assert!(optional_features(&empty, "operators entry inspectFile", &known).is_err());
         let unknown = serde_json::json!({"features": ["async-server"]});
         assert!(optional_features(&unknown, "operators entry inspectFile", &known).is_err());
+    }
+
+    #[test]
+    fn registry_braces_ignore_non_code_and_preserve_unicode_offsets() {
+        let body = r##"{ /* } */ let s = r#"{"#; // }
+            let name = "élan"; }"##;
+        let source = format!("// é fn registry() {{}}\nfn registry() {body}\nfn next() {{}}");
+        assert_eq!(function_body(&source, "fn registry").unwrap(), body);
+    }
+
+    #[test]
+    fn registry_braces_handle_raw_c_strings() {
+        for body in [
+            r#"{ let s = cr"\"; }"#,
+            r##"{ let s = cr#"a"{"#; }"##,
+            r#"{ let s = cr"\"; let t = "}"; }"#,
+        ] {
+            let source = format!("fn registry() {body}\nfn next() {{ let t = \"x\"; }}");
+            assert_eq!(function_body(&source, "fn registry").unwrap(), body);
+        }
+        // An identifier ending in the prefix letter is not a raw string start.
+        let body = r#"{ let abcr = 1; let s = "}"; }"#;
+        let source = format!("fn registry() {body}\nfn next() {{}}");
+        assert_eq!(function_body(&source, "fn registry").unwrap(), body);
+    }
+
+    #[test]
+    fn append_indices_must_exist_in_their_own_direction() {
+        for direction in ["request", "response"] {
+            for (count, index, valid) in [(1, 0, true), (1, 1, false), (0, 0, false)] {
+                let chunks = vec![serde_json::json!({}); count];
+                let case = serde_json::json!({
+                    "request": {"chunks":if direction=="request" { chunks.as_slice() } else { &[] }},
+                    "response":{"chunks":if direction=="response" { chunks.as_slice() } else { &[] }},
+                    "phase_calls": [{"phase":2, "call":format!("append_{direction}_body"), "chunk_index":index}]
+                });
+                assert_eq!(check_phase_calls(&case).is_ok(), valid, "{case}");
+            }
+        }
     }
 
     #[test]
