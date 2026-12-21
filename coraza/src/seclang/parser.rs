@@ -236,7 +236,7 @@ struct ParserState {
 /// [`Memory`](crate::rule_data::Memory), because a non-filesystem source has no
 /// directory to probe; the embedder is then responsible for rejecting a
 /// directory its runtime cannot write. The default
-/// [`FileSystem`](crate::rule_data::FileSystem) source probes.
+/// [`FileSystem`] source probes.
 ///
 /// # Example
 ///
@@ -624,7 +624,7 @@ impl Parser {
     /// compilation fails.
     ///
     /// A top-level parse through a non-filesystem
-    /// [`RuleData`](crate::rule_data::RuleData) source reads at most 1024
+    /// [`RuleData`] source reads at most 1024
     /// included files, including the entry file; files read by
     /// `@pmFromFile`, `@ipMatchFromFile` and `@validateSchema` come on top of
     /// that. The default filesystem source has no such limit.
@@ -1377,7 +1377,7 @@ fn directive_sec_debug_log_level(options: &mut DirectiveOptions<'_>) -> Result<(
     Ok(())
 }
 
-/// `SecWebAppId` [ID]
+/// `SecWebAppId ID`
 ///
 /// Configures the web application ID.
 fn directive_sec_web_app_id(options: &mut DirectiveOptions<'_>) -> Result<(), String> {
@@ -1393,7 +1393,7 @@ fn directive_sec_component_signature(options: &mut DirectiveOptions<'_>) -> Resu
     Ok(())
 }
 
-/// `SecServerSignature` [signature]
+/// `SecServerSignature signature`
 ///
 /// Sets the server signature that will be sent in the Server response header.
 fn directive_sec_server_signature(options: &mut DirectiveOptions<'_>) -> Result<(), String> {
@@ -1401,7 +1401,7 @@ fn directive_sec_server_signature(options: &mut DirectiveOptions<'_>) -> Result<
     Ok(())
 }
 
-/// `SecSensorID` [id]
+/// `SecSensorID id`
 ///
 /// Sets the sensor ID that will identify this WAF instance in a cluster.
 fn directive_sec_sensor_id(options: &mut DirectiveOptions<'_>) -> Result<(), String> {
@@ -1465,7 +1465,7 @@ fn directive_sec_request_body_no_files_limit(options: &mut DirectiveOptions<'_>)
     Ok(())
 }
 
-/// `SecArgumentsLimit` [limit]
+/// `SecArgumentsLimit limit`
 ///
 /// Sets the maximum number of ARGS that will be accepted.
 fn directive_sec_arguments_limit(options: &mut DirectiveOptions<'_>) -> Result<(), String> {
@@ -1482,7 +1482,7 @@ fn directive_sec_arguments_limit(options: &mut DirectiveOptions<'_>) -> Result<(
     Ok(())
 }
 
-/// `SecUploadDir` [directory]
+/// `SecUploadDir directory`
 ///
 /// Sets the directory where uploaded files will be stored, which must be writable: as Go
 /// Coraza does, it checks by writing a file in it.
@@ -1509,7 +1509,7 @@ fn directive_sec_upload_dir(options: &mut DirectiveOptions<'_>) -> Result<(), St
     Ok(())
 }
 
-/// `SecUploadFileLimit` [limit]
+/// `SecUploadFileLimit limit`
 ///
 /// Sets the maximum number of files that will be processed in a multipart request.
 fn directive_sec_upload_file_limit(options: &mut DirectiveOptions<'_>) -> Result<(), String> {
@@ -1522,7 +1522,7 @@ fn directive_sec_upload_file_limit(options: &mut DirectiveOptions<'_>) -> Result
     Ok(())
 }
 
-/// `SecUploadFileMode` [mode]
+/// `SecUploadFileMode mode`
 ///
 /// Sets the file mode (permissions) for uploaded files.
 fn directive_sec_upload_file_mode(options: &mut DirectiveOptions<'_>) -> Result<(), String> {
@@ -1560,7 +1560,7 @@ fn directive_sec_audit_engine(options: &mut DirectiveOptions<'_>) -> Result<(), 
     Ok(())
 }
 
-/// `SecAuditLog` [path]
+/// `SecAuditLog path`
 ///
 /// Sets the path to the audit log file.
 fn directive_sec_audit_log(options: &mut DirectiveOptions<'_>) -> Result<(), String> {
@@ -1710,7 +1710,7 @@ fn directive_sec_response_body_mime_types_clear(options: &mut DirectiveOptions<'
     Ok(())
 }
 
-/// `SecDataDir` [directory]
+/// `SecDataDir directory`
 ///
 /// Sets the directory for storing data files.
 fn directive_sec_data_dir(options: &mut DirectiveOptions<'_>) -> Result<(), String> {
@@ -1718,7 +1718,7 @@ fn directive_sec_data_dir(options: &mut DirectiveOptions<'_>) -> Result<(), Stri
     Ok(())
 }
 
-/// `SecCollectionTimeout` [seconds]
+/// `SecCollectionTimeout seconds`
 ///
 /// Sets the timeout for IP/SESSION/USER collections.
 fn directive_sec_collection_timeout(options: &mut DirectiveOptions<'_>) -> Result<(), String> {
