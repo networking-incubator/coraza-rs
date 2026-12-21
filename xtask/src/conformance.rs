@@ -410,7 +410,7 @@ fn raw_string_hashes(chars: &[char], index: usize) -> Option<usize> {
     }
     if index > 0 {
         let previous = chars.get(index.checked_sub(1)?)?;
-        let prefixed = if *previous == 'b' {
+        let prefixed = if matches!(*previous, 'b' | 'c') {
             index < 2 || chars.get(index - 2).is_none_or(|ch| !is_identifier_char(*ch))
         } else {
             !is_identifier_char(*previous)
@@ -1686,6 +1686,22 @@ mod tests {
         let body = r##"{ /* } */ let s = r#"{"#; // }
             let name = "élan"; }"##;
         let source = format!("// é fn registry() {{}}\nfn registry() {body}\nfn next() {{}}");
+        assert_eq!(function_body(&source, "fn registry").unwrap(), body);
+    }
+
+    #[test]
+    fn registry_braces_handle_raw_c_strings() {
+        for body in [
+            r#"{ let s = cr"\"; }"#,
+            r##"{ let s = cr#"a"{"#; }"##,
+            r#"{ let s = cr"\"; let t = "}"; }"#,
+        ] {
+            let source = format!("fn registry() {body}\nfn next() {{ let t = \"x\"; }}");
+            assert_eq!(function_body(&source, "fn registry").unwrap(), body);
+        }
+        // An identifier ending in the prefix letter is not a raw string start.
+        let body = r#"{ let abcr = 1; let s = "}"; }"#;
+        let source = format!("fn registry() {body}\nfn next() {{}}");
         assert_eq!(function_body(&source, "fn registry").unwrap(), body);
     }
 

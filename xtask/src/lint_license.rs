@@ -243,6 +243,16 @@ fn walk(
     Ok(())
 }
 
+/// Glob-escapes only ordinary components, keeping prefixes such as Windows `\\?\C:` intact.
+fn escape_normal_components(path: &Path) -> PathBuf {
+    path.components()
+        .map(|component| match component {
+            std::path::Component::Normal(part) => PathBuf::from(glob::Pattern::escape(&part.to_string_lossy())),
+            other => PathBuf::from(other.as_os_str()),
+        })
+        .collect()
+}
+
 /// Resolve workspace member directories from the root `Cargo.toml`.
 fn workspace_member_dirs(root: &Path) -> Result<Vec<PathBuf>, LintLicenseError> {
     let cargo_toml_path = root.join("Cargo.toml");
@@ -258,7 +268,7 @@ fn workspace_member_dirs(root: &Path) -> Result<Vec<PathBuf>, LintLicenseError> 
         message: format!("failed to canonicalize workspace root {}: {err}", root.display()),
     })?;
 
-    let literal_root = PathBuf::from(glob::Pattern::escape(&canonical_root.to_string_lossy()));
+    let literal_root = escape_normal_components(&canonical_root);
     let mut member_dirs = Vec::with_capacity(members.len());
     for member in members {
         if !is_safe_workspace_member(&member) {
@@ -634,6 +644,19 @@ mod tests {
         let dir = tempfile_dir();
         fs::write(dir.join("notes.txt"), "not rust\n").unwrap();
         assert!(find_rs_files(&dir).unwrap().is_empty());
+    }
+
+    #[test]
+    fn escape_normal_components_escapes_only_ordinary_components() {
+        let escaped = escape_normal_components(Path::new("/tmp/clone [review]/x"));
+        assert_eq!(escaped, Path::new("/tmp/clone [[]review[]]/x"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn escape_normal_components_keeps_verbatim_prefix() {
+        let escaped = escape_normal_components(Path::new(r"\\?\C:\repo [x]"));
+        assert_eq!(escaped, Path::new(r"\\?\C:\repo [[]x[]]"));
     }
 
     #[test]
