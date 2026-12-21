@@ -4,6 +4,8 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -33,8 +35,20 @@ type timingDocument struct {
 
 // timingCase is one case's raw per-transaction durations.
 type timingCase struct {
-	CaseID    string  `json:"case_id"`
-	SamplesNS []int64 `json:"samples_ns"`
+	CaseID    string    `json:"case_id"`
+	SamplesNS durations `json:"samples_ns"`
+}
+
+// durations rejects missing samples before decoding into compact integers.
+type durations []int64
+
+func (d *durations) UnmarshalJSON(data []byte) error {
+	// An integer array cannot contain the literal null. Go would silently
+	// decode each null as a zero, indistinguishable from a real measurement.
+	if bytes.Contains(data, []byte("null")) {
+		return errors.New("null timing sample")
+	}
+	return json.Unmarshal(data, (*[]int64)(d))
 }
 
 // readTiming reads and fully validates one timing document before any
