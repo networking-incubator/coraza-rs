@@ -1256,6 +1256,8 @@ struct JsonFrame<'a> {
     depth_remaining: usize,
     /// Array elements reported at this level.
     array_len: usize,
+    /// Whether no member was read yet.
+    empty: bool,
 }
 
 /// What the host's memory budget has left, and the transient buffers charged to it that the walk gives back after
@@ -1488,6 +1490,7 @@ impl<'m> JsonFlattener<'m> {
             restore_len: path.len(),
             depth_remaining: max_recursion,
             array_len: 0,
+            empty: true,
         }];
         loop {
             // With the argument limit full all that matters is whether another member follows, and that is read
@@ -1514,6 +1517,12 @@ impl<'m> JsonFlattener<'m> {
                         } else {
                             self.write_array_length(&path, &frame)?;
                         }
+                    } else if frame.empty && frames.last().is_some_and(|parent| parent.scanner.object) {
+                        // A member whose value is `{}` or `[]` has no leaf to carry its name, such as `$ne` in
+                        // `{"password":{"$ne":{}}}`, so the name is recorded with an empty value, as Go Coraza does.
+                        // The argument limit was checked when the member was read.
+                        self.record(&path, b"")?;
+                        self.argument_count += 1;
                     }
                     path.truncate(frame.restore_len);
                 },
@@ -1553,6 +1562,7 @@ impl<'m> JsonFlattener<'m> {
         let Some(frame) = frames.last_mut() else {
             return Ok(());
         };
+        frame.empty = false;
         let depth_remaining = frame.depth_remaining;
         let previous_len = path.len();
         // The path keeps the capacity it grew to, which doubles: charge what it adds to its high-water mark twice.
@@ -1583,6 +1593,7 @@ impl<'m> JsonFlattener<'m> {
                     restore_len: previous_len,
                     depth_remaining: depth,
                     array_len: 0,
+                    empty: true,
                 });
                 return Ok(());
             },
@@ -4376,9 +4387,9 @@ mod json_tests {
         assert_eq!(parsed.error, None);
         assert!(parsed.arguments.is_empty());
 
-        let parsed = flatten(br#"{"a": {}, "b": []}"#);
-        assert_eq!(parsed.error, None);
-        assert!(parsed.arguments.is_empty());
+        // An element of an array has no name to report.
+        let parsed = flatten(b"[{}, []]");
+        assert_eq!(published_keys(&parsed), ["json"]);
 
         let parsed = flatten(b"1");
         assert_eq!(parsed.error, None);
@@ -4391,6 +4402,33 @@ mod json_tests {
         let parsed = flatten(b"null");
         assert_eq!(parsed.error, None);
         assert_eq!(text(&parsed, "json.0"), [""]);
+    }
+
+    #[test]
+    fn a_member_with_an_empty_container_keeps_its_name() {
+        // (body, argument limit, depth limit, published paths, truncated)
+        let cases: [(&str, usize, usize, &str, bool); 6] = [
+            (r#"{"a": {}, "b": [ ]}"#, 0, 10, "json.a json.b", false),
+            (
+                r#"{"password":{"$ne":{}},"c":[{},{"d":[]}]}"#,
+                0,
+                10,
+                "json.password.$ne json.c.1.d json.c",
+                false,
+            ),
+            // It counts as an argument: the last that fits is kept, and one past the limit is dropped and reported.
+            (r#"{"a":1,"b":{}}"#, 2, 10, "json.a json.b", false),
+            (r#"{"a":{},"b":{},"c":{}}"#, 2, 10, "json.a json.b", true),
+            // The last container the depth limit admits, and a body cut inside an empty one.
+            (r#"{"a":{"b":{}}}"#, 0, 3, "json.a.b", false),
+            (r#"{"a":1,"b":{"$gt":["#, 0, 10, "json.a json.b.$gt", false),
+        ];
+        for (body, limit, depth, paths, truncated) in cases {
+            let parsed = read_json_body(body.as_bytes(), depth, limit);
+            assert_eq!(published_keys(&parsed).join(" "), paths, "{body}");
+            assert_eq!(parsed.truncated, truncated, "{body}");
+        }
+        assert_eq!(text(&flatten(br#"{"a":{}}"#), "json.a"), [""]);
     }
 
     #[test]

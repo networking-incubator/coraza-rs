@@ -169,6 +169,23 @@ fn crs_930120_inspects_the_value_of_a_json_profile_field_under_multiphase() {
     assert_blocked_by(1, 930_120, "/", Some("application/json"), body);
 }
 
+/// A JSON member whose value is `{}` or `[]` published no name, so an operator or class name there passed every rule.
+#[test]
+fn crs_sees_the_name_of_a_json_member_with_an_empty_value() {
+    for (rule, body) in [
+        (942_290, r#"{"password":{"$ne":{}}}"#),
+        (942_290, r#"{"user[$ne]":[]}"#),
+        (944_130, r#"{"java.lang.Runtime":{}}"#),
+    ] {
+        assert_blocked_by(1, rule, "/", Some("application/json"), body.as_bytes());
+    }
+    for waf in engines(1) {
+        let body = br#"{"user":"admin","opts":{},"tags":[],"rows":[{},[]]}"#;
+        let (interruption, matched) = run(waf, "/", Some("application/json"), body);
+        assert_eq!(interruption, None, "matched {matched:?}");
+    }
+}
+
 /// A negated anchored `@rx` must see the whole value, not one of its lines.
 #[test]
 fn negated_anchored_rx_rules_see_the_whole_value() {
