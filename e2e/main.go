@@ -6,6 +6,7 @@
 package main
 
 import (
+	"context"
 	_ "embed"
 	"encoding/json"
 	"errors"
@@ -13,9 +14,12 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"text/template"
+	"time"
 
 	"github.com/corazawaf/coraza/v3/http/e2e"
 )
@@ -54,24 +58,45 @@ func run(renderOnly, keep bool) (err error) {
 	if _, err := os.Stat(wasm); err != nil {
 		return fmt.Errorf("%w (set %s or run `make build-envoy-wasm` in the repo root)", err, wasmEnv)
 	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	// Keep signal handling active through the bounded teardown so a second
+	// interrupt cannot cut short removal of the stack.
+	defer stop()
 	// Deferred calls run last-in first-out: the logs print before down removes the containers,
 	// and a failed startup is covered as well.
 	if !keep {
-		defer docker("down", "--remove-orphans")
+		defer func() {
+			// A signal cancels startup and the suite, but teardown gets its own deadline.
+			cleanup, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			err = errors.Join(err, docker(cleanup, "down", "--remove-orphans"))
+		}()
 	}
 	defer func() {
-		if err != nil {
-			_ = docker("logs", "--no-color")
+		if err != nil && ctx.Err() == nil {
+			logs, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+			_ = docker(logs, "logs", "--no-color")
 		}
 	}()
 	// Recreate so bind-mounted file changes are not hidden by a stack left running by -keep.
-	if err = docker("up", "-d", "--wait", "--force-recreate"); err != nil {
+	if err = docker(ctx, "up", "-d", "--wait", "--force-recreate"); err != nil {
 		return err
 	}
-	return e2e.Run(e2e.Config{
-		ProxiedEntrypoint: "localhost:8080",
-		HttpbinEntrypoint: "localhost:8081",
-	})
+	// The upstream suite has no context argument. Do not wait for it on cancellation.
+	done := make(chan error, 1)
+	go func() {
+		done <- e2e.Run(e2e.Config{
+			ProxiedEntrypoint: "localhost:8080",
+			HttpbinEntrypoint: "localhost:8081",
+		})
+	}()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case err := <-done:
+		return err
+	}
 }
 
 // render writes the Envoy config with e2e.Directives as the filter's only policy.
@@ -96,8 +121,9 @@ func render(out string) error {
 	return errors.Join(template.Must(template.New("envoy").Parse(envoyTmpl)).Execute(f, map[string]string{"Config": indented}), f.Close())
 }
 
-func docker(args ...string) error {
-	cmd := exec.Command("docker", append([]string{"compose"}, args...)...)
+func docker(ctx context.Context, args ...string) error {
+	cmd := exec.CommandContext(ctx, "docker", append([]string{"compose"}, args...)...)
+	setComposeCancellation(cmd)
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	return cmd.Run()
 }

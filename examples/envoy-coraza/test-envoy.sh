@@ -336,7 +336,7 @@ done
 
 "${compose[@]}" build backend
 "${compose[@]}" run --rm --no-deps envoy --mode validate -c /etc/envoy/envoy.yaml
-"${compose[@]}" up --detach
+"${compose[@]}" up --detach --force-recreate
 
 for _attempt in {1..60}; do
     status=$(curl --silent --output /dev/null --write-out '%{http_code}' http://127.0.0.1:9901/ready || true)
