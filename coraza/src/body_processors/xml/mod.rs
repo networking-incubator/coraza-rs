@@ -19,7 +19,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! XML body parsing with the behavior of Go Coraza's XML body processor, but for what it refuses that Go reads: a
-//! reference to an entity the document declares, a DOCTYPE with more than its name and comments, any other
+//! DOCTYPE with more than its name and comments, any other
 //! directive, a character XML does not allow in a comment or instruction, a body that ends in a token unless a body
 //! limit cut it there, and values past the argument limit.
 
@@ -156,7 +156,7 @@ impl Sink for CollectionSink<'_> {
     }
 }
 
-/// Why a parse ended before the document did. The values read before that point stay in the collection.
+/// Why a body is an error although the values read from it stay in the collection.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Stop {
     /// The host's memory budget ran out; the message names its size.
@@ -164,10 +164,15 @@ pub(crate) enum Stop {
     /// The collection held as many values as the argument limit allows and the document had more; the message
     /// names the limit.
     ArgumentLimit(String),
+    /// An `&` starts no reference to a predefined entity or a character; the message quotes the first.
+    BadReference(String),
+    /// The body is not one complete document: its root element is missing or not closed, or has text or another
+    /// element outside it.
+    NotDocument,
 }
 
-/// Parse a request body into `REQUEST_XML`, accepting a document that ends in an element as partial input, as Go
-/// does, and one that ends in a token only when `truncated`, a body limit having cut the rest of it.
+/// Parse a request body into `REQUEST_XML`, accepting a document without its end only when `truncated`, a body limit
+/// having cut the rest of it.
 ///
 /// Values go into `collection` as they are read, charged to the host's `memory` budget before each is allocated,
 /// until the collection holds `limit` values. A document that outgrows the budget or has more values keeps the
@@ -197,8 +202,7 @@ pub(crate) fn parse_into(
     }
 }
 
-/// Read as far as the decoder permits, to an input that ends in an element or, when `truncated`, in a token, where
-/// Go Coraza accepts unexpected EOF anywhere. Returns why it stopped early, if the budget ran out or the sink holds
+/// Read as far as the decoder permits. Returns why it stopped early, if the budget ran out or the sink holds
 /// `limit` values.
 fn read(
     xml: &[u8],
@@ -209,7 +213,7 @@ fn read(
 ) -> Result<Option<Stop>, DecodeError> {
     let mut decoder = Decoder::new(xml, memory, limit, truncated);
     let stop = match read_tokens(&mut decoder, truncated, sink) {
-        Ok(()) => return Ok(None),
+        Ok(stop) => return Ok(stop),
         Err(error @ DecodeError::MemoryBudget { .. }) => Stop::MemoryBudget(error.to_string()),
         Err(error @ DecodeError::ArgumentLimit { .. }) => Stop::ArgumentLimit(error.to_string()),
         Err(error) => return Err(error),
@@ -218,14 +222,21 @@ fn read(
 }
 
 /// [`read`] until the document or what the budget or the limit admits of it ends.
-fn read_tokens(decoder: &mut Decoder<'_>, truncated: bool, sink: &mut impl Sink) -> Result<(), DecodeError> {
+fn read_tokens(decoder: &mut Decoder<'_>, truncated: bool, sink: &mut impl Sink) -> Result<Option<Stop>, DecodeError> {
     let mut joined = Joined::default();
+    let (mut has_root, mut has_more_outside) = (false, false);
     loop {
         match decoder.token(sink) {
-            Ok(Some(Token::CharData(text))) => joined.text(text, decoder, sink)?,
+            Ok(Some(Token::CharData(text))) => {
+                let text_outside = || !matches!(text.trim_matches([' ', '\t', '\r', '\n']), "" | "\u{feff}");
+                has_more_outside |= !joined.is_open() && text_outside();
+                joined.text(text, decoder, sink)?;
+            },
             // A start tag that the budget or the limit ended in, or that the budget has no room to open, gives nothing:
             // here and below, the attributes it had handed over are taken back.
             Ok(Some(Token::Start { .. })) => {
+                has_more_outside |= has_root && !joined.is_open();
+                has_root = true;
                 joined.node(decoder, sink)?;
                 joined
                     .start(decoder)
@@ -234,27 +245,36 @@ fn read_tokens(decoder: &mut Decoder<'_>, truncated: bool, sink: &mut impl Sink)
             Ok(Some(Token::End(_))) => joined.end(decoder, sink)?,
             Ok(Some(Token::Other)) => {},
             Ok(None) => break,
-            // Between tokens, with elements open, the input ends as Go reads it. Within a token it is a syntax
-            // error, as a backend's parser in recover mode keeps what the token had read, or reads on past what
-            // this one skips. A body limit's cut (Go's `ProcessPartial`) ends a token the same way, and what the
-            // token had read is published: the complete attributes of a start tag, the part of a quoted or an
+            // Between tokens, with elements open, the document is incomplete, but what it holds is read. Within a
+            // token it is a syntax error, as a backend's parser in recover mode keeps what the token had read, or reads
+            // on past what this one skips. A body limit's cut (Go's `ProcessPartial`) ends a token the same way, and
+            // what the token had read is published: the complete attributes of a start tag, the part of a quoted or an
             // unquoted value the cut reached, the text before a reference. A comment, an instruction and a
             // directive publish nothing, cut or whole, and neither does an attribute or element name the cut
             // ended in. Only what the cut left unread goes uninspected, as past any cut. Three cuts are errors
             // below, never reaching this arm: in a CDATA section and in a UTF-8 character of text or of a quoted
             // value, as in Go, and in a reference when the text it ends, the reference as written included, holds a
             // forbidden character or broken UTF-8, where Go accepts and drops the text and this engine fails closed.
-            Err(DecodeError::UnexpectedEof { in_token, .. }) if truncated || !in_token => break,
+            Err(DecodeError::UnexpectedEof { in_token, .. }) if truncated || !in_token => {
+                has_more_outside |= has_root && !joined.is_open() && decoder.ended_in_start_tag();
+                break;
+            },
             Err(error) => {
                 sink.discard_attributes(decoder.unfinished_attributes());
                 return Err(error);
             },
         }
     }
+    // A body limit's cut may leave a document without its end, or with no root element yet.
+    let is_document = !has_more_outside && (truncated || has_root && !joined.is_open());
     while joined.is_open() {
         joined.end(decoder, sink)?;
     }
-    joined.finish(decoder, sink)
+    joined.finish(decoder, sink)?;
+    Ok(match decoder.bad_reference() {
+        Some(error) => Some(Stop::BadReference(error.to_string())),
+        None => (!is_document).then_some(Stop::NotDocument),
+    })
 }
 
 /// XML attributes and text as the tests below compare them.
@@ -265,8 +285,8 @@ struct Document {
     attribute_values: Vec<String>,
     /// Non-empty text segments, trimmed and in document order.
     text: Vec<String>,
-    /// Set when parsing stopped because the budget ran out; the values before that point are kept.
-    budget_error: Option<Stop>,
+    /// Why the body is an error although its values are kept, if it is.
+    stop: Option<Stop>,
 }
 
 #[cfg(test)]
@@ -306,10 +326,15 @@ impl Sink for Document {
 
 #[cfg(test)]
 impl Document {
+    /// Whether the memory budget stopped the parse.
+    fn is_memory_stopped(&self) -> bool {
+        matches!(self.stop, Some(Stop::MemoryBudget(_)))
+    }
+
     /// Parse under `memory`, the host's budget, and no argument limit: the collection's own tests cover that.
     fn read(xml: &[u8], memory: MemoryBudget) -> Result<Self, DecodeError> {
         let mut document = Self::default();
-        document.budget_error = read(xml, memory, usize::MAX, false, &mut document)?;
+        document.stop = read(xml, memory, usize::MAX, false, &mut document)?;
         Ok(document)
     }
 }
@@ -467,7 +492,7 @@ mod tests {
             .find(|&budget| {
                 Document::read(THREE_VALUES, MemoryBudget::new(Some(budget)))
                     .unwrap()
-                    .budget_error
+                    .stop
                     .is_none()
             })
             .unwrap();
@@ -477,7 +502,7 @@ mod tests {
         assert_eq!(document.text, ["b", "c"]);
         let one_less = Document::read(THREE_VALUES, MemoryBudget::new(Some(needed - 1))).unwrap();
         assert_eq!(
-            one_less.budget_error,
+            one_less.stop,
             Some(Stop::MemoryBudget(format!(
                 "parsed XML exceeds the {} byte body memory budget",
                 needed - 1
@@ -565,10 +590,10 @@ mod tests {
     }
 
     #[test]
-    fn a_document_refused_for_an_entity_leaves_the_collection_as_it_was() {
+    fn a_document_refused_past_a_bad_reference_leaves_the_collection_as_it_was() {
         for body in [
-            &b"<r a=\"1\"><i b=\"2\">x</i>&p;</r>"[..],
-            b"<r a=\"1\"><i b=\"&p;\"/></r>",
+            &b"<r a=\"1\"><i b=\"2\">x</i>&p;</x>"[..],
+            b"<r a=\"1\"><i b=\"&p;\"/><1/></r>",
             b"<r a=\"1\">x<!DOCTYPE r SYSTEM \"http://x/\"></r>",
         ] {
             let mut map = collection();
@@ -638,7 +663,7 @@ mod tests {
         let body = format!("<r>{filler}<i>x</i>{filler}</r>");
         let budget = MemoryBudget::new(Some(value_cost(1) + 4096));
         let document = Document::read(body.as_bytes(), budget).unwrap();
-        assert_eq!(document.budget_error, None);
+        assert_eq!(document.stop, None);
         assert_eq!(document.text, ["x"]);
     }
 
@@ -654,21 +679,16 @@ mod tests {
             format!("<r>{}</r>", "&amp;".repeat(200_000)),
         ] {
             let document = Document::read(body.as_bytes(), budget).unwrap();
-            assert!(document.budget_error.is_some(), "{:?}", body.get(..30));
+            assert!(document.is_memory_stopped(), "{:?}", body.get(..30));
             assert!(document.text.is_empty() && document.attribute_values.is_empty());
         }
 
         // Siblings at the same depth hold the stack once.
         let siblings = format!("<r>{}</r>", "<a/>".repeat(50_000));
-        assert_eq!(Document::read(siblings.as_bytes(), budget).unwrap().budget_error, None);
+        assert_eq!(Document::read(siblings.as_bytes(), budget).unwrap().stop, None);
         // Nesting holds it per level.
         let nested = format!("<r>{}</r>", "<a>".repeat(50_000));
-        assert!(
-            Document::read(nested.as_bytes(), budget)
-                .unwrap()
-                .budget_error
-                .is_some()
-        );
+        assert!(Document::read(nested.as_bytes(), budget).unwrap().is_memory_stopped());
     }
 
     #[test]
@@ -796,13 +816,10 @@ mod tests {
                 "{}",
                 String::from_utf8_lossy(body)
             );
-            // Without a cut the document ends in the reference, which is an error.
-            assert_eq!(
-                parse(body).unwrap_err(),
-                "XML syntax error on line 1: unexpected EOF",
-                "{}",
-                String::from_utf8_lossy(body)
-            );
+            // Without a cut the reference is an error, and the text is the same.
+            let whole = parse(body).unwrap();
+            assert!(matches!(whole.stop, Some(Stop::BadReference(_))), "{body:?}");
+            assert_eq!(whole.text, document.text, "{}", String::from_utf8_lossy(body));
         }
     }
 
@@ -866,7 +883,6 @@ mod tests {
         for (body, message) in [
             (&b"<r>x\0 &am"[..], "illegal character code U+0000"),
             (b"<r>x\x01 &", "illegal character code U+0001"),
-            (b"<r>x &#3; &am", "illegal character code U+0003"),
             (b"<r a=\"x\x01 &am", "illegal character code U+0001"),
             (b"<r>x \xff &am", "invalid UTF-8"),
             (b"<r>PWNEDxxxx&\xef\xbf\xbe", "illegal character code U+FFFE"),
@@ -969,7 +985,6 @@ mod tests {
                 "DOCTYPE with more than its root name is not accepted",
             ),
             (b"<!DOCTYPE a e", "DOCTYPE with more than its root name is not accepted"),
-            (b"<r>&p; <!-- x", "invalid character entity &p;"),
             (b"<r>\0<!-- x", "illegal character code U+0000"),
             (b"<r $ a", "expected attribute name in element"),
             (b"<r a=\"1\" $ b", "expected attribute name in element"),
@@ -1210,8 +1225,8 @@ mod tests {
     #[test]
     fn a_document_the_input_ends_in_a_token_of_is_an_error() {
         // The token is lost with what it read, where a backend's parser in recover mode keeps the attributes of
-        // the tag and the text before the reference, or reads past what this one skips.
-        for body in ENDS_IN_A_TOKEN {
+        // the tag, or reads past what this one skips. A reference in text is kept as written (the test above).
+        for body in ENDS_IN_A_TOKEN.iter().filter(|body| !body.starts_with(b"<r>x &")) {
             let expected = if body.ends_with(b"[y") {
                 "XML syntax error on line 1: unexpected EOF in CDATA section"
             } else {
@@ -1219,10 +1234,14 @@ mod tests {
             };
             assert_eq!(parse(body).unwrap_err(), expected, "{}", String::from_utf8_lossy(body));
         }
-        // One it ends in an element of, between tokens, keeps what it read, as in Go. One a body limit cut in a token
-        // is accepted too, with what the token had read (the tests above), but for a CDATA section, a UTF-8
+        // One it ends in an element of, between tokens, is an error that keeps what it read. One a body limit cut in a
+        // token is accepted too, with what the token had read (the tests above), but for a CDATA section, a UTF-8
         // character of text or of a value, and one of a reference name, which are errors.
-        assert_eq!(parse(b"<r a=\"x\"><i>y").unwrap().text, ["y"]);
+        let document = parse(b"<r a=\"x\"><i>y").unwrap();
+        assert_eq!(
+            (document.stop, document.text),
+            (Some(Stop::NotDocument), vec!["y".to_owned()])
+        );
         for body in ENDS_IN_A_TOKEN {
             let mut map = collection();
             let cut = parse_into(body, MemoryBudget::default(), LIMIT, true, &mut map);
@@ -1265,7 +1284,7 @@ mod tests {
         let body = declaration("version");
         let content = body.len() - "<?xml ".len() - "<r/>".len();
         let tight = MemoryBudget::new(Some(35 + content + 32 + 100));
-        assert!(Document::read(body.as_bytes(), tight).unwrap().budget_error.is_some());
+        assert!(Document::read(body.as_bytes(), tight).unwrap().is_memory_stopped());
         let roomy = MemoryBudget::new(Some(35 + content + 32 + 4_000));
         assert!(
             Document::read(body.as_bytes(), roomy).is_err(),
@@ -1413,8 +1432,8 @@ mod tests {
         // A budget that has no room for the text beside its pieces stops the parse.
         let large = format!("<a>x<!---->{}</a>", "y".repeat(100_000));
         let read = |budget| Document::read(large.as_bytes(), MemoryBudget::new(Some(budget))).unwrap();
-        assert!(read(150_000).budget_error.is_some());
-        assert_eq!(read(250_000).budget_error, None);
+        assert!(read(150_000).is_memory_stopped());
+        assert_eq!(read(250_000).stop, None);
     }
 
     #[test]
@@ -1472,10 +1491,10 @@ mod tests {
         // do not fit 3 MiB however the first attribute gave its own buffers back.
         let body = format!("<{} a=\"x\" b=\"{}\"/>", "n".repeat(1 << 20), "v".repeat(5 << 19));
         let document = Document::read(body.as_bytes(), MemoryBudget::new(Some(3 << 20))).unwrap();
-        assert!(document.budget_error.is_some());
+        assert!(document.is_memory_stopped());
         // A budget for all three admits it.
         let document = Document::read(body.as_bytes(), MemoryBudget::new(Some(9 << 20))).unwrap();
-        assert_eq!(document.budget_error, None);
+        assert_eq!(document.stop, None);
         assert_eq!(document.attribute_values.len(), 2);
     }
 
@@ -1489,12 +1508,12 @@ mod tests {
             format!("<{}:{}/>", "p".repeat(60_000), "q".repeat(60_000)),
         ] {
             let document = Document::read(body.as_bytes(), budget).unwrap();
-            assert!(document.budget_error.is_some(), "{:?}", body.get(..20));
+            assert!(document.is_memory_stopped(), "{:?}", body.get(..20));
         }
         // An instruction that fits is skipped, and a name is charged once for its read and once more
         // for the two halves it splits into, not twice for the read.
         let fits = Document::read(b"<?pi data?><p:q a=\"1\">x</p:q>", MemoryBudget::new(Some(4096))).unwrap();
-        assert_eq!(fits.budget_error, None);
+        assert_eq!(fits.stop, None);
         assert_eq!(fits.text, ["x"]);
     }
 
@@ -1541,12 +1560,101 @@ mod tests {
     }
 
     #[test]
-    fn predefined_html_numeric_and_unterminated_references_decode() {
-        let document = parse(b"<r a=\"&amp;&nbsp;&#x41;&unterminated x\">&amp;&nbsp;&#x41;&unterminated</r>").unwrap();
-        assert_eq!(document.attribute_values, ["&\u{a0}A&unterminated x"]);
-        assert_eq!(document.text, ["&\u{a0}A&unterminated"]);
-        // Not a name, so not a reference either.
-        assert_eq!(parse(b"<r>&; & &1;</r>").unwrap().text, ["&; & &1;"]);
+    fn predefined_and_character_references_decode_and_any_other_ampersand_is_an_error_kept_as_written() {
+        let references = "&lt;&gt;&amp;&apos;&quot;&#65;&#x41;&#x1F600;";
+        let document = parse(format!("<r a=\"{references}\">{references}</r>").as_bytes()).unwrap();
+        assert_eq!(document.stop, None);
+        assert_eq!(document.attribute_values, ["<>&'\"AA\u{1F600}"]);
+        assert_eq!(document.text, document.attribute_values);
+        // An `&` is only text in a CDATA section, a comment and an instruction.
+        let document = parse(b"<r><!-- &p; --><?p &p;?><![CDATA[&p; & &nbsp;]]></r>").unwrap();
+        assert_eq!((document.stop, document.text), (None, vec!["&p; & &nbsp;".to_owned()]));
+        for reference in [
+            "&nbsp;",
+            "&zwj;",
+            "&LT;",
+            "&",
+            "&;",
+            "& ",
+            "&lt",
+            "&lt b;",
+            "&foo bar",
+            "&1a;",
+            "&#;",
+            "&#x;",
+            "&#xZZ;",
+            "&#X41;",
+            "&#+65;",
+            "&#65",
+            "&#0;",
+            "&#3;",
+            "&#xFFFE;",
+            "&#xD800;",
+            "&#x110000;",
+            "&#99999999999;",
+        ] {
+            for body in [
+                format!("<r>/etc/pas{reference}swd</r>"),
+                format!("<r a=\"/etc/pas{reference}swd\"/>"),
+            ] {
+                assert_eq!(verdict(&body), Some((200_002, 400)), "{body}");
+                let document = parse(body.as_bytes()).unwrap();
+                assert!(matches!(document.stop, Some(Stop::BadReference(_))), "{body}");
+                let values = [document.attribute_values, document.text].concat();
+                assert_eq!(values, [format!("/etc/pas{reference}swd")], "{body}");
+            }
+        }
+        // One the body ends in is no other.
+        for reference in ["&", "&am", "&amp", "&#", "&#x4", "&#xZ", "&foo#"] {
+            let document = parse(format!("<r a=\"b\"><i>c</i></r>{reference}").as_bytes()).unwrap();
+            assert!(matches!(document.stop, Some(Stop::BadReference(_))), "{reference}");
+            assert_eq!(document.attribute_values, ["b"], "{reference}");
+            assert_eq!(document.text, ["c", reference], "{reference}");
+        }
+        // Without a rule on the error, the rules inspect what comes before and after it.
+        let document = parse(b"<r><a>before</a><b x=\"in & it\">AT&T</b><c>&x;</c><d>after</d></r>").unwrap();
+        assert_eq!(document.attribute_values, ["in & it"]);
+        assert_eq!(document.text, ["before", "AT&T", "&x;", "after"]);
+        let message = "XML syntax error on line 1: invalid character entity & (no semicolon)";
+        assert_eq!(document.stop, Some(Stop::BadReference(message.to_owned())));
+        // A body limit's cut in a later token does not hide it either.
+        let mut map = collection();
+        let stop = parse_into(b"<r>AT& T<!-- x", MemoryBudget::default(), LIMIT, true, &mut map);
+        assert_eq!(
+            (stop, map.value_count()),
+            (Ok(Some(Stop::BadReference(message.to_owned()))), 1)
+        );
+    }
+
+    #[test]
+    fn a_body_that_is_not_one_complete_document_is_an_error_and_keeps_its_values() {
+        for (body, values, whole, cut) in [
+            (&b"<a>1</a>"[..], 1, true, true),
+            (b"\xef\xbb\xbf\n<!-- c --> <a>1</a> <?p?>\n", 2, true, true),
+            // Its end, or its root element, is missing. A body limit may have cut it off.
+            (b"<a><b>1</b>", 1, false, true),
+            (b"<a><b>1</b>2", 3, false, true),
+            (b"<a>", 0, false, true),
+            (b"<!-- c -->", 0, false, true),
+            // Text outside the root element, which no cut explains.
+            (b"hello", 1, false, false),
+            (b"x<a>1</a>", 2, false, false),
+            (b"<a>1</a>x", 2, false, false),
+            (b"\xc2\xa0<a>1</a>", 1, false, false),
+            // A second root element.
+            (b"<a>1</a><b>2</b>", 2, false, false),
+            (b"<a/><a/>", 0, false, false),
+            (b"<a/><b>", 0, false, false),
+        ] {
+            for (truncated, accepted) in [(false, whole), (true, cut)] {
+                let mut map = collection();
+                let stop = parse_into(body, MemoryBudget::default(), LIMIT, truncated, &mut map);
+                let expected = if accepted { None } else { Some(Stop::NotDocument) };
+                let body = String::from_utf8_lossy(body);
+                assert_eq!((stop, map.value_count()), (Ok(expected), values), "{body}: {truncated}");
+            }
+        }
+        assert_eq!(verdict("hello"), Some((200_002, 400)));
     }
 
     #[test]
@@ -1557,9 +1665,10 @@ mod tests {
             b"<r>x &p; y</r>",
             b"<r a=\"1&p;2\"/>",
         ] {
+            let message = "XML syntax error on line 1: invalid character entity &p;".to_owned();
             assert_eq!(
-                parse(body).unwrap_err(),
-                "XML syntax error on line 1: invalid character entity &p;",
+                parse(body).unwrap().stop,
+                Some(Stop::BadReference(message)),
                 "{}",
                 String::from_utf8_lossy(body)
             );
@@ -1571,17 +1680,21 @@ mod tests {
             ("<r a=\"&\u{10000};\"/>", "\u{10000}"),
             ("<r>&\u{a0};</r>", "\u{a0}"),
         ] {
+            let message = format!("XML syntax error on line 1: invalid character entity &{name};");
             assert_eq!(
-                parse(body.as_bytes()).unwrap_err(),
-                format!("XML syntax error on line 1: invalid character entity &{name};"),
+                parse(body.as_bytes()).unwrap().stop,
+                Some(Stop::BadReference(message)),
                 "{body}"
             );
         }
         // A long name is quoted whole without a budget, and as an excerpt under one.
         let long = format!("<r>&{};</r>", "n".repeat(100_000));
-        assert!(parse(long.as_bytes()).unwrap_err().len() > 100_000);
-        let budgeted = Document::read(long.as_bytes(), MemoryBudget::new(Some(1 << 20))).unwrap_err();
-        assert!(budgeted.to_string().len() < 1_000, "{budgeted}");
+        let message_len = |memory| match Document::read(long.as_bytes(), memory).unwrap().stop {
+            Some(Stop::BadReference(message)) => message.len(),
+            _ => 0,
+        };
+        assert!(message_len(MemoryBudget::default()) > 100_000);
+        assert!((1..1_000).contains(&message_len(MemoryBudget::new(Some(1 << 20)))));
     }
 
     /// Parses `body` at every budget below 16,384 bytes and checks that it is a memory stop up to some budget and the
@@ -1593,6 +1706,10 @@ mod tests {
         for budget in 0..16_384 {
             let mut map = collection();
             match parse_into(body.as_bytes(), MemoryBudget::new(Some(budget)), LIMIT, false, &mut map) {
+                Ok(Some(Stop::BadReference(message))) => {
+                    assert_eq!(message, detailed, "{body}: {budget}");
+                    first_error.get_or_insert(budget);
+                },
                 Ok(stop) => {
                     assert!(
                         matches!(stop, Some(Stop::MemoryBudget(_))),
@@ -1618,7 +1735,14 @@ mod tests {
             "{body}: no gap between the stops and the errors"
         );
         // And the same message without a budget.
-        assert_eq!(parse(body.as_bytes()).unwrap_err(), detailed, "{body}");
+        let message = match parse(body.as_bytes()) {
+            Ok(document) => match document.stop {
+                Some(Stop::BadReference(message)) => message,
+                stop => format!("{stop:?}"),
+            },
+            Err(message) => message,
+        };
+        assert_eq!(message, detailed, "{body}");
     }
 
     #[test]

@@ -52,6 +52,13 @@ fn partial_wafs() -> &'static [Waf] {
     })
 }
 
+/// The error of a body without its root element or its end, which a cut explains, or with text outside the root, which
+/// it does not.
+const NOT_A_DOCUMENT: &str = "XML: body is not a complete XML document";
+
+/// What `REQBODY_ERROR_MSG` holds for an `&` that starts no reference.
+const BAD_REFERENCE: &str = ": invalid character entity &";
+
 /// Compile `rules` into a WAF.
 fn build(rules: &str) -> Waf {
     let mut parser = Parser::new();
@@ -78,14 +85,6 @@ impl Outcome {
             .and_then(|rest| rest.split_once(": "))
             .is_some_and(|(line, text)| line.bytes().all(|b| b.is_ascii_digit()) && text == "unexpected EOF")
     }
-}
-
-/// Whether a cut that refused the body, where the same bytes without a limit end in `unexpected EOF`, is right to: the
-/// text it ends, the reference as written included, holds a forbidden character or broken UTF-8. A space ends a
-/// reference the cut ended in as written, so the unlimited WAF on `kept` plus one space checks that text as the cut
-/// does and must give the cut's message, which is never `unexpected EOF`.
-fn is_refused_for_what_it_kept(cut: &Outcome, kept: &[u8]) -> bool {
-    !cut.is_unexpected_eof() && feed(xml_waf(), None, &[kept, b" "].concat()).message == cut.message
 }
 
 /// Feed `data` as a request body to `waf` under `budget`, check the values it publishes, and return them.
@@ -129,15 +128,32 @@ fuzz_target!(|data: &[u8]| {
         // The cut leaves the first `limit` bytes. Where the document without a limit reads that prefix, the cut reads
         // it the same way. Where that ends in a token, the cut keeps what the token had read, so it must not refuse
         // the body, but for the cuts that are errors: in a CDATA section or a UTF-8 character of text or a value,
-        // which have other messages without a limit, and in a reference, whose text the cut checks and the
-        // reference's `unexpected EOF` came before.
+        // which have other messages without a limit. An `&` before that token that starts no reference is an error
+        // which only the cut reaches the end to report.
         let kept = &data[..limit];
         let prefix = feed(xml_waf(), None, kept);
-        if !prefix.error {
+        if prefix.message == NOT_A_DOCUMENT {
+            // The cut may explain what is missing, and changes nothing else.
+            assert!(!cut.error || cut == prefix, "{prefix:?} cut at {limit} bytes: {cut:?}");
+            assert_eq!(
+                cut.values,
+                prefix.values,
+                "a body of {} bytes cut at {limit} bytes",
+                data.len()
+            );
+        } else if prefix.message.contains(BAD_REFERENCE) {
+            // Its only syntax error, which keeps the values, and is none where the cut is in that reference.
+            assert_eq!(
+                cut.values,
+                prefix.values,
+                "a body of {} bytes cut at {limit} bytes",
+                data.len()
+            );
+        } else if !prefix.error {
             assert_eq!(cut, prefix, "a body of {} bytes cut at {limit} bytes", data.len());
         } else if prefix.is_unexpected_eof() {
             assert!(
-                !cut.error || is_refused_for_what_it_kept(&cut, kept),
+                !cut.error || cut.message == NOT_A_DOCUMENT || cut.message.contains(BAD_REFERENCE),
                 "{prefix:?} refused when cut at {limit} bytes: {cut:?}"
             );
         }

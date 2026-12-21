@@ -270,11 +270,12 @@ impl Transaction {
                         self.arguments_limit_reached.set("1");
                         (Some(message), false)
                     },
+                    Ok(Some(xml::Stop::NotDocument)) => (Some("body is not a complete XML document".to_owned()), false),
                     // Go stores the processor's own error unchanged, which for XML is
                     // `encoding/xml`'s `XML syntax error on line N: ...`
                     // (`internal/corazawaf/transaction.go:1780-1786`, v3.8.1). Its text quotes the document, so it
                     // says nothing about the budget.
-                    Err(message) => (Some(message), false),
+                    Err(message) | Ok(Some(xml::Stop::BadReference(message))) => (Some(message), false),
                 };
                 if let Some(message) = error {
                     self.report_body_error(true, "XML", message, budget_stopped);

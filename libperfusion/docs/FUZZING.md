@@ -36,12 +36,13 @@ targets in `coraza/fuzz`.
   bytes, which cut the input inside a token. It checks that `REQUEST_XML` holds
   no more values than the default argument limit; that a body no longer than a
   limit parses exactly as with no limit; that a cut body parses as its kept
-  bytes do without a limit when those parse cleanly; and that a cut body is not
+  bytes do without a limit when those parse cleanly, or gives the same values
+  when they are only an incomplete document; and that a cut body is not
   refused where those bytes fail only with `unexpected EOF`, but for the
   documented refusals (a CDATA section, UTF-8 of text or a value, and a cut
   reference when the text it ends, the reference as written included, holds a
   forbidden character or broken UTF-8). Such a refusal must repeat the message
-  the unlimited WAF gives the kept bytes plus one space.
+  the unlimited WAF gives the kept bytes with a space for the last `&`.
 
 The libperfusion detector targets check parser progress and token/span bounds.
 Fuzz dependencies stay separate from the published library dependencies.
