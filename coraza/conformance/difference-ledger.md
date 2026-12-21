@@ -329,6 +329,15 @@ adding them requires a shared-corpus fixture first.
   whole document. A comment, instruction or directive
   publishes nothing, cut or whole, and neither does a bare attribute name or an
   element name the cut ended in (`coraza/src/body_processors/xml/mod.rs`).
+- Joined XML text. Text cut by markup is published in its pieces and joined
+  (`coraza/src/body_processors/xml/joined.rs`). Go v3.8.1 publishes only the
+  pieces, trimmed; v3.9.0 also publishes an element's own text and its parts joined, and text
+  with its leading line break. This engine also publishes all the text of the
+  outermost element that has text of its own, where its children's text or blanks
+  change it (`<a>/etc/<b>pass</b>wd</a>`, `<a>union<b> </b>select</a>`), joins own
+  text cut where a blank is (`union <x/>select`), and shortens the blanks where
+  markup cuts a text to a line break with a tab and a space at most on each side
+  of it, or to a tab and a space at most.
 - XML value count. Go Coraza publishes every XML attribute and text value; this
   engine stops at `SecArgumentsLimit` values, keeps those, and sets
   `ARGUMENTS_LIMIT_REACHED` and `REQBODY_ERROR`. The values committed before the

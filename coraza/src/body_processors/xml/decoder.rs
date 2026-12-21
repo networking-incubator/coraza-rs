@@ -154,7 +154,7 @@ pub(super) struct Decoder<'a> {
     open_charged: usize,
     /// Scratch bytes charged against `memory` since the token began, given back when it ends
     scratch: usize,
-    /// Attribute values the start tag being read has handed over, which it takes back if it does not complete
+    /// Attribute values the last start tag read has handed over, which it takes back if it is not opened
     tag_attributes: usize,
     /// Whether an element has started, after which no directive is accepted
     past_prolog: bool,
@@ -241,19 +241,20 @@ impl<'a> Decoder<'a> {
         self.memory.is_limited()
     }
 
-    /// What storing `value` takes, asked only when there is a budget to charge it to: what `cost` says for its length,
-    /// and the buffer it was read into, which is held beside the copy of its length the collection trims it to.
-    pub(super) fn cost(&self, value: &String, cost: impl FnOnce(usize) -> Growth) -> Growth {
+    /// What storing a value of `len` bytes takes, asked only when there is a budget to charge it to: what `cost` says
+    /// for its length, and the buffer of `capacity` it was read into, which is held beside the copy of its length the
+    /// collection trims it to.
+    pub(super) fn cost(&self, len: usize, capacity: usize, cost: impl FnOnce(usize) -> Growth) -> Growth {
         if !self.is_limited() {
             return Growth::default();
         }
-        let read_into = allocation_bytes(value.capacity());
-        let read_into = if read_into > allocation_bytes(value.len()) {
+        let read_into = allocation_bytes(capacity);
+        let read_into = if read_into > allocation_bytes(len) {
             read_into
         } else {
             0
         };
-        cost(value.len()).plus(Growth {
+        cost(len).plus(Growth {
             grown: read_into,
             freed: read_into,
         })
@@ -372,8 +373,6 @@ impl<'a> Decoder<'a> {
                     name: name.clone(),
                     auto_close,
                 });
-                // Only a start tag admitted to the stack owns its attributes.
-                self.tag_attributes = 0;
                 Token::Start { name }
             },
             Token::End(name) => Token::End(self.pop_element(name)?),
@@ -418,6 +417,8 @@ impl<'a> Decoder<'a> {
 
     /// The next token as written (Go's `rawToken`), or `None` at the end of the input.
     fn raw_token(&mut self, sink: &mut dyn super::Sink) -> Result<Option<Token>, DecodeError> {
+        // A start tag that a token follows was opened, and keeps its attributes.
+        self.tag_attributes = 0;
         if let Some(name) = self.pending_end.take() {
             // The name is a token now, which holds it until the token ends and gives its scratch back.
             self.scratch = self.scratch.saturating_add(std::mem::take(&mut self.pending_charged));
@@ -711,7 +712,6 @@ impl<'a> Decoder<'a> {
         let name = self
             .nsname()?
             .ok_or_else(|| self.syntax_error("expected element name after <"))?;
-        self.tag_attributes = 0;
         loop {
             self.space();
             match self.mustgetc()? {
@@ -741,7 +741,7 @@ impl<'a> Decoder<'a> {
             };
             self.release_scratch_to(mark);
             self.admit(sink.value_count())?;
-            let cost = self.cost(&value, |len| sink.attribute_cost(len));
+            let cost = self.cost(value.len(), value.capacity(), |len| sink.attribute_cost(len));
             self.reserve(cost.grown)?;
             self.tag_attributes = self.tag_attributes.saturating_add(1);
             sink.attribute(value);
@@ -750,8 +750,8 @@ impl<'a> Decoder<'a> {
         Ok(Token::Start { name })
     }
 
-    /// How many attribute values the start tag the input, the budget or the limit ended in had handed over before it
-    /// ended.
+    /// How many attribute values the start tag that the input, the budget or the limit ended in, or the one read last,
+    /// had handed over.
     pub(super) const fn unfinished_attributes(&self) -> usize {
         self.tag_attributes
     }

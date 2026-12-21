@@ -338,7 +338,7 @@ const MIB: usize = 1024 * 1024;
 
 /// Bodies that amplify, with the most their peak may be as a multiple of the body, without and with the allocator's
 /// chunks. The JSON one is over Go's raw budget and refused; an XML document under the raised limit never is.
-fn amplifying_cases() -> [(Case, usize, usize); 4] {
+fn amplifying_cases() -> [(Case, usize, usize); 5] {
     [
         (
             case(
@@ -369,6 +369,17 @@ fn amplifying_cases() -> [(Case, usize, usize); 4] {
             ),
             XML_ONE_PER_TWO_BYTES_PEAK_FACTOR,
             XML_ONE_PER_TWO_BYTES_CHUNK_FACTOR,
+        ),
+        // Blanks that no text follows cost nothing beside the engine's copy of the body.
+        (
+            case(
+                "xml, blanks in and between elements",
+                "xml",
+                XML_LIMIT,
+                repeated(b"<r>", b"<a> </a> ", 2 * MIB, b"</r>"),
+            ),
+            2,
+            2,
         ),
         (
             case(
@@ -501,6 +512,21 @@ fn budgeted_cases() -> Vec<Case> {
         xml("xml, nested elements", repeated(b"<r>", b"<a>", BIG, b"</r>")),
         xml("xml, one text node", repeated(b"<r>", b"x", BIG, b"</r>")),
         xml("xml, one escaped text node", repeated(b"<r>", b"&amp;", BIG, b"</r>")),
+        xml(
+            "xml, one text cut by comments",
+            repeated(b"<r>", b"x<!---->", BIG, b"</r>"),
+        ),
+        xml(
+            "xml, mixed elements",
+            repeated(b"<r>", b"<a>x<b>y</b></a>", BIG, b"</r>"),
+        ),
+        // The pieces fit the budget, and their joined text does not.
+        xml(
+            "xml, two long pieces of one text",
+            ["<r>", &"x".repeat(3 * MIB), "<!---->", &"y".repeat(3 * MIB), "</r>"]
+                .concat()
+                .into_bytes(),
+        ),
         xml("xml, one element name", repeated(b"<", b"x", BIG, b">")),
         xml("xml, one attribute value", repeated(b"<r a=\"", b"x", BIG, b"\"/>")),
         xml(
@@ -633,6 +659,43 @@ fn admitted_cases() -> Vec<Case> {
             "xml",
             XML_LIMIT,
             format!("<r>{}</r>", "<i>1</i>".repeat(513)).into_bytes(),
+        ),
+        // Joined text is made from the pieces the collection holds, whose sizes and number it depends on.
+        case(
+            "xml, long pieces of text",
+            "xml",
+            XML_LIMIT,
+            format!("<r><a>{0}</a><b>{0}</b></r>", "x".repeat(MIB / 2)).into_bytes(),
+        ),
+        case(
+            "xml, one text cut by comments",
+            "xml",
+            XML_LIMIT,
+            repeated(b"<r>", b"x<!---->", 60_000, b"</r>"),
+        ),
+        case(
+            "xml, text joined in many elements",
+            "xml",
+            XML_LIMIT,
+            repeated(b"<r>", b"<a>\n1<!---->2 </a>", 60_000, b"</r>"),
+        ),
+        case(
+            "xml, mixed elements",
+            "xml",
+            XML_LIMIT,
+            format!("<r>{}</r>", format!("<a>{0}<b>{0}</b></a>", "x".repeat(500)).repeat(200)).into_bytes(),
+        ),
+        case(
+            "xml, nested mixed elements",
+            "xml",
+            XML_LIMIT,
+            format!("{}{}", "<a>x<b/>".repeat(1000), "y</a>".repeat(1000)).into_bytes(),
+        ),
+        case(
+            "xml, blanks in and between elements",
+            "xml",
+            XML_LIMIT,
+            repeated(b"<r>1", b"<a> </a> ", 60_000, b"</r>"),
         ),
         // The shape that reached 95 MB of peak and 72 MB retained at 400 KB with a raised argument limit and no
         // budget.

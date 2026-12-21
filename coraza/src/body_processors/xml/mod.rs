@@ -24,9 +24,11 @@
 //! limit cut it there, and values past the argument limit.
 
 mod decoder;
+mod joined;
 mod tables;
 
-use decoder::{Decoder, Token};
+use decoder::{DecodeError, Decoder, Token};
+use joined::Joined;
 
 use crate::{
     body_processors::budget::{MemoryBudget, insert_growth},
@@ -58,16 +60,21 @@ const TEXT_KEY: &[u8] = b"/*";
 /// Where the parser puts the values it reads, in document order.
 trait Sink {
     /// What an attribute value of `len` bytes costs once it is stored, and while it is.
-    fn attribute_cost(&mut self, len: usize) -> Growth;
+    fn attribute_cost(&self, len: usize) -> Growth;
 
     /// What a text segment of `len` bytes costs, as for [`Sink::attribute_cost`].
-    fn text_cost(&mut self, len: usize) -> Growth;
+    fn text_cost(&self, len: usize) -> Growth;
 
     /// An attribute value.
     fn attribute(&mut self, value: String);
 
-    /// A non-empty text segment, trimmed.
-    fn text(&mut self, value: String);
+    /// A text value: a trimmed piece, or pieces joined.
+    fn text(&mut self, value: Vec<u8>);
+
+    /// The text values of this parse by number.
+    fn texts<'s>(&'s self) -> impl Clone + Fn(usize) -> &'s [u8]
+    where
+        Self: Sized;
 
     /// Takes back the last `count` attribute values, which belonged to a start tag the input, the budget or the limit
     /// ended in.
@@ -114,11 +121,11 @@ impl<'a> CollectionSink<'a> {
 }
 
 impl Sink for CollectionSink<'_> {
-    fn attribute_cost(&mut self, len: usize) -> Growth {
+    fn attribute_cost(&self, len: usize) -> Growth {
         insert_growth(&[&*self.map], ATTRIBUTE_KEY, len)
     }
 
-    fn text_cost(&mut self, len: usize) -> Growth {
+    fn text_cost(&self, len: usize) -> Growth {
         insert_growth(&[&*self.map], TEXT_KEY, len)
     }
 
@@ -127,8 +134,13 @@ impl Sink for CollectionSink<'_> {
         self.attributes_added = self.attributes_added.saturating_add(1);
     }
 
-    fn text(&mut self, value: String) {
-        self.map.add_owned(TEXT_KEY, value.into_bytes());
+    fn text(&mut self, value: Vec<u8>) {
+        self.map.add_owned(TEXT_KEY, value);
+    }
+
+    fn texts<'s>(&'s self) -> impl Clone + Fn(usize) -> &'s [u8] {
+        let values = self.map.indexed_values(TEXT_KEY);
+        move |index| values(self.text_before.saturating_add(index)).unwrap_or_default()
     }
 
     fn discard_attributes(&mut self, count: usize) {
@@ -142,16 +154,6 @@ impl Sink for CollectionSink<'_> {
     fn value_count(&self) -> usize {
         self.map.value_count()
     }
-}
-
-/// `text` without the whitespace around it, in the buffer it came in.
-fn trimmed(mut text: String) -> String {
-    text.truncate(text.trim_end().len());
-    let leading = text.len().saturating_sub(text.trim_start().len());
-    if leading > 0 {
-        text.drain(..leading);
-    }
-    text
 }
 
 /// Why a parse ended before the document did. The values read before that point stay in the collection.
@@ -204,26 +206,34 @@ fn read(
     limit: usize,
     truncated: bool,
     sink: &mut impl Sink,
-) -> Result<Option<Stop>, decoder::DecodeError> {
+) -> Result<Option<Stop>, DecodeError> {
     let mut decoder = Decoder::new(xml, memory, limit, truncated);
+    let stop = match read_tokens(&mut decoder, truncated, sink) {
+        Ok(()) => return Ok(None),
+        Err(error @ DecodeError::MemoryBudget { .. }) => Stop::MemoryBudget(error.to_string()),
+        Err(error @ DecodeError::ArgumentLimit { .. }) => Stop::ArgumentLimit(error.to_string()),
+        Err(error) => return Err(error),
+    };
+    Ok(Some(stop))
+}
+
+/// [`read`] until the document or what the budget or the limit admits of it ends.
+fn read_tokens(decoder: &mut Decoder<'_>, truncated: bool, sink: &mut impl Sink) -> Result<(), DecodeError> {
+    let mut joined = Joined::default();
     loop {
         match decoder.token(sink) {
-            Ok(Some(Token::CharData(text))) => {
-                let text = trimmed(text);
-                if !text.is_empty() {
-                    if let Err(error) = decoder.admit(sink.value_count()) {
-                        return Ok(Some(Stop::ArgumentLimit(error.to_string())));
-                    }
-                    let cost = decoder.cost(&text, |len| sink.text_cost(len));
-                    if let Err(error) = decoder.reserve(cost.grown) {
-                        return Ok(Some(Stop::MemoryBudget(error.to_string())));
-                    }
-                    sink.text(text);
-                    decoder.release(cost.freed);
-                }
+            Ok(Some(Token::CharData(text))) => joined.text(text, decoder, sink)?,
+            // A start tag that the budget or the limit ended in, or that the budget has no room to open, gives nothing:
+            // here and below, the attributes it had handed over are taken back.
+            Ok(Some(Token::Start { .. })) => {
+                joined.node(decoder, sink)?;
+                joined
+                    .start(decoder)
+                    .inspect_err(|_| sink.discard_attributes(decoder.unfinished_attributes()))?;
             },
-            Ok(Some(Token::Start { .. } | Token::End(_) | Token::Other)) => {},
-            Ok(None) => return Ok(None),
+            Ok(Some(Token::End(_))) => joined.end(decoder, sink)?,
+            Ok(Some(Token::Other)) => {},
+            Ok(None) => break,
             // Between tokens, with elements open, the input ends as Go reads it. Within a token it is a syntax
             // error, as a backend's parser in recover mode keeps what the token had read, or reads on past what
             // this one skips. A body limit's cut (Go's `ProcessPartial`) ends a token the same way, and what the
@@ -234,20 +244,17 @@ fn read(
             // below, never reaching this arm: in a CDATA section and in a UTF-8 character of text or of a quoted
             // value, as in Go, and in a reference when the text it ends, the reference as written included, holds a
             // forbidden character or broken UTF-8, where Go accepts and drops the text and this engine fails closed.
-            Err(decoder::DecodeError::UnexpectedEof { in_token, .. }) if truncated || !in_token => return Ok(None),
-            Err(error @ decoder::DecodeError::MemoryBudget { .. }) => {
-                // A start tag the budget ended in was never returned, so the attributes it had read are taken back.
+            Err(DecodeError::UnexpectedEof { in_token, .. }) if truncated || !in_token => break,
+            Err(error) => {
                 sink.discard_attributes(decoder.unfinished_attributes());
-                return Ok(Some(Stop::MemoryBudget(error.to_string())));
+                return Err(error);
             },
-            Err(error @ decoder::DecodeError::ArgumentLimit { .. }) => {
-                // And those of one the limit ended in.
-                sink.discard_attributes(decoder.unfinished_attributes());
-                return Ok(Some(Stop::ArgumentLimit(error.to_string())));
-            },
-            Err(error) => return Err(error),
         }
     }
+    while joined.is_open() {
+        joined.end(decoder, sink)?;
+    }
+    joined.finish(decoder, sink)
 }
 
 /// XML attributes and text as the tests below compare them.
@@ -264,14 +271,14 @@ struct Document {
 
 #[cfg(test)]
 impl Sink for Document {
-    fn attribute_cost(&mut self, len: usize) -> Growth {
+    fn attribute_cost(&self, len: usize) -> Growth {
         Growth {
             grown: value_cost(len),
             freed: 0,
         }
     }
 
-    fn text_cost(&mut self, len: usize) -> Growth {
+    fn text_cost(&self, len: usize) -> Growth {
         self.attribute_cost(len)
     }
 
@@ -279,8 +286,12 @@ impl Sink for Document {
         self.attribute_values.push(value);
     }
 
-    fn text(&mut self, value: String) {
-        self.text.push(value);
+    fn text(&mut self, value: Vec<u8>) {
+        self.text.push(String::from_utf8_lossy(&value).into_owned());
+    }
+
+    fn texts<'s>(&'s self) -> impl Clone + Fn(usize) -> &'s [u8] {
+        |index| self.text.get(index).map(String::as_bytes).unwrap_or_default()
     }
 
     fn discard_attributes(&mut self, count: usize) {
@@ -296,7 +307,7 @@ impl Sink for Document {
 #[cfg(test)]
 impl Document {
     /// Parse under `memory`, the host's budget, and no argument limit: the collection's own tests cover that.
-    fn read(xml: &[u8], memory: MemoryBudget) -> Result<Self, decoder::DecodeError> {
+    fn read(xml: &[u8], memory: MemoryBudget) -> Result<Self, DecodeError> {
         let mut document = Self::default();
         document.budget_error = read(xml, memory, usize::MAX, false, &mut document)?;
         Ok(document)
@@ -506,9 +517,11 @@ mod tests {
                 ("/*".to_owned(), "head".to_owned()),
                 ("/*".to_owned(), "b".to_owned()),
                 ("/*".to_owned(), "tail".to_owned()),
+                ("/*".to_owned(), "headtail".to_owned()),
+                ("/*".to_owned(), "headbtail".to_owned()),
             ]
         );
-        assert_eq!(map.value_count(), 5);
+        assert_eq!(map.value_count(), 7);
     }
 
     #[test]
@@ -521,7 +534,7 @@ mod tests {
         );
         let document = parse(body).unwrap();
         assert_eq!(document.attribute_values, ["1", "2"]);
-        assert_eq!(document.text, ["x", "y"]);
+        assert_eq!(document.text, ["x", "y", "x y"]);
         for budget in [1_000_000_usize, usize::MAX] {
             let mut map = collection();
             assert_eq!(
@@ -571,14 +584,7 @@ mod tests {
         let mut admitted = false;
         for budget in 0..4096 {
             let mut map = collection();
-            let stop = parse_into(
-                br#"<r a="1"></r>"#,
-                MemoryBudget::new(Some(budget)),
-                LIMIT,
-                false,
-                &mut map,
-            )
-            .unwrap();
+            let stop = parse_into(br#"<r a="1">"#, MemoryBudget::new(Some(budget)), LIMIT, true, &mut map).unwrap();
             if stop.is_none() {
                 assert_eq!(map.value_count(), 1);
                 admitted = true;
@@ -776,8 +782,8 @@ mod tests {
             (b"<r>x &#12", "x &#12"),
             (b"<r>x &zz", "x &zz"),
             (b"<r>x &amp; y &am", "x & y &am"),
-            (b"<r>x<i/>y &lt", "y &lt"),
-            (b"<r><![CDATA[c]]>x &am", "x &am"),
+            (b"<r>x<i/>y &lt", "xy &lt"),
+            (b"<r><![CDATA[c]]>x &am", "cx &am"),
         ] {
             let mut document = Document::default();
             assert_eq!(
@@ -1265,6 +1271,150 @@ mod tests {
             Document::read(body.as_bytes(), roomy).is_err(),
             "with room, the declaration is the error"
         );
+    }
+
+    #[test]
+    fn text_cut_by_markup_is_also_published_joined() {
+        for (body, text) in [
+            ("<p><c>scr<!---->ipt</c></p>", &["scr", "ipt", "script"][..]),
+            (
+                "<c>scr<![CDATA[ipt>al]]>ert</c>",
+                &["scr", "ipt>al", "ert", "script>alert"],
+            ),
+            ("<c>scr<?x?>ipt</c>", &["scr", "ipt", "script"]),
+            ("<c>scr<x/>ipt</c>", &["scr", "ipt", "script"]),
+            ("<c>union <x/>select</c>", &["union", "select", "union select"]),
+            // An application can also read the text between two child elements alone.
+            ("<c>a<x/>wg<!---->et b</c>", &["a", "wg", "et b", "wget b", "awget b"]),
+            ("<c>wg<!---->et<x/></c>", &["wg", "et", "wget"]),
+            (
+                "<c>\nwg<!---->et<x/>\nb<!---->c<x/></c>",
+                &["wg", "et", "\nwget", "b", "c", "\nbc", "\nwget\nbc", "wget\nbc"],
+            ),
+            ("<c>\n<x/>wg<!---->et</c>", &["wg", "et", "wget", "\nwget", "wget"]),
+            ("<c>\nenv<x/>a</c>", &["env", "\nenv", "a", "\nenva", "enva"]),
+            ("<c>a<x/>\nenv<x/>b</c>", &["a", "env", "\nenv", "b", "a\nenvb"]),
+            // A browser drops tabs from a URL, and not spaces.
+            ("<c>j&#9;<!---->s:</c>", &["j", "s:", "j\ts:"]),
+            ("<c>j&#9; &#9;<!---->s:</c>", &["j", "s:", "j\t s:"]),
+            ("<c>\n&#9;env</c>", &["env", "\n\tenv"]),
+            // An application reads the element's own text, or all the text in it.
+            (
+                "<c>scr<x>junk</x>ipt</c>",
+                &["scr", "junk", "ipt", "script", "scrjunkipt"],
+            ),
+            ("<a><b>/etc/</b>passwd</a>", &["/etc/", "passwd", "/etc/passwd"]),
+            (
+                "<r><a>/etc/<b><c>pass</c></b>wd</a></r>",
+                &["/etc/", "pass", "wd", "/etc/wd", "/etc/passwd"],
+            ),
+            // The text of the outermost element with text of its own holds that of the ones in it.
+            ("<a>1<b>2<c>3</c></b></a>", &["1", "2", "3", "123"]),
+            // A leading line break separates commands, so the text is also published with it.
+            ("<c>\nenv</c>", &["env", "\nenv"]),
+            ("<c>&#13;&#10;env</c>", &["env", "\r\nenv"]),
+            ("<c>\n<![CDATA[env]]></c>", &["env", "\nenv"]),
+            ("<c>app<![CDATA[\nenv]]></c>", &["app", "env", "app\nenv"]),
+            ("<c>app&#13;<!---->&#10;env</c>", &["app", "env", "app\r\nenv"]),
+            ("<c>app&#10;<!---->&#13;env</c>", &["app", "env", "app\r\nenv"]),
+            ("<c>app&#13; <!---->&#10;env</c>", &["app", "env", "app\r\nenv"]),
+            // The text stays next to the last of several.
+            ("<c>&#13;&#10;&#13;&#10;env</c>", &["env", "\r\nenv"]),
+            ("<c>app\n<!---->\n \nenv</c>", &["app", "env", "app\nenv"]),
+            // So does one before or in a child that is blank, or within the text a comment cuts.
+            ("<a>\n<b> </b>env</a>", &["env", "\nenv", "\n env"]),
+            ("<a>&#13;<b> </b>env</a>", &["env", "\renv", "\r env"]),
+            (
+                "<a>\n<b> </b>e<!-- c -->nv</a>",
+                &["e", "nv", "env", "\nenv", "env", "\n env"],
+            ),
+            ("<a><b>\n</b>env</a>", &["env", "\nenv"]),
+            ("<a> <b><c>\n</c> </b>env</a>", &["env", "\n env"]),
+            // Blanks in a child separate the text around it for an application that reads all of it.
+            ("<a>foo<b>&#10;</b>id</a>", &["foo", "id", "fooid", "foo\nid"]),
+            ("<a>foo<b>\n</b> id</a>", &["foo", "id", "foo id", "foo\n id"]),
+            (
+                "<a>foo<b>\n<c>x</c></b>id</a>",
+                &["foo", "x", "id", "fooid", "foo\nxid"],
+            ),
+            (
+                "<a>1' UNION<b> </b>SELECT 1</a>",
+                &["1' UNION", "SELECT 1", "1' UNIONSELECT 1", "1' UNION SELECT 1"],
+            ),
+            // A rule can anchor to the line break and want a blank after it, so one of each stays, however many there
+            // are.
+            ("<a>x<!---->  \n\n \t y</a>", &["x", "y", "x \n\t y"]),
+            // A line break before an element is not in its text. Mixed elements keep their order.
+            (
+                "<r>\n <a>1<b>2</b></a>\n <c>3 <d>4</d>\n </c>\n</r>",
+                &["1", "2", "3", "4", "12", "3 4"],
+            ),
+            // Nothing is added for fields, indented or not, a comment between them, or blanks.
+            ("<r><a>1</a><b> 2 </b></r>", &["1", "2"]),
+            ("<r>\n  <a>1</a>\n  <!-- c -->\n  <b>2</b>\n</r>\n", &["1", "2"]),
+            ("<r>\n <a>\n <!-- c --> \n </a>\n</r>", &[]),
+            ("<a>1<b/><c> </c></a>", &["1"]),
+            ("<a> <b> </b>1<c>\n</c>\n</a>", &["1"]),
+            (
+                "<s:Envelope>\n  <s:Body>\n    <id>1</id>\n    <x/>\n    <y>\n    </y>\n    <q>a b</q>\n  </s:Body>\n</s:Envelope>",
+                &["1", "a b"],
+            ),
+        ] {
+            assert_eq!(parse(body.as_bytes()).unwrap().text, text, "{body}");
+        }
+        assert_eq!(verdict("<a>1' UN<!---->ION SELECT 1</a>"), Some((1, 403)));
+        assert_eq!(verdict("<a>1' UN<b>IO</b>N SELECT 1</a>"), Some((1, 403)));
+    }
+
+    #[test]
+    fn joined_text_counts_against_the_argument_limit_and_does_not_grow_with_the_depth() {
+        let body = b"<a>x<!---->y</a>";
+        for (limit, stopped) in [(3, false), (2, true)] {
+            let mut map = collection();
+            let stop = parse_into(body, MemoryBudget::default(), limit, false, &mut map).unwrap();
+            assert_eq!((stop.is_some(), map.value_count()), (stopped, limit));
+        }
+        // It is made of this document's pieces when the collection held text before.
+        let mut map = collection();
+        map.add("/*", "earlier");
+        parse_into(body, MemoryBudget::default(), LIMIT, false, &mut map).unwrap();
+        assert_eq!(map.values(b"/*").last(), Some(&b"xy"[..]));
+        // The attributes of a start tag that a body limit cut stay when it is the joined text that has no room.
+        let mut map = collection();
+        let stop = parse_into(
+            b"<r>x<!-- -->y<b a=\"EVIL\"",
+            MemoryBudget::default(),
+            3,
+            true,
+            &mut map,
+        );
+        assert!(matches!(stop, Ok(Some(Stop::ArgumentLimit(_)))));
+        assert_eq!(map.first("//@*"), Some(&b"EVIL"[..]));
+        // So do those of a whole start tag.
+        let mut map = collection();
+        let stop = parse_into(
+            b"<r>x<!---->y<b a=\"EVIL\"/></r>",
+            MemoryBudget::default(),
+            3,
+            false,
+            &mut map,
+        );
+        assert!(matches!(stop, Ok(Some(Stop::ArgumentLimit(_)))));
+        assert_eq!(map.first("//@*"), Some(&b"EVIL"[..]));
+        // Each byte is in a piece, in the own text of one element and in the text of one outermost element.
+        let nested = format!(
+            "{}{}{}",
+            "<a>xx<b/>".repeat(500),
+            "y".repeat(10_000),
+            "zz</a>".repeat(500)
+        );
+        let published: usize = parse(nested.as_bytes()).unwrap().text.iter().map(String::len).sum();
+        assert_eq!(published, 3 * 12_000);
+        // A budget that has no room for the text beside its pieces stops the parse.
+        let large = format!("<a>x<!---->{}</a>", "y".repeat(100_000));
+        let read = |budget| Document::read(large.as_bytes(), MemoryBudget::new(Some(budget))).unwrap();
+        assert!(read(150_000).budget_error.is_some());
+        assert_eq!(read(250_000).budget_error, None);
     }
 
     #[test]

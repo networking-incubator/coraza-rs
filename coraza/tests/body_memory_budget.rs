@@ -205,7 +205,8 @@ fn an_xml_document_stops_at_the_budget_with_its_values_before_it_and_the_same_ke
     unlimited.process_request_body(document.as_bytes());
     assert!(!request_body_errored(&unlimited));
     let all = values_of(&unlimited, RuleVariable::RequestXML);
-    assert_eq!(all.len(), 8_001);
+    // Each piece once, and all the text of the root, which has text of its own, joined.
+    assert_eq!(all.len(), 8_002);
     assert_eq!(all.first().map(|(key, _)| key.as_str()), Some("//@*"));
     assert_eq!(all.last().map(|(key, _)| key.as_str()), Some("/*"));
 
