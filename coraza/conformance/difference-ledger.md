@@ -180,6 +180,14 @@ adding them requires a shared-corpus fixture first.
   a last element that names a directory index stream: `/etc/.::$INDEX_ALLOCATION/passwd` becomes `/etc/passwd` and
   `/.git::$INDEX_ALLOCATION` becomes `/.git/`. Go Coraza v3.9.0 gives `/etc/./passwd` and `/.git`, which CRS 930120
   and 930130 do not match.
+- `t:utf8toUnicode` escapes a byte that is not UTF-8 as `%uffHH`; Go Coraza v3.9.0 keeps the byte. Both decode an
+  overlong form to the character it stands for: `\xc0\xaf` gives `%u002f`. `t:urlDecodeUni`, which follows in every CRS
+  rule, gives the same bytes in both. With `multiMatch` the escaped form is inspected too, so CRS 942100 (PL1) still
+  matches `1'\xff OR 1=1-- `, which a backend that drops such bytes reads as SQL.
+- `@pm` searches a phrase with U+0130 or a final U+03A3 also as the full lower-case mapping spells it; Go only uses the
+  simple mapping.
+- `@pmFromFile` and `@pmFromDataset` also search the lower-case form of a phrase that has bytes that are not UTF-8; Go
+  searches such a phrase only as written.
 - `t:cmdLine` removes the backtick as it removes `"`, `'`, `\` and `^`; Go's
   `cmdLine` keeps it (`internal/transformations/cmd_line.go:45`). One backtick
   of a run stays, as in Go, in three cases only: when the next byte after it

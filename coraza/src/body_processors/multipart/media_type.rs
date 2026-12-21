@@ -30,7 +30,10 @@
 use std::collections::HashMap;
 
 pub(super) use crate::utils::strings::trim_space;
-use crate::{transformations::lowercase, utils::lowercase::lowercases_to};
+use crate::{
+    transformations::RegexText,
+    utils::lowercase::{lowercase_like_go, lowercases_to},
+};
 
 /// Go's `errNoMediaType`.
 const NO_MEDIA_TYPE: &str = "mime: no media type";
@@ -201,13 +204,13 @@ pub(super) fn parse(value: &[u8]) -> Result<MediaType, &'static str> {
     Ok(MediaType { media_type, params })
 }
 
-/// `value` lower-cased as Go's `strings.ToLower` does, which is what `t:lowercase` does: each byte that is not UTF-8
+/// `value` lower-cased as Go's `strings.ToLower` does, not as `t:lowercase` does: each byte that is not UTF-8
 /// becomes U+FFFD. ASCII, the common case, goes a byte at a time.
 pub(super) fn to_lower(value: &[u8]) -> Vec<u8> {
     if value.is_ascii() {
         return value.to_ascii_lowercase();
     }
-    lowercase(value).0
+    lowercase_like_go(RegexText::for_match(value).as_str()).into_bytes()
 }
 
 /// Validate a lowercased, trimmed media type as Go's `checkMediaTypeDisposition`.

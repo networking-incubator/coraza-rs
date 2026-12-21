@@ -20,30 +20,23 @@
 
 //! Simple byte-oriented transformations.
 
-use crate::{
-    transformations::TransformationResult,
-    utils::{lowercase_char, strings::x2c, uppercase_char},
-};
+use crate::{transformations::TransformationResult, utils::strings::x2c};
 
 /// ASCII whitespace bytes trimmed by these transformations.
 const TRIM_SPACES: &[u8] = b" \t\n\r\x0c\x0b";
 
-/// Converts UTF-8 text to lowercase the way Go's `strings.ToLower` does.
+/// Lowercases ASCII letters and keeps every other byte, so a rule sees the bytes the request held.
 ///
-/// Valid UTF-8 uses Go's simple case mapping. Each byte that is not part of a
-/// valid UTF-8 sequence becomes U+FFFD, as Go's rune iteration does.
+/// U+0130 and U+212A do not become `i` and `k`: they would pass an allow-list of ASCII letters.
 pub(crate) fn lowercase(input: &[u8]) -> TransformationResult {
-    let transformed = map_case(input, true);
+    let transformed = input.to_ascii_lowercase();
     let changed = transformed.as_slice() != input;
     (transformed, changed, None)
 }
 
-/// Converts UTF-8 text to uppercase the way Go's `strings.ToUpper` does.
-///
-/// Valid UTF-8 uses Go's simple case mapping. Each byte that is not part of a
-/// valid UTF-8 sequence becomes U+FFFD, as Go's rune iteration does.
+/// Uppercases ASCII letters and keeps every other byte.
 pub(crate) fn uppercase(input: &[u8]) -> TransformationResult {
-    let transformed = map_case(input, false);
+    let transformed = input.to_ascii_uppercase();
     let changed = transformed.as_slice() != input;
     (transformed, changed, None)
 }
@@ -83,7 +76,7 @@ pub(crate) fn trim_right(input: &[u8]) -> TransformationResult {
     (transformed, end != input.len(), None)
 }
 
-/// Removes Unicode whitespace from valid UTF-8 and replaces malformed bytes with U+FFFD.
+/// Removes Unicode whitespace and a raw `0xA0`, the Latin-1 no-break space. Other malformed bytes are kept.
 pub(crate) fn remove_whitespace(input: &[u8]) -> TransformationResult {
     let mut transformed = Vec::with_capacity(input.len());
     for_each_utf8(input, |item| match item {
@@ -91,9 +84,8 @@ pub(crate) fn remove_whitespace(input: &[u8]) -> TransformationResult {
             let mut buffer = [0; 4];
             transformed.extend_from_slice(character.encode_utf8(&mut buffer).as_bytes());
         },
-        Ok(_) => {},
-        // Go's strings.Map yields one U+FFFD per malformed byte.
-        Err(_) => transformed.extend_from_slice("\u{FFFD}".as_bytes()),
+        Ok(_) | Err(0xA0) => {},
+        Err(byte) => transformed.push(byte),
     });
     let changed = transformed.as_slice() != input;
     (transformed, changed, None)
@@ -578,26 +570,6 @@ fn starts_with_at(input: &[u8], offset: usize, needle: &[u8]) -> bool {
         .is_some_and(|candidate| candidate == needle)
 }
 
-/// Maps valid UTF-8 with Go's simple case mapping and malformed bytes to U+FFFD.
-fn map_case(input: &[u8], lowercase: bool) -> Vec<u8> {
-    let mut transformed = Vec::with_capacity(input.len());
-    for_each_utf8(input, |item| match item {
-        Ok(character) => {
-            let mapped = if lowercase {
-                lowercase_char(character)
-            } else {
-                uppercase_char(character)
-            };
-            let mut buffer = [0; 4];
-            transformed.extend_from_slice(mapped.encode_utf8(&mut buffer).as_bytes());
-        },
-        // Go's strings.ToLower and strings.ToUpper iterate runes, so each byte
-        // outside a valid UTF-8 sequence contributes one U+FFFD.
-        Err(_) => transformed.extend_from_slice("\u{FFFD}".as_bytes()),
-    });
-    transformed
-}
-
 /// Visits valid UTF-8 characters and reports malformed bytes individually.
 fn for_each_utf8(input: &[u8], mut visit: impl FnMut(Result<char, u8>)) {
     let mut offset = 0;
@@ -661,39 +633,22 @@ mod tests {
     };
 
     #[test]
-    fn case_mapping_uses_go_simple_mapping_and_replaces_malformed_bytes() {
-        let (lower, lower_changed, lower_error) = lowercase(b"TEST \xff \xc3\x84");
-        assert_eq!(lower, b"test \xef\xbf\xbd \xc3\xa4");
-        assert!(lower_changed);
-        assert_eq!(lower_error, None);
-
-        // Go's simple uppercase leaves `ß` and `ﬃ` alone, unlike Rust's full mapping.
-        let (upper, upper_changed, upper_error) = uppercase(b"gro\xc3\x9f");
-        assert_eq!(upper, b"GRO\xc3\x9f");
-        assert!(upper_changed);
-        assert_eq!(upper_error, None);
-        assert_eq!(uppercase(b"Stra\xc3\x9fe").0, b"STRA\xc3\x9fE");
-        assert_eq!(uppercase(b"\xef\xac\x83").0, b"\xef\xac\x83");
-    }
-
-    #[test]
-    fn case_mapping_matches_go_for_turkish_and_greek() {
-        // U+0130 lower-cases to `i` with the simple mapping, not `i` + U+0307.
-        assert_eq!(lowercase(b"\xc4\xb0").0, b"i");
-        // Greek capital sigma lower-cases to sigma, never final sigma.
-        assert_eq!(lowercase(b"\xce\x9f\xce\xa3").0, b"\xce\xbf\xcf\x83");
-        assert_eq!(lowercase(b"\xcf\x82").0, b"\xcf\x82");
-        assert_eq!(uppercase(b"\xcf\x82").0, b"\xce\xa3");
-    }
-
-    #[test]
-    fn case_mapping_replaces_each_malformed_byte_like_go() {
-        assert_eq!(lowercase(b"\xe2\x82").0, b"\xef\xbf\xbd\xef\xbf\xbd");
-        assert_eq!(uppercase(b"A\xffB").0, b"A\xef\xbf\xbdB");
-        let (untouched, changed, error) = lowercase(b"already");
-        assert_eq!(untouched, b"already");
-        assert!(!changed);
-        assert_eq!(error, None);
+    fn case_mapping_changes_only_ascii_letters() {
+        for (input, lower, upper) in [
+            (b"Test-1".as_slice(), b"test-1".as_slice(), b"TEST-1".as_slice()),
+            (b"\xBCScript\xBE", b"\xBCscript\xBE", b"\xBCSCRIPT\xBE"),
+            // U+04BC, whose lowercase form would lose the 0xBC byte.
+            (b"\xD2\xBCa", b"\xD2\xBCa", b"\xD2\xBCA"),
+            (b"\xC3\x84\xC3\xA4", b"\xC3\x84\xC3\xA4", b"\xC3\x84\xC3\xA4"),
+            (
+                b"\xC4\xB0\xE2\x84\xAA",
+                b"\xC4\xB0\xE2\x84\xAA",
+                b"\xC4\xB0\xE2\x84\xAA",
+            ),
+        ] {
+            assert_eq!(lowercase(input), (lower.to_vec(), lower != input, None));
+            assert_eq!(uppercase(input), (upper.to_vec(), upper != input, None));
+        }
     }
 
     #[test]
@@ -707,13 +662,16 @@ mod tests {
     #[test]
     fn whitespace_transforms_handle_unicode_and_malformed_bytes() {
         let (removed, removed_changed, removed_error) = remove_whitespace(b"a \t\xc2\xa0\xffb");
-        assert_eq!(removed, b"a\xef\xbf\xbdb");
+        assert_eq!(removed, b"a\xffb");
         assert!(removed_changed);
         assert_eq!(removed_error, None);
 
-        // One U+FFFD per invalid byte, as Go's strings.Map does.
-        assert_eq!(remove_whitespace(b"a \xffb").0, b"a\xef\xbf\xbdb");
-        assert_eq!(remove_whitespace(b"a \xff\xfeb").0, b"a\xef\xbf\xbd\xef\xbf\xbdb");
+        assert_eq!(remove_whitespace(b"this\xA0.\xA0x"), (b"this.x".to_vec(), true, None));
+        // 0xA0 inside a character is not whitespace.
+        assert_eq!(
+            remove_whitespace(b"\xC3\xA0\xFF"),
+            (b"\xC3\xA0\xFF".to_vec(), false, None)
+        );
     }
 
     // Ported from: coraza/internal/transformations/compress_whitespace.go::isLatinSpace

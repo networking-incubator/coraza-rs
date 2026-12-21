@@ -42,30 +42,6 @@ pub(crate) fn lowercase_char(character: char) -> char {
     character.to_lowercase().next().unwrap_or(character)
 }
 
-/// Upper-case one character the way Go's `unicode.ToUpper` does.
-///
-/// Rust's uppercase mapping is the full one, which expands `ß` into `SS` and `ﬃ` into
-/// `FFI`; Go keeps those characters unchanged because its simple mapping has no single
-/// code point for them. The Greek iota-subscript characters are the exception: their
-/// simple mapping is a different single code point (the prosgegrammeni capital), not the
-/// first code point of the full expansion.
-pub(crate) fn uppercase_char(character: char) -> char {
-    let mut expansion = character.to_uppercase();
-    let Some(first) = expansion.next() else {
-        return character;
-    };
-    if expansion.next().is_none() {
-        return first;
-    }
-    match character {
-        '\u{1F80}'..='\u{1F87}' | '\u{1F90}'..='\u{1F97}' | '\u{1FA0}'..='\u{1FA7}' => {
-            char::from_u32(character as u32 + 8).unwrap_or(character)
-        },
-        '\u{1FB3}' | '\u{1FC3}' | '\u{1FF3}' => char::from_u32(character as u32 + 9).unwrap_or(character),
-        _ => character,
-    }
-}
-
 /// Append `text` to `out`, lower-cased the way Go's `strings.ToLower` does.
 ///
 /// Encodes each lowered character straight into `out`, so collection hot paths avoid the
@@ -92,7 +68,7 @@ pub(crate) fn lowercases_to(text: &str, lower: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{lowercase_char, lowercase_like_go, lowercases_to, push_lowercase_like_go, uppercase_char};
+    use super::{lowercase_char, lowercase_like_go, lowercases_to, push_lowercase_like_go};
 
     #[test]
     fn compares_lower_cased_text_like_go() {
@@ -115,19 +91,11 @@ mod tests {
 
     #[test]
     fn simple_case_mapping_matches_go() {
-        // Go's strings.ToLower/ToUpper use the simple mapping.
+        // Go's strings.ToLower uses the simple mapping.
         assert_eq!(lowercase_char('\u{00df}'), '\u{00df}');
         assert_eq!(lowercase_char('\u{0130}'), 'i');
         assert_eq!(lowercase_char('\u{03a3}'), '\u{03c3}');
         assert_eq!(lowercase_char('\u{03c2}'), '\u{03c2}');
-        assert_eq!(uppercase_char('\u{00df}'), '\u{00df}');
-        assert_eq!(uppercase_char('\u{0130}'), '\u{0130}');
-        assert_eq!(uppercase_char('\u{03c2}'), '\u{03a3}');
-        assert_eq!(uppercase_char('\u{fb03}'), '\u{fb03}');
-        assert_eq!(uppercase_char('\u{01c5}'), '\u{01c4}');
-        // The iota-subscript forms map to their prosgegrammeni capitals.
-        assert_eq!(uppercase_char('\u{1f80}'), '\u{1f88}');
-        assert_eq!(uppercase_char('\u{1fb3}'), '\u{1fbc}');
     }
 
     #[test]

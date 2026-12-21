@@ -146,21 +146,27 @@
         "evaluator": "coraza/src/operators/pattern.rs:Pm::evaluate",
         "go_reference": "internal/operators/pm.go",
         "fixtures": [],
-        "differences": []
+        "differences": [
+          "Searches a phrase with U+0130 or a final U+03A3 also as the full lower-case mapping spells it."
+        ]
       },
       "pmFromDataset": {
         "state": "implemented",
         "evaluator": "coraza/src/operators/pattern.rs:PmFromDataset::evaluate",
         "go_reference": "internal/operators/pm_from_dataset.go",
         "fixtures": [],
-        "differences": []
+        "differences": [
+          "Also searches the lower-case form of a phrase that has bytes that are not UTF-8; Go searches it only as written."
+        ]
       },
       "pmFromFile": {
         "state": "implemented",
         "evaluator": "coraza/src/operators/pattern.rs:PmFromFile::evaluate",
         "go_reference": "internal/operators/pm_from_file.go",
         "fixtures": [],
-        "differences": [],
+        "differences": [
+          "Also searches the lower-case form of a phrase that has bytes that are not UTF-8; Go searches it only as written."
+        ],
         "aliases": [
           "pmf"
         ]
@@ -515,7 +521,9 @@
         "evaluator": "coraza/src/transformations/escape.rs:utf8_to_unicode",
         "go_reference": "internal/transformations/utf8_to_unicode.go",
         "fixtures": [],
-        "differences": []
+        "differences": [
+          "Escapes a byte that is not UTF-8 as %uffHH, unless it starts an overlong form, which is decoded as in Go; Go keeps the byte."
+        ]
       }
     },
     "actions": {
