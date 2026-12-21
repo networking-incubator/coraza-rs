@@ -192,7 +192,7 @@ fn pinned_c_oracle_matches_corpus_and_binary_cases() {
     }
 
     let driver = upstream_common::build_with_libinjection("tests/c_oracle_driver.c", "-O2");
-    let mut command = Command::new(driver);
+    let mut command = Command::new(driver.executable());
     let output =
         run_with_timeout(&mut command, &request, ORACLE_TIMEOUT).expect("run C libinjection oracle within deadline");
     let stderr = String::from_utf8_lossy(&output.stderr);

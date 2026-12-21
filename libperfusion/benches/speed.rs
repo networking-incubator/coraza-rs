@@ -363,12 +363,12 @@ fn main() {
         let bytes: usize = workload.inputs.iter().map(Vec::len).sum();
         for sample in 0..MEASUREMENTS {
             let (theirs, ours, order) = if sample % 2 == 0 {
-                let theirs = time_libinjection(&driver, workload, budget);
+                let theirs = time_libinjection(&driver.executable(), workload, budget);
                 let ours = time_port(workload, budget);
                 (theirs, ours, "C first")
             } else {
                 let ours = time_port(workload, budget);
-                let theirs = time_libinjection(&driver, workload, budget);
+                let theirs = time_libinjection(&driver.executable(), workload, budget);
                 (theirs, ours, "port first")
             };
             compare_verdicts(workload, &theirs.verdicts, &ours.verdicts, benchmarking);

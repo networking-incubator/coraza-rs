@@ -245,3 +245,18 @@ fn edge_cases() {
     let nested = b"<div>".repeat(1000);
     assert_eq!(Tokenizer::new(&nested, Context::Data).count(), 2000);
 }
+
+#[test]
+fn driver_cleanup_is_isolated() -> std::io::Result<()> {
+    let first = common::Driver::reserve("collision")?;
+    let second = common::Driver::reserve("collision")?;
+    std::fs::write(first.executable(), b"first")?;
+    std::fs::write(second.executable(), b"second")?;
+    let mut directory = first.executable();
+    assert!(directory.pop());
+    std::fs::write(directory.join("driver.gcno"), b"coverage")?;
+    drop(first);
+    assert!(!directory.try_exists()?);
+    assert_eq!(std::fs::read(second.executable())?, b"second");
+    Ok(())
+}
