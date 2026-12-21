@@ -29,7 +29,7 @@
 //! Text interfaces use the lossy view described on [`Map::iter`]; they never decide which
 //! entries exist.
 
-use std::{borrow::Cow, hash::Hash, mem::size_of};
+use std::{borrow::Cow, hash::Hash, mem::size_of, sync::Arc};
 
 use indexmap::IndexMap;
 use regex::Regex;
@@ -94,6 +94,9 @@ pub(crate) const fn allocation_bytes(capacity: usize) -> usize {
     if rounded < 32 { 32 } else { rounded }
 }
 
+/// Bytes of the two reference counts an `Arc` allocates before its content.
+const ARC_COUNTS_BYTES: usize = 2 * size_of::<usize>();
+
 /// A key that is not valid UTF-8: its bytes, which stay authoritative, and the text view computed once for the
 /// text interfaces.
 #[derive(Debug, Clone)]
@@ -118,9 +121,9 @@ impl ByteKey {
         }
     }
 
-    /// Bytes held by this key's allocations.
-    fn allocated_bytes(&self) -> usize {
-        allocation_bytes(size_of::<Self>())
+    /// Bytes held by this key's allocations, its own in a box, or in an `Arc` with `counts` bytes more.
+    fn allocated_bytes(&self, counts: usize) -> usize {
+        allocation_bytes(size_of::<Self>().saturating_add(counts))
             .saturating_add(allocation_bytes(self.bytes.len()))
             .saturating_add(allocation_bytes(self.lossy.capacity()))
     }
@@ -168,7 +171,7 @@ impl Key {
     fn allocated_bytes(&self) -> usize {
         match self {
             Self::Text(text) => allocation_bytes(text.capacity()),
-            Self::Bytes(key) => key.allocated_bytes(),
+            Self::Bytes(key) => key.allocated_bytes(0),
         }
     }
 }
@@ -197,17 +200,19 @@ impl std::borrow::Borrow<[u8]> for Key {
 ///
 /// A value almost always carries the same bytes as the key its map files it under (always, in a case-sensitive
 /// map), and a repeated key such as `/*` or an array's path is added once per value, so storing the spelling
-/// again for each one made keys cost as much as the data. `Text("")` therefore means "the map key": an empty
-/// key spells itself, so the empty string cannot also be a differing spelling. Only a case-insensitive map's
-/// differently cased key, or one with invalid bytes, is stored, and it is the only case that allocates.
+/// again for each one made keys cost as much as the data. `Bytes(None)` therefore means "the map key". Only a
+/// key that a case-insensitive map files under other bytes is stored, and it is the only case that allocates.
+///
+/// Values added in a row under one spelling share it: a client sends a multipart part name once, and it is the key of
+/// every header of the part, so a copy for each would cost the name's length times the number of headers.
 ///
 /// The two variants share the niche of the text's pointer, so this is two words.
 #[derive(Debug, Clone)]
 enum Spelling {
-    /// A valid UTF-8 spelling that differs from the map key, or `""` for the map key itself.
-    Text(Box<str>),
-    /// A spelling that is not valid UTF-8, and differs from the map key.
-    Bytes(Box<ByteKey>),
+    /// A valid UTF-8 spelling that differs from the map key.
+    Text(Arc<str>),
+    /// A spelling that is not valid UTF-8, and differs from the map key, or `None` for the map key itself.
+    Bytes(Option<Arc<ByteKey>>),
 }
 
 impl Spelling {
@@ -218,33 +223,52 @@ impl Spelling {
         }
         match std::str::from_utf8(key) {
             Ok(text) => Self::Text(text.into()),
-            Err(_) => Self::Bytes(Box::new(ByteKey::new(key))),
+            Err(_) => Self::Bytes(Some(Arc::new(ByteKey::new(key)))),
         }
     }
 
     /// The key bytes, `map_key` when this value shares it.
     fn as_bytes<'a>(&'a self, map_key: &'a Key) -> &'a [u8] {
         match self {
-            Self::Text(text) if text.is_empty() => map_key.as_bytes(),
+            Self::Bytes(None) => map_key.as_bytes(),
             Self::Text(text) => text.as_bytes(),
-            Self::Bytes(key) => &key.bytes,
+            Self::Bytes(Some(key)) => &key.bytes,
         }
     }
 
     /// The text view, invalid UTF-8 replaced with U+FFFD.
     fn text<'a>(&'a self, map_key: &'a Key) -> &'a str {
         match self {
-            Self::Text(text) if text.is_empty() => map_key.text(),
+            Self::Bytes(None) => map_key.text(),
             Self::Text(text) => text,
-            Self::Bytes(key) => &key.lossy,
+            Self::Bytes(Some(key)) => &key.lossy,
         }
     }
 
     /// Bytes held by this spelling's allocations.
     fn allocated_bytes(&self) -> usize {
         match self {
-            Self::Text(text) => allocation_bytes(text.len()),
-            Self::Bytes(key) => key.allocated_bytes(),
+            Self::Bytes(None) => 0,
+            Self::Text(text) => allocation_bytes(text.len().saturating_add(ARC_COUNTS_BYTES)),
+            Self::Bytes(Some(key)) => key.allocated_bytes(ARC_COUNTS_BYTES),
+        }
+    }
+
+    /// The address of the allocation when something else holds it too, so that dropping this frees nothing.
+    fn shared(&self) -> Option<*const u8> {
+        match self {
+            Self::Text(text) if Arc::strong_count(text) > 1 => Some(text.as_ptr()),
+            Self::Bytes(Some(key)) if Arc::strong_count(key) > 1 => Some(key.bytes.as_ptr()),
+            _ => None,
+        }
+    }
+
+    /// Bytes that dropping this frees.
+    fn frees(&self) -> usize {
+        if self.shared().is_some() {
+            0
+        } else {
+            self.allocated_bytes()
         }
     }
 }
@@ -252,7 +276,7 @@ impl Spelling {
 impl Default for Spelling {
     /// The map key itself.
     fn default() -> Self {
-        Self::Text(Box::default())
+        Self::Bytes(None)
     }
 }
 
@@ -290,6 +314,18 @@ impl KeyValue {
         }
     }
 
+    /// [`KeyValue::owned`] for the value after `last` in the list of `map_key`, whose spelling it shares when that is
+    /// `key` too.
+    fn after(last: Option<&Self>, key: &[u8], map_key: &Key, value: Vec<u8>) -> Self {
+        match last {
+            Some(last) if last.key_bytes(map_key) == key => Self {
+                spelling: last.spelling.clone(),
+                value,
+            },
+            _ => Self::owned(key, map_key.as_bytes(), value),
+        }
+    }
+
     /// How `value` is stored.
     fn stored(value: &[u8]) -> Vec<u8> {
         value.to_vec()
@@ -324,10 +360,10 @@ impl KeyValue {
         self.value.extend_from_slice(value);
     }
 
-    /// Bytes held by this pair's allocations.
-    fn allocated_bytes(&self) -> usize {
+    /// Bytes that dropping this pair frees: its allocations, without a spelling another value still holds.
+    fn frees(&self) -> usize {
         self.spelling
-            .allocated_bytes()
+            .frees()
             .saturating_add(allocation_bytes(self.value.capacity()))
     }
 }
@@ -673,8 +709,7 @@ impl Map {
 
     /// [`Map::add_bytes`] for a key whose lookup form, see [`Map::lookup_key`], the caller has already worked out.
     pub(crate) fn add_filed(&mut self, key: &[u8], lookup: &[u8], value: &[u8]) {
-        let kv = KeyValue::new(key, lookup, value);
-        self.push_value(lookup, kv);
+        self.push_value(key, lookup, KeyValue::stored(value));
     }
 
     /// Appends `value`, which the map takes without copying, to the values of the exact key bytes.
@@ -684,16 +719,43 @@ impl Map {
     pub(crate) fn add_owned(&mut self, key: &[u8], mut value: Vec<u8>) {
         value.shrink_to_fit();
         let lookup = self.lookup_key(key);
-        let kv = KeyValue::owned(key, lookup.as_ref(), value);
-        self.push_value(&lookup, kv);
+        self.push_value(key, &lookup, value);
     }
 
-    /// Files `kv` under the map key `lookup`, creating the key if it is new.
-    fn push_value(&mut self, lookup: &[u8], kv: KeyValue) {
-        match self.data.get_mut(lookup) {
-            Some(values) => push_grown(values, kv),
+    /// [`Map::add_owned`] for each of `values`: the key is folded and stored once for all of them, not once for each.
+    pub(crate) fn add_all(&mut self, key: &[u8], values: impl Iterator<Item = Vec<u8>>) {
+        let mut values = values.map(|mut value| {
+            value.shrink_to_fit();
+            value
+        });
+        let Some(first) = values.next() else {
+            return;
+        };
+        let lookup = self.lookup_key(key);
+        self.push_value(key, &lookup, first);
+        let Some(list) = self.data.get_mut(lookup.as_ref()) else {
+            return;
+        };
+        let Some(spelling) = list.last().map(|last| last.spelling.clone()) else {
+            return;
+        };
+        for value in values {
+            let spelling = spelling.clone();
+            push_grown(list, KeyValue { spelling, value });
+            self.values = self.values.saturating_add(1);
+        }
+    }
+
+    /// Files `value`, added under `key`, under the map key `lookup`, creating the map key if it is new.
+    fn push_value(&mut self, key: &[u8], lookup: &[u8], value: Vec<u8>) {
+        match self.data.get_full_mut(lookup) {
+            Some((_, map_key, values)) => {
+                let kv = KeyValue::after(values.last(), key, map_key, value);
+                push_grown(values, kv);
+            },
             None => {
-                self.data.insert(Key::from_slice(lookup), vec![kv]);
+                self.data
+                    .insert(Key::from_slice(lookup), vec![KeyValue::owned(key, lookup, value)]);
             },
         }
         self.values = self.values.saturating_add(1);
@@ -730,7 +792,7 @@ impl Map {
     }
 
     /// Replaces the values of `key`, which keeps its position in insertion order if it is
-    /// already present. Returns the bytes the values it replaced held, as [`Map::allocated_bytes`] counts them.
+    /// already present. Returns the bytes that dropping the values it replaced freed.
     pub(crate) fn set<V: AsRef<[u8]>>(&mut self, key: impl AsRef<[u8]>, values: impl IntoIterator<Item = V>) -> usize {
         let key = key.as_ref();
         let lookup = self.lookup_key(key);
@@ -742,7 +804,7 @@ impl Map {
         // Not `insert` for a held key, see `index_table_bytes`.
         let (replaced, freed) = if let Some(held) = self.data.get_mut(lookup.as_ref()) {
             let old = std::mem::replace(held, key_values);
-            (old.len(), Self::held_bytes(old.capacity(), &old))
+            (old.len(), Self::list_frees(old.capacity(), &old))
         } else {
             self.data.insert(Key::from_slice(lookup.as_ref()), key_values);
             (0, 0)
@@ -754,13 +816,30 @@ impl Map {
         freed
     }
 
-    /// The bytes a list of values in `capacity` slots holds: the list and each value's buffers.
+    /// The bytes that dropping a list of values in `capacity` slots is sure to free: the list and each value's
+    /// buffers, but no spelling that more than one value holds.
     #[inline(never)]
-    fn held_bytes(capacity: usize, values: &[KeyValue]) -> usize {
+    fn list_frees(capacity: usize, values: &[KeyValue]) -> usize {
         values.iter().fold(
             allocation_bytes(capacity.saturating_mul(size_of::<KeyValue>())),
-            |total, value| total.saturating_add(value.allocated_bytes()),
+            |total, value| total.saturating_add(value.frees()),
         )
+    }
+
+    /// The bytes of the spellings that values of a list share, each counted once.
+    ///
+    /// Only values added in a row share one, so a spelling comes back after another shared one only if something
+    /// outside the map holds that one; it is then counted again rather than left out.
+    fn shared_spelling_bytes(values: &[KeyValue]) -> usize {
+        let mut counted = None;
+        values.iter().fold(0, |total: usize, value| {
+            let shared = value.spelling.shared();
+            if shared.is_none() || shared == counted {
+                return total;
+            }
+            counted = shared;
+            total.saturating_add(value.spelling.allocated_bytes())
+        })
     }
 
     /// Replaces the value at `index` of `key`, or appends it if `index` is past the end.
@@ -780,7 +859,8 @@ impl Map {
                 // Rewritten in its buffers: RULE's values are set this way for every rule evaluated
                 Some(entry) => entry.replace(key, map_key, value),
                 None => {
-                    push_grown(values, KeyValue::new(key, lookup.as_ref(), value));
+                    let kv = KeyValue::after(values.last(), key, map_key, KeyValue::stored(value));
+                    push_grown(values, kv);
                     self.values = self.values.saturating_add(1);
                 },
             },
@@ -794,14 +874,14 @@ impl Map {
         }
     }
 
-    /// What [`Map::remove`] of `key` frees, as [`Map::allocated_bytes`] counts it: the key, the list of its values and
-    /// their buffers. The table that held them is kept, as it is by a removal.
+    /// What [`Map::remove`] of `key` is sure to free: the key, the list of its values and their buffers. The table that
+    /// held them is kept, as it is by a removal.
     pub(crate) fn removal_frees(&self, key: &[u8]) -> usize {
         let lookup = self.lookup_key(key);
         self.data.get_full(lookup.as_ref()).map_or(0, |(_, map_key, values)| {
             map_key
                 .allocated_bytes()
-                .saturating_add(Self::held_bytes(values.capacity(), values))
+                .saturating_add(Self::list_frees(values.capacity(), values))
         })
     }
 
@@ -816,14 +896,15 @@ impl Map {
 
     /// What [`Map::set_index`] of `key` at `index` allocates for the spelling of the key besides the value, and what it
     /// frees: when the spelling of a value it rewrites differs, the new one is allocated beside the old one, which is
-    /// freed once it is replaced (and the map key's own spelling costs nothing). Nothing for a value it does not hold.
+    /// freed once it is replaced, unless another value holds it too (and the map key's own spelling costs nothing).
+    /// Nothing for a value it does not hold.
     pub(crate) fn rewrite_spelling_growth(&self, key: &[u8], index: usize) -> Growth {
         let lookup = self.lookup_key(key);
         match self.data.get_full(lookup.as_ref()) {
             Some((_, map_key, values)) => match values.get(index) {
                 Some(value) if value.key_bytes(map_key) != key => key_bytes(key, lookup.as_ref(), false).plus(Growth {
                     grown: 0,
-                    freed: value.spelling.allocated_bytes(),
+                    freed: value.spelling.frees(),
                 }),
                 _ => Growth::default(),
             },
@@ -901,6 +982,13 @@ impl Map {
         Some((values.len(), values.capacity()))
     }
 
+    /// Whether the last value filed under `lookup` was added under the spelling `key`, which the next one then shares.
+    pub(crate) fn last_key_is(&self, lookup: &[u8], key: &[u8]) -> bool {
+        self.data
+            .get_full(lookup)
+            .is_some_and(|(_, map_key, values)| values.last().is_some_and(|last| last.key_bytes(map_key) == key))
+    }
+
     /// Number of distinct keys.
     pub fn len(&self) -> usize {
         self.data.len()
@@ -953,13 +1041,10 @@ impl Map {
     pub(crate) fn allocated_bytes(&self) -> usize {
         let mut total = index_table_bytes::<(Key, Vec<KeyValue>)>(self.data.capacity());
         for (key, values) in &self.data {
-            total = total.saturating_add(key.allocated_bytes());
-            total = total.saturating_add(allocation_bytes(
-                values.capacity().saturating_mul(size_of::<KeyValue>()),
-            ));
-            for value in values {
-                total = total.saturating_add(value.allocated_bytes());
-            }
+            total = total
+                .saturating_add(key.allocated_bytes())
+                .saturating_add(Self::list_frees(values.capacity(), values))
+                .saturating_add(Self::shared_spelling_bytes(values));
         }
         total
     }
@@ -984,6 +1069,7 @@ pub(crate) const KEY_COPIES_PER_INSERT: usize = 2;
 pub(crate) const INSERT_OVERHEAD_BYTES: usize = 2
     * (size_of::<(Key, Vec<KeyValue>)>() + 3 * size_of::<usize>() + 5 * (size_of::<usize>() + 1))
     + 2 * size_of::<KeyValue>()
+    + ARC_COUNTS_BYTES
     + ALLOCATIONS_PER_INSERT * ALLOCATION_OVERHEAD_BYTES;
 
 /// Allocations one inserted value can make that [`ALLOCATION_OVERHEAD_BYTES`] is charged on: the new key, its
@@ -1083,22 +1169,27 @@ impl Growth {
 /// the value's own spelling when it is not `lookup`, and `lookup` itself when the key is `new` to the map.
 pub(crate) fn key_bytes(key: &[u8], lookup: &[u8], new: bool) -> Growth {
     let none = Growth::default();
-    let spelling = if key == lookup { none } else { stored_key_bytes(key) };
-    let stored = if new { stored_key_bytes(lookup) } else { none };
+    let spelling = if key == lookup {
+        none
+    } else {
+        stored_key_bytes(key, ARC_COUNTS_BYTES)
+    };
+    let stored = if new { stored_key_bytes(lookup, 0) } else { none };
     spelling.plus(stored)
 }
 
 /// What a stored copy of `key` allocates: its text, or for bytes that are not UTF-8 those bytes and their lossy
 /// text, which keeps three bytes for each at most but is built in a buffer that doubles to four times the key beside
 /// the one it replaces, before the bytes are copied. What the build holds beyond the stored key is freed after it.
-fn stored_key_bytes(key: &[u8]) -> Growth {
+/// `counts` is what an `Arc` adds to the copy, 0 for a map key, which has none.
+fn stored_key_bytes(key: &[u8], counts: usize) -> Growth {
     if std::str::from_utf8(key).is_ok() {
         return Growth {
-            grown: allocation_bytes(key.len()),
+            grown: allocation_bytes(key.len().saturating_add(counts)),
             freed: 0,
         };
     }
-    let retained = allocation_bytes(size_of::<ByteKey>())
+    let retained = allocation_bytes(size_of::<ByteKey>().saturating_add(counts))
         .saturating_add(allocation_bytes(key.len()))
         .saturating_add(allocation_bytes(key.len().saturating_mul(3)));
     let built =
@@ -1611,7 +1702,7 @@ mod tests {
         assert_eq!(
             spelling(&map, b"Foo", 0),
             Growth {
-                grown: allocation_bytes(3),
+                grown: allocation_bytes(3 + ARC_COUNTS_BYTES),
                 freed: 0
             }
         );
@@ -1621,8 +1712,8 @@ mod tests {
         assert_eq!(spelling(&map, b"Foo", 0), Growth::default());
         // A third spelling is allocated beside it, and the one it replaces is freed.
         let replaced = Growth {
-            grown: allocation_bytes(3),
-            freed: allocation_bytes(3),
+            grown: allocation_bytes(3 + ARC_COUNTS_BYTES),
+            freed: allocation_bytes(3 + ARC_COUNTS_BYTES),
         };
         assert_eq!(spelling(&map, b"FOO", 0), replaced);
         // Going back to the map key's own spelling allocates nothing and frees the one that was stored, a value or a
@@ -1631,11 +1722,77 @@ mod tests {
             spelling(&map, b"foo", 0),
             Growth {
                 grown: 0,
-                freed: allocation_bytes(3)
+                freed: allocation_bytes(3 + ARC_COUNTS_BYTES)
             }
         );
         assert_eq!(spelling(&map, b"Foo", 1), Growth::default());
         assert_eq!(spelling(&map, b"bar", 0), Growth::default());
+    }
+
+    #[test]
+    fn a_spelling_values_share_is_counted_once_and_freed_with_the_last_of_them() {
+        // Longer than a chunk, so that the reference counts show; the second is not UTF-8.
+        for (shared, own, folded) in [
+            (
+                &b"NAMENAMENAMENAME"[..],
+                &b"NAMENAMENAMEname"[..],
+                &b"namenamenamename"[..],
+            ),
+            (b"NAMENAMENAMENAM\xff", b"NAMENAMENAMEnam\xff", b"namenamenamenam\xff"),
+        ] {
+            let mut map = Map::new(RuleVariable::Args);
+            map.add_all(shared, (0..4).map(|_| b"v".to_vec()));
+            // Two values between the others that share the spelling, one with its own and one with the map key's, then
+            // the first, then the last that holds it.
+            for (index, key, frees) in [
+                (1, own, false),
+                (2, folded, false),
+                (0, folded, false),
+                (3, folded, true),
+            ] {
+                let before = map.allocated_bytes();
+                let growth = map.rewrite_spelling_growth(key, index);
+                assert_eq!(growth.freed > 0, frees, "value {index}");
+                map.set_index(key, index, "v");
+                let (after, charged) = (map.allocated_bytes() + growth.freed, before + growth.grown);
+                // The lossy text of a spelling that is not UTF-8 is charged at its longest.
+                assert!(
+                    after == charged || (after < charged && index == 1 && own.ends_with(b"\xff")),
+                    "value {index}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_value_appended_by_index_is_charged_what_it_allocates() {
+        let mut map = Map::new(RuleVariable::Files);
+        map.set_index("LONG_UPPER_CASE_NAME", 0, "10");
+        let before = map.allocated_bytes();
+        let growth = crate::body_processors::budget::values_growth(&map, b"LONG_UPPER_CASE_NAME", [2]);
+        map.set_index("LONG_UPPER_CASE_NAME", 1, "20");
+        assert_eq!(map.allocated_bytes() + growth.freed, before + growth.grown);
+    }
+
+    #[test]
+    fn a_spelling_something_else_still_holds_is_not_given_back() {
+        let held = |outside: bool| {
+            let mut map = Map::new(RuleVariable::TX);
+            map.add("NAME", "v");
+            let spelling = map
+                .data
+                .get_index(0)
+                .and_then(|(_, values)| values.first())
+                .unwrap()
+                .spelling
+                .clone();
+            let _spelling = outside.then_some(spelling);
+            let removal = map.removal_frees(b"name");
+            (removal, map.set("name", ["w"]))
+        };
+        let spelling = allocation_bytes(4 + ARC_COUNTS_BYTES);
+        let (alone, shared) = (held(false), held(true));
+        assert_eq!((alone.0 - shared.0, alone.1 - shared.1), (spelling, spelling));
     }
 
     #[test]
@@ -1833,7 +1990,7 @@ mod tests {
 
     #[test]
     fn a_removal_frees_what_the_key_and_its_values_held_and_a_value_buffer_reports_its_capacity() {
-        use super::Map;
+        use super::{ARC_COUNTS_BYTES, Map, allocation_bytes};
         use crate::types::RuleVariable;
 
         let mut map = Map::new(RuleVariable::TX);
@@ -1851,7 +2008,13 @@ mod tests {
             let frees = map.removal_frees(key);
             map.truncate_values(key, 0);
             assert!(frees > 0, "{key:?}");
-            assert_eq!(held - map.allocated_bytes(), frees, "{key:?}");
+            // `Beta` is not the map key: its values share the spelling, which is not promised to be freed.
+            let shared = if key == b"Beta" {
+                allocation_bytes(4 + ARC_COUNTS_BYTES)
+            } else {
+                0
+            };
+            assert_eq!(held - map.allocated_bytes(), frees + shared, "{key:?}");
         }
     }
 

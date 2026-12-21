@@ -207,6 +207,17 @@ impl VariableSpec {
             .collect()
     }
 
+    /// Whether an exception of this specification names `key`.
+    fn excepts(&self, key: &str) -> bool {
+        if self.exceptions.is_empty() {
+            return false;
+        }
+        let lowered = lowercase_like_go(key);
+        self.exceptions
+            .iter()
+            .any(|exception| exception.matches_lowered(&lowered))
+    }
+
     /// Return borrowed matches after excluding transaction-local targets before count aggregation.
     ///
     /// The list grows by doubling, and under a rule budget every growth is charged before it is made (see
@@ -229,7 +240,6 @@ impl VariableSpec {
         let mut matches = Vec::new();
         let mut count: usize = 0;
         let count_mode = self.count;
-        let has_exceptions = !self.exceptions.is_empty();
         let armed = budget.is_armed();
         {
             let mut record = |variable: RuleVariable, key: &'a str, value: &'a [u8], location: MatchLocation| {
@@ -254,14 +264,18 @@ impl VariableSpec {
                     });
                 }
             };
-            let mut keep = |variable: RuleVariable, key: &str| {
-                let key_lower = has_exceptions.then(|| lowercase_like_go(key));
-                let key_lower = key_lower.as_deref().unwrap_or(key);
-                !self
-                    .exceptions
-                    .iter()
-                    .any(|exception| exception.matches_lowered(key_lower))
-                    && !excluded(variable, key)
+            // Values added in a row under one name share it, so what the exceptions said of it holds for all of them:
+            // a client sends a multipart part name once, and it is the key of every header of the part.
+            let mut last: Option<(&'a str, bool)> = None;
+            let mut keep = |variable: RuleVariable, key: &'a str| {
+                if let Some((name, kept)) = last
+                    && std::ptr::eq(name, key)
+                {
+                    return kept;
+                }
+                let kept = !self.excepts(key) && !excluded(variable, key);
+                last = Some((key, kept));
+                kept
             };
 
             match (collection, &self.key) {
@@ -455,6 +469,41 @@ mod tests {
                 allocation_bytes(selected.capacity() * size_of::<MatchRef<'_>>())
             );
         }
+    }
+
+    #[test]
+    fn an_exclusion_is_decided_again_for_each_name_and_holds_for_all_its_values() {
+        let mut map = Map::new(RuleVariable::MultipartPartHeaders);
+        for (key, value) in [
+            ("FOO", "1"),
+            ("FOO", "2"),
+            ("Foo", "3"),
+            ("foo", "4"),
+            ("Bar", "5"),
+            ("BAR", "6"),
+            ("BAR", "7"),
+            ("", "8"),
+            ("", "9"),
+        ] {
+            map.add(key, value);
+        }
+        let values = |spec: &VariableSpec, excluded: &dyn Fn(&str) -> bool| -> String {
+            spec.get_matches_filter(Some(CollectionView::Map(&map)), |_, key| excluded(key))
+                .iter()
+                .map(|matched| String::from_utf8_lossy(&matched.value).into_owned())
+                .collect()
+        };
+        let all = VariableSpec::new(RuleVariable::MultipartPartHeaders);
+        let mut by_name = all.clone();
+        by_name.add_exception_string("foo");
+        let mut by_regex = all.clone();
+        by_regex.add_exception_regex(Regex::new("^b").expect("valid regex"));
+        assert_eq!(values(&all, &|_| false), "123456789");
+        assert_eq!(values(&by_name, &|_| false), "56789");
+        assert_eq!(values(&by_regex, &|_| false), "123489");
+        assert_eq!(values(&by_name, &|key| key.is_empty()), "567");
+        // `ctl` is asked for each spelling, not for the key they are filed under.
+        assert_eq!(values(&all, &|key| key == "FOO" || key == "BAR"), "34589");
     }
 
     #[test]

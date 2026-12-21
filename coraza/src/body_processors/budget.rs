@@ -360,13 +360,19 @@ pub(crate) fn values_growth_filed(
     lens: impl IntoIterator<Item = usize>,
 ) -> Growth {
     let shape = map.value_list_shape(lookup);
-    let spelling = key_bytes(key, lookup, false);
+    // Values added in a row under one spelling of the key share it.
+    let spelling = if key == lookup || (shape.is_some() && map.last_key_is(lookup, key)) {
+        Growth::default()
+    } else {
+        key_bytes(key, lookup, false)
+    };
     lens.into_iter()
         .enumerate()
         .fold(Growth::default(), |sum, (added, len)| {
             let growth = match value_list_growth(shape, added) {
                 (_, true) => new_key_growth(map, key, lookup, 0),
-                (list, false) => list.plus(spelling),
+                (list, false) if added == 0 => list.plus(spelling),
+                (list, false) => list,
             };
             sum.plus(growth).plus(Growth {
                 grown: allocation_bytes(len),
