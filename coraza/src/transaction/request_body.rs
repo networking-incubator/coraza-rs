@@ -257,7 +257,10 @@ impl Transaction {
                 let parsed = xml::parse_into(
                     body,
                     self.memory_budget(),
-                    self.config.argument_limit,
+                    xml::Limits {
+                        values: self.config.argument_limit,
+                        depth: self.config.request_body_json_depth_limit,
+                    },
                     truncated,
                     &mut self.request_xml,
                 );
@@ -275,7 +278,7 @@ impl Transaction {
                     // `encoding/xml`'s `XML syntax error on line N: ...`
                     // (`internal/corazawaf/transaction.go:1780-1786`, v3.8.1). Its text quotes the document, so it
                     // says nothing about the budget.
-                    Err(message) | Ok(Some(xml::Stop::BadReference(message))) => (Some(message), false),
+                    Err(message) | Ok(Some(xml::Stop::Syntax(message))) => (Some(message), false),
                 };
                 if let Some(message) = error {
                     self.report_body_error(true, "XML", message, budget_stopped);
@@ -4486,6 +4489,36 @@ mod xml_limit_tests {
                     tx.get_variable(RuleVariable::ReqbodyErrorMsg, None).as_deref(),
                     Some("XML: parsed XML exceeds the 1000 value argument limit")
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn an_xml_body_nested_past_the_configured_depth_is_an_error_that_keeps_the_values_before_it() {
+        for (directive, limit) in [("", 1024), ("SecRequestBodyJsonDepthLimit 5", 5)] {
+            let mut parser = crate::seclang::Parser::new();
+            parser
+                .from_string(&format!(
+                    "SecRequestBodyAccess On\n{directive}\n\
+                     SecAction \"id:1,phase:1,pass,nolog,ctl:requestBodyProcessor=XML\""
+                ))
+                .unwrap();
+            let waf = parser.into_waf().unwrap();
+            for (depth, over) in [(limit, false), (limit + 1, true)] {
+                let nested = depth - 1;
+                let body = format!("<r><i>1</i>{}{}</r>", "<a>".repeat(nested), "</a>".repeat(nested));
+                let mut tx = waf.new_transaction();
+                tx.add_request_header("Content-Type", "application/xml");
+                tx.process_request_headers();
+                tx.process_request_body(body.as_bytes());
+                assert_eq!(raised(&tx, RuleVariable::ReqbodyError), over, "{depth}");
+                assert_eq!(tx.request_xml.value_count(), 1, "{depth}: the value before it");
+                if over {
+                    assert_eq!(
+                        tx.get_variable(RuleVariable::ReqbodyErrorMsg, None).as_deref(),
+                        Some("XML: XML syntax error on line 1: max recursion reached while reading xml object")
+                    );
+                }
             }
         }
     }
