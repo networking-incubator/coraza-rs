@@ -330,9 +330,10 @@ const XML_ONE_PER_TWO_BYTES_PEAK_FACTOR: usize = 30;
 /// And counting the allocator's chunks, where each of the million values is one of thirty-two bytes.
 const XML_ONE_PER_TWO_BYTES_CHUNK_FACTOR: usize = 70;
 
-/// Peak growth the JSON flattener may reach before Go's raw budget stops it: that budget is eight times the body of
-/// keys and values, and the transaction holds three copies of each.
-const JSON_PEAK_FACTOR: usize = 26;
+/// Peak growth the JSON flattener may reach before Go's raw budget stops it: the default argument limit lets it add
+/// about a megabyte to a body, here one copy of its key, which the transaction holds three times beside the path it
+/// builds.
+const JSON_PEAK_FACTOR: usize = 5;
 
 const MIB: usize = 1024 * 1024;
 

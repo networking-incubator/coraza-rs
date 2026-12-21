@@ -995,13 +995,19 @@ pub(super) fn decode_pair(key: &[u8], value: &[u8]) -> (Vec<u8>, Vec<u8>) {
 /// `SecArgumentsLimit` counts entries, not bytes, and the flattened key is the
 /// full path rewritten for every leaf, so memory grows with depth times leaves
 /// while the entry count grows only with leaves. Go Coraza uses the same factor
-/// (`internal/bodyprocessors/json.go:113`); see the comment there. It is the only limit without a host
-/// memory budget: what the transaction holds beyond it, the copies and the entries, is for that budget to bound.
+/// (`internal/bodyprocessors/json.go:113`); see the comment there. This and the two bounds below are the only
+/// limits without a host memory budget: what the transaction holds beyond it, the copies and the entries, is for that
+/// budget to bound.
 const FLATTEN_BYTES_FACTOR: usize = 8;
 
-/// Keeps small bodies unaffected, where a few long keys can legitimately
-/// outweigh the input (`internal/bodyprocessors/json.go:117`).
-const FLATTEN_BYTES_FLOOR: usize = 4096;
+/// Keeps small bodies unaffected under the default argument limit, where the keys can legitimately outweigh the input:
+/// a list of short values repeats its key for every element, so `{"selected_product_ids":[1,...,150]}` flattens to nine
+/// times its size. This is Go Coraza's floor too.
+const FLATTEN_BYTES_FLOOR: usize = 64 << 10;
+
+/// The path length allowed per entry in what the flattened form may add to a body of any size. `SecArgumentsLimit`
+/// bounds the entries, so repeating their paths does not have to grow with the body. As in Go Coraza.
+const FLATTEN_BYTES_PER_ENTRY: usize = 512;
 
 /// Why flattening stopped with an error, as Go Coraza reports it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1100,7 +1106,7 @@ enum JsonValue<'a> {
     False(&'a [u8]),
     /// A number, holding its raw token so its spelling survives.
     Number(&'a [u8]),
-    /// No value: the object or the input ended after the member's name.
+    /// No value: the object ended after the member's name, or the input ended after it or in its value.
     Missing,
 }
 
@@ -1184,7 +1190,7 @@ impl<'a> JsonReader<'a> {
         None
     }
 
-    /// The content of the string at the current quote. The input ends at a string that does not.
+    /// The content of the string at the current quote. The input ends at a string that is not closed.
     fn string(&mut self, scratch: &mut JsonScratch) -> Option<Cow<'a, [u8]>> {
         let start = self.offset + 1;
         let (end, escaped, closed) = scan_json_string(self.input, start);
@@ -2229,7 +2235,12 @@ pub(super) fn read_json_body_within(
     memory: MemoryBudget,
     held: &[&Map],
 ) -> JsonBody {
-    let byte_budget = body.len().saturating_mul(FLATTEN_BYTES_FACTOR).max(FLATTEN_BYTES_FLOOR);
+    let mut byte_budget = body.len().saturating_mul(FLATTEN_BYTES_FACTOR).max(FLATTEN_BYTES_FLOOR);
+    if argument_limit > 0 {
+        // Arguments and array lengths are counted apart, each up to the limit.
+        let added = argument_limit.saturating_mul(2 * FLATTEN_BYTES_PER_ENTRY);
+        byte_budget = byte_budget.min(body.len().saturating_add(added));
+    }
     let mut flattener = JsonFlattener::new(argument_limit, byte_budget, memory, held);
     let checked = flattener
         .flatten(body, max_recursion)
@@ -3755,7 +3766,7 @@ mod json_tests {
 
     #[test]
     fn without_a_host_budget_only_gos_raw_budget_refuses_a_body() {
-        // Go's budget is 8x the body (4096 at least) of the key and value bytes the walk keeps. This transaction
+        // Go's budget is 8x the body (64 KiB at least) of the key and value bytes the walk keeps. This transaction
         // adds no limit of its own beyond it: a body is refused exactly when Go would refuse it, whatever the
         // copies it goes on to make, so a valid long-key document is never an error the engine invents.
         let digits = |n: usize| n.to_string().len();
@@ -3772,7 +3783,7 @@ mod json_tests {
                     .sum::<usize>()
                     + (4 + 1 + key_len)
                     + digits(leaves);
-                let budget = (8 * body.len()).max(4096);
+                let budget = (8 * body.len()).max(64 << 10);
                 let parsed = read_json_body(&body, 10_000, 0);
                 let message = parsed.error.clone().unwrap_or_default();
                 assert_eq!(
@@ -3874,7 +3885,7 @@ mod json_tests {
             assert!(!parsed.truncated);
             assert!(!parsed.arguments.is_empty());
             assert!(parsed.arguments.len() < LIMIT);
-            let budget = (body.len() * 8).max(4096);
+            let budget = (body.len() * 8).max(64 << 10);
             let stored: usize = parsed
                 .arguments
                 .iter()
@@ -3898,6 +3909,52 @@ mod json_tests {
         let parsed = read_json_body(&ordinary, 10_000, LIMIT);
         assert_eq!(parsed.error, None);
         assert!(!parsed.truncated);
+    }
+
+    #[test]
+    fn random_broken_bodies_end_and_stay_within_the_argument_limit() {
+        const TOKENS: [&str; 16] = [
+            "{", "}", "[", "]", ":", ",", "\"", "\\", "\"a\"", "\"b\":", "'c'", "1", "null", "/*", " ", "\u{e9}",
+        ];
+        let mut random = fastrand::Rng::with_seed(1);
+        for _ in 0..5_000 {
+            let body: String = (0..random.usize(1..24)).filter_map(|_| random.choice(TOKENS)).collect();
+            for (depth, limit) in [(1024, 1000), (3, 5), (0, 1)] {
+                let parsed = read_json_body(body.as_bytes(), depth, limit);
+                assert!(total_values(&parsed) <= 2 * limit, "{body}");
+                let is_valid = serde_json::from_str::<serde_json::Value>(&body).is_ok();
+                assert!(is_valid || parsed.error.is_some(), "{body}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_small_list_is_kept_and_a_long_key_adds_no_more_than_the_argument_limit_allows() {
+        // Every element of an ordinary list repeats its key, which takes it past eight times the body.
+        let ids: Vec<String> = (1..=250).map(|id| id.to_string()).collect();
+        let parsed = read_json_body(
+            format!(r#"{{"selected_product_ids":[{}]}}"#, ids.join(",")).as_bytes(),
+            10_000,
+            1000,
+        );
+        assert_eq!(parsed.error, None);
+        assert_eq!(total_values(&parsed), 251);
+
+        // Seven copies of a 2 MB key fit eight times the body, but not the 1,024,000 bytes that 1000 arguments may add
+        // to it.
+        let body = format!(r#"{{"{}":[1,1,1,1,1,1]}}"#, "k".repeat(2_000_000));
+        let parsed = read_json_body(body.as_bytes(), 10_000, 1000);
+        assert_eq!(
+            parsed.error,
+            Some(format!(
+                "flattened form exceeds the {} byte budget for a {} byte body",
+                body.len() + 1000 * 1024,
+                body.len()
+            ))
+        );
+        assert_eq!(total_values(&parsed), 1);
+        // Without an argument limit there is nothing to derive that from.
+        assert_eq!(read_json_body(body.as_bytes(), 10_000, 0).error, None);
     }
 
     #[test]

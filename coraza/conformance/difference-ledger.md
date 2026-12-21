@@ -361,10 +361,13 @@ adding them requires a shared-corpus fixture first.
   v3.8.1 scans the rest of the body again at every nesting level and skips a byte
   after each value. A token that takes a bracket out of step can turn the values
   after it into member names. A name that then has no value is published as its
-  own value (`x` in `{"a":[{b:{}},"x"]}`), where Go drops it. An extra quote still
-  hides the text it leaves outside the strings, here and in Go. A string the body
-  ends in is not published; Go publishes one whose last quote is escaped
-  (`{"a":"x\"`) (`coraza/src/transaction/request_body.rs`).
+  own value (`x` in `{"a":[{b:{}},"x"]}`), where Go drops it; it counts towards
+  `SecArgumentsLimit`. A name that takes the next string as its value stays a
+  name (`x` in `{"a":[{b:{}},"x","y"]}`), as in Go. An extra quote, also one in a
+  comment or in a literal, hides the text it leaves outside the strings, here and
+  in Go. A string in an object or a list that the body ends in is not published,
+  only the name it belongs to, as its own value; Go publishes a string whose last
+  quote is escaped (`{"a":"x\"`) (`coraza/src/transaction/request_body.rs`).
 - Audit request length. This engine reports the byte length of the retained
   request body (0 without part `C` or if the body cannot be read). Go parses
   `fullRequestLength` as a 32-bit decimal integer and reports 0
@@ -372,6 +375,13 @@ adding them requires a shared-corpus fixture first.
 - Audit response protocol. This engine reports the connector-supplied protocol in the JSON
   record and the native status line. Go leaves the audit response protocol empty, so its
   native formatter writes `HTTP/1.1` (`internal/corazawaf/transaction.go`, `internal/auditlog/formats.go`).
+- JSON flatten budget. The flattened keys and values of a JSON body may take
+  eight times its size, or 64 KiB if that is more, but never more than its size
+  plus 1024 bytes for each argument `SecArgumentsLimit` allows. Past that the
+  body is an error, and what follows is not inspected: rule 200002 denies such a
+  request, and no baseline rule acts on such a response. Go v3.9.0 has the same
+  bounds, and also counts the copy it makes of a name with U+017F or U+212A; v3.8.1 has a floor of 4 KiB, which refuses ordinary lists of
+  short values, and no absolute cap (`coraza/src/transaction/request_body.rs`).
 - Audit file sizes (part `J`). This engine reports each upload's own decoded
   size in upload order. Go looks up the latest size by filename for every
   occurrence (`auditLogCollectFiles` in `internal/corazawaf/transaction.go`).
