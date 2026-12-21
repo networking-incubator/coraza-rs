@@ -21,21 +21,47 @@
 package main
 
 import (
+	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"runtime/debug"
 	"sort"
+	"strings"
 
 	_ "github.com/corazawaf/coraza/v3/testing/engine"
 	"github.com/corazawaf/coraza/v3/testing/profile"
 )
 
-// sourceCommit is the commit the exporter's go.mod pins
-// (github.com/corazawaf/coraza/v3), as recorded by the Go module cache's
-// .info file and `git ls-remote`.
-const sourceCommit = "1cfa4f955a19f86c687d93c0e7c3a9c97a71e547"
+const corazaModule = "github.com/corazawaf/coraza/v3"
+
+// sourceCommit reads the revision belonging to the module linked into this exporter.
+func sourceCommit(version string) (string, error) {
+	cache, err := exec.Command("go", "env", "GOMODCACHE").Output()
+	if err != nil {
+		return "", fmt.Errorf("resolve Go module cache: %w", err)
+	}
+	path := filepath.Join(strings.TrimSpace(string(cache)), "cache", "download", corazaModule, "@v", version+".info")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	var info struct {
+		Version string
+		Origin  struct{ Hash string }
+	}
+	if err := json.Unmarshal(raw, &info); err != nil {
+		return "", err
+	}
+	hash := info.Origin.Hash
+	if _, err := hex.DecodeString(hash); err != nil || len(hash) != 40 || info.Version != version {
+		return "", fmt.Errorf("no source revision for %s@%s in %s", corazaModule, version, path)
+	}
+	return hash, nil
+}
 
 type document struct {
 	Source   source       `json:"source"`
@@ -98,11 +124,16 @@ func main() {
 	out := flag.String("o", "profiles.json", "output file, - for stdout")
 	flag.Parse()
 
+	version := moduleVersion()
+	commit, err := sourceCommit(version)
+	if err != nil {
+		fail(err)
+	}
 	doc := document{
 		Source: source{
-			Module:    "github.com/corazawaf/coraza/v3",
-			Version:   moduleVersion(),
-			Commit:    sourceCommit,
+			Module:    corazaModule,
+			Version:   version,
+			Commit:    commit,
 			BuildTags: buildTags(),
 			Exporter:  "coraza/tests/go_profiles/exporter",
 		},
@@ -139,7 +170,7 @@ func moduleVersion() string {
 		return "unknown"
 	}
 	for _, dep := range info.Deps {
-		if dep.Path == "github.com/corazawaf/coraza/v3" {
+		if dep.Path == corazaModule && dep.Replace == nil {
 			return dep.Version
 		}
 	}

@@ -30,7 +30,7 @@ run the command, and review the diff, including both replay inventories in
 `../go_profiles_replay.rs`. `cargo xtask go-fixtures-check` compares the checked-in
 data files with the pinned module and verifies both profile inventories; add
 `--provenance` to re-export both documents and byte-compare them (it needs the
-exporter's Go 1.27.3 toolchain), and `--require-go` to fail instead of skipping
+higher of both modules' Go requirements, currently Go 1.27.4 for multipart), and `--require-go` to fail instead of skipping
 when the Go toolchain is unavailable.
 
 The exporter is a standalone Go module pinned to the source version (no `replace`

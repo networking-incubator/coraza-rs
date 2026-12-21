@@ -149,9 +149,8 @@ where downloaded tool integrity is enforced.
 - `cargo xtask go-fixtures-check --provenance` also regenerates
   both profile JSON documents with the matching default and multiphase tags and
   byte-compares them, so a same-inventory edit to rules or expected results
-  fails. It needs the exporter's pinned Go 1.27.3 toolchain, which the `go-harness` job does not
-  run (it installs the multipart regenerator's Go 1.27.4 with `GOTOOLCHAIN=local`), so it is a
-  manual/pre-release step and not part of `make test` or `make go-harness-check`.
+  fails. The combined command needs Go 1.27.4, the higher of the exporter
+  and multipart regenerator requirements. It is a manual pre-release step.
 - `ftw-smoke`: runs the FTW runner in strict conformance mode against the
   checked-in smoke rules and test directory. Exact rule, file, test case and
   stage counts are required, and the manifest must contain no failed, skipped,

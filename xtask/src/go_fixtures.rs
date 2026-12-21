@@ -67,7 +67,7 @@ pub(crate) struct CheckArgs {
     /// Re-run the profile exporter and the multipart regenerator and byte-compare their output with the vendored
     /// documents.
     ///
-    /// Needs the exporter's pinned Go toolchain, so it is not part of the default check; see docs/ci.md.
+    /// Needs the higher of the two modules' Go requirements (currently 1.27.4). See docs/ci.md.
     #[arg(long)]
     provenance: bool,
 }
@@ -256,6 +256,14 @@ fn go_mod_cache() -> Result<PathBuf, String> {
 }
 
 fn refresh(root: &Path, source: &Source) -> Result<(), String> {
+    // Fail before copying or pruning any fixtures when the exporter cannot stamp a full revision.
+    if !source
+        .commit
+        .as_deref()
+        .is_some_and(|hash| hash.len() == 40 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    {
+        return Err(format!("missing full source revision for {MODULE}@{}", source.version));
+    }
     let testdata = source.module.join("internal/operators/testdata");
     let operator_files = files_with_extension(&testdata, "json")?;
     if operator_files.is_empty() {

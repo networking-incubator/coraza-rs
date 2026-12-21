@@ -212,19 +212,26 @@ fn expected(value: &Value, collection: &str) -> Vec<Row> {
 fn unrename(row: &Row) -> Row {
     let value = unhex(&row.1);
     let renamed = b"Content-Transfer-Encodinx";
-    let value = match value
-        .windows(renamed.len())
-        .position(|window| window.eq_ignore_ascii_case(renamed))
+    let value = if value
+        .get(..renamed.len())
+        .is_some_and(|name| name.eq_ignore_ascii_case(renamed))
+        && value.get(renamed.len()) == Some(&b':')
     {
-        Some(at) => [
-            value.get(..at).unwrap(),
-            b"Content-Transfer-Encoding",
-            value.get(at + renamed.len()..).unwrap(),
+        [
+            b"Content-Transfer-Encoding".as_slice(),
+            value.get(renamed.len()..).unwrap(),
         ]
-        .concat(),
-        None => value,
+        .concat()
+    } else {
+        value
     };
     (row.0.clone(), hex(&value))
+}
+
+#[test]
+fn restoring_the_encoding_header_does_not_edit_header_values() {
+    let row = (String::new(), hex(b"X-Value: Content-Transfer-Encodinx"));
+    assert_eq!(unrename(&row), row);
 }
 
 /// Checks that `got` holds every row of `go` and of `raw`, and when `bounded` nothing else and no more rows than the
