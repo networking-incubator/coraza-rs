@@ -418,49 +418,42 @@ fn cmd_line_reading<const GO: bool>(input: &[u8]) -> (Vec<u8>, bool, bool) {
 /// Removes C-style, HTML, `--` and `#` comments as Go Coraza's
 /// `t:removeComments` does.
 ///
-/// A comment terminator consumes the marker and copies the byte that follows
-/// it, matching Go's padded-input implementation. An unterminated comment
-/// becomes one trailing space.
+/// A C-style comment ends only at `*/`, an HTML one only at `-->`, and a line
+/// comment before the next line feed. An unterminated comment becomes one
+/// trailing space.
 pub(crate) fn remove_comments(input: &[u8]) -> TransformationResult {
     let mut transformed = Vec::with_capacity(input.len());
-    let mut in_comment = false;
+    // What ends the comment being read.
+    let mut terminator: Option<&[u8]> = None;
     let mut changed = false;
     let mut offset = 0;
     while let Some(&byte) = input.get(offset) {
-        if in_comment {
-            if starts_with_at(input, offset, b"*/") {
-                in_comment = false;
-                offset += 2;
-                // Go pads the input with NUL and copies the byte after the
-                // terminator, including that pad at end of input.
-                transformed.push(input.get(offset).copied().unwrap_or_default());
-                offset += 1;
-            } else if starts_with_at(input, offset, b"-->") {
-                in_comment = false;
-                offset += 3;
-                transformed.push(input.get(offset).copied().unwrap_or_default());
-                offset += 1;
+        if let Some(end) = terminator {
+            if starts_with_at(input, offset, end) {
+                terminator = None;
+                offset += end.len();
             } else {
                 offset += 1;
             }
         } else if starts_with_at(input, offset, b"/*") {
-            in_comment = true;
+            terminator = Some(b"*/");
             changed = true;
             offset += 2;
         } else if starts_with_at(input, offset, b"<!--") {
-            in_comment = true;
+            terminator = Some(b"-->");
             changed = true;
             offset += 4;
         } else if starts_with_at(input, offset, b"--") || byte == b'#' {
             changed = true;
-            break;
+            while input.get(offset).is_some_and(|&byte| byte != b'\n') {
+                offset += 1;
+            }
         } else {
             transformed.push(byte);
             offset += 1;
         }
     }
-    if in_comment {
-        changed = true;
+    if terminator.is_some() {
         transformed.push(b' ');
     }
     (transformed, changed, None)
@@ -1259,8 +1252,8 @@ mod tests {
             (b"hello world".as_slice(), b"hello world".as_slice(), false),
             (b"hello /* comment */ world", b"hello  world", true),
             (b"hello <!-- comment --> world", b"hello  world", true),
-            (b"/* comment */", b"\x00", true),
-            (b"<!-- comment -->", b"\x00", true),
+            (b"/* comment */", b"", true),
+            (b"<!-- comment -->", b"", true),
             (b"hello /* unclosed", b"hello  ", true),
             (b"hello <!-- unclosed", b"hello  ", true),
             (b"hello -- rest", b"hello ", true),
@@ -1274,7 +1267,16 @@ mod tests {
             (b"Test\r\nCase */After", b"Test\r\nCase */After", false),
             (b"/*Before/* Test\r\nCase ", b" ", true),
             (b"/*a/*b*/c", b"c", true),
-            (b"/*a*//*b*/", b"/*b*/", true),
+            (b"/*a*//*b*/", b"", true),
+            (b"1 UNION/**//**/SELECT x", b"1 UNIONSELECT x", true),
+            (b"a<!--x--><!--y-->b", b"ab", true),
+            // Only its own marker ends a comment.
+            (b"1 UNION/*-->*/SELECT p", b"1 UNIONSELECT p", true),
+            (b"a<!--*/-->b", b"ab", true),
+            (b"a/*-->b", b"a ", true),
+            // A line comment ends at the line feed, which stays.
+            (b"1 -- x\nUNION # y\nSELECT", b"1 \nUNION \nSELECT", true),
+            (b"a -- x\rb", b"a ", true),
             (b"a<!-b", b"a<!-b", false),
             (b"a/", b"a/", false),
             (b"a#b", b"a", true),

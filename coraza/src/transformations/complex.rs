@@ -24,11 +24,10 @@ use super::TransformationResult;
 
 /// Decodes HTML5 character references as Go Coraza does.
 ///
-/// Unknown references and bytes that are not UTF-8 are preserved. The changed
-/// flag follows Go Coraza and reports whether the output length differs.
+/// Unknown references and bytes that are not UTF-8 are preserved.
 pub fn html_entity_decode(input: &[u8]) -> TransformationResult {
     let decoded = super::html_entities::unescape(input);
-    let changed = decoded.len() != input.len();
+    let changed = decoded != input;
     (decoded, changed, None)
 }
 
@@ -163,8 +162,17 @@ mod tests {
     use super::{html_entity_decode, normalise_path, normalise_path_win};
 
     #[test]
-    fn html_entity_decode_reports_changed_only_when_the_length_differs() {
-        for (input, output, changed) in [(b"&lt;".as_slice(), b"<".as_slice(), true), (b"plain", b"plain", false)] {
+    fn html_entity_decode_reports_every_change() {
+        for (input, output, changed) in [
+            (b"&lt;".as_slice(), b"<".as_slice(), true),
+            // `&nGt;` decodes to one byte more than it takes, so this output is as long as the input.
+            (
+                b"&lt;script>&nGt;&nGt;&nGt;",
+                "<script>\u{226b}\u{20d2}\u{226b}\u{20d2}\u{226b}\u{20d2}".as_bytes(),
+                true,
+            ),
+            (b"plain &unknown", b"plain &unknown", false),
+        ] {
             assert_eq!(
                 html_entity_decode(input),
                 (output.to_vec(), changed, None),
