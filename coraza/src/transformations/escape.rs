@@ -90,7 +90,7 @@ pub fn js_decode(input: &[u8]) -> TransformationResult {
         let suffix = input.get(offset..).unwrap_or_default();
         if byte == b'\\' {
             if let Some(&escaped) = suffix.get(1) {
-                // ES2015 `\u{H...H}`: one to six hex digits and a closing brace.
+                // ES2015 `\u{H...H}`: one to six hex digits after leading zeros and a closing brace.
                 if suffix.get(1) == Some(&b'u')
                     && suffix.get(2) == Some(&b'{')
                     && let Some(length) = extended_escape_length(suffix.get(3..).unwrap_or_default())
@@ -202,10 +202,14 @@ pub fn css_decode(input: &[u8]) -> TransformationResult {
                 let mut encoded = [0; 4];
                 output.extend_from_slice(decoded.encode_utf8(&mut encoded).as_bytes());
                 offset += 1 + count;
-                if input.get(offset).is_some_and(|next| is_css_whitespace(*next)) {
+                if input.get(offset..).is_some_and(|rest| rest.starts_with(b"\r\n")) {
+                    offset += 2;
+                } else if input.get(offset).is_some_and(|next| is_css_whitespace(*next)) {
                     offset += 1;
                 }
-            } else if escaped == b'\n' {
+            } else if suffix.starts_with(b"\\\r\n") {
+                offset += 3;
+            } else if matches!(escaped, b'\n' | b'\r' | b'\x0c') {
                 offset += 2;
             } else {
                 output.push(escaped);
@@ -306,10 +310,9 @@ fn c_escape(byte: u8) -> Option<u8> {
     }
 }
 
-/// Returns the decoded byte for a `JavaScript` simple escape.
+/// Returns the decoded byte for a `JavaScript` simple escape, which has no `\a`, unlike C.
 fn js_escape(byte: u8) -> u8 {
     match byte {
-        b'a' => b'\x07',
         b'b' => b'\x08',
         b'f' => b'\x0c',
         b'n' => b'\n',
@@ -351,10 +354,11 @@ fn hex_digit_count(digits: &[u8], limit: usize) -> usize {
     count
 }
 
-/// Returns the number of hex digits in a `\u{...}` escape body, or `None`
-/// when the body is empty, longer than six digits or unterminated.
+/// Returns the number of hex digits in a `\u{...}` escape body, or `None` when the body is empty, unterminated
+/// or longer than six digits after its leading zeros, which `JavaScript` allows in any number.
 fn extended_escape_length(digits: &[u8]) -> Option<usize> {
-    let count = hex_digit_count(digits, 6);
+    let zeros = digits.iter().take_while(|&&digit| digit == b'0').count();
+    let count = zeros + hex_digit_count(digits.get(zeros..).unwrap_or_default(), 6);
     (count > 0 && digits.get(count) == Some(&b'}')).then_some(count)
 }
 
@@ -462,6 +466,7 @@ mod tests {
         assert_result(js_decode, b"\\uff41\\uff21", b"aA", true);
         assert_result(js_decode, b"\\777", b"?7", true);
         assert_result(js_decode, b"\\u123x\\x4z", b"u123xx4z", true);
+        assert_result(js_decode, b"\\alert\\b", b"alert\x08", true);
         assert_result(js_decode, b"\\x80\\200", b"\x80\x80", true);
         assert_result(js_decode, b"\\", b"\\", false);
     }
@@ -477,6 +482,9 @@ mod tests {
             (b"\\u{0ff01}", b"!", true),
             (b"\\u{7d}", b"}", true),
             (b"a\\u{9}b", b"a\tb", true),
+            // Leading zeros do not count.
+            (b"\\u{0000041}", b"A", true),
+            (b"\\u{0000000000}", b"\x00", true),
             // Only the lower byte survives, whatever the resolved value.
             (b"\\u{1F600}", b"\x00", true),
             (b"\\u{110000}", b"\x00", true),
@@ -485,7 +493,8 @@ mod tests {
             (b"\\u{}", b"u{}", true),
             (b"\\u{41", b"u{41", true),
             (b"\\u{4141", b"u{4141", true),
-            (b"\\u{0000041}", b"u{0000041}", true),
+            (b"\\u{1000041}", b"u{1000041}", true),
+            (b"\\u{0000041", b"u{0000041", true),
             (b"\\u{", b"u{", true),
             (b"no escapes", b"no escapes", false),
         ] {
@@ -503,6 +512,12 @@ mod tests {
             true,
         );
         assert_result(css_decode, b"A\\\nB\\g\\", b"ABg", true);
+        assert_result(
+            css_decode,
+            b"a\\\rl\\\x0ce\\\r\nr\\74\r\n(\\\n\r1)",
+            b"alert(\r1)",
+            true,
+        );
         assert_result(css_decode, b"\\d800", "\u{fffd}".as_bytes(), true);
         assert_result(css_decode, b"\\ff\xfe", b"\xc3\xbf\xfe", true);
     }
