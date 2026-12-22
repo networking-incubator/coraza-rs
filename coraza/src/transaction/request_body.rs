@@ -1084,12 +1084,10 @@ impl JsonArguments {
 
 /// A JSON value as gjson sees it while flattening.
 enum JsonValue<'a> {
-    /// An object or array.
-    Json {
-        /// Raw text of the container.
-        raw: &'a [u8],
-        /// Offset of `raw[0]` in the body.
-        base: usize,
+    /// An object or array whose opening bracket was just read; its members follow.
+    Container {
+        /// Whether it is an object rather than an array.
+        object: bool,
     },
     /// A string, holding its unescaped content.
     String(Cow<'a, [u8]>),
@@ -1101,6 +1099,8 @@ enum JsonValue<'a> {
     False(&'a [u8]),
     /// A number, holding its raw token so its spelling survives.
     Number(&'a [u8]),
+    /// No value: the object or the input ended after the member's name.
+    Missing,
 }
 
 /// A child of an object, an array element, or the single value of a scalar root.
@@ -1111,149 +1111,113 @@ enum JsonKey<'a> {
     Index(usize),
 }
 
-/// Reads one object or array the way gjson's `Result.ForEach` does.
-struct JsonChildScanner<'a> {
-    /// The container text, when the value is an object or array.
-    raw: Option<&'a [u8]>,
-    /// Offset of `raw[0]` in the body, for absolute container lookup.
-    base: usize,
-    /// Byte offset of the next candidate child.
+/// Reads a document in one forward pass, as Go Coraza's `readItems` does.
+///
+/// The members of nested containers are read where they are, so every byte is read once whatever the nesting depth
+/// and however malformed the document.
+struct JsonReader<'a> {
+    /// The document.
+    input: &'a [u8],
+    /// Offset of the next byte to read.
     offset: usize,
-    /// Whether `raw` holds an object rather than an array.
-    object: bool,
-    /// Index the next array element reports.
-    index: usize,
-    /// A scalar root, reported once as a child.
-    single: Option<JsonValue<'a>>,
 }
 
-impl<'a> JsonChildScanner<'a> {
-    /// Build a scanner for a parsed value.
-    fn new(value: Option<JsonValue<'a>>) -> Self {
-        match value {
-            Some(JsonValue::Json { raw, base }) => Self::container(raw, base),
-            Some(other) => Self {
-                raw: None,
-                base: 0,
-                offset: 0,
-                object: false,
-                index: 0,
-                single: Some(other),
+impl<'a> JsonReader<'a> {
+    /// The next member of `frame`, the innermost open container, or `None` once it is closed or the input ends.
+    ///
+    /// Only a `nested` container closes: gjson reads the root to the end of the document.
+    fn next(
+        &mut self,
+        frame: &JsonFrame,
+        nested: bool,
+        scratch: &mut JsonScratch,
+    ) -> Option<(JsonKey<'a>, JsonValue<'a>)> {
+        let first = if frame.object {
+            self.seek(nested, |byte| byte == b'"')
+        } else {
+            self.seek(nested, starts_json_value)
+        };
+        if first.is_none() {
+            self.offset += 1;
+            return None;
+        }
+        let key = if frame.object {
+            JsonKey::Name(self.string(scratch)?)
+        } else {
+            JsonKey::Index(frame.array_len)
+        };
+        let Some(byte) = self.seek(nested, starts_json_value) else {
+            return Some((key, JsonValue::Missing));
+        };
+        let value = match byte {
+            b'"' => match self.string(scratch) {
+                Some(text) => JsonValue::String(text),
+                None if scratch.exhausted || !frame.object => return None,
+                None => JsonValue::Missing,
             },
-            None => Self::empty(),
-        }
-    }
-
-    /// Build a scanner with nothing to report.
-    fn empty() -> Self {
-        Self {
-            raw: None,
-            base: 0,
-            offset: 0,
-            object: false,
-            index: 0,
-            single: None,
-        }
-    }
-
-    /// Build a scanner over container text starting at `base` in the body.
-    fn container(raw: &'a [u8], base: usize) -> Self {
-        let mut offset = 0_usize;
-        let mut object = true;
-        loop {
-            match raw.get(offset).copied() {
-                Some(b'{') => {
-                    offset += 1;
-                    break;
-                },
-                Some(b'[') => {
-                    object = false;
-                    offset += 1;
-                    break;
-                },
-                Some(byte) if byte > b' ' => {
-                    // gjson's ForEach stops on anything but a container or whitespace.
-                    return Self::empty();
-                },
-                Some(_) => offset += 1,
-                None => return Self::empty(),
-            }
-        }
-        Self {
-            raw: Some(raw),
-            base,
-            offset,
-            object,
-            index: 0,
-            single: None,
-        }
-    }
-
-    /// The next child, with its key, in document order.
-    fn next(&mut self, containers: &ContainerIndex, scratch: &mut JsonScratch) -> Option<(JsonKey<'a>, JsonValue<'a>)> {
-        if let Some(single) = self.single.take() {
-            return Some((JsonKey::Index(0), single));
-        }
-        let raw = self.raw?;
-        if self.object {
-            loop {
-                if raw.get(self.offset).copied() != Some(b'"') {
-                    raw.get(self.offset)?;
-                    self.offset += 1;
-                    continue;
-                }
-                let key_start = self.offset;
-                let (end, escaped, ok) = scan_json_string(raw, key_start + 1);
-                if !ok {
-                    return None;
-                }
-                let content = raw.get(key_start + 1..end.checked_sub(1)?).unwrap_or_default();
-                let name = if escaped && scratch.materialize {
-                    if !scratch.reserve_unescaped(content.len()) {
-                        return None;
-                    }
-                    Cow::Owned(unescape_json_string(content))
-                } else {
-                    Cow::Borrowed(content)
-                };
+            byte @ (b'{' | b'[') => {
+                self.offset += 1;
+                JsonValue::Container { object: byte == b'{' }
+            },
+            byte => {
+                let (end, value) = scan_scalar(self.input, self.offset, byte);
                 self.offset = end;
-                self.skip_separators(raw);
-                let (end, value) = parse_any_value(raw, self.offset, self.base, containers, scratch)?;
-                // gjson's ForEach advances one more byte after each pair.
-                self.offset = end.saturating_add(1);
-                return Some((JsonKey::Name(name), value));
-            }
-        }
-        self.skip_separators(raw);
-        let index = self.index;
-        self.index += 1;
-        let (end, value) = parse_any_value(raw, self.offset, self.base, containers, scratch)?;
-        // gjson's ForEach advances one more byte after each element.
-        self.offset = end.saturating_add(1);
-        Some((JsonKey::Index(index), value))
+                value
+            },
+        };
+        Some((key, value))
     }
 
-    /// Skip the whitespace, commas and colons gjson skips before a value.
-    fn skip_separators(&mut self, raw: &[u8]) {
-        while raw
-            .get(self.offset)
-            .is_some_and(|byte| *byte <= b' ' || *byte == b',' || *byte == b':')
-        {
+    /// Skip to the first byte that `wanted` accepts and return it, or `None` at the bracket that closes a `nested`
+    /// container or at the end of the input. Stray bytes are skipped.
+    fn seek(&mut self, nested: bool, wanted: impl Fn(u8) -> bool) -> Option<u8> {
+        while let Some(&byte) = self.input.get(self.offset) {
+            if wanted(byte) {
+                return Some(byte);
+            }
+            if nested && matches!(byte, b'}' | b']') {
+                return None;
+            }
             self.offset += 1;
         }
+        None
     }
+
+    /// The content of the string at the current quote. The input ends at a string that does not.
+    fn string(&mut self, scratch: &mut JsonScratch) -> Option<Cow<'a, [u8]>> {
+        let start = self.offset + 1;
+        let (end, escaped, closed) = scan_json_string(self.input, start);
+        if !closed {
+            self.offset = self.input.len();
+            return None;
+        }
+        self.offset = end;
+        let content = self.input.get(start..end - 1).unwrap_or_default();
+        if !escaped || !scratch.materialize {
+            return Some(Cow::Borrowed(content));
+        }
+        scratch
+            .reserve_unescaped(content.len())
+            .then(|| Cow::Owned(unescape_json_string(content)))
+    }
+}
+
+/// Whether gjson reads a value from `byte` on, rather than skipping it.
+fn starts_json_value(byte: u8) -> bool {
+    matches!(
+        byte,
+        b'{' | b'[' | b'"' | b'+' | b'-' | b'0'..=b'9' | b't' | b'f' | b'n' | b'i' | b'I' | b'N'
+    )
 }
 
 /// One open container in the flattening walk.
-struct JsonFrame<'a> {
-    /// Reads this container's children.
-    scanner: JsonChildScanner<'a>,
+struct JsonFrame {
+    /// Whether this is an object rather than an array.
+    object: bool,
     /// Path length of this container's own key.
     base_len: usize,
     /// Path length to restore when the container ends.
     restore_len: usize,
-    /// Container levels still allowed below this one.
-    depth_remaining: usize,
     /// Array elements reported at this level.
     array_len: usize,
     /// Whether no member was read yet.
@@ -1468,38 +1432,39 @@ impl<'m> JsonFlattener<'m> {
         }
     }
 
-    /// Flatten `root`, retaining the arguments collected before any error.
-    fn flatten<'a>(
-        &mut self,
-        root: Option<JsonValue<'a>>,
-        max_recursion: usize,
-        containers: &ContainerIndex,
-    ) -> Result<(), JsonFlattenError> {
+    /// Flatten `input`, retaining the arguments collected before any error.
+    fn flatten(&mut self, input: &[u8], max_recursion: usize) -> Result<(), JsonFlattenError> {
         if max_recursion == 0 {
             return Err(JsonFlattenError::Recursion);
         }
+        // A document that is one string with an escape unescapes it into a buffer, which is reserved first.
+        let (mut reader, root) = parse_json_root(input, &mut self.scratch);
         if self.scratch.exhausted {
             // The root was a string that did not fit the scratch to unescape it in.
             return Err(JsonFlattenError::Memory);
         }
         self.reserve_frames(0)?;
         let mut path = b"json".to_vec();
-        let mut frames: Vec<JsonFrame<'a>> = vec![JsonFrame {
-            scanner: JsonChildScanner::new(root),
+        let mut frames = vec![JsonFrame {
+            object: matches!(root, Some(JsonValue::Container { object: true })),
             base_len: path.len(),
             restore_len: path.len(),
-            depth_remaining: max_recursion,
             array_len: 0,
             empty: true,
         }];
+        // gjson reports a scalar document as its own single element.
+        let mut scalar = root.filter(|value| !matches!(value, JsonValue::Container { .. }));
         loop {
             // With the argument limit full all that matters is whether another member follows, and that is read
             // without unescaping it: a member the scratch could not hold must still end the walk as one past the limit.
             let capped = self.argument_limit > 0 && self.argument_count >= self.argument_limit;
             self.scratch.materialize = !capped;
-            let next = match frames.last_mut() {
-                Some(frame) => frame.scanner.next(containers, &mut self.scratch),
-                None => return Ok(()),
+            let Some(frame) = frames.last() else {
+                return Ok(());
+            };
+            let next = match scalar.take() {
+                Some(value) => Some((JsonKey::Index(0), value)),
+                None => reader.next(frame, frames.len() > 1, &mut self.scratch),
             };
             match next {
                 None => {
@@ -1517,7 +1482,7 @@ impl<'m> JsonFlattener<'m> {
                         } else {
                             self.write_array_length(&path, &frame)?;
                         }
-                    } else if frame.empty && frames.last().is_some_and(|parent| parent.scanner.object) {
+                    } else if frame.empty && frames.last().is_some_and(|parent| parent.object) {
                         // A member whose value is `{}` or `[]` has no leaf to carry its name, such as `$ne` in
                         // `{"password":{"$ne":{}}}`, so the name is recorded with an empty value, as Go Coraza does.
                         // The argument limit was checked when the member was read.
@@ -1527,13 +1492,14 @@ impl<'m> JsonFlattener<'m> {
                     path.truncate(frame.restore_len);
                 },
                 Some((key, value)) => {
-                    // Go checks the cap when its ForEach callback is invoked, so
-                    // exactly filling the limit without another item is not
-                    // truncation. Once it is hit no level writes anything more
-                    // (json.go:254-257), so ending the walk is equivalent.
+                    // Exactly filling the limit without another item is not truncation, as in Go. Once it is hit
+                    // no level writes anything more, so the walk ends.
                     if self.argument_limit > 0 && self.argument_count >= self.argument_limit {
                         self.truncated = true;
                         return Ok(());
+                    }
+                    if matches!(value, JsonValue::Container { .. }) && frames.len() >= max_recursion {
+                        return Err(JsonFlattenError::Recursion);
                     }
                     self.flatten_item(&mut frames, &mut path, key, value)?;
                     self.scratch.release();
@@ -1542,8 +1508,20 @@ impl<'m> JsonFlattener<'m> {
         }
     }
 
+    /// Whether the walked `input` is valid JSON.
+    ///
+    /// The check keeps a byte for each open container. The walk's stack, gone by now, was charged more for each level
+    /// it reached, but the argument limit may have ended it before the deepest one.
+    fn is_valid(&mut self, input: &[u8], max_recursion: usize) -> Result<bool, JsonFlattenError> {
+        let depth = json_nesting(input, max_recursion).ok_or(JsonFlattenError::Recursion)?;
+        if depth > self.frames_charged && !self.scratch.memory.charge(allocation_bytes(depth)) {
+            return Err(JsonFlattenError::Memory);
+        }
+        Ok(valid_json_document(input, depth))
+    }
+
     /// Write one container's array-length entry.
-    fn write_array_length(&mut self, path: &[u8], frame: &JsonFrame<'_>) -> Result<(), JsonFlattenError> {
+    fn write_array_length(&mut self, path: &[u8], frame: &JsonFrame) -> Result<(), JsonFlattenError> {
         let length = frame.array_len.to_string();
         let key = path.get(..frame.base_len).unwrap_or_default();
         self.record(key, length.as_bytes())?;
@@ -1552,18 +1530,17 @@ impl<'m> JsonFlattener<'m> {
     }
 
     /// Flatten one child.
-    fn flatten_item<'a>(
+    fn flatten_item(
         &mut self,
-        frames: &mut Vec<JsonFrame<'a>>,
+        frames: &mut Vec<JsonFrame>,
         path: &mut Vec<u8>,
-        key: JsonKey<'a>,
-        value: JsonValue<'a>,
+        key: JsonKey<'_>,
+        value: JsonValue<'_>,
     ) -> Result<(), JsonFlattenError> {
         let Some(frame) = frames.last_mut() else {
             return Ok(());
         };
         frame.empty = false;
-        let depth_remaining = frame.depth_remaining;
         let previous_len = path.len();
         // The path keeps the capacity it grew to, which doubles: charge what it adds to its high-water mark twice.
         // An index is at most twenty digits.
@@ -1581,17 +1558,12 @@ impl<'m> JsonFlattener<'m> {
             },
         }
         let value: Cow<'_, [u8]> = match value {
-            JsonValue::Json { raw, base } => {
-                let depth = depth_remaining.saturating_sub(1);
-                if depth == 0 {
-                    return Err(JsonFlattenError::Recursion);
-                }
+            JsonValue::Container { object } => {
                 self.reserve_frames(frames.len())?;
                 frames.push(JsonFrame {
-                    scanner: JsonChildScanner::container(raw, base),
+                    object,
                     base_len: path.len(),
                     restore_len: previous_len,
-                    depth_remaining: depth,
                     array_len: 0,
                     empty: true,
                 });
@@ -1600,6 +1572,9 @@ impl<'m> JsonFlattener<'m> {
             JsonValue::String(text) => text,
             JsonValue::Null => Cow::Borrowed(b""),
             JsonValue::True(raw) | JsonValue::False(raw) | JsonValue::Number(raw) => Cow::Borrowed(raw),
+            // In a malformed document it may be a value of a container that a stray bracket closed, as the `x` of
+            // `{"a":[{b:{}},"x"]}`, so it is published as one for the rules that read values. Go Coraza drops it.
+            JsonValue::Missing => Cow::Borrowed(path.get(previous_len.saturating_add(1)..).unwrap_or_default()),
         };
         self.record(path, value.as_ref())?;
         self.argument_count += 1;
@@ -1627,12 +1602,12 @@ impl<'m> JsonFlattener<'m> {
         }
         // The vector starts with its one frame, and grows to four at least.
         let capacity = if len == 0 { 1 } else { len.saturating_mul(2).max(4) };
-        let bytes = allocation_bytes(capacity.saturating_mul(size_of::<JsonFrame<'_>>()));
+        let bytes = allocation_bytes(capacity.saturating_mul(size_of::<JsonFrame>()));
         if !self.scratch.memory.charge(bytes) {
             return Err(JsonFlattenError::Memory);
         }
         // The old buffer is freed once the frames are moved, which is when the entry ends.
-        let old = allocation_bytes(self.frames_charged.saturating_mul(size_of::<JsonFrame<'_>>()));
+        let old = allocation_bytes(self.frames_charged.saturating_mul(size_of::<JsonFrame>()));
         self.scratch.pending = self.scratch.pending.saturating_add(old);
         self.frames_charged = capacity;
         Ok(())
@@ -1794,15 +1769,14 @@ impl<'m> JsonFlattener<'m> {
 
 /// Whether the quote at `quote` is escaped by an odd run of backslashes.
 ///
-/// `lowest` is the first index gjson's run counter may read: `1` for
-/// `parseString` and the quote's next byte for `parseSquash`.
-fn is_escaped_quote(input: &[u8], quote: usize, lowest: usize) -> bool {
+/// The first index gjson's run counter reads is `1`.
+fn is_escaped_quote(input: &[u8], quote: usize) -> bool {
     if quote.checked_sub(1).and_then(|index| input.get(index)) != Some(&b'\\') {
         return false;
     }
     let mut run = 0_usize;
     let mut index = quote.saturating_sub(2);
-    while index >= lowest {
+    while index >= 1 {
         if input.get(index) != Some(&b'\\') {
             break;
         }
@@ -1838,7 +1812,7 @@ fn scan_json_string(input: &[u8], start: usize) -> (usize, bool, bool) {
                     index += 1;
                     continue;
                 }
-                if escaped == b'"' && !is_escaped_quote(input, index, 1) {
+                if escaped == b'"' && !is_escaped_quote(input, index) {
                     return (index + 1, true, true);
                 }
                 index += 1;
@@ -1848,191 +1822,6 @@ fn scan_json_string(input: &[u8], start: usize) -> (usize, bool, bool) {
         index += 1;
     }
     (index, false, false)
-}
-
-/// Finds the end of a string inside a squashed container.
-///
-/// Mirrors the string scan in gjson's `parseSquash` and returns the index just
-/// past its closing quote, or the input length when there is none.
-fn skip_squashed_string(input: &[u8], quote: usize) -> usize {
-    let lowest = quote + 1;
-    let mut index = lowest;
-    while let Some(&byte) = input.get(index) {
-        if byte != b'"' {
-            index += 1;
-            continue;
-        }
-        if !is_escaped_quote(input, index, lowest) {
-            return index + 1;
-        }
-        index += 1;
-    }
-    index
-}
-
-/// Container end offsets computed in one pass before flattening.
-///
-/// `squash_json_value` would otherwise rescan every nested container once per
-/// enclosing container, so a body nested `d` deep costs `d` times its size to
-/// flatten. Only containers that themselves hold another container are stored:
-/// their end lets an enclosing scan skip a subtree it already covered, while a
-/// leaf container's scan is its own size and happens once.
-struct ContainerIndex {
-    /// Absolute start offsets, in increasing order.
-    starts: Vec<usize>,
-    /// End offsets, one past the closing byte, parallel to `starts`.
-    ends: Vec<usize>,
-}
-
-impl ContainerIndex {
-    /// Build an index from `input`, capturing containers up to `max_recursion + 1`.
-    ///
-    /// Each row, and each level of the stack the index is built with, is charged to `memory` before it is stored.
-    /// There is no partial index to walk with: a body that outgrows the budget is refused whole.
-    ///
-    /// # Errors
-    ///
-    /// [`JsonFlattenError::Memory`] when the index would outgrow `memory`.
-    fn build(input: &[u8], max_recursion: usize, memory: &mut MemoryBudget) -> Result<Self, JsonFlattenError> {
-        /// What one row costs: two offsets, in vectors that may hold a quarter or more spare and, while one grows,
-        /// its old buffer as well.
-        const ROW_BYTES: usize = 3 * 2 * size_of::<usize>();
-        /// What one level of the stack costs, with the same slack.
-        const LEVEL_BYTES: usize = 3 * size_of::<usize>() * 2;
-
-        /// One container still open while the index is built.
-        struct Open {
-            /// Absolute offset of the opening bracket.
-            start: usize,
-            /// Row in the index, allocated when a nested container appears.
-            row: Option<usize>,
-        }
-
-        // A container one level past the configured depth is still squashed
-        // before the walk reports the recursion error, so its end is useful.
-        let capture_depth = max_recursion.saturating_add(1);
-        let mut index = Self {
-            starts: Vec::new(),
-            ends: Vec::new(),
-        };
-        let mut open: Vec<Open> = Vec::new();
-        let mut levels_charged = 0_usize;
-        // Opens past `capture_depth`; their closes are absorbed here so the
-        // captured stack stays bounded however deep the input nests.
-        let mut deeper = 0_usize;
-        let mut position = 0_usize;
-        while let Some(&byte) = input.get(position) {
-            match byte {
-                b'"' => position = skip_squashed_string(input, position),
-                b'{' | b'(' | b'[' => {
-                    if let Some(top) = open.last_mut()
-                        && top.row.is_none()
-                    {
-                        if !memory.charge(ROW_BYTES) {
-                            return Err(JsonFlattenError::Memory);
-                        }
-                        top.row = Some(index.starts.len());
-                        index.starts.push(top.start);
-                        index.ends.push(0);
-                    }
-                    if deeper > 0 {
-                        deeper += 1;
-                    } else if open.len() == capture_depth {
-                        deeper = 1;
-                    } else {
-                        if open.len() >= levels_charged {
-                            if !memory.charge(LEVEL_BYTES) {
-                                return Err(JsonFlattenError::Memory);
-                            }
-                            levels_charged = open.len().saturating_add(1);
-                        }
-                        open.push(Open {
-                            start: position,
-                            row: None,
-                        });
-                    }
-                    position += 1;
-                },
-                b'}' | b')' | b']' => {
-                    if deeper > 0 {
-                        deeper -= 1;
-                    } else if let Some(container) = open.pop()
-                        && let Some(row) = container.row
-                        && let Some(end) = index.ends.get_mut(row)
-                    {
-                        *end = position.saturating_add(1);
-                    }
-                    position += 1;
-                },
-                _ => position += 1,
-            }
-        }
-        for container in &open {
-            if let Some(row) = container.row
-                && let Some(end) = index.ends.get_mut(row)
-            {
-                *end = input.len();
-            }
-        }
-        // The stack is dropped with the build; a refused build ends the walk, and its budget with it.
-        memory.refund(levels_charged.saturating_mul(LEVEL_BYTES));
-        Ok(index)
-    }
-
-    /// An index with no entries.
-    fn empty() -> Self {
-        Self {
-            starts: Vec::new(),
-            ends: Vec::new(),
-        }
-    }
-
-    /// The end offset of the container starting at `start`, if captured.
-    fn end(&self, start: usize) -> Option<usize> {
-        let row = self.starts.binary_search(&start).ok()?;
-        let end = self.ends.get(row).copied()?;
-        (end > start).then_some(end)
-    }
-}
-
-/// Finds the end of an object or array token, as gjson's `parseSquash` does.
-///
-/// `base` is the body offset of `input[0]`, so the lookup shares coordinates
-/// with [`ContainerIndex`].
-fn squash_json_value<'a>(input: &'a [u8], start: usize, base: usize, containers: &ContainerIndex) -> (usize, &'a [u8]) {
-    let absolute = base.saturating_add(start);
-    if let Some(end) = containers.end(absolute) {
-        let end = end.saturating_sub(base);
-        if end > start && end <= input.len() {
-            return (end, input.get(start..end).unwrap_or_default());
-        }
-    }
-    squash_json_value_scanning(input, start)
-}
-
-/// Scans an object or array token not covered by [`ContainerIndex`].
-fn squash_json_value_scanning(input: &[u8], start: usize) -> (usize, &[u8]) {
-    let mut index = start + 1;
-    let mut depth = 1_usize;
-    while let Some(&byte) = input.get(index) {
-        match byte {
-            b'"' => index = skip_squashed_string(input, index),
-            b'{' | b'(' | b'[' => {
-                depth += 1;
-                index += 1;
-            },
-            b'}' | b')' | b']' => {
-                depth -= 1;
-                if depth == 0 {
-                    let end = index + 1;
-                    return (end, input.get(start..end).unwrap_or_default());
-                }
-                index += 1;
-            },
-            _ => index += 1,
-        }
-    }
-    (index, input.get(start..).unwrap_or_default())
 }
 
 /// Scans a number token the way gjson's `parseNumber` does.
@@ -2056,122 +1845,37 @@ fn scan_literal(input: &[u8], start: usize) -> (usize, &[u8]) {
     (index, input.get(start..index).unwrap_or_default())
 }
 
-/// Scans the number token gjson's `Parse` reads at the start of the input.
-fn scan_root_number(input: &[u8], start: usize) -> (usize, &[u8]) {
-    let mut index = start + 1;
-    while let Some(&byte) = input.get(index) {
-        if byte <= b'-' {
-            if byte <= b' ' || byte == b',' {
-                return (index, input.get(start..index).unwrap_or_default());
-            }
-        } else if byte == b']' || byte == b'}' {
-            return (index, input.get(start..index).unwrap_or_default());
-        }
-        index += 1;
+/// Reads the number or literal that starts with `byte` at `start`, as gjson's `Parse` does, and where it ends.
+fn scan_scalar(input: &[u8], start: usize, byte: u8) -> (usize, JsonValue<'_>) {
+    let nan = byte == b'n' && input.get(start + 1).is_some_and(|next| *next != b'u');
+    if !nan && matches!(byte, b't' | b'f' | b'n') {
+        let (end, raw) = scan_literal(input, start);
+        let value = match byte {
+            b't' => JsonValue::True(raw),
+            b'f' => JsonValue::False(raw),
+            _ => JsonValue::Null,
+        };
+        return (end, value);
     }
-    (index, input.get(start..).unwrap_or_default())
+    let (end, raw) = scan_number(input, start);
+    (end, JsonValue::Number(raw))
 }
 
-/// Parses the next value gjson's `parseAny` would read at `start`.
-fn parse_any_value<'a>(
-    input: &'a [u8],
-    start: usize,
-    base: usize,
-    containers: &ContainerIndex,
-    scratch: &mut JsonScratch,
-) -> Option<(usize, JsonValue<'a>)> {
-    let mut index = start;
-    while let Some(&byte) = input.get(index) {
-        if byte == b'{' || byte == b'[' {
-            let (end, raw) = squash_json_value(input, index, base, containers);
-            return Some((
-                end,
-                JsonValue::Json {
-                    raw,
-                    base: base.saturating_add(index),
-                },
-            ));
-        }
-        if byte <= b' ' {
-            index += 1;
-            continue;
-        }
-        if byte == b'"' {
-            let (end, escaped, ok) = scan_json_string(input, index + 1);
-            if !ok {
-                return None;
-            }
-            let content = input.get(index + 1..end.checked_sub(1)?).unwrap_or_default();
-            let value = if escaped && scratch.materialize {
-                if !scratch.reserve_unescaped(content.len()) {
-                    return None;
-                }
-                Cow::Owned(unescape_json_string(content))
-            } else {
-                Cow::Borrowed(content)
-            };
-            return Some((end, JsonValue::String(value)));
-        }
-        match byte {
-            b'n' if input.get(index + 1).is_some_and(|next| *next != b'u') => {
-                let (end, raw) = scan_number(input, index);
-                return Some((end, JsonValue::Number(raw)));
-            },
-            b'n' | b't' | b'f' => {
-                let (end, raw) = scan_literal(input, index);
-                let value = match byte {
-                    b't' => JsonValue::True(raw),
-                    b'f' => JsonValue::False(raw),
-                    _ => JsonValue::Null,
-                };
-                return Some((end, value));
-            },
-            b'+' | b'-' | b'0'..=b'9' | b'i' | b'I' | b'N' => {
-                let (end, raw) = scan_number(input, index);
-                return Some((end, JsonValue::Number(raw)));
-            },
-            _ => index += 1,
-        }
-    }
-    None
-}
-
-/// Parses the single value gjson's `Parse` reads at the start of the input.
-fn parse_json_root<'a>(input: &'a [u8], scratch: &mut JsonScratch) -> Option<JsonValue<'a>> {
-    let mut index = 0_usize;
-    while let Some(&byte) = input.get(index) {
-        match byte {
-            b'{' | b'[' => {
-                return Some(JsonValue::Json {
-                    raw: input.get(index..).unwrap_or_default(),
-                    base: index,
-                });
-            },
-            _ if byte <= b' ' => index += 1,
-            b'+' | b'-' | b'0'..=b'9' | b'i' | b'I' | b'N' => {
-                let (_, raw) = scan_root_number(input, index);
-                return Some(JsonValue::Number(raw));
-            },
-            b'n' => {
-                if input.get(index + 1).is_some_and(|next| *next != b'u') {
-                    let (_, number) = scan_root_number(input, index);
-                    return Some(JsonValue::Number(number));
-                }
-                return Some(JsonValue::Null);
-            },
-            b't' => {
-                let (_, raw) = scan_literal(input, index);
-                return Some(JsonValue::True(raw));
-            },
-            b'f' => {
-                let (_, raw) = scan_literal(input, index);
-                return Some(JsonValue::False(raw));
-            },
-            b'"' => return scan_root_string(input, index, scratch).map(JsonValue::String),
-            _ => return None,
-        }
-    }
-    None
+/// Parses the single value gjson's `Parse` reads at the start of the input, and a reader for the members of a
+/// container. A scalar has none.
+fn parse_json_root<'a>(input: &'a [u8], scratch: &mut JsonScratch) -> (JsonReader<'a>, Option<JsonValue<'a>>) {
+    let start = input.iter().position(|byte| *byte > b' ').unwrap_or(input.len());
+    let mut offset = input.len();
+    let root = match input.get(start).copied() {
+        Some(byte @ (b'{' | b'[')) => {
+            offset = start + 1;
+            Some(JsonValue::Container { object: byte == b'{' })
+        },
+        Some(b'"') => scan_root_string(input, start, scratch).map(JsonValue::String),
+        Some(byte) if starts_json_value(byte) => Some(scan_scalar(input, start, byte).1),
+        _ => None,
+    };
+    (JsonReader { input, offset }, root)
 }
 
 /// Reads the string gjson's `Parse` returns for a document that is one string, or `None` when the buffer it
@@ -2199,7 +1903,7 @@ fn scan_root_string<'a>(input: &'a [u8], start: usize, scratch: &mut JsonScratch
                     index += 1;
                     continue;
                 }
-                if escaped == b'"' && !is_escaped_quote(input, index, 1) {
+                if escaped == b'"' && !is_escaped_quote(input, index) {
                     return unescaped(input.get(start + 1..index).unwrap_or_default());
                 }
                 index += 1;
@@ -2294,13 +1998,13 @@ fn unescape_json_string(input: &[u8]) -> Vec<u8> {
     output
 }
 
-/// Reports whether the raw input nests containers deeper than `limit`.
+/// How deep the raw input nests containers, or `None` when that is deeper than `limit`.
 ///
 /// This is gjson's `jsonNestingExceedsLimit`: one pass with a depth counter and
 /// no recursion, so it is safe to run on any input before validation.
-fn json_nesting_exceeds_limit(input: &[u8], limit: usize) -> bool {
+fn json_nesting(input: &[u8], limit: usize) -> Option<usize> {
     let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-    let mut depth = 0_i64;
+    let (mut depth, mut deepest) = (0_i64, 0);
     let mut in_string = false;
     let mut escaped = false;
     for &byte in input {
@@ -2319,14 +2023,15 @@ fn json_nesting_exceeds_limit(input: &[u8], limit: usize) -> bool {
             b'{' | b'[' => {
                 depth += 1;
                 if depth > limit {
-                    return true;
+                    return None;
                 }
+                deepest = deepest.max(depth);
             },
             b'}' | b']' => depth -= 1,
             _ => {},
         }
     }
-    false
+    usize::try_from(deepest).ok()
 }
 
 /// Index of the first non-whitespace byte at or after `index`, if any.
@@ -2341,17 +2046,17 @@ fn skip_whitespace(input: &[u8], index: usize) -> Option<usize> {
     (index < input.len()).then_some(index)
 }
 
-/// Reports whether the whole input is valid JSON, as gjson's `Valid` does.
-fn valid_json_document(input: &[u8]) -> bool {
+/// Reports whether the whole input, which nests `depth` containers, is valid JSON, as gjson's `Valid` does.
+fn valid_json_document(input: &[u8], depth: usize) -> bool {
     let Some(start) = skip_whitespace(input, 0) else {
         return false;
     };
-    scan_valid_value(input, start).is_some_and(|end| skip_whitespace(input, end).is_none())
+    scan_valid_value(input, start, depth).is_some_and(|end| skip_whitespace(input, end).is_none())
 }
 
-/// Validates one JSON value without recursion, returning where it ends.
-fn scan_valid_value(input: &[u8], start: usize) -> Option<usize> {
-    let mut containers: Vec<bool> = Vec::new();
+/// Validates one JSON value that nests at most `depth` containers without recursion, returning where it ends.
+fn scan_valid_value(input: &[u8], start: usize, depth: usize) -> Option<usize> {
+    let mut containers: Vec<bool> = Vec::with_capacity(depth);
     let mut index = start;
     'value: loop {
         index = skip_whitespace(input, index)?;
@@ -2514,65 +2219,23 @@ fn scan_valid_literal(input: &[u8], index: usize, literal: &[u8]) -> Option<usiz
 /// The walk runs before validation so a valid prefix still populates arguments
 /// on a best-effort basis (`internal/bodyprocessors/json.go:141-179`).
 ///
-/// With a memory budget, the container index, the walk's scratch and every entry it keeps are charged to it
-/// before they are allocated, and the walk stops, with the entries before that point, when one would not fit.
+/// With a memory budget, the walk's scratch and every entry it keeps are charged to it before they are allocated, and
+/// the walk stops, with the entries before that point, when one would not fit.
 pub(super) fn read_json_body_within(
     body: &[u8],
     max_recursion: usize,
     argument_limit: usize,
-    mut memory: MemoryBudget,
-    held: &[&Map],
-) -> JsonBody {
-    let containers = if max_recursion == 0 {
-        ContainerIndex::empty()
-    } else {
-        match ContainerIndex::build(body, max_recursion, &mut memory) {
-            Ok(containers) => containers,
-            Err(_) => {
-                return JsonBody {
-                    arguments: JsonArguments::new(),
-                    truncated: false,
-                    error: Some(memory_budget_message(memory.limit())),
-                    memory_stopped: true,
-                };
-            },
-        }
-    };
-    read_json_budgeted(body, max_recursion, argument_limit, &containers, memory, held)
-}
-
-/// [`read_json_body_within`] without a memory budget, which is what the engine does by default.
-#[cfg(test)]
-pub(super) fn read_json_body(body: &[u8], max_recursion: usize, argument_limit: usize) -> JsonBody {
-    read_json_body_within(body, max_recursion, argument_limit, MemoryBudget::default(), &[])
-}
-
-/// The error for a JSON body that outgrew the host's memory budget.
-fn memory_budget_message(limit: usize) -> String {
-    format!("flattened form exceeds the {limit} byte body memory budget")
-}
-
-/// Flatten with the given container index, which an empty one makes scan every container, under the host's memory
-/// budget with the index already charged to it, for a walk whose entries are published into `held`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the limits, the index and the budget are all explicit, as for the readers above"
-)]
-fn read_json_budgeted(
-    body: &[u8],
-    max_recursion: usize,
-    argument_limit: usize,
-    containers: &ContainerIndex,
     memory: MemoryBudget,
     held: &[&Map],
 ) -> JsonBody {
     let byte_budget = body.len().saturating_mul(FLATTEN_BYTES_FACTOR).max(FLATTEN_BYTES_FLOOR);
     let mut flattener = JsonFlattener::new(argument_limit, byte_budget, memory, held);
-    // A document that is one string with an escape unescapes it into a buffer, which is reserved first.
-    let root = parse_json_root(body, &mut flattener.scratch);
-    let walked = flattener.flatten(root, max_recursion, containers);
-    let error = match walked {
-        Ok(()) => json_error_after_walk(body, max_recursion),
+    let checked = flattener
+        .flatten(body, max_recursion)
+        .and_then(|()| flattener.is_valid(body, max_recursion));
+    let error = match checked {
+        Ok(true) => None,
+        Ok(false) => Some("invalid JSON".to_owned()),
         Err(JsonFlattenError::Recursion) => Some("max recursion reached while reading json object".to_owned()),
         Err(JsonFlattenError::Budget) => Some(format!(
             "flattened form exceeds the {byte_budget} byte budget for a {} byte body",
@@ -2584,19 +2247,19 @@ fn read_json_budgeted(
         arguments: flattener.values,
         truncated: flattener.truncated,
         error,
-        memory_stopped: walked == Err(JsonFlattenError::Memory),
+        memory_stopped: checked == Err(JsonFlattenError::Memory),
     }
 }
 
-/// The error Go Coraza reports after a best-effort walk, if any.
-fn json_error_after_walk(body: &[u8], max_recursion: usize) -> Option<String> {
-    if json_nesting_exceeds_limit(body, max_recursion) {
-        Some("max recursion reached while reading json object".to_owned())
-    } else if valid_json_document(body) {
-        None
-    } else {
-        Some("invalid JSON".to_owned())
-    }
+/// [`read_json_body_within`] without a memory budget, which is what the engine does by default.
+#[cfg(test)]
+pub(super) fn read_json_body(body: &[u8], max_recursion: usize, argument_limit: usize) -> JsonBody {
+    read_json_body_within(body, max_recursion, argument_limit, MemoryBudget::default(), &[])
+}
+
+/// The error for a JSON body that outgrew the host's memory budget.
+fn memory_budget_message(limit: usize) -> String {
+    format!("flattened form exceeds the {limit} byte body memory budget")
 }
 
 /// Visit flattened arguments in first-discovery order.
@@ -3936,17 +3599,8 @@ two\r\n\
 
 #[cfg(test)]
 mod json_tests {
-    use super::{
-        ContainerIndex, JsonBody, JsonFlattener, json_nesting_exceeds_limit, read_json_body, read_json_body_within,
-        read_json_budgeted,
-    };
+    use super::{JsonBody, JsonFlattener, json_nesting, read_json_body, read_json_body_within};
     use crate::{body_processors::budget::MemoryBudget, collection::Map, types::RuleVariable};
-
-    /// Tokens for the deterministic malformed-document generator.
-    const TOKENS: [&[u8]; 16] = [
-        b"{", b"}", b"[", b"]", b",", b":", b"\"a\"", b"\"[{\"", b"\"x\"", b"1", b"-2", b"null", b"true", b" ", b"\\",
-        b"\"",
-    ];
 
     /// Flatten with Go Coraza's test limits: no argument cap, generous depth.
     fn flatten(body: &[u8]) -> JsonBody {
@@ -3975,18 +3629,6 @@ mod json_tests {
         parsed.arguments.iter().map(|(_, values)| values.len()).sum()
     }
 
-    /// Ordered paths and values, for equivalence comparisons.
-    type Snapshot = Vec<(Vec<u8>, Vec<Vec<u8>>)>;
-
-    /// The arguments of `parsed`, as a `Snapshot`.
-    fn snapshot(parsed: &JsonBody) -> Snapshot {
-        parsed
-            .arguments
-            .iter()
-            .map(|(key, values)| (key.to_vec(), values.to_vec()))
-            .collect()
-    }
-
     /// Paths in publication order.
     fn published_keys(parsed: &JsonBody) -> Vec<String> {
         let mut keys = Vec::new();
@@ -3997,21 +3639,6 @@ mod json_tests {
             }
         });
         keys
-    }
-
-    #[test]
-    fn the_stack_an_index_is_built_with_is_given_back_once_it_is_dropped() {
-        // A chain of arrays holds a row for each container that holds another, and the stack of open ones, which
-        // is gone when the build ends, was charged a level for each. Only the rows stay charged.
-        let depth = 1_000_usize;
-        let body = [vec![b'['; depth], vec![b']'; depth]].concat();
-        let mut memory = MemoryBudget::new(Some(1 << 20));
-        let built = ContainerIndex::build(&body, 10_000, &mut memory);
-        assert!(built.is_ok());
-        let index = built.unwrap_or_else(|_| ContainerIndex::empty());
-        assert_eq!(index.starts.len(), depth - 1);
-        let row = 3 * 2 * size_of::<usize>();
-        assert_eq!(memory.remaining(), Some((1 << 20) - (depth - 1) * row));
     }
 
     fn nested_objects(depth: usize) -> Vec<u8> {
@@ -4048,63 +3675,6 @@ mod json_tests {
         // Publication order must not depend on map iteration order.
         let again = flatten(body);
         assert_eq!(published_keys(&again), published_keys(&parsed));
-    }
-
-    #[test]
-    fn container_index_matches_scanning_squash() {
-        let mut bodies: Vec<Vec<u8>> = vec![
-            br#"{"a":1,"b":[2,3],"c":{"d":"e"}}"#.to_vec(),
-            br#"[[{"a":[1,2]}],{"b":{}}]"#.to_vec(),
-            br#"{"a":"[[[[]]]]","b":"{\"x\":[}"}"#.to_vec(),
-            br#"{"a":[1,2,3}"#.to_vec(),
-            b"[{]}]]".to_vec(),
-            b"}[[[]]]{".to_vec(),
-            br#"{"a":{"b":{"c":[1,{"d":[]}]}}}"#.to_vec(),
-            br#"{"account":{"role":"x"},"account.role":"y","account":{"role":"z"}}"#.to_vec(),
-            b"[]".repeat(64),
-            b"{}[[".repeat(32),
-        ];
-        let mut deep = vec![b'['; 1023];
-        deep.push(b'1');
-        deep.extend(std::iter::repeat_n(b']', 1023));
-        bodies.push(deep);
-
-        // Token soup exercises unbalanced, mismatched and string-embedded brackets.
-        let mut state = 0x1234_5678_9ABC_DEF0_u64;
-        for _ in 0..300 {
-            let mut body = Vec::new();
-            state = state
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1_442_695_040_888_963_407);
-            let count = usize::try_from(state >> 60).unwrap_or(0) + 1;
-            for _ in 0..count {
-                state = state
-                    .wrapping_mul(6_364_136_223_846_793_005)
-                    .wrapping_add(1_442_695_040_888_963_407);
-                let token = usize::try_from(state >> 40).unwrap_or(0) % TOKENS.len();
-                if let Some(bytes) = TOKENS.get(token) {
-                    body.extend_from_slice(bytes);
-                }
-            }
-            bodies.push(body);
-        }
-
-        for body in bodies {
-            for (depth, limit) in [(1024, 1000), (3, 5), (0, 0)] {
-                let indexed = read_json_body(&body, depth, limit);
-                let scanned = read_json_budgeted(
-                    &body,
-                    depth,
-                    limit,
-                    &ContainerIndex::empty(),
-                    MemoryBudget::default(),
-                    &[],
-                );
-                assert_eq!(snapshot(&indexed), snapshot(&scanned));
-                assert_eq!(indexed.truncated, scanned.truncated);
-                assert_eq!(indexed.error, scanned.error);
-            }
-        }
     }
 
     #[test]
@@ -4363,12 +3933,12 @@ mod json_tests {
 
     #[test]
     fn nesting_check_ignores_string_contents() {
-        assert!(!json_nesting_exceeds_limit(br#"{"a":"[[[[[[[[[[[["}"#, 10));
-        assert!(!json_nesting_exceeds_limit(br#"{"a":"\"[[[[[[[[[[["}"#, 10));
-        assert!(json_nesting_exceeds_limit(&b"[".repeat(11), 10));
-        assert!(!json_nesting_exceeds_limit(&b"[".repeat(10), 10));
+        assert_eq!(json_nesting(br#"{"a":"[[[[[[[[[[[["}"#, 10), Some(1));
+        assert_eq!(json_nesting(br#"{"a":"\"[[[[[[[[[[["}"#, 10), Some(1));
+        assert_eq!(json_nesting(&b"[".repeat(11), 10), None);
+        assert_eq!(json_nesting(&b"[".repeat(10), 10), Some(10));
         // Unbalanced closers still move the signed depth, as in Go.
-        assert!(!json_nesting_exceeds_limit(b"}[[[", 2));
+        assert_eq!(json_nesting(b"}[[[", 2), Some(2));
     }
 
     #[test]
@@ -4432,20 +4002,64 @@ mod json_tests {
     }
 
     #[test]
-    fn malformed_traversal_matches_gjson_foreach() {
-        // gjson's ForEach advances one byte past each value, so malformed input
-        // is traversed exactly this way; keep the differential pins.
+    fn a_misread_token_hides_nothing_after_it() {
+        // Each starts with a token that takes a quote or a bracket out of step with the ones after it. The arguments
+        // after it are still read, however deep they are, as Go v3.9.0 does.
+        let deep = |payload: &str| format!("{}{payload}{}{}", "[".repeat(100), " ".repeat(20_000), "]".repeat(100));
+        let path = |name: &str| format!("json.{name}{}", ".0".repeat(100));
+        for start in [
+            r#"{"x":1" ,"#.to_owned(),
+            r#"{"x":'1"',"#.to_owned(),
+            format!(r#"{{"x":1,{}"#, "(".repeat(1025)),
+            format!("{{/* {} */", "{".repeat(1025)),
+        ] {
+            let body = format!(r#"{start}"b":{},"c":"tail"}}"#, deep(r#""attack""#));
+            let parsed = read_json_body(body.as_bytes(), 1024, 1000);
+            assert!(parsed.error.is_some(), "{start}");
+            assert_eq!(text(&parsed, &path("b")), ["attack"], "{start}");
+            assert_eq!(text(&parsed, "json.c"), ["tail"], "{start}");
+        }
+
+        // No byte is skipped after a value.
+        let parsed = flatten(br#"{"a":"x""b":"y"}"#);
+        assert_eq!(text(&parsed, "json.b"), ["y"]);
+    }
+
+    #[test]
+    fn a_member_name_without_a_value_is_published_as_its_value() {
+        // The bracket after a name in no quotes closes a container early, and the values after it read as names.
+        for body in [
+            &br#"{"a":[{b:{}},"attack"]}"#[..],
+            br#"{"a":[{'b':{}},"x"],"c":"attack"}"#,
+            br#"{"attack"}"#,
+            br#"{"attack":"cut"#,
+        ] {
+            let parsed = flatten(body);
+            let body = String::from_utf8_lossy(body);
+            assert!(parsed.error.is_some(), "{body}");
+            assert_eq!(text(&parsed, "json.attack"), ["attack"], "{body}");
+        }
+        // The container that such a name ends in still closes there.
+        let parsed = flatten(br#"{"a":{"b"},"c":"d"}"#);
+        assert_eq!(text(&parsed, "json.a.b"), ["b"]);
+        assert_eq!(text(&parsed, "json.c"), ["d"]);
+    }
+
+    #[test]
+    fn malformed_traversal_matches_go() {
+        // What Go Coraza v3.9.0 reads from the same input; keep the differential pins.
         let parsed = flatten(br#"["x","y"{],"account.role":"z"}"#);
         assert_eq!(parsed.error.as_deref(), Some("invalid JSON"));
         assert_eq!(text(&parsed, "json.0"), ["x"]);
         assert_eq!(text(&parsed, "json.1"), ["y"]);
-        assert_eq!(text(&parsed, "json.2"), ["account.role"]);
-        assert_eq!(text(&parsed, "json.3"), ["z"]);
-        assert_eq!(text(&parsed, "json"), ["4"]);
+        assert_eq!(text(&parsed, "json.3"), ["account.role"]);
+        assert_eq!(text(&parsed, "json.4"), ["z"]);
+        assert_eq!(text(&parsed, "json"), ["5"]);
 
         let parsed = flatten(br#"[1,2,"3]},{"+":null}]"#);
         assert_eq!(text(&parsed, "json.2"), ["3]},{"]);
-        assert_eq!(text(&parsed, "json"), ["3"]);
+        assert_eq!(text(&parsed, "json.3"), ["+\":null"]);
+        assert_eq!(text(&parsed, "json"), ["4"]);
 
         let parsed = flatten(br#"{"a":[1,2,3],}{"b":null}"#);
         assert_eq!(text(&parsed, "json.a.2"), ["3"]);
@@ -4453,7 +4067,7 @@ mod json_tests {
 
         let mut body = b"{\"a\":\"".to_vec();
         body.extend(std::iter::repeat_n(b'\\', 10));
-        body.extend_from_slice(b"\"\",\"b\":\"x");
+        body.extend_from_slice(b"\",\"b\":\"x");
         body.extend(std::iter::repeat_n(b'\\', 7));
         body.extend_from_slice(b"\"y\"}");
         let parsed = flatten(&body);
