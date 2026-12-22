@@ -1476,7 +1476,7 @@ fn absorb_matches(transaction: &Transaction, phase: u8, seen: &mut usize, matche
                 key: if data.key.is_empty() {
                     None
                 } else {
-                    Some(data.key.clone())
+                    Some(data.key.to_string())
                 },
                 value: data.value.clone(),
             });

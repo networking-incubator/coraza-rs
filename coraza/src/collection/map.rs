@@ -95,7 +95,7 @@ pub(crate) const fn allocation_bytes(capacity: usize) -> usize {
 }
 
 /// Bytes of the two reference counts an `Arc` allocates before its content.
-const ARC_COUNTS_BYTES: usize = 2 * size_of::<usize>();
+pub(crate) const ARC_COUNTS_BYTES: usize = 2 * size_of::<usize>();
 
 /// A key that is not valid UTF-8: its bytes, which stay authoritative, and the text view computed once for the
 /// text interfaces.

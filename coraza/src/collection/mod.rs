@@ -25,7 +25,7 @@
 //! - [`Single`] - a variable with one value
 //! - [`Map`] - a variable with values selected by key
 
-use std::borrow::Cow;
+use std::{borrow::Cow, sync::Arc};
 
 use crate::types::RuleVariable;
 
@@ -36,10 +36,10 @@ pub use map::Map;
 #[cfg(test)]
 pub(crate) use map::keys_scanned;
 pub(crate) use map::{
-    ALLOCATION_OVERHEAD_BYTES, FIRST_INSERT_OVERHEAD_BYTES, Growth, INSERT_OVERHEAD_BYTES, IndexedValue,
-    KEY_COPIES_PER_INSERT, KEY_RETAINED_BYTES_PER_BYTE, VALUE_ENTRY_BYTES, allocation_bytes, fold_scratch_bytes,
-    grown_list_capacity, index_capacity_for, index_growth, index_table_bytes, key_bytes, map_capacity_bytes,
-    vec_grown_capacity,
+    ALLOCATION_OVERHEAD_BYTES, ARC_COUNTS_BYTES, FIRST_INSERT_OVERHEAD_BYTES, Growth, INSERT_OVERHEAD_BYTES,
+    IndexedValue, KEY_COPIES_PER_INSERT, KEY_RETAINED_BYTES_PER_BYTE, VALUE_ENTRY_BYTES, allocation_bytes,
+    fold_scratch_bytes, grown_list_capacity, index_capacity_for, index_growth, index_table_bytes, key_bytes,
+    map_capacity_bytes, vec_grown_capacity,
 };
 pub use single::Single;
 
@@ -51,8 +51,8 @@ pub use single::Single;
 pub struct MatchData {
     /// The variable that matched (e.g., `ARGS`, `REQUEST_HEADERS`).
     pub variable: RuleVariable,
-    /// The specific key (e.g., "id" for ARGS:id), empty if no key
-    pub key: String,
+    /// The specific key (e.g., "id" for ARGS:id), empty if no key; matches in a row of one key share its text
+    pub key: Arc<str>,
     /// The value of the variable, as bytes
     pub value: Vec<u8>,
     /// The rule's `msg`, as expanded for this match; empty when not expanded or unset
@@ -65,6 +65,16 @@ pub struct MatchData {
 
 /// What a match takes in the list that holds it, which a list that doubles holds twice over at most.
 pub(crate) const MATCH_SLOT_BYTES: usize = 2 * size_of::<MatchData>();
+
+/// What the key of a match allocates: nothing when it is empty or `shared` with the match before, see
+/// [`MatchData::shared_key`].
+pub(crate) fn match_key_bytes(shared: Option<&Arc<str>>, key: &str) -> usize {
+    if shared.is_some() || key.is_empty() {
+        0
+    } else {
+        allocation_bytes(key.len().saturating_add(ARC_COUNTS_BYTES))
+    }
+}
 
 /// A stable position for fetching one selected value after its collection borrow ends.
 #[derive(Debug, Clone, Copy)]
@@ -125,9 +135,19 @@ impl MatchRef<'_> {
         MatchData::new(self.variable, self.key, self.value.as_ref())
     }
 
-    /// Materialize the selected match after it matters to rule evaluation.
-    pub(crate) fn into_owned(self) -> MatchData {
-        MatchData::new(self.variable, self.key, self.value.into_owned())
+    /// [`MatchRef::to_owned`] for a list whose last item is `previous`: the key is shared with it when it is the same.
+    /// What is copied goes through `charge` first, and nothing is copied when that refuses it.
+    pub(crate) fn copy_after(
+        &self,
+        previous: Option<&MatchData>,
+        charge: impl FnOnce(usize) -> bool,
+    ) -> Option<MatchData> {
+        let shared = MatchData::shared_key(previous, self.key);
+        let key_bytes = match_key_bytes(shared.as_ref(), self.key);
+        charge(key_bytes.saturating_add(allocation_bytes(self.value.len()))).then(|| {
+            let key = shared.unwrap_or_else(|| self.key.into());
+            MatchData::new(self.variable, key, self.value.as_ref())
+        })
     }
 
     #[cfg(test)]
@@ -138,7 +158,7 @@ impl MatchRef<'_> {
 
 impl MatchData {
     /// Create a new `MatchData` instance.
-    pub(crate) fn new(variable: RuleVariable, key: impl Into<String>, value: impl Into<Vec<u8>>) -> Self {
+    pub(crate) fn new(variable: RuleVariable, key: impl Into<Arc<str>>, value: impl Into<Vec<u8>>) -> Self {
         Self {
             variable,
             key: key.into(),
@@ -147,6 +167,17 @@ impl MatchData {
             data: String::new(),
             chain_level: 0,
         }
+    }
+
+    /// The key of `previous`, if it is `key`. A request sends a long part name once for any number of headers, so a
+    /// copy for each match would multiply it. All empty keys share one text, which is not allocated.
+    pub(crate) fn shared_key(previous: Option<&Self>, key: &str) -> Option<Arc<str>> {
+        if key.is_empty() {
+            return Some(Arc::default());
+        }
+        previous
+            .filter(|previous| *previous.key == *key)
+            .map(|previous| Arc::clone(&previous.key))
     }
 
     /// The value as text, invalid UTF-8 replaced with U+FFFD.
@@ -158,7 +189,7 @@ impl MatchData {
     ///
     /// Used for rules without operators (`SecAction`, `SecMarker`) that always match.
     pub(crate) fn new_empty() -> Self {
-        Self::new(RuleVariable::Unknown, String::new(), String::new())
+        Self::new(RuleVariable::Unknown, Arc::<str>::default(), Vec::new())
     }
 }
 

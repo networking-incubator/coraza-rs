@@ -299,12 +299,10 @@ fn verify_early_match(waf: &Waf, large_value: &[u8]) -> Result<(), String> {
     if transaction.process_request_headers().is_some() {
         return Err("early-match benchmark was unexpectedly interrupted".to_owned());
     }
-    let matches = transaction.matched_rules().first().map(|rule| {
-        rule.matches
-            .iter()
-            .map(|matched| matched.key.as_str())
-            .collect::<Vec<_>>()
-    });
+    let matches = transaction
+        .matched_rules()
+        .first()
+        .map(|rule| rule.matches.iter().map(|matched| &*matched.key).collect::<Vec<_>>());
     if matches.as_deref() != Some(["arg0000", "arg0500", "arg0999"].as_slice())
         || transaction.get_variable(RuleVariable::TX, Some("hits")).as_deref() != Some("3")
     {

@@ -713,7 +713,8 @@ that matches every value of a list keeps them all).
 
 With a budget set, the rules of that call of `process_request_body` or
 `process_response_body` draw on what the parse left of it, and charge, before
-they allocate it, each match (value, key, message, data and its slot), the entry
+they allocate it, each match (value, message, data, its slot, and its key unless
+the match before has the same one, which the two then share), the entry
 it adds to `MATCHED_VARS` (held until the next rule clears it), the buffers
 `MATCHED_VAR` and `MATCHED_VAR_NAME` grow to, the `TX` entries `setvar` and
 `capture` write and the `ENV` entries `setenv` writes (each net of the value it

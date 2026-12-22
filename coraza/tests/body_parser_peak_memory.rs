@@ -161,6 +161,8 @@ struct Case {
     configuration: &'static str,
     /// Whether `ARGS` and its kin keep the case of their keys.
     case_sensitive: bool,
+    /// Whether rules are evaluated in more than one phase, which keeps a second list of the matches.
+    multiphase: bool,
     /// The body.
     body: Vec<u8>,
 }
@@ -179,6 +181,7 @@ fn case(label: &'static str, processor: &'static str, configuration: &'static st
         content_type: content_type.to_owned(),
         configuration,
         case_sensitive: false,
+        multiphase: false,
         body,
     }
 }
@@ -195,6 +198,7 @@ impl Case {
 fn prepared(case: &Case, budget: Option<usize>) -> Transaction {
     let mut parser = Parser::new();
     parser.config_mut().case_sensitive_args_keys = case.case_sensitive;
+    parser.config_mut().multiphase_evaluation = case.multiphase;
     parser
         .from_string(&format!(
             "SecRequestBodyAccess On\nSecRequestBodyLimit 134217728\n{}\n\
@@ -1926,19 +1930,50 @@ fn a_long_part_name_is_not_copied_for_each_header_of_its_part() {
     let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
     // The name is sent once, so one copy of it for each header would be 2 MB, or more, for a 9 KB body.
     // Nor is there one for each header to compare the name with a target that a rule or `ctl` excludes.
-    for (unit, rules) in [
-        (b"a".as_slice(), ""),
-        (b"A", ""),
-        (b"\xff", ""),
-        (b"\xffA", ""),
+    // A rule that matches every header keeps their values, 401 for each link and transformation step, and the name
+    // once for all of them.
+    for (unit, rules, matches) in [
+        (b"a".as_slice(), "", 0),
+        (b"A", "", 0),
+        (b"\xff", "", 0),
+        (b"\xffA", "", 0),
         (
             b"A",
             "SecRule MULTIPART_PART_HEADERS|!MULTIPART_PART_HEADERS:x \"@streq none\" \"id:3,phase:2,pass,nolog\"",
+            0,
         ),
         (
             b"A",
             "SecAction \"id:2,phase:1,pass,nolog,ctl:ruleRemoveTargetById=3;MULTIPART_PART_HEADERS:x\"\n\
              SecRule MULTIPART_PART_HEADERS \"@streq none\" \"id:3,phase:2,pass,nolog\"",
+            0,
+        ),
+        (
+            b"A",
+            "SecRule MULTIPART_PART_HEADERS \"@rx :\" \"id:3,phase:2,pass,nolog\"",
+            401,
+        ),
+        (
+            b"\xff",
+            "SecRule MULTIPART_PART_HEADERS \"@rx :\" \"id:3,phase:2,pass,nolog\"",
+            401,
+        ),
+        (
+            b"A",
+            "SecRule MULTIPART_PART_HEADERS \"@rx :\" \"id:3,phase:2,pass,nolog,t:lowercase,multiMatch\"",
+            802,
+        ),
+        (
+            b"A",
+            "SecRule MULTIPART_PART_HEADERS \"@rx :\" \"id:3,phase:2,pass,nolog,chain\"\n\
+             SecRule MATCHED_VARS \"@rx :\" \"t:none\"",
+            802,
+        ),
+        (
+            b"A",
+            "SecRule MULTIPART_PART_HEADERS \"@rx :\" \"id:3,phase:2,pass,nolog,setvar:tx.a=1,\
+             ctl:ruleRemoveTargetById=3;ARGS:x\"",
+            401,
         ),
     ] {
         let mut body = b"--b\r\nContent-Disposition: form-data; name=\"".to_vec();
@@ -1948,20 +1983,29 @@ fn a_long_part_name_is_not_copied_for_each_header_of_its_part() {
             write!(body, "X{index}: v\r\n").unwrap();
         }
         body.extend_from_slice(b"\r\nv\r\n--b--\r\n");
-        let case = case("a long part name", "multipart", rules, body);
-        let mut tx = prepared(&case, None);
-        let before = ALLOCATED.load(SeqCst);
-        measure_body(&mut tx, &case.body, false);
-        let allocated = ALLOCATED.load(SeqCst) - before;
-        let headers = match tx.collection(RuleVariable::MultipartPartHeaders) {
-            Some(VariableCollection::Map(headers)) => headers.value_count(),
-            _ => 0,
-        };
-        assert_eq!(headers, 401);
-        assert!(
-            allocated < MIB,
-            "{} {rules}: {allocated} bytes allocated",
-            unit.escape_ascii()
-        );
+        // Multiphase evaluation keeps a second list of the matches, and one copy of the name for each match would not
+        // fit the budget either.
+        for (multiphase, budget) in [(false, None), (true, Some(MIB))] {
+            let case = Case {
+                multiphase,
+                ..case("a long part name", "multipart", rules, body.clone())
+            };
+            let label = format!("{} {rules} (multiphase {multiphase})", unit.escape_ascii());
+            let mut tx = prepared(&case, budget);
+            let before = ALLOCATED.load(SeqCst);
+            let peak = measure_body(&mut tx, &case.body, false).peak;
+            let allocated = ALLOCATED.load(SeqCst) - before;
+            let headers = match tx.collection(RuleVariable::MultipartPartHeaders) {
+                Some(VariableCollection::Map(headers)) => headers.value_count(),
+                _ => 0,
+            };
+            assert_eq!(headers, 401, "{label}");
+            assert!(!tx.rule_evaluation_stopped_by_memory_budget(), "{label}");
+            let rule = tx.matched_rules().iter().find(|rule| rule.rule_id() == 3);
+            assert_eq!(rule.map_or(0, |rule| rule.matches.len()), matches, "{label}");
+            assert!(peak < MIB, "{label}: {peak} bytes held");
+            // `MATCHED_VAR_NAME` and its lookup in `MATCHED_VARS` copy the name of a match for a moment.
+            assert!(matches > 0 || allocated < MIB, "{label}: {allocated} bytes allocated");
+        }
     }
 }

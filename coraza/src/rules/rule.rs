@@ -24,7 +24,7 @@ use std::mem::size_of;
 
 use crate::{
     actions::{ActionImplementation, ActionType, CompiledAction, RuleMetadata},
-    collection::{MATCH_SLOT_BYTES, MatchData, MatchLocation, allocation_bytes},
+    collection::{MATCH_SLOT_BYTES, MatchData, MatchLocation, allocation_bytes, match_key_bytes},
     debug_log::{DebugEvent, DebugField, DebugLevel},
     operators::{OperatorOutcome, Outputs},
     rules::{
@@ -95,6 +95,8 @@ struct ValueRef<'a> {
     variable: RuleVariable,
     /// The key of the value in the variable.
     key: &'a str,
+    /// The match the rule made before this value, whose key a match of this one shares when it is the same.
+    previous: Option<&'a MatchData>,
 }
 
 /// An operator result and the match it made, if any: the captures it left, its outcome, and the match.
@@ -500,6 +502,7 @@ impl Rule {
                         rule_id: id,
                         variable: value.variable(),
                         key: value.key(),
+                        previous: matched_values.last(),
                     };
                     let Some((outputs, outcome, matched)) =
                         self.evaluate_single_value(tx, operator, target, value.value())
@@ -526,13 +529,15 @@ impl Rule {
                     for remaining in borrowed_values.iter().skip(index + 1) {
                         if snapshot_rest {
                             // A copy of each value that is left, which lives as long as the rule does.
-                            if !tx.charge_rule_scratch(
-                                allocation_bytes(remaining.key().len())
-                                    .saturating_add(allocation_bytes(remaining.value().len())),
-                            ) {
+                            let previous = match pending.last() {
+                                Some(PendingMatch::Owned(previous)) => Some(previous),
+                                _ => None,
+                            };
+                            let Some(copy) = remaining.copy_after(previous, |bytes| tx.charge_rule_scratch(bytes))
+                            else {
                                 return matched_values;
-                            }
-                            pending.push(PendingMatch::Owned(remaining.to_owned()));
+                            };
+                            pending.push(PendingMatch::Owned(copy));
                         } else if let Some(location) = remaining.location() {
                             pending.push(PendingMatch::Located {
                                 variable: remaining.variable(),
@@ -571,15 +576,16 @@ impl Rule {
                     },
                     PendingMatch::Owned(value) => {
                         if self.metadata.multi_match {
-                            // One result per step of the chain, so a step counts once, whichever reading matched.
-                            let target = ValueRef {
-                                rule_id: id,
-                                variable: value.variable,
-                                key: &value.key,
-                            };
                             let (slots, errors) = self.metadata.transformations.apply_multimatch_slots(&value.value);
                             Self::log_transformation_errors(tx, id, value.variable, &errors);
                             for slot in slots {
+                                // One result per step of the chain, so a step counts once, whichever reading matched.
+                                let target = ValueRef {
+                                    rule_id: id,
+                                    variable: value.variable,
+                                    key: &value.key,
+                                    previous: matched_values.last(),
+                                };
                                 Self::log_operator_argument(tx, id, value.variable, slot.primary.as_bytes());
                                 let mut outputs = Outputs::new(self.metadata.capture);
                                 let outcome = operator.evaluate_outcome(tx, slot.primary.as_bytes(), &mut outputs);
@@ -592,7 +598,7 @@ impl Rule {
                                 .flatten();
                                 let (outputs, outcome, matched) = other.unwrap_or_else(|| {
                                     let matched = (outcome == OperatorOutcome::Matched)
-                                        .then(|| Self::new_match(tx, value.variable, &value.key, slot.primary))
+                                        .then(|| Self::new_match(tx, target, slot.primary))
                                         .flatten();
                                     (outputs, outcome, matched)
                                 });
@@ -616,6 +622,7 @@ impl Rule {
                                 rule_id: id,
                                 variable: value.variable,
                                 key: &value.key,
+                                previous: matched_values.last(),
                             };
                             let (outputs, outcome, matched) = self
                                 .evaluate_single_value(tx, operator, target, &value.value)
@@ -645,6 +652,7 @@ impl Rule {
                                 rule_id: id,
                                 variable: value.variable(),
                                 key: value.key(),
+                                previous: matched_values.last(),
                             };
                             let (outputs, outcome, matched) = self
                                 .evaluate_single_value(tx, operator, target, value.value())
@@ -718,7 +726,7 @@ impl Rule {
         target: ValueRef<'_>,
         input: &[u8],
     ) -> Option<Verdict> {
-        let ValueRef { rule_id, variable, key } = target;
+        let ValueRef { rule_id, variable, .. } = target;
         let chain = &self.metadata.transformations;
         let (candidate, saw_backtick, errors) = chain.apply_primary_cow(input);
         Self::log_transformation_errors(tx, rule_id, variable, &errors);
@@ -741,7 +749,7 @@ impl Rule {
             return None;
         }
         let matched = (outcome == OperatorOutcome::Matched)
-            .then(|| Self::new_match(tx, variable, key, TransformationValue::from(candidate)))
+            .then(|| Self::new_match(tx, target, TransformationValue::from(candidate)))
             .flatten();
         Some((outputs, outcome, matched))
     }
@@ -762,7 +770,7 @@ impl Rule {
         target: ValueRef<'_>,
         readings: impl Iterator<Item = Vec<u8>>,
     ) -> Option<Verdict> {
-        let ValueRef { rule_id, variable, key } = target;
+        let ValueRef { rule_id, variable, .. } = target;
         let mut previous = None;
         for reading in readings {
             if previous.as_ref() == Some(&reading) {
@@ -775,7 +783,7 @@ impl Rule {
             let outcome = operator.evaluate_outcome(tx, &reading, &mut outputs);
             if outcome != OperatorOutcome::NotMatched {
                 let matched = (outcome == OperatorOutcome::Matched)
-                    .then(|| Self::new_match(tx, variable, key, TransformationValue::Owned(reading)))
+                    .then(|| Self::new_match(tx, target, TransformationValue::Owned(reading)))
                     .flatten();
                 return Some((outputs, outcome, matched));
             }
@@ -901,15 +909,19 @@ impl Rule {
             };
             matched.chain_level = chain_level;
             if tx.multiphase_evaluation() {
-                // The duplicate check keeps a copy of every match until the rule is done.
-                if !tx.charge_rule_scratch(Self::match_bytes(&matched)) {
+                // The duplicate check keeps a copy of every match until the rule is done, which shares its key.
+                let value_bytes = allocation_bytes(matched.value.capacity());
+                if !tx.charge_rule_scratch(MATCH_SLOT_BYTES.saturating_add(value_bytes)) {
                     return false;
                 }
                 if is_multiphase_double_evaluation(tx, id, collective_matched_values, &matched) {
-                    tx.release_rule_matches(Self::match_bytes(&matched));
-                    // The check dropped its copy of the key and value, which is freed: what stays is its slot in the
-                    // list, which keeps its room.
-                    tx.release_rule_scratch(Self::copied_bytes(&matched));
+                    // `new_match` charged the key only if the match before does not share it.
+                    let shared = MatchData::shared_key(matched_values.last(), &matched.key);
+                    let key_bytes = match_key_bytes(shared.as_ref(), &matched.key);
+                    tx.release_rule_matches(MATCH_SLOT_BYTES.saturating_add(key_bytes).saturating_add(value_bytes));
+                    // The check dropped its copy of the value, which is freed: what stays is its slot in the list,
+                    // which keeps its room.
+                    tx.release_rule_scratch(value_bytes);
                     return true;
                 }
             }
@@ -932,37 +944,24 @@ impl Rule {
         true
     }
 
-    /// What a match holds, beside its text: its slot in the list of matches, the key and the value.
-    fn match_bytes(matched: &MatchData) -> usize {
-        MATCH_SLOT_BYTES.saturating_add(Self::copied_bytes(matched))
-    }
-
-    /// What a copy of a match holds in the buffers it owns: the key and the value.
-    fn copied_bytes(matched: &MatchData) -> usize {
-        allocation_bytes(matched.key.capacity()).saturating_add(allocation_bytes(matched.value.capacity()))
-    }
-
     /// The record of a match of `candidate`, or `None` when its bytes do not fit what the budget has left: they are
     /// charged before the value is copied, since the copy of a large value is what the budget is there to prevent.
-    fn new_match(
-        tx: &Transaction,
-        variable: RuleVariable,
-        key: &str,
-        candidate: TransformationValue<'_>,
-    ) -> Option<MatchData> {
+    fn new_match(tx: &Transaction, target: ValueRef<'_>, candidate: TransformationValue<'_>) -> Option<MatchData> {
+        let shared = MatchData::shared_key(target.previous, target.key);
         if tx.rule_budget_is_armed() {
             let value_bytes = match &candidate {
                 TransformationValue::Borrowed(bytes) => bytes.len(),
                 TransformationValue::Owned(bytes) => bytes.capacity(),
             };
             let bytes = MATCH_SLOT_BYTES
-                .saturating_add(allocation_bytes(key.len()))
+                .saturating_add(match_key_bytes(shared.as_ref(), target.key))
                 .saturating_add(allocation_bytes(value_bytes));
             if !tx.charge_rule_matches(bytes) {
                 return None;
             }
         }
-        Some(MatchData::new(variable, key, candidate.into_owned()))
+        let key = shared.unwrap_or_else(|| target.key.into());
+        Some(MatchData::new(target.variable, key, candidate.into_owned()))
     }
 
     /// Reserves what the text of `matched` takes, which `describe_match` has just made; the text is cut to a size
@@ -1396,7 +1395,7 @@ mod tests {
 
         let matched = tx.matched_rules().first().unwrap();
         assert_eq!(
-            matched.matches.iter().map(|item| item.key.as_str()).collect::<Vec<_>>(),
+            matched.matches.iter().map(|item| &*item.key).collect::<Vec<_>>(),
             ["arg0000", "arg0500", "arg0999"]
         );
         assert!(matched.matches.iter().all(|item| item.value == b"hit"));
@@ -1419,7 +1418,7 @@ mod tests {
 
             let matched = tx.matched_rules().first().unwrap();
             assert_eq!(
-                matched.matches.iter().map(|item| item.key.as_str()).collect::<Vec<_>>(),
+                matched.matches.iter().map(|item| &*item.key).collect::<Vec<_>>(),
                 ["first", "second"],
                 "{effect}"
             );
@@ -1444,7 +1443,7 @@ mod tests {
 
         let matched = tx.matched_rules().iter().find(|rule| rule.rule.id() == 973).unwrap();
         assert_eq!(
-            matched.matches.iter().map(|item| item.key.as_str()).collect::<Vec<_>>(),
+            matched.matches.iter().map(|item| &*item.key).collect::<Vec<_>>(),
             ["first", "second"]
         );
         assert!(matched.matches.iter().all(|item| item.value == b"hit"));
@@ -1580,7 +1579,7 @@ mod tests {
 
         assert!(!inspection_refused);
         assert_eq!(
-            matched.iter().map(|item| item.key.as_str()).collect::<Vec<_>>(),
+            matched.iter().map(|item| &*item.key).collect::<Vec<_>>(),
             ["ARGS:first", "ARGS:second"]
         );
     }
@@ -1607,7 +1606,7 @@ mod tests {
 
         let matched = tx.matched_rules().first().unwrap();
         assert_eq!(
-            matched.matches.iter().map(|item| item.key.as_str()).collect::<Vec<_>>(),
+            matched.matches.iter().map(|item| &*item.key).collect::<Vec<_>>(),
             ["first", "second"]
         );
     }
@@ -1625,7 +1624,7 @@ mod tests {
 
         let matched = tx.matched_rules().first().unwrap();
         assert_eq!(
-            matched.matches.iter().map(|item| item.key.as_str()).collect::<Vec<_>>(),
+            matched.matches.iter().map(|item| &*item.key).collect::<Vec<_>>(),
             ["first", "id"]
         );
         assert_eq!(matched.matches.get(1).unwrap().value, b"/users/43");

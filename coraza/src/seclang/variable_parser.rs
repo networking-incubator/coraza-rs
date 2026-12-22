@@ -632,7 +632,7 @@ mod tests {
                 .expect("test variable expression is valid")
                 .iter()
                 .flat_map(|spec| spec.get_matches(Some(CollectionView::Map(&headers))))
-                .map(|matched| matched.key)
+                .map(|matched| matched.key.to_string())
                 .collect()
         };
         // Go reports the compile-time `KeyStr` (`internal/corazawaf/transaction.go:698-704`):
@@ -646,7 +646,7 @@ mod tests {
             .expect("test variable expression is valid")
             .iter()
             .flat_map(|spec| spec.get_matches(Some(CollectionView::Map(&args))))
-            .map(|matched| matched.key)
+            .map(|matched| matched.key.to_string())
             .collect::<Vec<_>>();
         // Argument selectors keep their written case, so `KeyStr` is `/re/`.
         assert_eq!(counted, ["/re/"]);
@@ -683,7 +683,7 @@ mod tests {
             map.add("blocked", b"two");
             let matches = spec.get_matches(Some(CollectionView::Map(&map)));
             assert_eq!(matches.first().map(|matched| matched.value.as_slice()), Some(&b"1"[..]));
-            assert_eq!(matches.first().map(|matched| matched.key.as_str()), Some("/^user/"));
+            assert_eq!(matches.first().map(|matched| &*matched.key), Some("/^user/"));
         }
     }
 
