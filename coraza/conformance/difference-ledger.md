@@ -349,6 +349,14 @@ adding them requires a shared-corpus fixture first.
   published with an empty value, so rules on argument names see its name, and it
   counts against `SecArgumentsLimit`. Go v3.8.1 publishes nothing for it; Go
   v3.9.0 does the same as this engine (`coraza/src/transaction/request_body.rs`).
+- Malformed JSON walk. A body is read in one forward pass, as in Go v3.9.0, while
+  v3.8.1 scans the rest of the body again at every nesting level and skips a byte
+  after each value. A token that takes a bracket out of step can turn the values
+  after it into member names. A name that then has no value is published as its
+  own value (`x` in `{"a":[{b:{}},"x"]}`), where Go drops it. An extra quote still
+  hides the text it leaves outside the strings, here and in Go. A string the body
+  ends in is not published; Go publishes one whose last quote is escaped
+  (`{"a":"x\"`) (`coraza/src/transaction/request_body.rs`).
 - Audit request length. This engine reports the byte length of the retained
   request body (0 without part `C` or if the body cannot be read). Go parses
   `fullRequestLength` as a 32-bit decimal integer and reports 0

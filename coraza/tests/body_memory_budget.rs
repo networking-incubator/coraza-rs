@@ -306,19 +306,15 @@ fn json_arguments_stop_at_the_budget_and_keep_the_leaves_before_it() {
 }
 
 #[test]
-fn a_json_container_index_over_the_budget_refuses_the_body_whole() {
+fn the_stack_of_open_json_containers_is_charged_to_the_budget() {
     let waf = waf("");
-    let mut body = b"[".to_vec();
-    body.extend(b"[[]],".repeat(20_000));
-    body.extend_from_slice(b"[]]");
+    // One leaf, 1,000 objects deep: its path and copies alone fit the smaller budget.
+    let body = [b"{\"a\":".repeat(1_000), b"1".to_vec(), b"}".repeat(1_000)].concat();
 
-    let mut tx = request(&waf, "application/json", Some(100_000));
+    let mut tx = request(&waf, "application/json", Some(30_000));
     tx.process_request_body(&body);
     assert!(request_body_errored(&tx));
-    assert!(
-        values_of(&tx, RuleVariable::ArgsPost).is_empty(),
-        "there is no index to flatten with"
-    );
+    assert!(values_of(&tx, RuleVariable::ArgsPost).is_empty());
 
     let mut roomy = request(&waf, "application/json", Some(100_000_000));
     roomy.process_request_body(&body);

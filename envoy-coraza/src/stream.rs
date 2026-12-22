@@ -2182,11 +2182,11 @@ mod tests {
         assert!(transaction.process_response_headers(200, "HTTP/1.1").is_none());
         let already_held = transaction.body_memory_bytes();
 
-        // Three quarters of a megabyte of nested arrays: its container index alone is charged some 7 MiB, which is
+        // A key of a megabyte: its path and copies are charged several times its length, which is
         // more than the root has left.
-        let mut body = b"[".to_vec();
-        body.extend(b"[[]],".repeat(150_000));
-        body.extend_from_slice(b"[]]");
+        let mut body = b"{\"".to_vec();
+        body.resize(1_000_000, b'k');
+        body.extend_from_slice(b"\":1}");
         let others = 58 * 1024 * 1024;
         let root = Rc::new(Cell::new(others));
         let mut stream = CorazaHttp::new(Some(generation), Rc::clone(&root));
@@ -5791,7 +5791,7 @@ mod scripted_host_tests {
         let bodies = [
             // A syntax error part way: the processor keeps `a` and never reads the rest, which a backend that
             // reads single quotes would see.
-            (json, &br#"{"a":"benign"}"#[..], &br#"{"a":"benign",'c':"attack"}"#[..]),
+            (json, &br#"{"a":"benign"}"#[..], &br#"{"a":"benign",'c':'attack'}"#[..]),
             (json, &br#"{"a":"benign"}"#[..], &br#"{"a":"#[..]),
             (
                 xml,

@@ -541,11 +541,6 @@ fn budgeted_cases() -> Vec<Case> {
             "json, one invalid UTF-8 key beside a big body",
             [&b"{\""[..], &vec![0xFF; 3 * MIB / 2], b"\":1}", &vec![b' '; BIG]].concat(),
         ),
-        json("json, container index", repeated(b"[", b"[[]],", BIG, b"[]]")),
-        json(
-            "json, deeply nested objects with leaves",
-            repeated(b"[", b"{\"a\":[1]},", BIG, b"1]"),
-        ),
         // A single escape makes the string unescape into a buffer as long as the string itself.
         json("json, one escaped string", repeated(b"{\"a\":\"\\n", b"x", BIG, b"\"}")),
         json("json, one escaped key", repeated(b"{\"\\n", b"x", BIG, b"\":1}")),
@@ -1031,8 +1026,7 @@ fn json_scratch_and_the_traversal_stack_are_reserved_before_they_grow() {
             ),
             MIB,
         ),
-        // A chain of nested arrays under a raised depth limit: the index of its containers fits, and the stack of
-        // open containers, which holds a frame per level, does not.
+        // A chain of nested arrays under a raised depth limit: the stack of open containers holds a frame per level.
         (
             case(
                 "a hundred thousand nested arrays",
@@ -1040,7 +1034,17 @@ fn json_scratch_and_the_traversal_stack_are_reserved_before_they_grow() {
                 "SecRequestBodyJsonDepthLimit 1000000",
                 [vec![b'['; deep], vec![b']'; deep]].concat(),
             ),
-            10 * MIB,
+            3 * MIB,
+        ),
+        // The argument limit ends the walk before the nested arrays, which the check of the document then reads.
+        (
+            case(
+                "nested arrays past the argument limit",
+                "json",
+                "SecArgumentsLimit 1\nSecRequestBodyJsonDepthLimit 3000000",
+                repeated(b"[1,", b"[", 5 * MIB / 2, b""),
+            ),
+            MIB / 8,
         ),
     ];
     for (case, budget) in cases {
