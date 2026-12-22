@@ -519,12 +519,13 @@ impl Transaction {
 
     /// Publishes a multipart part's headers, name, filenames and the charset and language of its `filename*`.
     fn publish_part_metadata(&mut self, part: &multipart::Part<'_>) {
-        for (name, value) in &part.headers {
-            // Go Coraza v3.8.1 `multipart.go:70` stores the header value's raw bytes;
-            // a lossy text view would make distinct invalid-UTF-8 values equal.
-            self.multipart_part_headers
-                .add_owned(&part.name, multipart::header_line(name, value));
-        }
+        // Go Coraza v3.8.1 `multipart.go:70` stores the header value's raw bytes;
+        // a lossy text view would make distinct invalid-UTF-8 values equal.
+        let lines = part
+            .headers
+            .iter()
+            .map(|(name, value)| multipart::header_line(name, value));
+        self.multipart_part_headers.add_all(&part.name, lines);
         self.multipart_name.add_bytes(&part.name, &part.name);
         for filename in part.published_filenames().into_iter().flatten() {
             self.multipart_filename.add_bytes(&part.name, filename);

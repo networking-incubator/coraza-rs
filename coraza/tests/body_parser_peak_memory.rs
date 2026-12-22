@@ -31,6 +31,7 @@ mod common;
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     fmt::Write as _,
+    io::Write as _,
     sync::{
         Mutex, PoisonError,
         atomic::{AtomicUsize, Ordering::SeqCst},
@@ -61,6 +62,9 @@ static CHUNKS: AtomicUsize = AtomicUsize::new(0);
 /// The highest value `CHUNKS` has reached since the last reset.
 static PEAK_CHUNKS: AtomicUsize = AtomicUsize::new(0);
 
+/// Bytes ever allocated, freed ones included: what repeated temporary copies cost, which no peak shows.
+static ALLOCATED: AtomicUsize = AtomicUsize::new(0);
+
 /// The bytes a malloc keeps for a request of `size`.
 fn chunk(size: usize) -> usize {
     if size == 0 {
@@ -77,6 +81,7 @@ unsafe impl GlobalAlloc for Counting {
         // SAFETY: the caller's layout contract is passed on to `System`.
         let pointer = unsafe { System.alloc(layout) };
         if !pointer.is_null() {
+            ALLOCATED.fetch_add(layout.size(), SeqCst);
             let current = CURRENT.fetch_add(layout.size(), SeqCst) + layout.size();
             PEAK.fetch_max(current, SeqCst);
             let chunks = CHUNKS.fetch_add(chunk(layout.size()), SeqCst) + chunk(layout.size());
@@ -96,6 +101,7 @@ unsafe impl GlobalAlloc for Counting {
         // SAFETY: `ptr`, `layout` and `new_size` satisfy the `realloc` contract the caller promised.
         let grown = unsafe { System.realloc(ptr, layout, new_size) };
         if !grown.is_null() {
+            ALLOCATED.fetch_add(new_size, SeqCst);
             if new_size > layout.size() {
                 let current = CURRENT.fetch_add(new_size - layout.size(), SeqCst) + new_size - layout.size();
                 PEAK.fetch_max(current, SeqCst);
@@ -1895,5 +1901,50 @@ fn msg_and_logdata_of_a_megabyte_that_is_not_utf8_copy_only_the_text_they_keep()
             .unwrap();
         assert_eq!(matched.data(), "\u{FFFD}".repeat(4096 / 3));
         assert_eq!(matched.message(), format!("x {}", "\u{FFFD}".repeat((4096 - 2) / 3)));
+    }
+}
+
+#[test]
+fn a_long_part_name_is_not_copied_for_each_header_of_its_part() {
+    let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+    // The name is sent once, so one copy of it for each header would be 2 MB, or more, for a 9 KB body.
+    // Nor is there one for each header to compare the name with a target that a rule or `ctl` excludes.
+    for (unit, rules) in [
+        (b"a".as_slice(), ""),
+        (b"A", ""),
+        (b"\xff", ""),
+        (b"\xffA", ""),
+        (
+            b"A",
+            "SecRule MULTIPART_PART_HEADERS|!MULTIPART_PART_HEADERS:x \"@streq none\" \"id:3,phase:2,pass,nolog\"",
+        ),
+        (
+            b"A",
+            "SecAction \"id:2,phase:1,pass,nolog,ctl:ruleRemoveTargetById=3;MULTIPART_PART_HEADERS:x\"\n\
+             SecRule MULTIPART_PART_HEADERS \"@streq none\" \"id:3,phase:2,pass,nolog\"",
+        ),
+    ] {
+        let mut body = b"--b\r\nContent-Disposition: form-data; name=\"".to_vec();
+        body.extend_from_slice(&unit.repeat(5_000 / unit.len()));
+        body.extend_from_slice(b"\"\r\n");
+        for index in 0..400 {
+            write!(body, "X{index}: v\r\n").unwrap();
+        }
+        body.extend_from_slice(b"\r\nv\r\n--b--\r\n");
+        let case = case("a long part name", "multipart", rules, body);
+        let mut tx = prepared(&case, None);
+        let before = ALLOCATED.load(SeqCst);
+        measure_body(&mut tx, &case.body, false);
+        let allocated = ALLOCATED.load(SeqCst) - before;
+        let headers = match tx.collection(RuleVariable::MultipartPartHeaders) {
+            Some(VariableCollection::Map(headers)) => headers.value_count(),
+            _ => 0,
+        };
+        assert_eq!(headers, 401);
+        assert!(
+            allocated < MIB,
+            "{} {rules}: {allocated} bytes allocated",
+            unit.escape_ascii()
+        );
     }
 }
