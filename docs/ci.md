@@ -32,9 +32,14 @@
   [Lint tool trust](#lint-tool-trust).
 - Feature matrix: test and lint each feature combo with `cargo-hack`; the job
   fetches the pinned CRS release first so `envoy-coraza`'s `embed-crs` feature
-  can build. Also test the digest-free FIPS profile with
-  `cargo test -p coraza --no-default-features --features fips`, then assert its
-  graph omits both digest crates with
+  can build. The job builds with `CARGO_PROFILE_DEV_OPT_LEVEL=1`, which keeps
+  debug assertions and overflow checks on. Unoptimized tests run in the `test`
+  job (workspace defaults, and `coraza` with `host-operators,validate-schema`)
+  and the coverage job (workspace defaults, and `coraza` with all features), so
+  a stack overflow that needs an unoptimized build of another combination is
+  not caught. The matrix entry `--no-default-features --features fips` is the
+  only test of the digest-free FIPS profile: do not exclude it. The job then
+  asserts that the profile's graph omits both digest crates with
   `tree=$(cargo tree -p coraza --no-default-features --features fips) && ! printf '%s\n' "$tree" | grep -Eq '(^|[[:space:]])(md-5|sha1) v'`.
   Cargo features are additive: plain `--features fips` keeps the crates but
   selects FIPS behavior.

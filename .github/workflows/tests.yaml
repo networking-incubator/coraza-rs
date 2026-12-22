@@ -134,6 +134,10 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
+    env:
+      # The tests run about five times faster optimized. Debug assertions and overflow checks stay on; the test
+      # and coverage jobs keep the unoptimized runs. Set for the whole job so the Rust cache key includes it.
+      CARGO_PROFILE_DEV_OPT_LEVEL: 1
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -163,9 +167,6 @@ jobs:
 
       - name: Test each feature
         run: cargo hack test --workspace --each-feature
-
-      - name: Test the digest-free FIPS profile
-        run: cargo test -p coraza --no-default-features --features fips
 
       - name: Verify the FIPS dependency graph
         run: tree=$(cargo tree -p coraza --no-default-features --features fips) && ! printf '%s\n' "$tree" | grep -Eq '(^|[[:space:]])(md-5|sha1) v'
