@@ -289,7 +289,9 @@ adding them requires a shared-corpus fixture first.
   after the first element; and a control character, U+FFFE or U+FFFF in a
   comment or instruction, and a `--` inside a comment in a DOCTYPE (Go skips a
   comment in a directive without that check, and refuses one between tags
-  too).
+  too). It also refuses an XML declaration that is malformed or names an
+  encoding other than UTF-8 with blanks around the `=`, which Go v3.8.1 does not
+  see and v3.9.0 refuses.
   libxml2 in recover mode reads the subset of
   `<!DOCTYPEa [...]>`, before 2.15 skips just the quote of a DOCTYPE literal
   and reads what follows as a subset or the root element, and reads what such a
