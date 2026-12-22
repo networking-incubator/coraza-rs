@@ -37,7 +37,10 @@
 //!   cargo run --example `ftw_server_async` --features async-server -- \
 //!     --port 8080 \
 //!     --logfile /tmp/coraza-audit.log \
-//!     --rules crs-setup.conf
+//!     --rules policy/crs-setup.conf
+//!
+//! The folder that contains the `--rules` file is read into memory, subfolders included, so keep the file in a
+//! folder of its own. Its `Include` and data-file paths must be relative, without `..`.
 
 use std::{
     convert::Infallible,
@@ -45,6 +48,7 @@ use std::{
     fs::OpenOptions,
     io::{self, Write as _},
     net::SocketAddr,
+    path::Path,
     pin::Pin,
     sync::{Arc, Mutex, PoisonError},
     task::{Context, Poll},
@@ -66,6 +70,9 @@ use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::TcpListener,
 };
+
+#[path = "../tests/common/rules_dir.rs"]
+mod rules_dir;
 
 /// The log FTW reads: request markers and Go Coraza's error log lines.
 type Logfile = Arc<Mutex<std::fs::File>>;
@@ -157,6 +164,13 @@ impl Inventory {
     }
 }
 
+/// The folder that holds `path`; a bare file name has an empty parent, which stands for the current folder.
+fn rules_folder(path: &Path) -> &Path {
+    path.parent()
+        .filter(|folder| !folder.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
 /// Builds a WAF from the options and reports what was actually loaded.
 #[expect(
     clippy::print_stdout,
@@ -183,7 +197,14 @@ fn load_policy(options: &Options, logfile: &Logfile) -> Result<(Waf, Inventory),
 
     if let Some(rules_path) = &options.rules_file {
         println!("Loading rules from {rules_path}...");
-        parser.from_file(rules_path)?;
+        let path = Path::new(rules_path);
+        // Checked before the folder is read: a directory here would load its whole parent.
+        let name = path
+            .file_name()
+            .filter(|_| path.is_file())
+            .ok_or_else(|| format!("--rules {rules_path:?} is not a file"))?;
+        parser = parser.with_rule_data(Arc::new(rules_dir::load(rules_folder(path))?));
+        parser.from_file(name)?;
         for e in parser.skipped() {
             eprintln!("Warning: skipped {e}");
         }
@@ -1390,6 +1411,7 @@ mod tests {
         convert::Infallible,
         fs::OpenOptions,
         net::SocketAddr,
+        path::Path,
         pin::Pin,
         sync::{
             Arc, Mutex,
@@ -1409,8 +1431,8 @@ mod tests {
 
     use super::{
         BackendResponse, Logfile, Options, RequestHead, Verdict, add_request_headers, collect_body_prefix,
-        create_blocking_response, find_head_end, go_url, load_policy, response, serve_connection, set_connection,
-        write_inventory,
+        create_blocking_response, find_head_end, go_url, load_policy, response, rules_folder, serve_connection,
+        set_connection, write_inventory,
     };
 
     fn test_args(extra: &[&str]) -> Vec<String> {
@@ -1543,6 +1565,68 @@ mod tests {
         let written: serde_json::Value = serde_json::from_slice(&std::fs::read(&inventory_path).unwrap()).unwrap();
         assert_eq!(written["mode"], "strict");
         assert_eq!(written["rules_loaded"], 1);
+    }
+
+    #[test]
+    fn rules_load_only_the_files_inside_their_folder() {
+        let dir = tempdir().unwrap();
+        let policy = dir.path().join("policy");
+        std::fs::create_dir_all(policy.join("rules")).unwrap();
+        std::fs::write(dir.path().join("outside.conf"), "SecRuleEngine On\n").unwrap();
+        std::fs::write(
+            policy.join("rules/a.conf"),
+            "SecRule ARGS \"@pmFromFile a.data\" \"id:998103,phase:1,pass\"\n",
+        )
+        .unwrap();
+        std::fs::write(policy.join("rules/a.data"), "attack\n").unwrap();
+        let path = policy.join("main.conf").to_string_lossy().into_owned();
+        let options = Options::parse(&test_args(&["--strict", "--rules", &path])).unwrap();
+
+        std::fs::write(&path, "Include rules/*.conf\n").unwrap();
+        let (_waf, inventory) = load_policy(&options, &test_logfile(&dir)).unwrap();
+        assert_eq!(inventory.rules_loaded, 1);
+
+        let folder = policy.join("rules").display().to_string();
+        let not_a_file = Options::parse(&test_args(&["--strict", "--rules", &folder])).unwrap();
+        let error = load_policy(&not_a_file, &test_logfile(&dir)).err().unwrap();
+        assert!(error.to_string().contains("is not a file"), "{error}");
+
+        let absolute = dir.path().join("outside.conf").display().to_string();
+        for outside in ["../outside.conf", &absolute] {
+            std::fs::write(&path, format!("Include {outside}\n")).unwrap();
+            let error = load_policy(&options, &test_logfile(&dir)).err().unwrap();
+            assert!(error.to_string().contains("rule data path"), "{outside}: {error}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_beside_the_rules_are_skipped() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().unwrap();
+        let rules = dir.path().join("policy/rules");
+        std::fs::create_dir_all(&rules).unwrap();
+        std::fs::write(rules.join("a.conf"), "SecAction \"id:998104,phase:1,pass\"\n").unwrap();
+        symlink(".", rules.join("loop")).unwrap();
+        symlink("missing", rules.join("dangling")).unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("b.conf"), "SecAction \"id:998105,phase:1,pass\"\n").unwrap();
+        symlink(outside.join("b.conf"), rules.join("b.conf")).unwrap();
+        symlink(&outside, rules.join("folder")).unwrap();
+        let path = dir.path().join("policy/main.conf").to_string_lossy().into_owned();
+        std::fs::write(&path, "Include rules/**/*.conf\n").unwrap();
+        let options = Options::parse(&test_args(&["--strict", "--rules", &path])).unwrap();
+
+        let (_waf, inventory) = load_policy(&options, &test_logfile(&dir)).unwrap();
+        assert_eq!(inventory.rules_loaded, 1);
+    }
+
+    #[test]
+    fn a_bare_rules_file_name_is_in_the_current_folder() {
+        assert_eq!(rules_folder(Path::new("rules.conf")), Path::new("."));
+        assert_eq!(rules_folder(Path::new("policy/rules.conf")), Path::new("policy"));
     }
 
     #[test]

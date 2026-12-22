@@ -33,7 +33,6 @@
 )]
 
 use std::{
-    fs,
     path::Path,
     sync::{Arc, Mutex},
 };
@@ -41,11 +40,13 @@ use std::{
 use coraza::{Waf, seclang::Parser};
 use serde_json::Value;
 
+#[path = "common/rules_dir.rs"]
+mod rules_dir;
+
 const FIXTURE: &str = include_str!("go_profiles/profiles.json");
 const FIXTURE_MULTIPHASE: &str = include_str!("go_profiles/profiles-multiphase.json");
-const DATA_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/go_profiles/data");
 /// Files the `operators_with_files` profile loads through `@pmFromFile`/`@ipMatchFromFile`.
-const DATA_FILES: [&str; 3] = ["netranges-01.dat", "netranges-02.dat", "pmFromFile-01.dat"];
+const DATA_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/go_profiles/data");
 /// Go module release the fixture was exported from.
 const FIXTURE_VERSION: &str = "v3.8.2-0.20261114225743-1cfa4f955a19";
 /// Build tags of the exported profile set: the upstream default build.
@@ -242,29 +243,16 @@ fn fixture(document: &Value, inventory: FixtureInventory) -> &[Value] {
     profiles
 }
 
-/// Compile one profile's rules from a temp directory so file-backed operators resolve.
-///
-/// Every file-backed operator in the fixture reads its file while compiling, so the
-/// directory can be dropped on return.
+/// Compile one profile's rules with the data files its file-backed operators name.
 fn compile_profile(name: &str, rules: &str, logs: Arc<Mutex<Vec<String>>>, multiphase: bool) -> Result<Waf, String> {
-    let dir = tempfile::Builder::new()
-        .prefix("coraza-go-profile-")
-        .tempdir()
-        .map_err(|error| format!("temp dir: {error}"))?;
-    for file in DATA_FILES {
-        fs::copy(Path::new(DATA_DIR).join(file), dir.path().join(file))
-            .map_err(|error| format!("copy {file}: {error}"))?;
-    }
-    let rules_path = dir.path().join("rules.conf");
-    fs::write(&rules_path, rules).map_err(|error| format!("write rules: {error}"))?;
-
-    let mut parser = Parser::new();
+    let data = rules_dir::load(Path::new(DATA_DIR))?;
+    let mut parser = Parser::new().with_rule_data(Arc::new(data));
     parser.config_mut().multiphase_evaluation = multiphase;
     parser.on_error_log(move |matched| {
         logs.lock().expect("log lock").push(matched.error_log());
     });
     parser
-        .from_file(&rules_path)
+        .from_string(rules)
         .map_err(|error| format!("parser rejected {name}: {error}"))?;
     parser.compile().map_err(|error| error.to_string())
 }

@@ -17,9 +17,10 @@
 
 //! End-to-end tests for parser-registered transformations.
 
-use std::{fs, sync::Arc};
+use std::sync::Arc;
 
 use coraza::{
+    rule_data::Memory,
     seclang::Parser,
     transaction::Transaction,
     transformations::{CustomTransformation, TransformationResult},
@@ -139,18 +140,12 @@ SecRuleUpdateActionById 11 "t:appendbang""#,
 
 #[test]
 fn custom_transformation_resolves_from_included_file() {
-    let directory = tempfile::tempdir().unwrap();
-    fs::write(
-        directory.path().join("included.conf"),
-        "SecRule ARGS \"@streq original!\" \"id:12,phase:1,t:appendbang,pass\"",
-    )
-    .unwrap();
-    let root = directory.path().join("root.conf");
-    fs::write(&root, "Include included.conf").unwrap();
+    let included = "SecRule ARGS \"@streq original!\" \"id:12,phase:1,t:appendbang,pass\"";
+    let data = Memory::new([("included.conf".to_owned(), included.into())]);
 
-    let mut parser = Parser::new();
+    let mut parser = Parser::new().with_rule_data(Arc::new(data));
     parser.register_transformation("appendbang", Arc::new(AppendBang));
-    parser.from_file(root).unwrap();
+    parser.from_string("Include included.conf").unwrap();
 
     let waf = parser.compile().unwrap();
     assert_eq!(process_arg(&waf, b"original"), [12]);

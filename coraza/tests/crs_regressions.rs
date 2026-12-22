@@ -25,12 +25,19 @@
 //! `benches/micro.rs` uses it. It is not tracked, so each test prints a message and passes
 //! when it is absent; CI fetches it before the feature-matrix test run.
 
-use std::{fmt::Write as _, path::Path, sync::OnceLock};
+use std::{
+    fmt::Write as _,
+    path::Path,
+    sync::{Arc, OnceLock},
+};
 
 use coraza::{
     Waf,
     seclang::{Parser, RECOMMENDED_CONF},
 };
+
+#[path = "common/rules_dir.rs"]
+mod rules_dir;
 
 /// The CRS tree fetched by `make crs-fetch`.
 const CRS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../envoy-coraza/crs");
@@ -41,7 +48,8 @@ fn compile(paranoia: u8, multiphase: bool) -> Option<Waf> {
         eprintln!("skipped: no CRS tree at {CRS}; run `make crs-fetch`");
         return None;
     }
-    let mut parser = Parser::new();
+    let crs = rules_dir::load(Path::new(CRS)).unwrap();
+    let mut parser = Parser::new().with_rule_data(Arc::new(crs));
     parser.config_mut().multiphase_evaluation = multiphase;
     parser.from_string(RECOMMENDED_CONF).unwrap();
     parser
@@ -49,8 +57,8 @@ fn compile(paranoia: u8, multiphase: bool) -> Option<Waf> {
             "SecRuleEngine On\n\
              SecAction \"id:900000,phase:1,pass,nolog,setvar:tx.blocking_paranoia_level={paranoia},\
              setvar:tx.detection_paranoia_level={paranoia}\"\n\
-             Include {CRS}/crs-setup.conf.example\n\
-             Include {CRS}/rules/*.conf\n"
+             Include crs-setup.conf.example\n\
+             Include rules/*.conf\n"
         ))
         .unwrap();
     Some(parser.into_waf().unwrap())
