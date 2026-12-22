@@ -585,7 +585,12 @@ Coraza.
   its values, so the rules still inspect them; a body limit's cut explains what
   is missing, but not what is outside the root element. An element left open
   within the root is closed with it, as in Go, and is no error. A body of only
-  blanks has no root element, so it is an error too. A body that
+  blanks has no root element, so it is an error too. Elements nested deeper than
+  `SecRequestBodyJsonDepthLimit` (1024 by default) are an error too, as in Go
+  Coraza v3.9.0, and nothing is read past the start tag that is too deep. The
+  values up to there, its attributes too, are kept, where Go drops them. The
+  directive refuses a limit of 0; set through the Rust API, it refuses every
+  element. A body that
   `SecRequestBodyLimitAction ProcessPartial` cut inside a token is not
   refused, and publishes what the token had read, where Go drops it with the
   token: the complete attributes of a start tag, the part of an attribute value
@@ -600,7 +605,8 @@ Coraza.
   written included, holds a forbidden character or broken UTF-8 (`&\xc3`,
   `\0 &am`, `&\xef\xbf\xbe`, a name holding U+FFFE). Go accepts the body at
   such a reference and drops the text, so this is stricter than Go on purpose,
-  to fail closed. A cut inside a comment, instruction, DOCTYPE,
+  to fail closed. A cut inside the start tag of a second root element is refused
+  too, for that element. A cut inside a comment, instruction, DOCTYPE,
   element name or attribute name is accepted like any other cut, when the
   unexpected EOF is the only error in the bytes before it: a forbidden
   character, a `--` inside a comment, a word after a DOCTYPE's root name

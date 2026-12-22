@@ -273,6 +273,11 @@ adding them requires a shared-corpus fixture first.
   ``;c`~`at /e`~`tc/pa`~`sswd``, ``;c`:`at /e`:`tc/pa`:`sswd`` and
   `;c$()at /e$()tc/pa$()sswd` pass CRS at PL1 here and in Go, and block from
   PL2. Closing that needs a rule change.
+- XML nesting. Go Coraza v3.8.1 has no depth limit. This engine refuses elements
+  nested deeper than `SecRequestBodyJsonDepthLimit`, as Go v3.9.0 does, but keeps
+  the values up to the start tag that is too deep, where v3.9.0 drops them all,
+  and its message starts with `XML syntax error on line N: `. A limit of 0, which
+  the directive refuses, allows no element, where v3.9.0 reads it as no limit.
 - XML entities, DOCTYPEs, directives, comments and instructions. Go Coraza v3.8.1's
   XML processor reads with `Strict` off: it publishes a reference to an
   undeclared entity such as `&p;` as written and skips directives, comments and
@@ -284,7 +289,8 @@ adding them requires a shared-corpus fixture first.
   `Strict` wording), as Go v3.9.0 does, and one to a surrogate (`&#xD800;`),
   which v3.9.0 reads as U+FFFD, or past U+10FFFF, which v3.9.0 keeps as written.
   Such an `&`, also one the body ends in, is read as written and the document's
-  values are kept for the rules, where v3.9.0 drops them. It also refuses a DOCTYPE with an internal subset, an external
+  values are kept for the rules, where v3.9.0 drops them for each reference it
+  refuses. It also refuses a DOCTYPE with an internal subset, an external
   identifier, a literal or a markup declaration, its root name glued to the
   keyword or not, a word or another character before or after its root name but
   blanks, comments and the closing `>`, or a root name that is not an XML name,

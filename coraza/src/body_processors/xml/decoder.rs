@@ -13,7 +13,10 @@
 
 use std::fmt;
 
-use super::tables::{AUTO_CLOSE, FIRST, SECOND};
+use super::{
+    Limits,
+    tables::{AUTO_CLOSE, FIRST, SECOND},
+};
 use crate::{
     body_processors::budget::{self, MemoryBudget},
     collection::{ALLOCATION_OVERHEAD_BYTES, Growth, allocation_bytes},
@@ -145,8 +148,8 @@ pub(super) struct Decoder<'a> {
     next_token: Option<Token>,
     /// The memory its host allows it, which charges everything the decoder holds, values and scratch alike
     memory: MemoryBudget,
-    /// The most values the sink may hold
-    limit: usize,
+    /// The most values the sink may hold, and elements that may be open
+    limits: Limits,
     /// Whether a body limit cut the input: a reference or an unquoted attribute value it ends in then ends there, as
     /// written
     cut: bool,
@@ -159,8 +162,8 @@ pub(super) struct Decoder<'a> {
     tag_attributes: Option<usize>,
     /// Whether an element has started, after which no directive is accepted
     past_prolog: bool,
-    /// The error for the first `&` that starts no reference this decoder reads
-    bad_reference: Option<DecodeError>,
+    /// The first error that keeps the values read: an `&` that starts no reference, or nesting past the depth limit
+    kept_error: Option<DecodeError>,
     /// Bytes of the names of the elements open now
     open_name_bytes: usize,
     /// The most `open_name_bytes` has reached, which is what has been charged for names
@@ -183,9 +186,9 @@ const EXCERPT_BYTES: usize = 64;
 impl<'a> Decoder<'a> {
     /// Create a decoder over an XML document that holds what it reads within the host's `memory` budget: it reads
     /// ahead to size what it is about to allocate, and charges that first. An unlimited budget changes nothing.
-    /// A sink that holds `limit` values takes no more. `cut` tells that a body limit discarded the rest of the body,
-    /// which ends the input where the document did not.
-    pub(super) fn new(input: &'a [u8], memory: MemoryBudget, limit: usize, cut: bool) -> Self {
+    /// A sink that holds as many values as `limits` allows takes no more. `cut` tells that a body limit discarded the
+    /// rest of the body, which ends the input where the document did not.
+    pub(super) fn new(input: &'a [u8], memory: MemoryBudget, limits: Limits, cut: bool) -> Self {
         Self {
             input,
             offset: 0,
@@ -195,13 +198,13 @@ impl<'a> Decoder<'a> {
             pending_charged: 0,
             next_token: None,
             memory,
-            limit,
+            limits,
             cut,
             open_charged: 0,
             scratch: 0,
             tag_attributes: None,
             past_prolog: false,
-            bad_reference: None,
+            kept_error: None,
             open_name_bytes: 0,
             name_bytes_charged: 0,
         }
@@ -233,10 +236,12 @@ impl<'a> Decoder<'a> {
     ///
     /// [`DecodeError::ArgumentLimit`] when the sink already holds as many as the limit allows.
     pub(super) fn admit(&self, count: usize) -> Result<(), DecodeError> {
-        if count < self.limit {
+        if count < self.limits.values {
             Ok(())
         } else {
-            Err(DecodeError::ArgumentLimit { limit: self.limit })
+            Err(DecodeError::ArgumentLimit {
+                limit: self.limits.values,
+            })
         }
     }
 
@@ -314,7 +319,8 @@ impl<'a> Decoder<'a> {
         }
     }
 
-    /// The next token, or `None` at the end of the input when no element is open.
+    /// The next token, or `None` at the end of the input when no element is open, or at a start tag nested past the
+    /// depth limit, which `kept_error` then reports.
     ///
     /// An end tag closes the elements open until one of its local name, and the open
     /// HTML elements that are always empty, such as `<br>`, are closed before the next
@@ -354,8 +360,13 @@ impl<'a> Decoder<'a> {
         };
         Ok(Some(match token {
             Token::Start { name } => {
-                // Nothing else bounds how deep a document nests, and each level is held until it closes: its entry
-                // in the stack, which keeps its capacity, and its names.
+                if self.open.len() >= self.limits.depth {
+                    // What was read is kept for the rules, as for a bad reference, but nothing is read on.
+                    let error = self.syntax_error("max recursion reached while reading xml object");
+                    self.kept_error.get_or_insert(error);
+                    return Ok(None);
+                }
+                // Each level is held until it closes: its entry in the stack, which keeps its capacity, and its names.
                 if self.open.len() >= self.open_charged {
                     // Two entries a level pay for the grown stack, the first allocation's four at level one; the old
                     // one beside it while it grows is covered by `name_bytes` of the levels below, their tokens gone.
@@ -796,7 +807,7 @@ impl<'a> Decoder<'a> {
 
     /// Reads text up to `end`, past it for a quote or `]]>`. Outside CDATA sections, the
     /// entities XML predefines and numeric character references are replaced, and any other
-    /// `&` is kept as written, see [`Decoder::bad_reference`]; `\r\n` and `\r` read as `\n`.
+    /// `&` is kept as written, see [`Decoder::kept_error`]; `\r\n` and `\r` read as `\n`.
     /// Text that reaches the end of the input ends there, but for a CDATA section's, and so does the text of a
     /// reference that a body limit cut the input in.
     fn text(&mut self, end: TextEnd) -> Result<String, DecodeError> {
@@ -874,9 +885,9 @@ impl<'a> Decoder<'a> {
         } else if self.cut {
             return Ok(());
         }
-        if self.bad_reference.is_none() {
+        if self.kept_error.is_none() {
             let end = if next == Some(b';') { ";" } else { " (no semicolon)" };
-            self.bad_reference = Some(self.unknown_entity(name, end)?);
+            self.kept_error = Some(self.unknown_entity(name, end)?);
         }
         Ok(())
     }
@@ -890,9 +901,10 @@ impl<'a> Decoder<'a> {
         Ok(self.syntax_error(format!("invalid character entity &{shown}{end}")))
     }
 
-    /// The error for the first `&` read so far that starts no reference to a predefined entity or a character.
-    pub(super) const fn bad_reference(&self) -> Option<&DecodeError> {
-        self.bad_reference.as_ref()
+    /// The first error read so far that keeps the values: an `&` that starts no reference to a predefined entity or a
+    /// character, or nesting past the depth limit.
+    pub(super) const fn kept_error(&self) -> Option<&DecodeError> {
+        self.kept_error.as_ref()
     }
 
     /// `text` as a string, if it's UTF-8 of the characters XML allows.

@@ -315,9 +315,9 @@ fn json_ordinary(count: usize) -> Vec<u8> {
     body
 }
 
-/// The configuration of every XML case: an argument limit no case reaches, as the form cases have, so that only the
-/// budget, or nothing, stops a document.
-const XML_LIMIT: &str = "SecArgumentsLimit 100000000";
+/// The configuration of every XML case: an argument limit, as the form cases have, and a depth limit that no case
+/// reaches, so that only the budget, or nothing, stops a document.
+const XML_LIMIT: &str = "SecArgumentsLimit 100000000\nSecRequestBodyJsonDepthLimit 100000000";
 
 /// Peak growth the XML processor may reach without a budget, as a multiple of the body, in bytes asked for. Values
 /// are read straight into `REQUEST_XML`, so a value costs its text and one entry of the collection's list, which
@@ -576,7 +576,12 @@ fn an_absolute_budget_bounds_the_peak_of_every_body_shape_and_reports_the_error(
     for case in budgeted_cases() {
         let measured = measure(&case, Some(BUDGET));
         let allowed = case.copies(&measured) * case.body.len() + BUDGET + SLACK;
-        assert!(measured.errored, "{}: the budget error is reported", case.label);
+        assert!(
+            measured.errored && measured.message.contains("budget"),
+            "{}: the budget error is reported, not {}",
+            case.label,
+            measured.message
+        );
         assert_accounting_is_conservative(case.label, &measured);
         assert!(
             measured.peak_chunks <= allowed,
@@ -940,6 +945,18 @@ fn the_parts_of_a_multipart_body_are_charged_what_they_hold_while_they_wait() {
     assert!(
         measured.peak_chunks <= case.body.len() + budget,
         "the peak {} passes the {budget} byte budget",
+        measured.peak_chunks
+    );
+}
+
+#[test]
+fn the_default_depth_limit_bounds_what_open_xml_elements_hold_without_a_budget() {
+    let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+    let measured = measure(&case("open tags", "xml", "", b"<a>".repeat(BIG / 3)), None);
+    assert!(measured.errored, "the depth limit is reported");
+    assert!(
+        measured.peak_chunks <= BIG + MIB / 4,
+        "the peak {} is over the engine's copy of the {BIG} byte body and the open elements",
         measured.peak_chunks
     );
 }

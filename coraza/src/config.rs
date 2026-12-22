@@ -28,7 +28,7 @@ use crate::types::{
 pub const DEFAULT_ARGUMENT_LIMIT: usize = 1000;
 
 /// Default deepest nesting of a JSON body (`SecRequestBodyJsonDepthLimit` and
-/// `SecResponseBodyJsonDepthLimit`), as in Go Coraza.
+/// `SecResponseBodyJsonDepthLimit`) and of an XML request body, as in Go Coraza.
 pub const DEFAULT_JSON_DEPTH_LIMIT: usize = 1024;
 
 /// Whether uploaded files are kept after the transaction ends (`SecUploadKeepFiles`).
@@ -125,8 +125,8 @@ pub struct WafConfig {
     /// default, as in Go Coraza (`SecResponseBodyMimeType`).
     pub response_body_mime_types: Vec<String>,
 
-    /// Deepest nesting of objects and arrays a JSON request body may have
-    /// (`SecRequestBodyJsonDepthLimit`).
+    /// Deepest nesting of objects and arrays a JSON request body may have, and of
+    /// elements an XML one may have (`SecRequestBodyJsonDepthLimit`). 0 allows none.
     pub request_body_json_depth_limit: usize,
 
     /// Deepest nesting of objects and arrays a JSON response body may have
