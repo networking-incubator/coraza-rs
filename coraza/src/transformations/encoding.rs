@@ -205,17 +205,17 @@ pub(crate) fn sha1_hash(input: &[u8]) -> TransformationResult {
     }
 }
 
-/// Decodes Base64 up to the first invalid byte. CR and LF are ignored.
+/// Decodes standard Base64 and skips every other byte, `=`, `-` and `_` included.
 pub(crate) fn base64_decode(input: &[u8]) -> TransformationResult {
     (do_base64_decode(input, false), true, None)
 }
 
-/// Decodes Base64 up to the first invalid byte, ignoring ASCII whitespace and dots.
+/// Decodes Base64 as [`base64_decode`] does, and also reads the base64url digits `-` and `_`.
 pub(crate) fn base64_decode_ext(input: &[u8]) -> TransformationResult {
     (do_base64_decode(input, true), true, None)
 }
 
-/// Base64 values for ASCII bytes. 127 marks an invalid byte.
+/// Base64 values for ASCII bytes. 64 (`=`) and 127 mark bytes outside the alphabet.
 const BASE64_DEC_MAP: [u8; 128] = [
     127, 127, 127, 127, 127, 127, 127, 127, 127, 127, 127, 127, 127, 127, 127, 127, 127, 127, 127, 127, 127, 127, 127,
     127, 127, 127, 127, 127, 127, 127, 127, 127, 127, 127, 127, 127, 127, 127, 127, 127, 127, 127, 127, 62, 127, 127,
@@ -224,41 +224,26 @@ const BASE64_DEC_MAP: [u8; 128] = [
     31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 127, 127, 127, 127, 127,
 ];
 
-/// Decodes Base64 with the partial decoding behavior used by Coraza.
+/// Decodes the whole input as one Base64 stream.
 ///
-/// The strict decoder stops at the first byte outside the alphabet, while the
-/// forgiving one skips those bytes and accepts the base64url alphabet.
-fn do_base64_decode(input: &[u8], extended: bool) -> Vec<u8> {
+/// Bytes outside the alphabet are skipped, as common decoders do, so a stray
+/// byte cannot hide the value behind it. `url` adds the base64url digits.
+fn do_base64_decode(input: &[u8], url: bool) -> Vec<u8> {
     let mut output = Vec::with_capacity(input.len());
     let mut count = 0;
     let mut bits = 0_u32;
 
     for &byte in input {
-        if extended && (byte.is_ascii_whitespace() || byte == b'.') {
-            continue;
-        }
-        if matches!(byte, b'\r' | b'\n') {
-            continue;
-        }
-        if byte == b'=' || byte == b' ' {
-            break;
-        }
-
-        let byte = match byte {
-            b'-' if extended => b'+',
-            b'_' if extended => b'/',
-            _ => byte,
+        let value = match byte {
+            b'-' if url => 62,
+            b'_' if url => 63,
+            _ => BASE64_DEC_MAP.get(usize::from(byte)).copied().unwrap_or(127),
         };
-
-        let value = BASE64_DEC_MAP.get(usize::from(byte)).copied().unwrap_or(127);
-        if value == 127 {
-            if extended {
-                continue;
-            }
-            break;
+        if value > 63 {
+            continue;
         }
 
-        bits = (bits << 6) | u32::from(value & 0x3F);
+        bits = (bits << 6) | u32::from(value);
         count += 1;
         if count == 4 {
             let decoded = bits.to_be_bytes();
@@ -425,10 +410,10 @@ mod tests {
             (b"PA==", b"<"),
             (b"PFRFU1Q+", b"<TEST>"),
             (b"PHNjcmlwd", b"<scrip"),
-            (b"PFR FU1Q+", b"<T"),
-            (b"P.HNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==", b""),
-            (b"PHNjcmlwd.D5hbGVydCgxKTwvc2NyaXB0Pg==", b"<scrip"),
-            (b"PHNjcmlwdD.5hbGVydCgxKTwvc2NyaXB0Pg==", b"<script"),
+            (b"PFR FU1Q+", b"<TEST>"),
+            (b"P.HNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==", b"<script>alert(1)</script>"),
+            (b"PHNjcmlwd.D5hbGVydCgxKTwvc2NyaXB0Pg==", b"<script>alert(1)</script>"),
+            (b"PHNjcmlwdD.5hbGVydCgxKTwvc2NyaXB0Pg==", b"<script>alert(1)</script>"),
             (b"PFRFU1Q-", b"<TEST"),
             (b"FPucA9l+", b"\x14\xfb\x9c\x03\xd9\x7e"),
             (b"FPucA9k=", b"\x14\xfb\x9c\x03\xd9"),
@@ -450,8 +435,16 @@ mod tests {
             assert!(changed, "input: {input:?}");
             assert_eq!(error, None, "input: {input:?}");
         }
-        // The strict decoder still stops at the first invalid byte.
-        assert_eq!(base64_decode(b"\xffSGVsbG8=").0, b"");
+        // A stray byte in front or inside does not hide the value.
+        for input in [
+            "=PHNjcmlwdD4",
+            ":PHNjcmlwdD4",
+            "\u{a0}PHNjcmlwdD4",
+            "PHNj\0cmlw=dD4=",
+            "P-HNjcmlwd_D4",
+        ] {
+            assert_eq!(base64_decode(input.as_bytes()).0, b"<script>", "input: {input:?}");
+        }
     }
 
     #[test]
@@ -473,7 +466,7 @@ mod tests {
             (b"\xffZm9v\xff", b"foo"),
             // Decoded NUL bytes and padding stay byte-exact.
             (b"AA==", b"\x00"),
-            (b"Zg==Zg==", b"f"),
+            (b"Zg==Zg==", b"f\x06`"),
         ];
         for (input, expected) in cases {
             let (result, changed, error) = base64_decode_ext(input);
@@ -490,8 +483,7 @@ mod tests {
     /// space, invalid and non-ASCII bytes, and lengths 0 to 3 mod 4.
     ///
     /// The outputs come from `internal/transformations/base64decode.go` and `base64decodeext.go` of
-    /// `github.com/corazawaf/coraza/v3@v3.8.2-0.20261114225743-1cfa4f955a19`, run on each input. The same Go
-    /// functions agreed with this crate's on 23,002 further inputs, long and random ones among them.
+    /// `github.com/corazawaf/coraza/v3@v3.9.0`, run on each input.
     const GO_EDGE_CASES: &[Base64Case] = &[
         (b"", b"", b""),
         (b"A", b"", b""),
@@ -508,41 +500,41 @@ mod tests {
         (b"-_-_", b"", b"\xfb\xff\xbf"),
         (b"+/", b"\xfb", b"\xfb"),
         (b"-_", b"", b"\xfb"),
-        (b"ab-_cd", b"i", b"i\xbf\xbfq"),
+        (b"ab-_cd", b"i\xb7\x1d", b"i\xbf\xbfq"),
         (b"ab+/cd", b"i\xbf\xbfq", b"i\xbf\xbfq"),
         (b"Zm9v\r\nYmFy", b"foobar", b"foobar"),
         (b"Zm9v\nYmFy", b"foobar", b"foobar"),
         (b"Zm9v\rYmFy", b"foobar", b"foobar"),
-        (b"Zm9v YmFy", b"foo", b"foobar"),
-        (b"Zm9v\tYmFy", b"foo", b"foobar"),
-        (b"Zm9v\x0bYmFy", b"foo", b"foobar"),
-        (b"Zm9v\x0cYmFy", b"foo", b"foobar"),
-        (b"Zm9v.YmFy", b"foo", b"foobar"),
-        (b"Zm9v\xc2\x85YmFy", b"foo", b"foobar"),
-        (b"Zm9v\xc2\xa0YmFy", b"foo", b"foobar"),
-        (b"Zm9v\xa0YmFy", b"foo", b"foobar"),
-        (b"Zm9v\x85YmFy", b"foo", b"foobar"),
-        (b"Zm9v=YmFy", b"foo", b"foo"),
-        (b"Zm9v==YmFy", b"foo", b"foo"),
-        (b"Zm=9v", b"f", b"f"),
-        (b"=Zm9v", b"", b""),
+        (b"Zm9v YmFy", b"foobar", b"foobar"),
+        (b"Zm9v\tYmFy", b"foobar", b"foobar"),
+        (b"Zm9v\x0bYmFy", b"foobar", b"foobar"),
+        (b"Zm9v\x0cYmFy", b"foobar", b"foobar"),
+        (b"Zm9v.YmFy", b"foobar", b"foobar"),
+        (b"Zm9v\xc2\x85YmFy", b"foobar", b"foobar"),
+        (b"Zm9v\xc2\xa0YmFy", b"foobar", b"foobar"),
+        (b"Zm9v\xa0YmFy", b"foobar", b"foobar"),
+        (b"Zm9v\x85YmFy", b"foobar", b"foobar"),
+        (b"Zm9v=YmFy", b"foobar", b"foobar"),
+        (b"Zm9v==YmFy", b"foobar", b"foobar"),
+        (b"Zm=9v", b"foo", b"foo"),
+        (b"=Zm9v", b"foo", b"foo"),
         (b"==", b"", b""),
         (b"=", b"", b""),
         (b" ", b"", b""),
-        (b" Zm9v", b"", b"foo"),
+        (b" Zm9v", b"foo", b"foo"),
         (b"Zm9v ", b"foo", b"foo"),
-        (b"Zm9v\x00YmFy", b"foo", b"foobar"),
+        (b"Zm9v\x00YmFy", b"foobar", b"foobar"),
         (b"\x00", b"", b""),
-        (b"Zm9v\xffYmFy", b"foo", b"foobar"),
+        (b"Zm9v\xffYmFy", b"foobar", b"foobar"),
         (b"\xff", b"", b""),
-        (b"Zm9v!YmFy", b"foo", b"foobar"),
-        (b"Zm9v@YmFy", b"foo", b"foobar"),
+        (b"Zm9v!YmFy", b"foobar", b"foobar"),
+        (b"Zm9v@YmFy", b"foobar", b"foobar"),
         (b"Zm9v#", b"foo", b"foo"),
         (b"Zm9v$%^&*", b"foo", b"foo"),
-        (b"Zm9v~YmFy", b"foo", b"foobar"),
-        (b"Zm9v\x7fYmFy", b"foo", b"foobar"),
-        (b"Zm9v\x80YmFy", b"foo", b"foobar"),
-        (b"Zm9v\xc3\xa9YmFy", b"foo", b"foobar"),
+        (b"Zm9v~YmFy", b"foobar", b"foobar"),
+        (b"Zm9v\x7fYmFy", b"foobar", b"foobar"),
+        (b"Zm9v\x80YmFy", b"foobar", b"foobar"),
+        (b"Zm9v\xc3\xa9YmFy", b"foobar", b"foobar"),
         (b"Z", b"", b""),
         (b"Zg", b"f", b"f"),
         (b"Zg=", b"f", b"f"),
@@ -576,11 +568,11 @@ mod tests {
         (b"\r\n", b"", b""),
         (b"\n\n\n", b"", b""),
         (b"..", b"", b""),
-        (b"Z.m.9.v", b"", b"foo"),
+        (b"Z.m.9.v", b"foo", b"foo"),
         (b"Z\nm\r9\nv", b"foo", b"foo"),
-        (b"Z m 9 v", b"", b"foo"),
-        (b"Z-m_9", b"", b"g\xe9\xbf"),
-        (b"Z-_=m9v", b"", b"g\xef"),
+        (b"Z m 9 v", b"foo", b"foo"),
+        (b"Z-m_9", b"fo", b"g\xe9\xbf"),
+        (b"Z-_=m9v", b"foo", b"g\xef\xe6\xf6"),
         (b"-w==", b"", b"\xfb"),
         (b"_w==", b"", b"\xff"),
         (b"+w==", b"\xfb", b"\xfb"),
@@ -606,12 +598,12 @@ mod tests {
         ),
         (
             b"PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==\nPHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==",
-            b"<script>alert(1)</script>",
-            b"<script>alert(1)</script>",
+            b"<script>alert(1)</script>\x03\xc767&\x97\x07C\xe6\x16\xc6W'B\x83\x12\x93\xc2\xf767&\x97\x07C\xe0",
+            b"<script>alert(1)</script>\x03\xc767&\x97\x07C\xe6\x16\xc6W'B\x83\x12\x93\xc2\xf767&\x97\x07C\xe0",
         ),
         (
             b"eyJwIjoieHh-IiwiYWxnIjoibm9uZSIsInR5cCI6IkpXVCJ9",
-            b"{\"p\":\"xx",
+            b"{\"p\":\"xxH\x8b\x08\x98[\x19\xc8\x8e\x88\x9b\x9b\xdb\x99H\x8b\x08\x9d\x1e\\\x08\x8e\x88\x92\x95\xd5\x08\x9f",
             b"{\"p\":\"xx~\",\"alg\":\"none\",\"typ\":\"JWT\"}",
         ),
     ];
