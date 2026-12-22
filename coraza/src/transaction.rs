@@ -58,7 +58,7 @@ use crate::{
         BodyProcessor as CustomBodyProcessor, BodyProcessorFactory,
         budget::{self, MemoryBudget, RuleBudget},
     },
-    collection::{MATCH_SLOT_BYTES, Map, MatchData, Single, allocation_bytes, map_capacity_bytes},
+    collection::{MATCH_SLOT_BYTES, Map, MatchData, Single, allocation_bytes, map_capacity_bytes, match_key_bytes},
     config::{UploadKeepFiles, WafConfig},
     debug_log::{DebugEvent, DebugField, DebugLevel, DebugLogger, noop_logger},
     operators::{DynamicPmMatcher, Macro, Outputs},
@@ -1795,6 +1795,7 @@ impl Transaction {
         rules.iter().fold(
             allocation_bytes(rules.capacity().saturating_mul(size_of::<MatchedRule>())),
             |total, rule| {
+                let mut previous: Option<&Arc<str>> = None;
                 let strings = [
                     rule.rule.allocated_bytes(),
                     allocation_bytes(rule.client_ip.capacity()),
@@ -1802,7 +1803,9 @@ impl Transaction {
                     allocation_bytes(rule.uri.capacity()),
                     allocation_bytes(rule.transaction_id.capacity()),
                     rule.matches.iter().fold(0_usize, |size, matched| {
-                        size.saturating_add(allocation_bytes(matched.key.capacity()))
+                        let shared = previous.filter(|previous| Arc::ptr_eq(previous, &matched.key));
+                        previous = Some(&matched.key);
+                        size.saturating_add(match_key_bytes(shared, &matched.key))
                             .saturating_add(allocation_bytes(matched.value.capacity()))
                             .saturating_add(allocation_bytes(matched.message.capacity()))
                             .saturating_add(allocation_bytes(matched.data.capacity()))
@@ -3604,7 +3607,7 @@ mod tests {
             );
             let matched = tx.matched_rules().first().unwrap();
             assert_eq!(matched.matches.len(), 1);
-            assert_eq!(matched.matches.first().map(|item| item.key.as_str()), Some(supplied));
+            assert_eq!(matched.matches.first().map(|item| &*item.key), Some(supplied));
             assert_eq!(
                 matched.matches.first().map(|item| item.value.as_slice()),
                 Some(&b"an attack"[..])
@@ -3647,7 +3650,7 @@ mod tests {
             tx.matched_rules()
                 .first()
                 .and_then(|matched| matched.matches.first())
-                .map(|item| item.key.as_str()),
+                .map(|item| &*item.key),
             Some("Password")
         );
         assert_eq!(
@@ -3667,7 +3670,7 @@ mod tests {
             tx.matched_rules()
                 .first()
                 .and_then(|matched| matched.matches.first())
-                .map(|item| item.key.as_str()),
+                .map(|item| &*item.key),
             Some("Route")
         );
     }
@@ -3746,7 +3749,7 @@ Content-Disposition: form-data; name=\"text\"; filename=\"ok.txt\"\r\n\
         let matches = tx.find_matches(&VariableSpec::new_string(RuleVariable::RequestXML, "secret".to_owned()));
 
         assert_eq!(matches.len(), 1);
-        assert_eq!(matches.first().map(|item| item.key.as_str()), Some("Secret"));
+        assert_eq!(matches.first().map(|item| &*item.key), Some("Secret"));
         assert_eq!(matches.first().map(|item| item.value.as_slice()), Some(&b"value"[..]));
     }
 
@@ -3773,7 +3776,7 @@ Content-Disposition: form-data; name=\"text\"; filename=\"ok.txt\"\r\n\
                 .iter()
                 .find(|matched| matched.rule_id() == 174)
                 .and_then(|matched| matched.matches.first())
-                .map(|item| item.key.as_str()),
+                .map(|item| &*item.key),
             Some("json.Admin")
         );
     }
@@ -3842,7 +3845,7 @@ Content-Disposition: form-data; name=\"text\"; filename=\"ok.txt\"\r\n\
                 tx.matched_rules()
                     .first()
                     .and_then(|matched| matched.matches.first())
-                    .map(|item| item.key.as_str()),
+                    .map(|item| &*item.key),
                 Some(supplied)
             );
         }
@@ -7128,6 +7131,47 @@ payload\r\n\
                 tx.computed.rule_budget.remaining()
             );
         }
+    }
+
+    #[test]
+    fn a_multiphase_duplicate_gives_back_no_key_that_it_shares_with_a_match_that_is_kept() {
+        let mut parser = crate::seclang::Parser::new();
+        parser.config_mut().multiphase_evaluation = true;
+        parser
+            .from_string(
+                "SecRuleEngine On\nSecRule REQUEST_HEADERS:x \"@rx .\" \"id:1,phase:2,pass,nolog,chain\"\n\
+                 SecRule ARGS_POST|ARGS_GET \"@rx .\" \"t:none\"",
+            )
+            .unwrap();
+        let mut tx = parser
+            .into_waf()
+            .unwrap()
+            .new_transaction_with_id("rule-budget-shared-key");
+        let key = "k".repeat(10_000);
+        tx.add_request_header("x", "1");
+        // The longer name first, so that `MATCHED_VAR_NAME` has its room before the budget is in force.
+        tx.add_get_argument(format!("{key}longer"), "1");
+        for index in 0..5 {
+            tx.add_get_argument(key.as_str(), index.to_string());
+        }
+        tx.process_request_headers();
+        let before = Transaction::matched_rules_memory_bytes(&tx.matched_rules);
+        // Phase 2 matches this one first, and then finds the others again, which are dropped.
+        tx.add_post_argument(key.as_str(), "new");
+        tx.computed.rule_budget.arm(1_000_000, 0);
+        let armed = tx.computed.rule_budget.remaining();
+        tx.run_phase(RulePhase::RequestBody);
+        tx.reset_matched_vars();
+        assert_eq!(
+            tx.matched_rules()
+                .iter()
+                .map(|rule| rule.matches.len())
+                .collect::<Vec<_>>(),
+            [7, 2]
+        );
+        let recorded = Transaction::matched_rules_memory_bytes(&tx.matched_rules) - before;
+        let charged = armed - tx.computed.rule_budget.remaining();
+        assert!(charged >= recorded, "{charged} bytes charged for {recorded} recorded");
     }
 
     #[test]

@@ -202,8 +202,8 @@ impl VariableSpec {
         excluded: impl FnMut(RuleVariable, &str) -> bool,
     ) -> Vec<MatchData> {
         self.get_match_refs_filter(collection, excluded, &RuleBudget::default())
-            .into_iter()
-            .map(MatchRef::into_owned)
+            .iter()
+            .map(MatchRef::to_owned)
             .collect()
     }
 
@@ -415,7 +415,7 @@ mod tests {
             VariableSpec::new_string(RuleVariable::Args, "id".to_owned()).get_matches(Some(CollectionView::Map(&map)));
 
         assert_eq!(matches.len(), 1);
-        assert_eq!(matches.first().map(|matched| matched.key.as_str()), Some("id"));
+        assert_eq!(matches.first().map(|matched| &*matched.key), Some("id"));
         assert_eq!(
             matches.first().map(|matched| matched.value.as_slice()),
             Some(&b"\xff"[..])
@@ -576,7 +576,7 @@ mod tests {
             .get_matches(Some(CollectionView::Map(&map)));
 
         assert_eq!(matches.len(), 2);
-        assert!(matches.iter().all(|matched| matched.key == "user"));
+        assert!(matches.iter().all(|matched| &*matched.key == "user"));
     }
 
     #[test]
@@ -599,7 +599,7 @@ mod tests {
         let matches = spec.get_matches(Some(CollectionView::Map(&map)));
 
         assert_eq!(matches.len(), 1);
-        assert_eq!(matches.first().map(|matched| matched.key.as_str()), Some("Cookie"));
+        assert_eq!(matches.first().map(|matched| &*matched.key), Some("Cookie"));
     }
 
     #[test]
@@ -765,7 +765,7 @@ mod tests {
         let matches = spec.get_matches(Some(CollectionView::Map(&map)));
 
         assert_eq!(matches.len(), 1);
-        assert_eq!(matches.first().map(|matched| matched.key.as_str()), Some("/re/"));
+        assert_eq!(matches.first().map(|matched| &*matched.key), Some("/re/"));
         assert_eq!(matches.first().map(|matched| matched.value.as_slice()), Some(&b"1"[..]));
     }
 
@@ -812,7 +812,7 @@ mod tests {
             .get_matches(Some(CollectionView::Map(&args)));
 
         assert_eq!(matches.len(), 2);
-        assert!(matches.iter().all(|matched| matched.key == "id\u{fffd}"));
+        assert!(matches.iter().all(|matched| &*matched.key == "id\u{fffd}"));
         assert!(matches.iter().any(|matched| matched.value == b"a"));
         assert!(matches.iter().any(|matched| matched.value == b"b"));
 
@@ -825,6 +825,6 @@ mod tests {
             .get_matches(Some(CollectionView::Map(&headers)));
 
         assert_eq!(matches.len(), 2);
-        assert!(matches.iter().all(|matched| matched.key == "X-Key\u{fffd}"));
+        assert!(matches.iter().all(|matched| &*matched.key == "X-Key\u{fffd}"));
     }
 }

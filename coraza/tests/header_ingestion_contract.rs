@@ -49,7 +49,7 @@ fn matches_of(tx: &Transaction, id: i32) -> Vec<(&str, Vec<u8>)> {
     let rule = tx.matched_rules().iter().find(|rule| rule.rule_id() == id).unwrap();
     rule.matches
         .iter()
-        .map(|matched| (matched.key.as_str(), matched.value.clone()))
+        .map(|matched| (&*matched.key, matched.value.clone()))
         .collect()
 }
 

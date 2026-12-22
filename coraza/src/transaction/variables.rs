@@ -358,20 +358,20 @@ impl Transaction {
     /// and a count-mode match is never dropped.
     pub(crate) fn find_matches_for_rule(&self, spec: &VariableSpec, id: i32) -> Vec<MatchData> {
         let selected = self.find_match_refs_for_rule(spec, id);
-        // A copy of every value, which lives as long as the rule does: charged before they are made. A selection
+        // A copy of every value, which lives as long as the rule does: each is charged before it is made. A selection
         // that did not fit the budget was cut short and stopped it, which fails this charge too: nothing is copied.
         let budget = &self.computed.rule_budget;
-        if budget.is_armed()
-            && !budget.charge_scratch(selected.iter().fold(0_usize, |total, value| {
-                total
-                    .saturating_add(size_of::<MatchData>())
-                    .saturating_add(allocation_bytes(value.key().len()))
-                    .saturating_add(allocation_bytes(value.value().len()))
-            }))
-        {
+        if !budget.charge_scratch(selected.len().saturating_mul(size_of::<MatchData>())) {
             return Vec::new();
         }
-        selected.into_iter().map(MatchRef::into_owned).collect()
+        let mut owned = Vec::with_capacity(selected.len());
+        for value in &selected {
+            let Some(copy) = value.copy_after(owned.last(), |bytes| budget.charge_scratch(bytes)) else {
+                return Vec::new();
+            };
+            owned.push(copy);
+        }
+        owned
     }
 
     /// Select borrowed values and defer copying until a rule can match them.
