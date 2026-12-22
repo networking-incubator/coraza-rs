@@ -23,6 +23,7 @@
 use crate::{
     operators::{OperatorEnum, OperatorOutcome, Outputs},
     transaction::Transaction,
+    types::RuleVariable,
 };
 
 /// An operator and whether SecLang negates its result.
@@ -43,7 +44,7 @@ impl RuleOperator {
     /// Whether the operator matched, applying SecLang negation.
     #[cfg(test)]
     pub(crate) fn evaluate(&self, tx: &Transaction, input: &[u8], out: &mut Outputs) -> bool {
-        self.evaluate_outcome(tx, input, out) == OperatorOutcome::Matched
+        self.evaluate_outcome(tx, RuleVariable::Args, input, out) == OperatorOutcome::Matched
     }
 
     /// Evaluate one value, applying SecLang negation after the operator runs.
@@ -52,8 +53,25 @@ impl RuleOperator {
     /// [`OperatorOutcome::NotMatched`]. An operator that reports
     /// [`OperatorOutcome::NotInspected`] keeps that outcome, because it has no
     /// verdict for the input either.
-    pub(crate) fn evaluate_outcome(&self, tx: &Transaction, input: &[u8], out: &mut Outputs) -> OperatorOutcome {
-        match self.operator.evaluate_outcome(tx, input, out) {
+    pub(crate) fn evaluate_outcome(
+        &self,
+        tx: &Transaction,
+        variable: RuleVariable,
+        input: &[u8],
+        out: &mut Outputs,
+    ) -> OperatorOutcome {
+        let outcome = match &self.operator {
+            // The one operator whose match depends on the variable the value came from.
+            OperatorEnum::RestPath(operator) => {
+                if operator.evaluate_variable(tx, variable, input, out) {
+                    OperatorOutcome::Matched
+                } else {
+                    OperatorOutcome::NotMatched
+                }
+            },
+            operator => operator.evaluate_outcome(tx, input, out),
+        };
+        match outcome {
             OperatorOutcome::Matched if self.negated => OperatorOutcome::NotMatched,
             OperatorOutcome::NotMatched if self.negated => OperatorOutcome::Matched,
             outcome => outcome,
@@ -78,6 +96,7 @@ mod tests {
     use crate::{
         operators::{OperatorEnum, OperatorOutcome, Outputs},
         transaction::Transaction,
+        types::RuleVariable,
     };
 
     #[test]
@@ -87,11 +106,11 @@ mod tests {
         let tx = Transaction::new("test");
 
         assert_eq!(
-            operator.evaluate_outcome(&tx, b"admin", &mut Outputs::default()),
+            operator.evaluate_outcome(&tx, RuleVariable::Args, b"admin", &mut Outputs::default()),
             OperatorOutcome::NotMatched
         );
         assert_eq!(
-            operator.evaluate_outcome(&tx, b"user", &mut Outputs::default()),
+            operator.evaluate_outcome(&tx, RuleVariable::Args, b"user", &mut Outputs::default()),
             OperatorOutcome::Matched
         );
     }
@@ -104,7 +123,7 @@ mod tests {
         let input = vec![b' '; libperfusion::MAX_INPUT_LEN + 1];
 
         assert_eq!(
-            operator.evaluate_outcome(&tx, &input, &mut Outputs::default()),
+            operator.evaluate_outcome(&tx, RuleVariable::Args, &input, &mut Outputs::default()),
             OperatorOutcome::Matched
         );
     }

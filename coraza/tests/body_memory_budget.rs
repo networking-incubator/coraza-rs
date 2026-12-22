@@ -1852,7 +1852,7 @@ impl Operator for PathWriter {
             } else {
                 "path".to_owned()
             };
-            out.add_path_argument(&key, &"p".repeat(self.size));
+            out.add_path_argument(&key, "p".repeat(self.size));
         }
         true
     }

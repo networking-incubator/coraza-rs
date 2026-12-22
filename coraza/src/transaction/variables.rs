@@ -466,7 +466,7 @@ impl Transaction {
             if self.computed.rule_budget.is_stopped() {
                 break;
             }
-            self.set_path_argument(&key, value.as_bytes());
+            self.set_path_argument(&key, value);
         }
     }
 

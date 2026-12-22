@@ -588,7 +588,12 @@ impl Rule {
                                 };
                                 Self::log_operator_argument(tx, id, value.variable, slot.primary.as_bytes());
                                 let mut outputs = Outputs::new(self.metadata.capture);
-                                let outcome = operator.evaluate_outcome(tx, slot.primary.as_bytes(), &mut outputs);
+                                let outcome = operator.evaluate_outcome(
+                                    tx,
+                                    value.variable,
+                                    slot.primary.as_bytes(),
+                                    &mut outputs,
+                                );
                                 let other = (outcome == OperatorOutcome::NotMatched
                                     && slot.alternates.iter().any(Option::is_some))
                                 .then(|| {
@@ -732,7 +737,7 @@ impl Rule {
         Self::log_transformation_errors(tx, rule_id, variable, &errors);
         Self::log_operator_argument(tx, rule_id, variable, &candidate);
         let mut outputs = Outputs::new(self.metadata.capture);
-        let outcome = operator.evaluate_outcome(tx, &candidate, &mut outputs);
+        let outcome = operator.evaluate_outcome(tx, variable, &candidate, &mut outputs);
         // A miss with captures (a negated operator whose pattern matched) is read again too: the captures are kept
         // when no other reading matches.
         if saw_backtick && outcome == OperatorOutcome::NotMatched {
@@ -780,7 +785,7 @@ impl Rule {
             Self::log_operator_outcome(tx, rule_id, variable, OperatorOutcome::NotMatched);
             Self::log_operator_argument(tx, rule_id, variable, &reading);
             let mut outputs = Outputs::new(self.metadata.capture);
-            let outcome = operator.evaluate_outcome(tx, &reading, &mut outputs);
+            let outcome = operator.evaluate_outcome(tx, variable, &reading, &mut outputs);
             if outcome != OperatorOutcome::NotMatched {
                 let matched = (outcome == OperatorOutcome::Matched)
                     .then(|| Self::new_match(tx, target, TransformationValue::Owned(reading)))

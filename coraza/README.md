@@ -510,6 +510,11 @@ Coraza.
   variable as Go's `matchVariable` does: `&ARGS:/re/` reports `ARGS:/re/` and
   `&REQUEST_HEADERS:X-Foo` reports `REQUEST_HEADERS:x-foo`, because the key is
   lowered for variables outside the case-sensitive selector set.
+- A `@restpath` template is literal text with `{name}` placeholders, not a
+  regular expression, and matches from the start of the value, as in Go Coraza
+  3.9.0. Stricter than Go, `REQUEST_URI` and `REQUEST_FILENAME` match as sent or
+  decoded, so `/users%2F1` matches `/users/{id}`, and `!@restpath` lets a request
+  through only when both match.
 - `RESPONSE_CONTENT_TYPE` keeps the last `Content-Type` header, as Go does, and
   stores the raw bytes before the first `;` without trimming. Response-body MIME
   selection is an exact comparison, not a case-insensitive one.
