@@ -613,7 +613,21 @@ Coraza.
   only documents that are not well-formed XML. To accept such documents on a
   path, select another body processor for it with a later phase 1
   `ctl:requestBodyProcessor`.
-- XML values count against `SecArgumentsLimit`. `REQUEST_XML` keeps at most as
+- XML text that markup cuts is published in its pieces and joined, as an
+  application reads it: an element's own text cut by comments, CDATA sections,
+  instructions or child elements (`scr<!---->ipt`), each part of that text
+  between two child elements, and all the text in an
+  outermost element that has text of its own, where its children's text or
+  blanks change it (`<a>/etc/<b>pass</b>wd</a>`, `<a>union<b> </b>select</a>`).
+  Text that starts with a line break, which separates shell commands, is also
+  published with it. Of the blanks where markup cuts it, joined text keeps a
+  line break, with one tab and one space at most for those before the first and
+  for those after the last, or for all if there is none. Each byte of text is
+  therefore in at most five values, however deep the document nests. An element that holds only elements is
+  not joined, as its children are separate fields. Go Coraza v3.9.0 joins an
+  element's own text and its parts, but not its children's.
+- XML values, the joined ones included, count against `SecArgumentsLimit`.
+  `REQUEST_XML` keeps at most as
   many attribute and text values together as the limit (1000 by default); a
   document with more stops there, keeps the values before it, and sets
   `ARGUMENTS_LIMIT_REACHED` and `REQBODY_ERROR`, so the baseline's rules 200002

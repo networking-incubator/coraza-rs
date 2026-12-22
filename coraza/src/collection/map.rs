@@ -654,6 +654,12 @@ impl Map {
         self.values(key).next()
     }
 
+    /// The values of `key` by index, looked up once for all of them.
+    pub(crate) fn indexed_values<'s>(&'s self, key: &[u8]) -> impl Clone + Fn(usize) -> Option<&'s [u8]> {
+        let values = self.data.get(self.lookup_key(key).as_ref());
+        move |index| values?.get(index).map(KeyValue::value)
+    }
+
     /// Appends `value` to the values of `key`.
     pub(crate) fn add(&mut self, key: &str, value: impl AsRef<[u8]>) {
         self.add_bytes(key.as_bytes(), value);
