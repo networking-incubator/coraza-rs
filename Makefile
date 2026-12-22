@@ -5,7 +5,7 @@
 V ?=
 NIGHTLY ?= nightly
 CARGO_TARGET_DIR ?= target
-FTW_MANIFEST ?= target/ftw-smoke-result.json
+FTW_MANIFEST ?= $(CARGO_TARGET_DIR)/ftw-smoke-result.json
 CORAZA_WORKLOADS ?= benchmarks/coraza/workloads
 BENCH_OUT ?= target/coraza-bench
 CORAZA_REPETITIONS ?= 3

@@ -391,6 +391,14 @@ adding them requires a shared-corpus fixture first.
 - Audit file sizes (part `J`). This engine reports each upload's own decoded
   size in upload order. Go looks up the latest size by filename for every
   occurrence (`auditLogCollectFiles` in `internal/corazawaf/transaction.go`).
+- Matched rule `disruptive` flag for `pass`. With the rule engine on, Go sets
+  `Disruptive_` to true for every rule that has a disruptive action, the
+  built-in `pass` included (`MatchRule` in `internal/corazawaf/transaction.go`).
+  This engine sets `MatchedRule::disruptive` to false for the built-in `pass`,
+  because `pass` never interrupts (`record_match` in
+  `coraza/src/transaction.rs`). Both log `pass` as a warning. The full error
+  line differs when a rule has more than eight extra matches with a message or
+  data; see the error line match pairs entry below.
 - Error line match pairs and URI. Go Coraza's `MatchedRule.ErrorLog` appends a
   `[msg_match_N ...] [data_match_N ...]` pair for every match after the first
   that has a message or data (`internal/corazarules/rule_match.go`,
