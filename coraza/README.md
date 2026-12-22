@@ -537,9 +537,10 @@ Coraza.
   Coraza stores the raw bytes, and its HTTP middleware never sends a `Location`
   header.
 - The XML request body processor refuses what a backend's parser would read as
-  text this engine never inspects. These are a syntax error: a complete
-  reference to an entity that is neither one of XML's five nor an HTML 4 entity
-  (`&p;`, or a name past ASCII such as `&Ͱ;`); a DOCTYPE with an internal
+  text this engine never inspects. These are a syntax error: an `&` that does
+  not start a complete reference to one of XML's five entities or to a character
+  (`&p;`, HTML's `&nbsp;`, `&foo` without its `;`, `&#xZZ;`, `&#xD800;`), except
+  in a CDATA section, comment or instruction, which is read as written; a DOCTYPE with an internal
   subset (`[`), an external identifier (`SYSTEM` or `PUBLIC`, in any case), a
   quoted literal or a markup declaration, whether or not its root name is glued
   to the keyword, or with a word or any other character before or after its
@@ -555,15 +556,18 @@ Coraza.
   comment in a DOCTYPE (Go refuses one between tags too); an XML declaration
   with an encoding other than UTF-8, blanks around its `=` or not, or with
   anything but a quoted `version`, `encoding` or `standalone`; and a body that ends
-  inside a tag, a reference, a comment, an instruction or a directive
+  inside a tag, a comment, an instruction or a directive
   (`unexpected EOF`) when no body limit cut it there. libxml2 in recover mode reads
   the subset of `<!DOCTYPEa [...]>`; before 2.15 it skips just the quote of
   `<!DOCTYPE a "...` and reads what follows as a subset or the root element; it
   ends a comment or instruction at such a character, and within an element
   skips just the `<!` of a directive, and reads on from there as markup; and it
   keeps the attributes of a tag, or the text before a reference, that the input
-  ends in. `REQBODY_ERROR` and `REQBODY_PROCESSOR_ERROR` are set, no value of
-  the document is kept, and the baseline's rule 200002 denies with 400. Under a
+  ends in. `REQBODY_ERROR` and `REQBODY_PROCESSOR_ERROR` are set and the
+  baseline's rule 200002 denies with 400. No value of the document is kept,
+  unless its only syntax error is such an `&`, also one the body ends in: the
+  rules then still inspect all of it, the reference as written, so the no-break
+  space that a lenient backend reads for `&nbsp;` is not one to them. Under a
   [body memory budget](#body-memory-budget)
   (`Transaction::set_body_memory_budget`) an error that quotes the document, an
   undeclared entity, an invalid name or the version or encoding of a
@@ -572,12 +576,16 @@ Coraza.
   setting `REQBODY_ERROR` with the budget's message, and a host that refuses a
   stop for the budget, as the Envoy connector does with 503, refuses it where no
   rule denies first: with the enforcing `@recommended-conf`, rule 200002 can
-  answer 400 first. Go Coraza publishes `&p;` as written, skips directives,
+  answer 400 first. Go Coraza v3.8.1 publishes `&p;` as written, skips directives,
   comments and instructions whole, and drops a token the input ends in, so an
   entity's payload, or the markup or values they hold, reaches such a backend
-  unseen. A bare `<!DOCTYPE name>` before the first element, a body that ends
-  between tags with elements open, references without `;`, numeric references
-  and HTML entities such as `&nbsp;` are accepted. A body that
+  unseen. A bare `<!DOCTYPE name>` before the first element is accepted. A body
+  that is not one complete document, its root element missing or not closed or
+  with text or a second element outside it, sets the same variables but keeps
+  its values, so the rules still inspect them; a body limit's cut explains what
+  is missing, but not what is outside the root element. An element left open
+  within the root is closed with it, as in Go, and is no error. A body of only
+  blanks has no root element, so it is an error too. A body that
   `SecRequestBodyLimitAction ProcessPartial` cut inside a token is not
   refused, and publishes what the token had read, where Go drops it with the
   token: the complete attributes of a start tag, the part of an attribute value
@@ -607,7 +615,8 @@ Coraza.
   complete, so a cut inside one is accepted) or any other syntax error there
   refuses the body, as it refuses the whole document. The cost is a false
   positive on XML that declares its own
-  entities and on documents whose DOCTYPE names an external DTD (`PUBLIC` or
+  entities, on XML with HTML entities or a bare `&`, which is not well formed
+  but which lenient parsers take, and on documents whose DOCTYPE names an external DTD (`PUBLIC` or
   `SYSTEM`), such as XHTML 1.0, SVG 1.1, property lists and
   `<!DOCTYPE html SYSTEM "about:legacy-compat">`; the other refusals concern
   only documents that are not well-formed XML. To accept such documents on a
@@ -622,11 +631,15 @@ Coraza.
   Text that starts with a line break, which separates shell commands, is also
   published with it. Of the blanks where markup cuts it, joined text keeps a
   line break, with one tab and one space at most for those before the first and
-  for those after the last, or for all if there is none. Each byte of text is
+  for those after the last, or for all if there is none. A line
+  feed and then a carriage return become CR LF, and any other Unicode blank there
+  counts as a space. Each byte of text is
   therefore in at most five values, however deep the document nests. An element that holds only elements is
   not joined, as its children are separate fields. Go Coraza v3.9.0 joins an
   element's own text and its parts, but not its children's.
 - XML values, the joined ones included, count against `SecArgumentsLimit`.
+  Joined text not published yet when that limit or the memory budget stops the
+  document is missing, also that of an element closed before the stop.
   `REQUEST_XML` keeps at most as
   many attribute and text values together as the limit (1000 by default); a
   document with more stops there, keeps the values before it, and sets
@@ -637,7 +650,7 @@ Coraza.
   can end below the limit (at a limit of two, a text value and then a start tag
   with two attributes leave just the text value). A custom body processor's XML
   output is cut at the same limit, in both directions, with the same flag and
-  the direction's body error. Go Coraza has no limit on XML values, and each is
+  the direction's body error. Go Coraza v3.8.1 has no limit on XML values, and each is
   one more evaluation of every rule that reads XML. Deployments with large SOAP
   or feed uploads raise `SecArgumentsLimit`.
 - The `message` and `data` of a `MatchData` are cut to 4096 bytes each, at a

@@ -5303,7 +5303,7 @@ payload\r\n\
         tx.process_request_headers();
 
         assert_eq!(tx.process_request_body(b"<root><item>partial").unwrap().rule_id, 50);
-        assert_eq!(tx.get_variable(RuleVariable::ReqbodyError, None).as_deref(), Some("0"));
+        assert_eq!(tx.get_variable(RuleVariable::ReqbodyError, None).as_deref(), Some("1"));
         assert_eq!(
             tx.get_variable(RuleVariable::XML, Some("/*")).as_deref(),
             Some("partial")

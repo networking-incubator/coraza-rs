@@ -98,7 +98,8 @@ fn body_processor_rules_select_json_and_xml() {
         ("application/json", &b"{\"a\":"[..], Some((200_002, 400))),
         ("Application/JSON; charset=utf-8", b"{\"a\":", Some((200_002, 400))),
         ("application/problem+json", b"[1,", Some((200_002, 400))),
-        // Go's decoder is lenient about unclosed elements, but rejects XML 1.1.
+        ("application/xml", b"<a><b>1</b>", Some((200_002, 400))),
+        ("application/xml", b"hello", Some((200_002, 400))),
         ("application/xml", BAD_XML, Some((200_002, 400))),
         ("text/xml", BAD_XML, Some((200_002, 400))),
         ("application/soap+xml", BAD_XML, Some((200_002, 400))),

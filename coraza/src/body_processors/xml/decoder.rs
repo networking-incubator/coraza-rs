@@ -3,9 +3,9 @@
 
 //! The part of Go's `encoding/xml` `Decoder` (`src/encoding/xml/xml.go`) that Go
 //! Coraza's XML body processor uses, set up as it sets it up: `Strict` off, `AutoClose`
-//! with the HTML elements, and `Entity` with HTML's. Name spaces aren't translated, since
+//! with the HTML elements. Name spaces aren't translated, since
 //! the body processor reads no names. Unlike Go, it refuses what would make a backend's parser
-//! see other text than it does: a reference to an entity that is not predefined or HTML's, a
+//! see other text than it does: a reference that is not to a predefined entity or a character, a
 //! DOCTYPE with more than its name and comments, any other directive, and a character XML does
 //! not allow in a comment or instruction; and it tells an input that ends within a token, which
 //! loses the token, from one that ends between two. Where a body limit cut the input, a reference or an unquoted
@@ -13,7 +13,7 @@
 
 use std::fmt;
 
-use super::tables::{AUTO_CLOSE, FIRST, HTML_ENTITIES, SECOND};
+use super::tables::{AUTO_CLOSE, FIRST, SECOND};
 use crate::{
     body_processors::budget::{self, MemoryBudget},
     collection::{ALLOCATION_OVERHEAD_BYTES, Growth, allocation_bytes},
@@ -154,10 +154,13 @@ pub(super) struct Decoder<'a> {
     open_charged: usize,
     /// Scratch bytes charged against `memory` since the token began, given back when it ends
     scratch: usize,
-    /// Attribute values the last start tag read has handed over, which it takes back if it is not opened
-    tag_attributes: usize,
+    /// Attribute values the last start tag read has handed over, which it takes back if it is not opened; `None`
+    /// once anything else is read
+    tag_attributes: Option<usize>,
     /// Whether an element has started, after which no directive is accepted
     past_prolog: bool,
+    /// The error for the first `&` that starts no reference this decoder reads
+    bad_reference: Option<DecodeError>,
     /// Bytes of the names of the elements open now
     open_name_bytes: usize,
     /// The most `open_name_bytes` has reached, which is what has been charged for names
@@ -196,8 +199,9 @@ impl<'a> Decoder<'a> {
             cut,
             open_charged: 0,
             scratch: 0,
-            tag_attributes: 0,
+            tag_attributes: None,
             past_prolog: false,
+            bad_reference: None,
             open_name_bytes: 0,
             name_bytes_charged: 0,
         }
@@ -418,7 +422,7 @@ impl<'a> Decoder<'a> {
     /// The next token as written (Go's `rawToken`), or `None` at the end of the input.
     fn raw_token(&mut self, sink: &mut dyn super::Sink) -> Result<Option<Token>, DecodeError> {
         // A start tag that a token follows was opened, and keeps its attributes.
-        self.tag_attributes = 0;
+        self.tag_attributes = None;
         if let Some(name) = self.pending_end.take() {
             // The name is a token now, which holds it until the token ends and gives its scratch back.
             self.scratch = self.scratch.saturating_add(std::mem::take(&mut self.pending_charged));
@@ -709,6 +713,7 @@ impl<'a> Decoder<'a> {
     /// by [`Decoder::unfinished_attributes`] and drops them, as a token that was never returned never had them. One the
     /// input ends in, as a body limit cut it, keeps them.
     fn start_tag(&mut self, sink: &mut dyn super::Sink) -> Result<Token, DecodeError> {
+        self.tag_attributes = Some(0);
         let name = self
             .nsname()?
             .ok_or_else(|| self.syntax_error("expected element name after <"))?;
@@ -743,17 +748,22 @@ impl<'a> Decoder<'a> {
             self.admit(sink.value_count())?;
             let cost = self.cost(value.len(), value.capacity(), |len| sink.attribute_cost(len));
             self.reserve(cost.grown)?;
-            self.tag_attributes = self.tag_attributes.saturating_add(1);
+            self.tag_attributes = Some(self.unfinished_attributes().saturating_add(1));
             sink.attribute(value);
             self.release(cost.freed);
         }
         Ok(Token::Start { name })
     }
 
+    /// Whether an input that ended in a token ended in a start tag.
+    pub(super) const fn ended_in_start_tag(&self) -> bool {
+        self.tag_attributes.is_some()
+    }
+
     /// How many attribute values the start tag that the input, the budget or the limit ended in, or the one read last,
     /// had handed over.
-    pub(super) const fn unfinished_attributes(&self) -> usize {
-        self.tag_attributes
+    pub(super) fn unfinished_attributes(&self) -> usize {
+        self.tag_attributes.unwrap_or_default()
     }
 
     /// Reads an attribute's value, after its `=` (Go's `attrval`). An unquoted value that a body limit cut the input
@@ -785,9 +795,8 @@ impl<'a> Decoder<'a> {
     }
 
     /// Reads text up to `end`, past it for a quote or `]]>`. Outside CDATA sections, the
-    /// entities XML predefines and HTML 4's, and numeric character references, are
-    /// replaced, a reference to any other entity is an error, and what only looks like a
-    /// reference is kept as written (not `Strict`); `\r\n` and `\r` read as `\n`.
+    /// entities XML predefines and numeric character references are replaced, and any other
+    /// `&` is kept as written, see [`Decoder::bad_reference`]; `\r\n` and `\r` read as `\n`.
     /// Text that reaches the end of the input ends there, but for a CDATA section's, and so does the text of a
     /// reference that a body limit cut the input in.
     fn text(&mut self, end: TextEnd) -> Result<String, DecodeError> {
@@ -835,91 +844,55 @@ impl<'a> Decoder<'a> {
         self.characters(text)
     }
 
-    /// Reads an entity or character reference, after its `&`, onto `text`: what it stands
-    /// for, or as written when it has no `;`, or is ASCII and no name.
+    /// Reads an entity or character reference, after its `&`, onto `text`: what `&name;` to one of the five entities
+    /// XML predefines, or `&#N;` or `&#xN;` to a character, stands for. Any other is an error of the document, as in
+    /// Go's `Strict` mode, because a backend may expand it to text this parser never sees, or drop it. It is kept as
+    /// written, so that the rules still inspect what is around it. One that a body limit cut is kept as written too,
+    /// and is no error.
     ///
     /// # Errors
     ///
-    /// A complete reference `&name;` to an entity that is neither predefined nor HTML's, or past ASCII to no entity.
-    /// Input that ends within the reference, unless a body limit cut it there.
+    /// The memory budget.
     fn reference(&mut self, text: &mut Vec<u8>) -> Result<(), DecodeError> {
-        match self.whole_reference(text) {
-            // A reference a body limit cut ends the text there, which keeps what was read, the reference as written.
-            // The text it ends is checked: it is refused when that text, the reference as written included, holds a
-            // forbidden character or broken UTF-8, where Go accepts.
-            Err(DecodeError::UnexpectedEof { .. }) if self.cut => Ok(()),
-            result => result,
-        }
-    }
-
-    /// [`Decoder::reference`] of one that the input does not end in.
-    fn whole_reference(&mut self, text: &mut Vec<u8>) -> Result<(), DecodeError> {
         let start = text.len();
         text.push(b'&');
-        let mut replacement = None;
-        let mut b = self.mustgetc()?;
-        if b == b'#' {
+        let mut next = self.getc();
+        while let Some(b) = next.filter(|&b| !b.is_ascii() || is_name_byte(b) || b == b'#') {
             text.push(b);
-            b = self.mustgetc()?;
-            let radix = if b == b'x' {
-                text.push(b);
-                b = self.mustgetc()?;
-                16
-            } else {
-                10
-            };
-            let digits = text.len();
-            while char::from(b).is_digit(radix) {
-                text.push(b);
-                b = self.mustgetc()?;
-            }
-            if b == b';' {
-                let digits = text.get(digits..).unwrap_or_default();
-                replacement = std::str::from_utf8(digits)
-                    .ok()
-                    .and_then(|digits| u32::from_str_radix(digits, radix).ok())
-                    .filter(|&code| code <= 0x0010_FFFF)
-                    // Go's string(rune) of a surrogate
-                    .map(|code| char::from_u32(code).unwrap_or(char::REPLACEMENT_CHARACTER));
-                text.push(b);
-            } else {
-                self.ungetc();
-            }
-        } else {
-            self.ungetc();
-            self.read_name(text)?;
-            if self.mustgetc()? == b';' {
-                let name = text.get(start.saturating_add(1)..).unwrap_or_default();
-                // Past ASCII, a name Go's tables do not hold is one to a parser of XML 1.0's fifth edition.
-                if is_name(name) || !name.is_ascii() {
-                    // An entity the document declared itself would expand in a backend's parser into text this one
-                    // never sees, so a reference to any other is refused, as Go's `Strict` mode refuses it.
-                    replacement = entity(name);
-                    if replacement.is_none() {
-                        return Err(self.unknown_entity(name));
-                    }
-                }
-                text.push(b';');
-            } else {
-                self.ungetc();
-            }
+            next = self.getc();
         }
-        if let Some(replacement) = replacement {
+        let name = text.get(start.saturating_add(1)..).unwrap_or_default();
+        if next == Some(b';')
+            && let Some(replacement) = entity(name).filter(|&c| is_in_character_range(c))
+        {
             text.truncate(start);
             text.extend_from_slice(replacement.encode_utf8(&mut [0; 4]).as_bytes());
+            return Ok(());
+        }
+        if next.is_some() {
+            self.ungetc();
+        } else if self.cut {
+            return Ok(());
+        }
+        if self.bad_reference.is_none() {
+            let end = if next == Some(b';') { ";" } else { " (no semicolon)" };
+            self.bad_reference = Some(self.unknown_entity(name, end)?);
         }
         Ok(())
     }
 
-    /// The error for a reference to `name`, which is no entity this decoder knows; out of line, as `text` inlines
-    /// [`Decoder::reference`].
+    /// The error for a reference to `name`, as written up to `end`, which stands for nothing; out of line, as `text`
+    /// inlines [`Decoder::reference`].
     #[cold]
     #[inline(never)]
-    fn unknown_entity(&mut self, name: &[u8]) -> DecodeError {
-        match self.excerpt(name) {
-            Ok(shown) => self.syntax_error(format!("invalid character entity &{shown};")),
-            Err(error) => error,
-        }
+    fn unknown_entity(&mut self, name: &[u8], end: &str) -> Result<DecodeError, DecodeError> {
+        let shown = self.excerpt(name)?;
+        Ok(self.syntax_error(format!("invalid character entity &{shown}{end}")))
+    }
+
+    /// The error for the first `&` read so far that starts no reference to a predefined entity or a character.
+    pub(super) const fn bad_reference(&self) -> Option<&DecodeError> {
+        self.bad_reference.as_ref()
     }
 
     /// `text` as a string, if it's UTF-8 of the characters XML allows.
@@ -1143,7 +1116,7 @@ impl DirectiveWords {
     }
 }
 
-/// What the entity `name` stands for, of the ones XML predefines, or else of HTML 4's.
+/// What the reference `&name;` stands for: an entity XML predefines, or the character `#N` or `#xN`.
 fn entity(name: &[u8]) -> Option<char> {
     match name {
         b"lt" => Some('<'),
@@ -1151,10 +1124,14 @@ fn entity(name: &[u8]) -> Option<char> {
         b"amp" => Some('&'),
         b"apos" => Some('\''),
         b"quot" => Some('"'),
-        _ => HTML_ENTITIES
-            .binary_search_by(|(html, _)| html.as_bytes().cmp(name))
-            .ok()
-            .and_then(|i| HTML_ENTITIES.get(i).map(|(_, value)| *value)),
+        _ => {
+            let digits = std::str::from_utf8(name.strip_prefix(b"#")?).ok()?;
+            let code = match digits.strip_prefix('x') {
+                Some(digits) => u32::from_str_radix(digits, 16),
+                None => digits.parse(),
+            };
+            char::from_u32(code.ok()?)
+        },
     }
 }
 
@@ -1238,18 +1215,4 @@ fn in_table(table: &[(u16, u16, u16)], c: char) -> bool {
         }
     }
     false
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn html_entities_are_sorted_for_their_binary_search() {
-        assert!(HTML_ENTITIES.windows(2).all(|pair| {
-            pair.first()
-                .zip(pair.get(1))
-                .is_some_and(|(first, second)| first.0 < second.0)
-        }));
-    }
 }

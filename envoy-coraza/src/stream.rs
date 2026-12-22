@@ -64,12 +64,14 @@ const MAX_HEADER_VALUE_BYTES: usize = 64 * 1024;
 const MAX_HEADERS_BYTES: usize = 1024 * 1024;
 
 /// Whether a body processor reported an error on the request body of `tx`: it stopped where it failed, so what
-/// follows was not inspected, and the XML processor, which drops a document it refuses whole, kept none of it.
+/// follows was not inspected, and the XML processor, which drops most documents it refuses whole, kept none of it. An
+/// XML error that keeps the values, such as an unknown entity, counts too, as a backend may read the document
+/// otherwise.
 fn body_processor_failed(tx: &Transaction) -> bool {
     tx.get_variable(RuleVariable::ReqbodyError, None).as_deref() == Some("1")
 }
 
-/// Whether the request body of `tx` has the XML processor, which drops a document it refuses whole.
+/// Whether the request body of `tx` has the XML processor, which drops most documents it refuses whole.
 fn xml_processor(tx: &Transaction) -> bool {
     tx.get_variable(RuleVariable::ReqbodyProcessor, None).as_deref() == Some("XML")
 }
@@ -745,8 +747,8 @@ impl CorazaHttp {
         // and a rule that denies on `REQBODY_ERROR` has refused the request, so the policy lets it pass, and the
         // part of the body the processor did not read, or all of an XML document, was not inspected. A body the limit
         // cut keeps the truncation as its reason: its parse error comes from the cut, and what the processor read
-        // before it stays inspected. The XML processor keeps nothing of a document it refuses, so for it the failure
-        // is the reason, whatever its cause.
+        // before it stays inspected. The XML processor keeps nothing of most documents it refuses, so for it the
+        // failure is the reason, whatever its cause.
         let truncated = self.tx.as_ref().is_some_and(|tx| tx.request_body_stats().truncated);
         self.request_body_failed = self
             .tx
@@ -5156,7 +5158,7 @@ mod scripted_host_tests {
         );
 
         assert_eq!(post.on_http_request_headers(count, false), Action::Pause);
-        let body = b"<r><i>x</i>&p;</r><i>attack</i><i>attack</i>";
+        let body = b"<r><i>x</i></x><i>attack</i><i>attack</i>";
         test_hostcalls::set_request_body(body);
         assert_eq!(post.on_http_request_body(body.len(), true), Action::Continue);
         assert!(post.request_body_failed);
@@ -5755,13 +5757,18 @@ mod scripted_host_tests {
         // A document that is not well formed, which the parser drops whole, is the policy's to refuse: it sets
         // `REQBODY_ERROR`, and the connector refuses it only where a rule denies on that. Where none does the request
         // passes, and none of its values was inspected, which is reported as for a body released unread.
-        let not_well_formed = b"<r><i>attack</i>&p;</r>";
+        let not_well_formed = b"<r><i>attack</i></x>";
         assert_eq!(
             post_with(&backstop, "/", xml, not_well_formed),
             refused(400, "denied", "denied", "true")
         );
         assert_eq!(post_with(&default_on, "/", xml, not_well_formed), unread());
         assert_eq!(post_with(&detection_only, "/", xml, not_well_formed), unread());
+        // One whose only error is an `&` that starts no reference keeps its values, so the rules see the attack.
+        assert_eq!(
+            post_with(&default_on, "/", xml, b"<r><i>attack</i>&p;</r>"),
+            refused(403, "denied", "denied", "true")
+        );
     }
 
     #[test]
@@ -5796,7 +5803,7 @@ mod scripted_host_tests {
             (
                 xml,
                 &b"<r><i>benign</i></r>"[..],
-                &b"<r><i>benign</i><i>attack</i>&p;</r>"[..],
+                &b"<r><i>benign</i><i>attack</i></x>"[..],
             ),
         ];
         for (headers, whole, cut) in bodies {
@@ -5857,7 +5864,7 @@ mod scripted_host_tests {
         let detection_only_cut = cut_xml(r#", "SecRuleEngine DetectionOnly""#);
         for (body, expected, decision_reason, name) in [
             (
-                &b"<r><i>x</i>&p;</r><i>attack</i><i>attack</i>"[..],
+                &b"<r><i>x</i></x><i>attack</i><i>attack</i>"[..],
                 unread(),
                 "request_body_not_inspected",
                 "a syntax error in the prefix",
@@ -5901,7 +5908,7 @@ mod scripted_host_tests {
                 &cut_xml(r#", "SecRule REQBODY_ERROR \"!@eq 0\" \"id:200002,phase:2,t:none,deny,status:400\"""#),
                 "/",
                 xml,
-                b"<r><i>x</i>&p;</r><i>attack</i><i>attack</i>"
+                b"<r><i>x</i></x><i>attack</i><i>attack</i>"
             ),
             // A denial is the reason, as for any request, and the body the limit cut is still not complete.
             refused(400, "denied", "denied", "false"),

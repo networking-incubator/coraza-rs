@@ -273,15 +273,18 @@ adding them requires a shared-corpus fixture first.
   ``;c`~`at /e`~`tc/pa`~`sswd``, ``;c`:`at /e`:`tc/pa`:`sswd`` and
   `;c$()at /e$()tc/pa$()sswd` pass CRS at PL1 here and in Go, and block from
   PL2. Closing that needs a rule change.
-- XML entities, DOCTYPEs, directives, comments and instructions. Go Coraza's
+- XML entities, DOCTYPEs, directives, comments and instructions. Go Coraza v3.8.1's
   XML processor reads with `Strict` off: it publishes a reference to an
   undeclared entity such as `&p;` as written and skips directives, comments and
   processing instructions whole, so `<!DOCTYPE a [<!ENTITY p "...">]><a>&p;</a>`
   is accepted with `&p;` in `XML:/*` (observed with the Go oracle) while an
   entity-expanding backend reads the payload. This engine refuses the document
-  with `REQBODY_ERROR`: a complete reference to an entity that is not
-  predefined or HTML's (`invalid character entity &p;`, Go's `Strict` wording),
-  a name past ASCII included; a DOCTYPE with an internal subset, an external
+  with `REQBODY_ERROR`: an `&` that does not start a complete reference to a
+  predefined entity or a character (`invalid character entity &p;`, Go's
+  `Strict` wording), as Go v3.9.0 does, and one to a surrogate (`&#xD800;`),
+  which v3.9.0 reads as U+FFFD, or past U+10FFFF, which v3.9.0 keeps as written.
+  Such an `&`, also one the body ends in, is read as written and the document's
+  values are kept for the rules, where v3.9.0 drops them. It also refuses a DOCTYPE with an internal subset, an external
   identifier, a literal or a markup declaration, its root name glued to the
   keyword or not, a word or another character before or after its root name but
   blanks, comments and the closing `>`, or a root name that is not an XML name,
@@ -306,9 +309,13 @@ adding them requires a shared-corpus fixture first.
   attributes of a start tag, the text before a reference, or a comment,
   instruction or directive, so `<r a="..." b="...` or `<r>... &amp` publishes
   nothing while libxml2 in recover mode keeps the attribute or the text. This
-  engine refuses such a body with `REQBODY_ERROR` (`unexpected EOF`, Go's
-  wording) unless a body limit discarded the rest of it, and accepts, as Go
-  does, one that ends between tags with elements open. Where a body limit cut
+  engine keeps the text before a reference, an error as above, and refuses any other such body with `REQBODY_ERROR` (`unexpected EOF`, Go's
+  wording) unless a body limit discarded the rest of it. One that ends between
+  tags with elements open, or has no root element or text outside it, is an
+  error too, as in Go v3.9.0 and unlike v3.8.1, but keeps its values, where
+  v3.9.0 drops those of a document with elements open. So is a second root
+  element, or a blank outside the root that XML does not count as one (U+00A0),
+  which v3.9.0 accepts. Where a body limit cut
   the body, it publishes what the token had read and Go drops: the complete
   attributes of a start tag, the part of an attribute value up to the cut,
   quoted or not, and the text before a reference, the reference as written.
@@ -337,7 +344,8 @@ adding them requires a shared-corpus fixture first.
   change it (`<a>/etc/<b>pass</b>wd</a>`, `<a>union<b> </b>select</a>`), joins own
   text cut where a blank is (`union <x/>select`), and shortens the blanks where
   markup cuts a text to a line break with a tab and a space at most on each side
-  of it, or to a tab and a space at most.
+  of it, or to a tab and a space at most. A line feed and then a carriage return
+  become CR LF, and any other Unicode blank there a space.
 - XML value count. Go Coraza publishes every XML attribute and text value; this
   engine stops at `SecArgumentsLimit` values, keeps those, and sets
   `ARGUMENTS_LIMIT_REACHED` and `REQBODY_ERROR`. The values committed before the
