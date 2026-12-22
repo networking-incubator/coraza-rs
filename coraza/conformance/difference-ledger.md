@@ -336,6 +336,10 @@ adding them requires a shared-corpus fixture first.
   kept, the ones that fit the limit included, so the collection can end below
   the limit: at a limit of two, a text value and then a start tag with two
   attributes leave just the text value (`coraza/src/body_processors/xml/mod.rs`).
+- JSON members with an empty container. A member whose value is `{}` or `[]` is
+  published with an empty value, so rules on argument names see its name, and it
+  counts against `SecArgumentsLimit`. Go v3.8.1 publishes nothing for it; Go
+  v3.9.0 does the same as this engine (`coraza/src/transaction/request_body.rs`).
 - Audit request length. This engine reports the byte length of the retained
   request body (0 without part `C` or if the body cannot be read). Go parses
   `fullRequestLength` as a 32-bit decimal integer and reports 0
