@@ -142,6 +142,35 @@ fn multipart_parse_and_strict_errors_fail_closed() {
         ),
         Some((200_003, 400))
     );
+    // So does a disposition that other parsers read differently: this file is a field to PHP.
+    assert_eq!(
+        interruption(
+            &waf,
+            "/",
+            multipart,
+            b"--b\r\nContent-Disposition: form-data; name=q; x='; filename=a.txt; y='\r\n\r\nvalue\r\n--b--\r\n"
+        ),
+        Some((200_003, 400))
+    );
+    assert_eq!(
+        interruption(
+            &waf,
+            "/",
+            multipart,
+            b"--b\r\nContent-Disposition: form-data; name=\"q\";filename=\"a.txt\"\r\n\r\nvalue\r\n--b--\r\n"
+        ),
+        Some((200_003, 400))
+    );
+    // This filename is only a byte order mark, so the part is a field to Django.
+    assert_eq!(
+        interruption(
+            &waf,
+            "/",
+            multipart,
+            b"--b\r\nContent-Disposition: form-data; name=q; filename=x; filename*=utf-16''%FF%FE\r\n\r\nvalue\r\n--b--\r\n"
+        ),
+        Some((200_003, 400))
+    );
     assert_eq!(interruption(&waf, "/", multipart, BENIGN_MULTIPART), None);
     assert_eq!(
         interruption(&waf, "/", Some("application/x-www-form-urlencoded"), b"a=1&b=2"),

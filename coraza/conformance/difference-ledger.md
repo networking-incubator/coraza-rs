@@ -520,6 +520,23 @@ drops the blank and decodes the word. 3.9.0 also sets `MULTIPART_INVALID_QUOTING
 an RFC 2231 form, an unquoted special character and a backslash before a closing
 quote; this engine sets only the strict error.
 
+## Ambiguous multipart Content-Disposition
+
+A `Content-Disposition` that other parsers read differently sets
+`MULTIPART_STRICT_ERROR`, and for its quoting `MULTIPART_INVALID_QUOTING`; the part is
+published as before. The checks on how the header is written, and on a `filename*` that decodes
+to nothing, are those of Go Coraza v3.9.0 (`originFileName`), which is newer than the version
+the fixtures pin. Go also flags, and this engine does not, a part that names a file only
+through a `filename*` that is not empty, and `filename*` bytes its `us-ascii` or `iso-8859-1`
+label does not allow. A `filename*` charset other than `utf-8`, `us-ascii` or `iso-8859-1` is
+a strict error here; Go leaves it to rule 200007 of its recommended configuration. This engine
+flags more:
+
+- a type not written exactly `form-data` (`Form-Data`, a blank before the `;`);
+- white space around any value, not only after the `=` of `name`;
+- loose separators next to a `filename*` alone, not only next to a `filename`;
+- a single quote, brace or asterisk in any unquoted value, `filename*` keeping its two quotes.
+
 ## Multipart quoted-printable parts
 
 A part that declares `Content-Transfer-Encoding: quoted-printable` is decoded as

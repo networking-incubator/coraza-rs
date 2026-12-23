@@ -499,7 +499,7 @@ impl Transaction {
         if part.unexpected_eof && self.inbound_data_error.get() != "1" {
             self.multipart_strict_error.set("1");
         }
-        if part.malformed_filename {
+        if part.malformed_disposition {
             self.multipart_strict_error.set("1");
         }
     }
@@ -3347,6 +3347,40 @@ DATA\r\n\
         let body = b"--b\r\nContent-Disposition: Form-Data; name=\"f\"\r\n\r\nDATA\r\n--b--\r\n";
         let tx = process(body);
         assert_eq!(tx.args_post.first(b"f"), Some(&b"DATA"[..]));
+    }
+
+    #[test]
+    fn an_ambiguous_disposition_is_a_strict_error_and_its_part_is_still_published() {
+        // Each with the field name `ARGS_POST` holds the data under, or the filename `FILES` holds.
+        let (field, file) = (|name| (Some(name), None), |name| (None, Some(name)));
+        for (disposition, (field, file), quoting) in [
+            (r#"form-data; name="i\d""#, field(r"i\d"), "1"),
+            ("form-data; name= \"q\"", field("q"), "0"),
+            ("form-data; name=q; x='; filename=a.txt; y='", file("a.txt"), "1"),
+            ("form-data; name=\"q\";filename=\"a.txt\"", file("a.txt"), "0"),
+            // A `filename*` that decodes to nothing, here or in its charset.
+            ("form-data; name=q; filename=x; filename*=utf-8''", file("x"), "0"),
+            ("form-data; name=q; filename=x; filename*=hz''~%0A", file("~\n"), "0"),
+        ] {
+            let tx = process(format!("--b\r\nContent-Disposition: {disposition}\r\n\r\nDATA\r\n--b--\r\n").as_bytes());
+            assert_eq!(tx.reqbody_error.get(), "0", "{disposition}");
+            assert_eq!(tx.files.first(""), file.map(str::as_bytes), "{disposition}");
+            if let Some(name) = field {
+                assert_eq!(tx.args_post.first(name.as_bytes()), Some(&b"DATA"[..]), "{disposition}");
+            }
+            assert_eq!(tx.multipart_strict_error.get(), "1", "{disposition}");
+            assert_eq!(tx.multipart_invalid_quoting.get(), quoting, "{disposition}");
+        }
+    }
+
+    #[test]
+    fn a_disposition_cut_by_the_limit_is_not_ambiguous() {
+        let body = b"--b\r\nContent-Disposition: form-data; name=\"it's\"; filename=\"C:\\a{b}.txt\"; filename*=utf-8''a.txt\r\n\r\nDATA\r\n--b--\r\n";
+        for limit in 1..body.len() {
+            let tx = process_cut_at(body, limit);
+            assert_eq!(tx.multipart_strict_error.get(), "0", "cut at {limit}");
+            assert_eq!(tx.multipart_invalid_quoting.get(), "0", "cut at {limit}");
+        }
     }
 
     #[test]

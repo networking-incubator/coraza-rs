@@ -157,8 +157,8 @@ pub(crate) struct Part<'a> {
     /// The charset and language of the `filename*` parameter
     pub(crate) filename_encoding: Option<FilenameEncoding>,
 
-    /// Whether the `filename*` parameter is malformed
-    pub(crate) malformed_filename: bool,
+    /// Whether its Content-Disposition is malformed, or written so that other parsers read another name or filename
+    pub(crate) malformed_disposition: bool,
 
     /// Its headers, in order: each name as sent, and its value bytes
     pub(crate) headers: Headers,
@@ -166,7 +166,8 @@ pub(crate) struct Part<'a> {
     /// Whether the part repeats a header, or a parameter of its Content-Disposition
     pub(crate) repeats_header: bool,
 
-    /// Whether its Content-Disposition `filename*` is quoted, which RFC 5987 forbids
+    /// Whether its Content-Disposition `filename*` is quoted, which RFC 5987 forbids, or any of its parameters is
+    /// quoted so that other parsers end the value elsewhere
     pub(crate) invalid_quoting: bool,
 
     /// The part body as it was sent
@@ -713,8 +714,8 @@ fn header_parse_cost(block: &[u8]) -> usize {
     /// the duplicate check, grown by up to twice, and two allocations.
     const HEADER_BYTES: usize =
         2 * (size_of::<(String, Vec<u8>)>() + size_of::<String>() + 8) + 3 * ALLOCATION_OVERHEAD_BYTES;
-    /// What one parameter adds: its slice in the split, its entry in the parsed list and in the media type's
-    /// index, and the allocations of the copies of its name and value.
+    /// What one parameter adds: its slice in the duplicate check, its entry in the parsed list and in the media
+    /// type's index, and the allocations of the copies of its name and value.
     const PARAM_BYTES: usize = size_of::<&[u8]>() + 3 * size_of::<HeaderParam>() + 4 * ALLOCATION_OVERHEAD_BYTES;
     let (mut lines, mut params) = (1_usize, 1_usize);
     for &byte in block {
@@ -787,6 +788,10 @@ fn parse_part<'a>(
         header(&headers, ENCODING_HEADER).is_some_and(|value| value.eq_ignore_ascii_case(b"quoted-printable"));
 
     let disposition = extract_content_disposition(&headers);
+    let ambiguity = header(&headers, "content-disposition")
+        .filter(|value| !value.is_empty())
+        .map(disposition_ambiguity)
+        .unwrap_or_default();
     // Go stores each part header under its canonical key, or under its raw name when it
     // holds a space (`canonicalMIMEHeaderKey`'s `noCanon` path), so only token names
     // fold case: `Content- Disposition` and `content- disposition` are distinct keys.
@@ -799,10 +804,10 @@ fn parse_part<'a>(
         filename: disposition.filename,
         alt_filename: disposition.alt_filename,
         filename_encoding: disposition.filename_encoding,
-        malformed_filename: disposition.malformed_extended_filename,
+        malformed_disposition: disposition.malformed_extended_filename || ambiguity.spelling,
         headers,
         repeats_header,
-        invalid_quoting: disposition.quoted_extended_filename,
+        invalid_quoting: disposition.quoted_extended_filename || ambiguity.quoting,
         data: body_data,
         quoted_printable,
         decoded: None,
@@ -955,6 +960,9 @@ fn trim_space_tab(bytes: &[u8]) -> &[u8] {
     rest.get(..end).unwrap_or_default()
 }
 
+/// The `filename*` charsets rule 200007 of Go Coraza v3.9.0's recommended configuration allows, in any case.
+const FILENAME_CHARSETS: [&[u8]; 3] = [b"utf-8", b"us-ascii", b"iso-8859-1"];
+
 /// What a part's Content-Disposition header says.
 #[expect(
     clippy::struct_excessive_bools,
@@ -970,7 +978,8 @@ struct ContentDisposition {
     alt_filename: Option<Vec<u8>>,
     /// The charset and language of `filename*`
     filename_encoding: Option<FilenameEncoding>,
-    /// Whether `filename*` isn't `charset'language'value` or holds an invalid escape
+    /// Whether `filename*` isn't `charset'language'value`, names a charset outside [`FILENAME_CHARSETS`], holds an
+    /// invalid escape or decodes to nothing
     malformed_extended_filename: bool,
     /// Whether a parameter appears more than once; the last one counts
     repeats_param: bool,
@@ -1053,12 +1062,18 @@ fn extract_content_disposition(headers: &Headers) -> ContentDisposition {
                 let (decoded, invalid_escape) = percent_decode_lenient(value);
                 content_disposition.alt_filename =
                     raw_plain.filter(|raw| !raw.is_empty() && raw.as_slice() != decoded.as_slice());
+                // Parsers disagree on an empty one: beside a `filename`, Django reads a field and this engine a file.
+                // Bytes that are not empty here can be in another charset: `utf-16''%FF%FE` is only a byte order mark.
+                content_disposition.malformed_extended_filename |= invalid_escape
+                    || decoded.is_empty()
+                    || !FILENAME_CHARSETS
+                        .iter()
+                        .any(|known| charset.eq_ignore_ascii_case(known));
                 content_disposition.filename = Some(decoded);
                 content_disposition.filename_encoding = Some(FilenameEncoding {
                     charset: (*charset).to_vec(),
                     language: (*language).to_vec(),
                 });
-                content_disposition.malformed_extended_filename |= invalid_escape;
             },
             _ => content_disposition.malformed_extended_filename = true,
         }
@@ -1080,6 +1095,86 @@ fn extract_content_disposition(headers: &Headers) -> ContentDisposition {
     content_disposition
 }
 
+/// How a Content-Disposition is written that other parsers read differently from this one, so that they may find
+/// another name, or a field where this one finds a file.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Ambiguity {
+    /// Its quoting: a parser may end a value elsewhere
+    quoting: bool,
+    /// Its type, parameter names, white space or encoding: a parser may miss a parameter or read another value
+    spelling: bool,
+}
+
+/// Checks the raw Content-Disposition `value`, whose parameters are read whatever this finds.
+///
+/// Browsers and HTTP libraries write `form-data; name="field"; filename="file.txt"`. This makes the checks
+/// Go Coraza v3.9.0 makes on how the value is written (`internal/bodyprocessors/multipart.go`, `originFileName`);
+/// [`extract_content_disposition`] checks what `filename*` holds, and the difference ledger lists what only Go flags.
+/// A value `mime.ParseMediaType` rejects is malformed already, a `"` inside an unquoted value among them.
+fn disposition_ambiguity(value: &[u8]) -> Ambiguity {
+    let mut segments = split_header_params(value);
+    let disposition_type = segments.next().unwrap_or_default();
+    let mut found = Ambiguity {
+        quoting: disposition_type.contains(&b'\''),
+        spelling: disposition_type != b"form-data" || has_encoded_word(value),
+    };
+    let (mut names_file, mut loose) = (false, false);
+    for segment in segments {
+        let mut halves = segment.splitn(2, |&byte| byte == b'=');
+        let key = halves.next().unwrap_or_default();
+        let Some(sent) = halves.next() else {
+            loose = true;
+            continue;
+        };
+        let written = trim_space_tab_start(key);
+        match written {
+            b"name" => {},
+            b"filename" | b"filename*" => names_file = true,
+            _ => found.spelling = true,
+        }
+        loose |= key.strip_prefix(b" ") != Some(written);
+        let (name, value) = (trim_space(key), trim_space(sent));
+        found.spelling |= value.len() != sent.len();
+
+        found.quoting |= key.contains(&b'\'');
+        found.quoting |= if value.starts_with(b"\"") {
+            // The quote ends the value, so the backslash before it is itself escaped. A parser that does not see
+            // that reads on into the next parameters.
+            value.ends_with(b"\\\"") || (value.contains(&b'\\') && name.eq_ignore_ascii_case(b"name"))
+        } else {
+            // `filename*=charset'language'value` holds two single quotes; elsewhere one opens a string for PHP.
+            let expected = if name.eq_ignore_ascii_case(b"filename*") { 2 } else { 0 };
+            value.iter().filter(|&&byte| byte == b'\'').count() > expected
+                || value.iter().any(|byte| b"{}*".contains(byte))
+        };
+    }
+    // Without a filename the part is a field to every parser and its data is inspected as one, so only the
+    // separators next to a filename can hide data. Go does not flag `name="field";` either.
+    found.spelling |= names_file && loose;
+    found
+}
+
+/// Whether `value` may hold an RFC 2047 encoded-word, `=?` followed later by `?=`, its backslashes left out as a
+/// parser that unescapes first leaves them out.
+fn has_encoded_word(value: &[u8]) -> bool {
+    let mut opened = false;
+    let mut previous = 0;
+    for &byte in value.iter().filter(|&&byte| byte != b'\\') {
+        match [previous, byte] {
+            [b'=', b'?'] if !opened => {
+                opened = true;
+                // The `?` that opens the word does not close it.
+                previous = 0;
+                continue;
+            },
+            [b'?', b'='] if opened => return true,
+            _ => {},
+        }
+        previous = byte;
+    }
+    false
+}
+
 /// The raw value of the first parameter named `name`, unquoted by Go Coraza's
 /// `findParam`: surrounding white space is trimmed as `strings.TrimSpace` trims it, Unicode
 /// white space included, and the quoted string, if any, is kept.
@@ -1087,7 +1182,7 @@ fn extract_content_disposition(headers: &Headers) -> ContentDisposition {
 /// Go compares the name with `strings.EqualFold`, which matches ASCII case alone for the names
 /// asked here: neither holds `k` or `s`, the only letters a non-ASCII character folds to.
 fn raw_param<'a>(header: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
-    split_header_params(header).into_iter().find_map(|part| {
+    split_header_params(header).find_map(|part| {
         let part = trim_space(part);
         let equals = part.iter().position(|&byte| byte == b'=')?;
         let key = trim_space(part.get(..equals).unwrap_or_default());
@@ -1197,29 +1292,21 @@ fn parse_header_params(header: &[u8]) -> Vec<HeaderParam> {
 
 /// The `;`-separated parts of `header`, a `;` in a quoted string (where a backslash
 /// escapes the next character) not separating them.
-fn split_header_params(header: &[u8]) -> Vec<&[u8]> {
-    let mut parts = Vec::new();
+fn split_header_params(header: &[u8]) -> impl Iterator<Item = &[u8]> {
     let mut in_quotes = false;
-    let mut start = 0;
-    let mut i = 0;
-    while i < header.len() {
-        match header.get(i).copied() {
-            Some(b'\\') if in_quotes => i += 1,
-            Some(b'"') => in_quotes = !in_quotes,
-            Some(b';') if !in_quotes => {
-                if let Some(part) = header.get(start..i) {
-                    parts.push(part);
-                }
-                start = i.saturating_add(1);
-            },
+    let mut escaped = false;
+    header.split(move |&byte| {
+        if escaped {
+            escaped = false;
+            return false;
+        }
+        match byte {
+            b'\\' => escaped = in_quotes,
+            b'"' => in_quotes = !in_quotes,
             _ => {},
         }
-        i += 1;
-    }
-    if let Some(part) = header.get(start..) {
-        parts.push(part);
-    }
-    parts
+        byte == b';' && !in_quotes
+    })
 }
 
 /// The content of `value` if it is a quoted string, with a backslash before one of
@@ -1602,7 +1689,7 @@ file content\r\n\
             part.name.clone(),
             part.filename.clone(),
             part.alt_filename.clone(),
-            part.malformed_filename,
+            part.malformed_disposition,
         )
     }
 
@@ -1628,11 +1715,24 @@ file content\r\n\
         assert_eq!(alt, None);
         assert!(!malformed);
 
-        // An unsupported extended charset is still decoded, as Coraza's own
-        // originFileName does; the charset is exposed verbatim.
-        let (_, filename, _, malformed) = rfc2231_fields("form-data; name=f; filename*=iso-8859-1''%FF.txt");
-        assert_eq!(filename.as_deref(), Some(&b"\xff.txt"[..]));
-        assert!(!malformed);
+        // Whatever the charset, the escapes are decoded to bytes, as Coraza's own
+        // originFileName does; a charset outside the list is flagged.
+        for (charset, flagged) in [
+            ("iso-8859-1", false),
+            ("ISO-8859-1", false),
+            ("UTF-8", false),
+            ("US-ASCII", false),
+            ("", true),
+            ("utf-16", true),
+            ("utf-8-sig", true),
+            ("punycode", true),
+            ("latin1", true),
+        ] {
+            let (_, filename, _, malformed) =
+                rfc2231_fields(&format!("form-data; name=f; filename*={charset}''%FF.txt"));
+            assert_eq!(filename.as_deref(), Some(&b"\xff.txt"[..]), "{charset}");
+            assert_eq!(malformed, flagged, "{charset}");
+        }
 
         // Go does not reassemble a continuation itself for the primary filename.
         // It keeps the raw plain `filename` and exposes ParseMediaType's resolved
@@ -1745,6 +1845,82 @@ DATA\r\n\
             assert!(disposition.malformed_extended_filename, "{value:?}");
             assert!(disposition.repeats_param, "{value:?}");
         }
+    }
+
+    #[test]
+    fn a_disposition_other_parsers_read_differently_is_ambiguous() {
+        // Invalid quoting: single quotes, an escaped backslash before the closing quote, a backslash in a name, and
+        // braces or an asterisk in an unquoted value.
+        let quoting = [
+            "form-data; name=q; filename='a.txt'",
+            "form-data; name=f; filename*=utf-8''it's.txt",
+            r#"form-data; name="q"; filename="a\\""#,
+            r#"form-data; name="i\d""#,
+            "form-data; name={q}",
+            "form-data; name=q; filename={x}",
+            "form-data; name=q; filename=shell.php*.txt",
+            "form-data; name=q; filename*=utf-8''{x}",
+        ];
+        let spelling = [
+            // The type and the parameter names.
+            "Form-Data; name=q",
+            "attachment; filename=a.txt",
+            "form-data ; name=q",
+            "form-data; NAME=q",
+            "form-data; name=q; FileName=a.txt",
+            "form-data; name=q; FILENAME*=utf-8''a.txt",
+            "form-data; name=q; size=1",
+            "form-data; name =q",
+            "form-data;\u{a0}name=q",
+            // Loose separators next to a filename, and white space around a value.
+            "form-data; name=q;filename=a.txt",
+            "form-data;name=q; filename=a.txt",
+            "form-data; name=q;  filename=a.txt",
+            "form-data; name=q;\tfilename=a.txt",
+            "form-data; name=q; filename=a.txt;",
+            "form-data; name=q;filename*=utf-8''a.txt",
+            "form-data; name=q ; filename=a.txt",
+            "form-data; name=q; filename= a.txt",
+            "form-data; name=\u{a0}\"q\"",
+            // An encoded-word, also once its backslashes are removed.
+            "form-data; name=\"=?UTF-8?B?aWQ=?=\"",
+            r#"form-data; name="q"; filename="=\?UTF-8?B?YQ=?\=""#,
+        ];
+        let both = [
+            "form-data; name=q; x='; filename=a.txt; y='",
+            "form-data; name=q; x'=1",
+            "form'data; name=q",
+            r#"form-data; a="z\\"; filename="n.txt"; b="z\\""#,
+            r#"form-data; NAME="i\d""#,
+        ];
+        let neither = [
+            "form-data",
+            "form-data; name=q; filename=\"\"",
+            "form-data; name=\"it's {a}*[]\"; filename=\"it's a{b}*.txt\"",
+            r#"form-data; name="q"; filename="C:\dev\a.txt""#,
+            r#"form-data; name="q"; filename="q\"r\\s.txt""#,
+            "form-data; name=q; filename=a.txt; filename*=utf-8''a.txt",
+            "form-data; name=\"é\"; filename=\"résumé 日本.txt\"",
+            "form-data; name=\"q\"; filename=\" a;name=b ; c.txt \"",
+            // Loose separators without a filename.
+            "form-data;name=\"q\";",
+            // Not an encoded-word.
+            "form-data; name=\"a?=b=?\"; filename=\"c\"",
+            "form-data; name=\"a=?=b\"",
+        ];
+        for (values, quoting, spelling) in [
+            (&quoting[..], true, false),
+            (&spelling, false, true),
+            (&both, true, true),
+            (&neither, false, false),
+        ] {
+            for value in values {
+                let expected = Ambiguity { quoting, spelling };
+                assert_eq!(disposition_ambiguity(value.as_bytes()), expected, "{value}");
+            }
+        }
+        // `mime.ParseMediaType` rejects a double quote inside an unquoted value.
+        assert!(rfc2231_fields("form-data; name=f; filename=a\"b").3);
     }
 
     #[test]
@@ -2073,7 +2249,8 @@ value\r\n\
         let part = parts.first().unwrap();
         assert!(part.name.is_empty());
         assert_eq!(part.filename, None);
-        assert!(!part.malformed_filename);
+        assert!(!part.malformed_disposition);
+        assert!(!part.invalid_quoting);
         assert_eq!(part.data, b"value");
     }
 
