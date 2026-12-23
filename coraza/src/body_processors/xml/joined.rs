@@ -101,6 +101,8 @@ type Piece = (Blanks, usize);
 
 /// An open element.
 struct Element {
+    /// Whether HTML has it always empty, as `<br>`, so that a lenient parser reads what follows it as its parent's.
+    is_void: bool,
     /// Where the pieces in it start in [`Joined::pieces`].
     pieces: usize,
     /// Where those of its own text start in [`Joined::own`].
@@ -158,8 +160,9 @@ impl Joined {
     }
 
     /// Opens an element.
-    pub(super) fn start(&mut self, decoder: &mut Decoder<'_>) -> Result<(), DecodeError> {
+    pub(super) fn start(&mut self, is_void: bool, decoder: &mut Decoder<'_>) -> Result<(), DecodeError> {
         let element = Element {
+            is_void,
             pieces: self.pieces.len(),
             own: self.own.len(),
             node: self.own.len(),
@@ -174,6 +177,11 @@ impl Joined {
     /// Whether an element is open.
     pub(super) fn is_open(&self) -> bool {
         !self.open.is_empty()
+    }
+
+    /// Whether the innermost open element is a void one of HTML.
+    pub(super) fn is_in_void(&self) -> bool {
+        self.open.last().is_some_and(|element| element.is_void)
     }
 
     /// Publishes a piece of the innermost open element's own text, or of what is outside the root, unless it is blank.
@@ -228,12 +236,52 @@ impl Joined {
         Ok(())
     }
 
-    /// Closes the innermost element, and publishes its own text joined if that adds to its pieces.
-    pub(super) fn end(&mut self, decoder: &mut Decoder<'_>, sink: &mut impl Sink) -> Result<(), DecodeError> {
+    /// Closes the innermost element, and publishes its own text joined if that adds to its pieces. The own text of a
+    /// void element without its end tag is its parent's instead: nothing follows it there, as only the end of an outer
+    /// element or of the input closes it.
+    pub(super) fn end(
+        &mut self,
+        has_end_tag: bool,
+        decoder: &mut Decoder<'_>,
+        sink: &mut impl Sink,
+    ) -> Result<(), DecodeError> {
         self.node(decoder, sink)?;
         let Some(element) = self.open.pop() else {
             return Ok(());
         };
+        let is_left_open = element.is_void && !has_end_tag;
+        if is_left_open && let Some(parent) = self.open.last_mut() {
+            if let Some((blanks, _)) = self.own.get_mut(element.own) {
+                let before = parent.blanks.then(blanks.bytes());
+                if parent.own == element.own && before.leading() == blanks.leading() {
+                    parent.whole = element.whole;
+                }
+                *blanks = before;
+            }
+            parent.node = self.own.len();
+        } else {
+            self.publish_own(&element, is_left_open, decoder, sink)?;
+            self.own.truncate(element.own);
+        }
+        // To the elements around it, the blanks before it are before its first piece, or before what follows it.
+        let blanks = match self.pieces.get_mut(element.pieces) {
+            Some((blanks, _)) => blanks,
+            None => &mut self.blanks,
+        };
+        *blanks = element.before.then(blanks.bytes());
+        Ok(())
+    }
+
+    /// Publishes the own text of `element`, which closes, joined if that adds to its pieces, and notes mixed content.
+    /// If it is a void root that `is_left_open`, that of the elements in it stays, as a lenient parser reads them after
+    /// it.
+    fn publish_own(
+        &mut self,
+        element: &Element,
+        is_left_open: bool,
+        decoder: &mut Decoder<'_>,
+        sink: &mut impl Sink,
+    ) -> Result<(), DecodeError> {
         let own = self.own.get(element.own..).unwrap_or_default();
         let all = self.pieces.get(element.pieces..).unwrap_or_default();
         let (own_start, all_start) = (leading(own), leading(all));
@@ -248,16 +296,9 @@ impl Joined {
         }
         // The comparison costs no more than the element has pieces of its own, as slices of other lengths differ.
         if !own.is_empty() && (own_start != all_start || own.get(1..) != all.get(1..)) {
-            while self.mixed.pop_if(|(_, inner)| inner.start >= element.pieces).is_some() {}
+            while !is_left_open && self.mixed.pop_if(|(_, inner)| inner.start >= element.pieces).is_some() {}
             push(&mut self.mixed, (all_start, element.pieces..self.pieces.len()), decoder)?;
         }
-        self.own.truncate(element.own);
-        // To the elements around it, the blanks before it are before its first piece, or before what follows it.
-        let blanks = match self.pieces.get_mut(element.pieces) {
-            Some((blanks, _)) => blanks,
-            None => &mut self.blanks,
-        };
-        *blanks = element.before.then(blanks.bytes());
         Ok(())
     }
 

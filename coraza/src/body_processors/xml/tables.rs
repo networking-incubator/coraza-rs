@@ -314,8 +314,7 @@ pub(super) const SECOND: &[(u16, u16, u16)] = &[
     (0x30FC, 0x30FE, 1),
 ];
 
-/// Go's `HTMLAutoClose`: the HTML elements closed as soon as they are opened, unless
-/// their end tag comes next.
-pub(super) const AUTO_CLOSE: &[&str] = &[
+/// Go's `HTMLAutoClose`: the HTML elements that are always empty.
+pub(super) const HTML_VOID: &[&str] = &[
     "basefont", "br", "area", "link", "img", "param", "hr", "input", "col", "frame", "isindex", "base", "meta",
 ];
