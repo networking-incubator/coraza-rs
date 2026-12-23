@@ -17,8 +17,8 @@ module is unavailable.
 `op/` holds the two data files the corpus references (`pmFromFile-01.dat` and
 `netranges.dat`), also copied verbatim from `internal/operators/testdata/op`.
 Go's harness serves them from `os.DirFS("testdata")` with `Path: ["op"]`; the
-replay sets `OperatorContext::base_dir` to this `op/` directory for the same
-reason.
+replay sets `OperatorContext::rule_data` to this `op/` directory, held in
+memory, for the same reason.
 
 Each file holds an array of cases with the shape Go's `operators.Test` decodes:
 

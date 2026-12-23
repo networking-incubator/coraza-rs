@@ -18,8 +18,11 @@ CRS_DIR=/path/to/coreruleset \
 ```
 
 `FTW_CRS_OUT` overrides the artifact directory (default `target/ftw-crs`). The
-script writes `crs-test.conf`, `result.json` and `failed.txt` there, builds the
-release FTW server, and runs the runner in conformance mode.
+script writes `result.json` and `failed.txt` there, builds the release FTW
+server, and runs the runner in conformance mode. It also replaces the
+`crs-policy` folder there with `crs-test.conf` and copies of the files that
+configuration includes: the server reads that folder into memory, so its
+`Include` and data-file paths are relative.
 
 ## Configuration
 

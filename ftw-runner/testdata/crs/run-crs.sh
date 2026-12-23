@@ -24,11 +24,19 @@ fi
 
 root=$(CDPATH='' cd -- "$(dirname -- "$0")/../../.." && pwd)
 out=${FTW_CRS_OUT:-"$root/target/ftw-crs"}
-conf="$out/crs-test.conf"
+# The server reads the configuration's folder into memory, so everything the
+# configuration names is copied into it.
+policy="$out/crs-policy"
+conf="$policy/crs-test.conf"
 manifest="$out/result.json"
 failed="$out/failed.txt"
 
-mkdir -p "$out"
+rm -rf "$policy"
+mkdir -p "$policy"
+cp -RL "$CORAZA_REF/coraza.conf-recommended" "$CRS_DIR/crs-setup.conf.example" \
+    "$CRS_DIR/rules" "$CRS_DIR/tests/regression/plugins" "$policy/"
+# A read-only source gives read-only copies, which the next run could not remove.
+chmod -R u+w "$policy"
 
 # Starts like Go Coraza's CRS harness: engine defaults, the response MIME type
 # it sets, the CRS test settings, then the CRS configuration and rules. Unlike
@@ -38,7 +46,7 @@ mkdir -p "$out"
 # INSTALL.md and the coraza-crs image: setup, plugin config, plugin before,
 # rules, plugin after.
 {
-    printf 'Include %s/coraza.conf-recommended\n\n' "$CORAZA_REF"
+    printf 'Include coraza.conf-recommended\n\n'
     printf 'SecResponseBodyMimeType text/plain\n\n'
     cat <<'SETTINGS'
 # Rule 900005 from CRS tests/regression/README.md (test settings)
@@ -67,11 +75,11 @@ SecRule REQUEST_HEADERS:X-CRS-Test "@rx ^.*$" \
   msg:'X-CRS-Test %{MATCHED_VAR}',\
   ctl:ruleRemoveById=1-999999"
 SETTINGS
-    printf '\nInclude %s/crs-setup.conf.example\n' "$CRS_DIR"
-    printf 'Include %s/tests/regression/plugins/*-config.conf\n' "$CRS_DIR"
-    printf 'Include %s/tests/regression/plugins/*-before.conf\n' "$CRS_DIR"
-    printf 'Include %s/rules/*.conf\n' "$CRS_DIR"
-    printf 'Include %s/tests/regression/plugins/*-after.conf\n' "$CRS_DIR"
+    printf '\nInclude crs-setup.conf.example\n'
+    printf 'Include plugins/*-config.conf\n'
+    printf 'Include plugins/*-before.conf\n'
+    printf 'Include rules/*.conf\n'
+    printf 'Include plugins/*-after.conf\n'
 } >"$conf"
 
 cargo build --release -p coraza --example ftw_server_async --features async-server

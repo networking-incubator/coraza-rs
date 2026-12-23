@@ -45,10 +45,12 @@
     reason = "the driver prints the timing table and errors to the console"
 )]
 
+#[path = "../tests/common/rules_dir.rs"]
+mod rules_dir;
 #[path = "micro/timing.rs"]
 mod timing;
 
-use std::{env, fmt::Write as _, fs, hint::black_box, path::PathBuf, process::ExitCode, time::Instant};
+use std::{env, fmt::Write as _, fs, hint::black_box, path::PathBuf, process::ExitCode, sync::Arc, time::Instant};
 
 use coraza::{
     RuleVariable, TransformationChain, Waf,
@@ -401,7 +403,11 @@ fn form_encode(component: &str) -> String {
 
 /// Compiles a SecLang document into a Waf.
 fn compile(sec_lang: &str, label: &str) -> Result<Waf, String> {
-    let mut parser = Parser::new();
+    compile_with(Parser::new(), sec_lang, label)
+}
+
+/// [`compile`] with a parser the caller prepared.
+fn compile_with(mut parser: Parser, sec_lang: &str, label: &str) -> Result<Waf, String> {
     parser
         .from_string(sec_lang)
         .map_err(|error| format!("{label}: {error}"))?;
@@ -899,13 +905,10 @@ fn bench_crs(args: &Args, rows: &mut Vec<(&'static str, Timings)>) -> Result<(),
         );
         return Ok(());
     }
-    let sec_lang = format!(
-        "SecRuleEngine On\nSecRequestBodyAccess On\nSecRequestBodyLimit 13107200\n\
-         Include {setup}\nInclude {rules}",
-        setup = crs.join("crs-setup.conf.example").display(),
-        rules = crs.join("rules/*.conf").display(),
-    );
-    let waf = compile(&sec_lang, "crs")?;
+    let sec_lang = "SecRuleEngine On\nSecRequestBodyAccess On\nSecRequestBodyLimit 13107200\n\
+                    Include crs-setup.conf.example\nInclude rules/*.conf";
+    let parser = Parser::new().with_rule_data(Arc::new(rules_dir::load(crs)?));
+    let waf = compile_with(parser, sec_lang, "crs")?;
     let body = crs_body();
     let uri = "/bench/form?page=3&lang=en-US";
     let checked = phase12(&waf, uri, &body);

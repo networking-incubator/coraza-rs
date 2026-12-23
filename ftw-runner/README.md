@@ -62,6 +62,9 @@ not write a manifest.
 
 - `--mode`: `conformance` (default) or `health-only`.
 - `--rules`: SecLang configuration file to load. Required in conformance mode.
+  The server reads the folder that contains it, subfolders included, into
+  memory, so keep it in a folder of its own. `Include` and data-file paths must
+  be relative, without `..`.
 - `--test-dir`: Directory searched recursively for FTW `.yaml` and `.yml`
   tests. Required in conformance mode.
 - `--max-tests`: Maximum number of test files to run; zero means all files.

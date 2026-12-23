@@ -46,6 +46,9 @@ use coraza::{
     operators::{OperatorContext, OperatorEnum, OperatorOutcome, Outputs},
 };
 
+#[path = "common/rules_dir.rs"]
+mod rules_dir;
+
 /// Number of JSON files Go Coraza v3.8.1 ships in `internal/operators/testdata`.
 const FIXTURE_FILES: usize = 29;
 /// Number of `type == "op"` cases those 29 files hold.
@@ -112,9 +115,9 @@ fn go_corpus_matches_go_operator_expectations() {
     assert_eq!(files.len(), FIXTURE_FILES, "the vendored corpus inventory changed");
 
     let waf = Waf::default();
-    let operator_dir = dir.join("op");
+    let operator_data = rules_dir::load(&dir.join("op")).unwrap();
     let mut context = OperatorContext::default();
-    context.base_dir = &operator_dir;
+    context.rule_data = &operator_data;
     let mut rows = Vec::with_capacity(files.len());
     let mut skips: BTreeMap<(String, String), usize> = BTreeMap::new();
     let mut failures = Vec::new();
