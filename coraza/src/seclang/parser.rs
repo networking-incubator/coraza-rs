@@ -20,8 +20,9 @@
 //! This module implements the core parser for ModSecurity SecLang directives, one at a
 //! time:
 //!
-//! 1. Read the directive's lines, with continuation (`\`) support
-//! 2. Skip comments (`#`) and blank lines
+//! 1. Read the directive's lines, with continuation (`\`) support: a blank line that ends with a newline ends a
+//!    continued directive, and the end of the input there is an error
+//! 2. Skip comments (`#`) and other blank lines
 //! 3. Handle multi-line backtick blocks
 //! 4. Extract directive name and options
 //! 5. Dispatch to directive handler
@@ -53,8 +54,8 @@ use std::{
 
 use winnow::{
     ModalResult, Parser as _,
-    combinator::{alt, cut_err, eof, not, repeat_till, terminated},
-    error::{EmptyError, ErrMode},
+    combinator::{alt, eof, not, repeat_till, terminated},
+    error::EmptyError,
     token::{rest, take_until},
 };
 
@@ -565,9 +566,9 @@ impl Parser {
     /// one.
     ///
     /// Only `SecRule` failures are skipped, as Go Coraza does: a failing `SecAction`,
-    /// `SecMarker`, configuration directive, `Include`, unknown directive or exhausted
-    /// budget still ends the parse. Use this to load a rule set the engine only partly
-    /// supports. Each skipped directive's error is kept, in order, and returned by
+    /// `SecMarker`, configuration directive, `Include`, unknown directive, exhausted
+    /// budget or input that ends inside a directive still ends the parse. Use this to load a rule set the engine only
+    /// partly supports. Each skipped directive's error is kept, in order, and returned by
     /// [`Parser::skipped`]. A chain with a skipped link is dropped whole.
     pub fn skip_failed_directives(&mut self) {
         self.skip_failed = true;
@@ -711,18 +712,18 @@ impl Parser {
         let mut input = data;
         loop {
             let start = input;
-            let directive = written_directive.parse_next(&mut input);
+            let directive = written_directive(&mut input);
             // Count the consumed source, including lines inside a backtick block. `input`
             // is always a suffix of `start`, so its length gives the consumed prefix:
             // comparing the whole strings here is quadratic over a large configuration.
             let read = start.get(..start.len().saturating_sub(input.len())).unwrap_or_default();
             self.state.current_line += read.lines().count();
             let directive = match directive {
-                Ok(directive) => directive,
-                // Only blank lines and comments are left, or a directive continued past
-                // the last line, which is dropped
-                Err(ErrMode::Backtrack(_)) => return Ok(()),
-                Err(_) => return Err(self.error("backticks left open".to_owned())),
+                Ok(Some(directive)) => directive,
+                Ok(None) => return Ok(()),
+                // Returned even when failed directives are skipped: what is missing from
+                // this one is unknown.
+                Err(message) => return Err(self.error(message.to_owned())),
             };
 
             // The dispatcher recognizes a directive name by the first space only and
@@ -896,19 +897,40 @@ impl Default for Parser {
 }
 
 /// The next directive, as written: its lines up to one not ending with `\`, joined
-/// without their trailing backslashes, blank lines and comments left out.
+/// without their trailing backslashes, comments left out. A blank line also ends it, if it
+/// ends with a newline. `None` if only blank lines, comments and lone backslashes are left.
 ///
 /// A line ending with a backtick opens a block, which the next line starting with one
-/// closes: the lines of the block are kept with their newline, `\` included.
+/// closes: the lines of the block are kept with their newline, `\` included, and blank
+/// lines in it are left out.
 ///
-/// Fails as a backtrack at the end of the input, and as a cut if a block is left open.
-fn written_directive<'i>(input: &mut &'i str) -> ModalResult<Cow<'i, str>, EmptyError> {
+/// Fails if the input ends in a block, or after a continued line with only comments and
+/// blank space without a newline in between; then `input` is left after the continued
+/// line, to locate the error there. Go Coraza evaluates a directive left continued.
+fn written_directive<'i>(input: &mut &'i str) -> Result<Option<Cow<'i, str>>, &'static str> {
     // Borrowed while it is a single line
     let mut written = Cow::Borrowed("");
+    let mut after_continued = *input;
     loop {
-        let mut line = content_line(input)?;
+        let Ok(mut line) = line(input) else {
+            if written.is_empty() {
+                return Ok(None);
+            }
+            *input = after_continued;
+            return Err("directive continued with \\ past the end of the input");
+        };
+        // Blank space the input ends in, without a newline, may be a cut indentation.
+        let ended = !input.is_empty() || after_continued.ends_with('\n');
+        if line.is_empty() && ended && !written.is_empty() {
+            return Ok(Some(Cow::Owned(written.trim_end().to_owned())));
+        }
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
         if line.ends_with('`') {
-            let (inside, closing) = backtick_block(input)?;
+            let Ok((inside, closing)) = backtick_block(input) else {
+                return Err("backticks left open");
+            };
             for line in [line].into_iter().chain(inside) {
                 written += line;
                 written += "\n";
@@ -919,8 +941,9 @@ fn written_directive<'i>(input: &mut &'i str) -> ModalResult<Cow<'i, str>, Empty
         // in two keeps one.
         written += line.strip_suffix('\\').unwrap_or(line);
         if !line.ends_with('\\') {
-            return Ok(written);
+            return Ok(Some(written));
         }
+        after_continued = *input;
     }
 }
 
@@ -941,7 +964,7 @@ fn skippable_directive(line: &str) -> bool {
 /// closing it, which starts with a backtick.
 fn backtick_block<'i>(input: &mut &'i str) -> ModalResult<(Vec<&'i str>, &'i str), EmptyError> {
     let closing = content_line.verify(|line: &str| line.starts_with('`'));
-    cut_err(repeat_till(0.., content_line, closing)).parse_next(input)
+    repeat_till(0.., content_line, closing).parse_next(input)
 }
 
 /// The next line, trimmed, that is neither blank nor a comment.
@@ -2240,27 +2263,88 @@ SecRule ARGS:q "@rx \"q\"" "id:3,phase:1,pass""#,
     #[test]
     fn test_written_directives() {
         let mut input = "# comment\n\n  SecRuleEngine \\\n  On  \r\n\
-                         SecDataset d `\n  a\\\n# skipped\nb\n`\nSecMarker END";
-        let mut next = || written_directive.parse_next(&mut input);
-        assert_eq!(next(), Ok("SecRuleEngine On".into()));
-        assert_eq!(next(), Ok("SecDataset d `\na\\\nb\n`".into()));
-        assert_eq!(next(), Ok("SecMarker END".into()));
-        assert!(matches!(next(), Err(ErrMode::Backtrack(_))));
+                         SecDataset d `\n  a\\\n# skipped\n\nb\n`\nSecMarker END";
+        let mut next = || written_directive(&mut input);
+        assert_eq!(next(), Ok(Some("SecRuleEngine On".into())));
+        assert_eq!(next(), Ok(Some("SecDataset d `\na\\\nb\n`".into())));
+        assert_eq!(next(), Ok(Some("SecMarker END".into())));
+        assert_eq!(next(), Ok(None));
     }
 
     #[test]
-    fn test_written_directive_continued_past_the_end_is_dropped() {
-        let mut input = "SecMarker A \\\n# comment\n";
-        assert!(matches!(
-            written_directive.parse_next(&mut input),
-            Err(ErrMode::Backtrack(_))
-        ));
+    fn a_blank_line_or_the_end_after_a_continued_line() {
+        const PAST_END: &str = r"directive continued with \ past the end of the input";
+        for (text, directive, left) in [
+            // A blank line ends the directive, wherever the comments are
+            ("A b \\\n\nB", Ok(Some("A b")), "B"),
+            ("A b \\\r\n\r\nB", Ok(Some("A b")), "B"),
+            ("A b \\\n \t\n", Ok(Some("A b")), ""),
+            ("A b \\\n# c\n\nB", Ok(Some("A b")), "B"),
+            ("A b \\\n\n# c\nB", Ok(Some("A b")), "# c\nB"),
+            ("A b \\\n\\\n\nB", Ok(Some("A b")), "B"),
+            ("A `\nx\n\n` \\\n\nB", Ok(Some("A `\nx\n`")), "B"),
+            // The input ends first
+            ("A b \\", Err(PAST_END), ""),
+            ("A b \\\n", Err(PAST_END), ""),
+            ("A b \\\r\n", Err(PAST_END), ""),
+            ("A b \\\n# c\n# d", Err(PAST_END), "# c\n# d"),
+            // Blank space without a newline is not a blank line
+            ("A b \\\n \t", Err(PAST_END), " \t"),
+            ("A b \\\n\u{a0}", Err(PAST_END), "\u{a0}"),
+            ("A b \\\r\n\r", Err(PAST_END), "\r"),
+            ("A b \\\r\n  ", Err(PAST_END), "  "),
+            ("A b \\\n# c\n  ", Err(PAST_END), "# c\n  "),
+            ("A `\nx\n` \\\n", Err(PAST_END), ""),
+            // A lone backslash continues nothing
+            ("\\", Ok(None), ""),
+            ("\\\n\n# c\n", Ok(None), ""),
+            ("\\\n\nA b", Ok(Some("A b")), ""),
+            ("A `\nx\n", Err("backticks left open"), ""),
+        ] {
+            let mut input = text;
+            let expected = directive.map(|directive| directive.map(Cow::Borrowed));
+            assert_eq!(written_directive(&mut input), expected, "{text:?}");
+            assert_eq!(input, left, "{text:?}");
+        }
     }
 
     #[test]
-    fn test_written_directive_with_block_left_open() {
-        let mut input = "SecDataset d `\na\n";
-        assert!(matches!(written_directive.parse_next(&mut input), Err(ErrMode::Cut(_))));
+    fn a_continued_rule_is_loaded_or_refused_but_never_dropped() {
+        let mut parser = Parser::new();
+        parser
+            .from_string("SecAction \"id:1,pass\" \\\n\nSecAction \"id:2,pass\" \\\n# c\n\n")
+            .unwrap();
+        assert_eq!(parser.rule_count(), 2);
+
+        let open = "SecRule ARGS \"@rx a\" \"id:3,deny\" \\\n# c\n";
+        let source = || {
+            Arc::new(Memory::new([
+                ("a.conf".to_owned(), b"SecAction \"id:5,pass\"".to_vec()),
+                ("b.conf".to_owned(), open.into()),
+                ("c.conf".to_owned(), b"Include b.conf".to_vec()),
+            ]))
+        };
+        for before in [
+            "",
+            "SecIgnoreRuleCompilationErrors On",
+            "SecIgnoreRuleCompilationErrors On\nSecRule ARGS \"@nope\" \"id:4,chain\"",
+        ] {
+            for (text, file) in [
+                (open, "_inline_"),
+                ("Include b.conf", "b.conf"),
+                ("Include c.conf", "b.conf"),
+                ("Include *.conf", "b.conf"),
+            ] {
+                let mut parser = Parser::new().with_rule_data(source());
+                parser.from_string(before).unwrap();
+                let err = parser.from_string(text).unwrap_err();
+                assert_eq!(
+                    err.to_string(),
+                    format!("{file}:1: directive continued with \\ past the end of the input"),
+                    "{before}\n{text}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -2273,8 +2357,10 @@ SecRule ARGS:q "@rx \"q\"" "id:3,phase:1,pass""#,
         assert_eq!((metadata.line, metadata.raw.as_str()), (3, "SecAction \"id:1,pass\""));
 
         let mut parser = Parser::new();
-        let err = parser.from_string("SecRuleEngine \\\n\nInvalid\n").unwrap_err();
+        let err = parser.from_string("SecRuleEngine \\\n#\nInvalid\n").unwrap_err();
         assert_eq!(err.line, 3);
+        let err = parser.from_string("SecRuleEngine \\\n\nInvalid\n").unwrap_err();
+        assert_eq!(err.line, 2);
         let err = parser.from_string("SecMarker A\nSecDataset d `\na\n\n").unwrap_err();
         assert_eq!((err.line, err.message.as_str()), (4, "backticks left open"));
     }
