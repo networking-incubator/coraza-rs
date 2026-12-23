@@ -77,6 +77,13 @@ pub(crate) fn compile_sec_rule_in(
         operator,
         actions,
     } = RuleArguments::parse(input)?;
+    // Text after the closing quote could be a rule, joined to this one by a stray `\`
+    if quoted_text.parse(actions).is_err() {
+        return Err(CompileError::new(format!(
+            "invalid actions for rule with operator: {:?}",
+            input.trim()
+        )));
+    }
 
     let variable_specs = parse_variables_in_mode(vars, multiphase)
         .map_err(|error| CompileError::new(format!("failed to parse variables '{vars}': {error}")))?;
@@ -106,12 +113,22 @@ pub(crate) fn compile_sec_action(input: &str) -> CompileResult<Rule> {
 
 /// Compiles the actions of a `SecAction` directive (without `SecAction`) into a rule
 /// without operator, which always matches, merging them with `defaults`.
+///
+/// `input` is as written: a list in double quotes ends at its closing quote, like that
+/// of a `SecRule`.
 pub(crate) fn compile_sec_action_in(
     input: &str,
     defaults: &DefaultActions,
     action_context: ActionCompileContext<'_>,
 ) -> CompileResult<Rule> {
-    let actions = remove_matching_quotes(input.trim());
+    let mut actions = input.trim();
+    if actions.starts_with('"') {
+        actions = double_quoted
+            .parse(actions)
+            .map_err(|_error| CompileError::new(format!("invalid actions: {actions:?}")))?
+            .trim();
+    }
+    let actions = remove_matching_quotes(actions);
 
     let mut rule = Rule::new();
     let parsed_actions = parse_actions(actions, action_context, &mut rule.metadata_mut().warnings)
@@ -343,7 +360,7 @@ struct RuleArguments<'a> {
     variables: &'a str,
     /// Between the quotes, with escaped double quotes unescaped.
     operator: Cow<'a, str>,
-    /// Between the quotes; empty without actions
+    /// Between the quotes, unescaped quotes inside included; empty without actions
     actions: &'a str,
 }
 
@@ -384,15 +401,14 @@ impl<'a> RuleArguments<'a> {
     }
 }
 
-/// Whether a `SecRule` or `SecAction` directive declares another chain link.
+/// Whether a `SecRule` or `SecAction` directive declares another chain link, also one that
+/// is refused for an unescaped quote in its action list.
 pub(super) fn directive_chain_status(line: &str, action_context: ActionCompileContext<'_>) -> Option<bool> {
     let line = line.trim_start();
     let (directive, options) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
-    // Go's `evaluateLine` strips wrapping quotes from a directive's options before
-    // dispatching it (internal/seclang/parser.go:177-179), so options wholly wrapped
-    // in quotes are not a quoted action list.
-    let options = strip_wrapping_quotes(options);
     let actions = if directive.eq_ignore_ascii_case("SecRule") {
+        // Options wholly enclosed in quotes are not a quoted action list
+        let options = strip_wrapping_quotes(options);
         if let Ok(args) = RuleArguments::parse(options) {
             args.actions
         } else {
@@ -407,10 +423,9 @@ pub(super) fn directive_chain_status(line: &str, action_context: ActionCompileCo
             }
         }
     } else if directive.eq_ignore_ascii_case("SecAction") {
-        // Go's MaybeRemoveQuotes strips one quote pair without trimming whitespace
-        // (internal/strings/strings.go:63), so quoted content behind intervening
-        // spaces stays quoted and is not an action list.
-        remove_matching_quotes(options)
+        // Go trims the blanks before the list, but not those inside its quotes: single
+        // quotes behind such a blank stay, and it is not an action list.
+        remove_matching_quotes(strip_wrapping_quotes(options.trim_start()))
     } else {
         return None;
     };
@@ -418,15 +433,14 @@ pub(super) fn directive_chain_status(line: &str, action_context: ActionCompileCo
     Some(declares_chain(actions, action_context))
 }
 
-/// Go's `evaluateLine` strips wrapping quotes from a directive's options before
-/// dispatching it: options at least three bytes long that start and end with a
-/// double quote lose every wrapping quote.
+/// Removes the pair of double quotes around a directive's options, if any, as
+/// `Parser::evaluate_line` and Go's `evaluateLine` do before they dispatch it. Only one
+/// pair: the next quote can be the one that closes the action list.
 fn strip_wrapping_quotes(options: &str) -> &str {
-    if options.len() >= 3 && options.starts_with('"') && options.ends_with('"') {
-        options.trim_matches('"')
-    } else {
-        options
-    }
+    options
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+        .unwrap_or(options)
 }
 
 /// The contents of the last double-quoted string in `data`; escaped quotes are skipped.
@@ -457,8 +471,14 @@ fn trailing_quoted(data: &str) -> Option<&str> {
 /// `"..."`, in which a backslash escapes the character after it; returns what's between
 /// the quotes, escapes kept.
 fn double_quoted<'i>(input: &mut &'i str) -> winnow::Result<&'i str, EmptyError> {
-    let inside = repeat::<_, _, (), _, _>(0.., alt((('\\', any).void(), take_till(1.., ['\\', '"']).void())));
-    delimited('"', inside.take(), '"').parse_next(input)
+    delimited('"', quoted_text, '"').parse_next(input)
+}
+
+/// Text up to the first quote (`"`) that no backslash escapes.
+fn quoted_text<'i>(input: &mut &'i str) -> winnow::Result<&'i str, EmptyError> {
+    repeat::<_, _, (), _, _>(0.., alt((('\\', any).void(), take_till(1.., ['\\', '"']).void())))
+        .take()
+        .parse_next(input)
 }
 
 #[cfg(test)]
@@ -566,6 +586,45 @@ mod tests {
         let error = compile_sec_rule("ARGS \"@rx attack\" \"id:1,msg:'unclosed").unwrap_err();
 
         assert!(error.message.contains("invalid actions"), "{}", error.message);
+    }
+
+    #[test]
+    fn a_quoted_action_list_ends_at_its_closing_quote() {
+        for (list, loads) in [
+            (r#""id:1,msg:'x'" SecRule ARGS "@rx b" "id:2""#, false),
+            (r#""id:1,msg:'x'" x"#, false),
+            (r#""id:1,msg:'x'" "id:2""#, false),
+            (r#""id:1,msg:'x'"x""#, false),
+            (r#""id:1,msg:'x'"""#, false),
+            (r#""id:1,msg:'a "b" c'""#, false),
+            (r#""id:1,msg:x\\"y""#, false),
+            (r#""id:1,msg:x\""#, false),
+            (r#""id:1,msg:'say \"hi\"'""#, true),
+            (r#""id:1,msg:'\é'""#, true),
+            (r#""id:1,msg:x\\""#, true),
+            ("\"id:1\" \t\r\u{a0}", true),
+        ] {
+            let rule = compile_sec_rule(&format!("ARGS \"@rx a\" {list}"));
+            assert_eq!(rule.is_ok(), loads, "SecRule {list}: {rule:?}");
+            let action = compile_sec_action(list);
+            assert_eq!(action.is_ok(), loads, "SecAction {list}: {action:?}");
+        }
+    }
+
+    #[test]
+    fn sec_action_lists_keep_their_other_quotes() {
+        for list in [
+            // Not in double quotes: a double quote inside does not end the list
+            r#"id:1,msg:'a "b" c'"#,
+            r#"id:1,msg:"x""#,
+            r#"'id:1,msg:"x"'"#,
+            // In double quotes, then in single quotes
+            r#""'id:1'""#,
+            r#"" 'id:1' ""#,
+        ] {
+            let rule = compile_sec_action(list);
+            assert_eq!(rule.map(|rule| rule.metadata().id), Ok(1), "{list}");
+        }
     }
 
     #[test]
