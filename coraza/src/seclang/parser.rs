@@ -584,8 +584,9 @@ impl Parser {
     ///
     /// A warning says a directive loaded but has no effect: `initcol` and `expirevar`
     /// (persistent collections are unsupported), or `block` with no applicable
-    /// `SecDefaultAction`; or that text follows the closing quote of an action value,
-    /// where a comma may be missing.
+    /// `SecDefaultAction`; that text follows the closing quote of an action value,
+    /// where a comma may be missing; or that the argument of `@streq`, `@within`, `@contains`,
+    /// `@strmatch`, `@beginsWith` or `@endsWith` ends in a blank, which is compared too.
     pub fn warnings(&self) -> &[String] {
         &self.warnings
     }

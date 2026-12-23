@@ -36,21 +36,46 @@ use crate::{
 /// The result of parsing an operator expression.
 type ParseResult<T> = Result<T, CompileError>;
 
+/// Operators other than `@rx` that compare their argument as text, trailing blanks included.
+const TEXT_OPERATORS: [&str; 6] = ["within", "contains", "strmatch", "streq", "beginswith", "endswith"];
+
 /// Parse an operator expression with default file and dataset settings.
 #[cfg(test)]
 fn parse_operator(input: &str) -> ParseResult<RuleOperator> {
-    parse_operator_in(input, &OperatorContext::default())
+    parse_operator_in(input, &OperatorContext::default(), &mut Vec::new())
 }
 
 /// Parse an operator expression using the provided file and dataset settings.
-pub(crate) fn parse_operator_in(input: &str, context: &OperatorContext<'_>) -> ParseResult<RuleOperator> {
+///
+/// A trailing blank of the argument is kept for `@rx` and the [`TEXT_OPERATORS`], and
+/// dropped for the others. It is easy to overlook, so it adds a message to `warnings`,
+/// except for `@rx`, where rule sets use it on purpose.
+pub(crate) fn parse_operator_in(
+    input: &str,
+    context: &OperatorContext<'_>,
+    warnings: &mut Vec<String>,
+) -> ParseResult<RuleOperator> {
     let OperatorSpec {
         function,
         name,
         argument,
     } = operator_spec
-        .parse(input.trim())
+        .parse(input.trim_start())
         .map_err(|_error| CompileError::new("failed to parse operator syntax".to_owned()))?;
+
+    let argument = if TEXT_OPERATORS.iter().any(|text| name.eq_ignore_ascii_case(text)) {
+        if argument.ends_with(char::is_whitespace) {
+            warnings.push(format!(
+                "{function} argument ends in a blank, which is part of the text to compare; remove it if it is not \
+                 intended: {argument:?}"
+            ));
+        }
+        argument
+    } else if name.eq_ignore_ascii_case("rx") {
+        argument
+    } else {
+        argument.trim_end()
+    };
 
     let negated = function.starts_with('!');
     let operator = OperatorEnum::with_context(name, argument, context)
@@ -73,7 +98,7 @@ struct OperatorSpec<'a> {
     function: &'a str,
     /// Operator name without `@`.
     name: &'a str,
-    /// Trimmed operator argument.
+    /// Operator argument without leading blanks.
     argument: &'a str,
 }
 
@@ -89,13 +114,13 @@ fn operator_spec<'i>(input: &mut &'i str) -> winnow::Result<OperatorSpec<'i>, Em
             |((name, function), argument): ((&str, &str), Option<&str>)| OperatorSpec {
                 function: function.trim_end(),
                 name: name.trim_end(),
-                argument: argument.unwrap_or_default().trim(),
+                argument: argument.unwrap_or_default().trim_start(),
             },
         );
     let implicit = (opt('!'), rest).map(|(negation, argument): (Option<_>, &str)| OperatorSpec {
         function: if negation.is_some() { "!@rx" } else { "@rx" },
         name: "rx",
-        argument: argument.trim(),
+        argument: argument.trim_start(),
     });
     alt((explicit, implicit)).parse_next(input)
 }
@@ -135,8 +160,61 @@ mod tests {
         assert_eq!(spec("@rx attack"), ("@rx", "rx", "attack"));
         assert_eq!(spec("!@rx attack"), ("!@rx", "rx", "attack"));
         assert_eq!(spec("@pm"), ("@pm", "pm", ""));
-        assert!(matches("@rx   attack   pattern  ", "attack   pattern"));
-        assert!(!matches("@rx   attack   pattern  ", "attack pattern"));
+        assert!(matches("@rx   attack   pattern", "attack   pattern"));
+        assert!(!matches("@rx   attack   pattern", "attack pattern"));
+    }
+
+    #[test]
+    fn a_trailing_blank_belongs_to_a_compared_argument_only() {
+        for (expression, value, expected) in [
+            ("@streq a ", "a ", true),
+            ("@streq a ", "a", false),
+            ("  @streq   a\t", "a\t", true),
+            ("@streq  ", "", true),
+            ("@within .bak .config ", ".config ", true),
+            ("@contains or ", "for", false),
+            ("@strmatch or ", "for", false),
+            ("!@beginsWith Bearer ", "Bearerx", true),
+            ("!@BEGINSWITH Bearer ", "Bearer x", false),
+            ("@endsWith .exe ", "x.exe ", true),
+            ("@rx ^a ", "ab", false),
+            ("!@RX ^a ", "ab", true),
+            ("^a ", "ab", false),
+            ("!^a ", "ab", true),
+            // A kept blank would add an empty phrase, which matches every value.
+            ("@pm foo bar ", "x", false),
+            ("@restpath /a/{id} ", "/a/1", true),
+            ("@eq 5 ", "5", true),
+        ] {
+            assert_eq!(matches(expression, value), expected, "{expression:?} on {value:?}");
+        }
+    }
+
+    #[test]
+    fn a_trailing_blank_that_is_easy_to_overlook_warns() {
+        for (expression, warns) in [
+            ("@streq a ", true),
+            ("!@within a b ", true),
+            ("@Contains a\t", true),
+            ("@strmatch a ", true),
+            ("@beginsWith a ", true),
+            ("@endsWith a ", true),
+            ("@streq  a", false),
+            ("@streq  ", false),
+            ("@rx a ", false),
+            ("a ", false),
+            ("@pm a ", false),
+        ] {
+            let mut parser = crate::seclang::Parser::new();
+            parser
+                .from_string(&format!("SecRule ARGS \"{expression}\" \"id:1,phase:1,pass\""))
+                .unwrap();
+            let warned = parser
+                .warnings()
+                .iter()
+                .any(|warning| warning.contains("ends in a blank"));
+            assert_eq!(warned, warns, "{expression:?}: {:?}", parser.warnings());
+        }
     }
 
     #[test]

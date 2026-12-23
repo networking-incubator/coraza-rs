@@ -68,7 +68,8 @@ fuzz_target!(|data: &[u8]| {
         _ => format!("!x{parameter}"),
     };
 
-    let parsed = operator_parser::parse_operator_in(&expression, &operators::OperatorContext::default());
+    let parsed =
+        operator_parser::parse_operator_in(&expression, &operators::OperatorContext::default(), &mut Vec::new());
     let outcome = match parsed {
         Ok(operator) => {
             let tx = coraza::transaction::Transaction::new("fuzz");

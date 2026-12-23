@@ -321,7 +321,7 @@ pub struct RuleMetadata {
     pub(crate) line: usize,
     /// Original SecLang directive text.
     pub(crate) raw: String,
-    /// Load-time warnings raised by this rule's actions.
+    /// Load-time warnings raised by this rule's operator and actions.
     pub(crate) warnings: Vec<String>,
 }
 

@@ -81,10 +81,10 @@ pub(crate) fn compile_sec_rule_in(
     let variable_specs = parse_variables_in_mode(vars, multiphase)
         .map_err(|error| CompileError::new(format!("failed to parse variables '{vars}': {error}")))?;
 
-    let rule_operator = parse_operator_in(operator.as_ref(), context)
+    let mut rule = Rule::new();
+    let rule_operator = parse_operator_in(operator.as_ref(), context, &mut rule.metadata_mut().warnings)
         .map_err(|error| CompileError::new(format!("failed to parse operator '{operator}': {error}")))?;
 
-    let mut rule = Rule::new();
     let parsed_actions = parse_actions(actions, action_context, &mut rule.metadata_mut().warnings)
         .map_err(|error| CompileError::new(format!("failed to parse actions '{actions}': {error}")))?;
 
