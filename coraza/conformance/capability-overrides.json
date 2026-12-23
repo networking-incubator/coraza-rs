@@ -1305,7 +1305,9 @@
         "evaluator": "coraza/src/transaction/variables.rs:Transaction::get_variable",
         "go_reference": "internal/variables/variables.go",
         "fixtures": [],
-        "differences": []
+        "differences": [
+          "Follows Go Coraza 3.9.0, not the pinned reference: parsed from the whole query, a raw # and what follows included (ledger, request target)."
+        ]
       },
       "ARGS_GET_NAMES": {
         "state": "implemented",
@@ -1697,7 +1699,9 @@
         "evaluator": "coraza/src/transaction/variables.rs:Transaction::get_variable",
         "go_reference": "internal/corazawaf/transaction.go",
         "fixtures": [],
-        "differences": []
+        "differences": [
+          "Follows Go Coraza 3.9.0, not the pinned reference: a raw # no longer cuts the query (ledger, request target)."
+        ]
       },
       "REMOTE_ADDR": {
         "state": "implemented",
@@ -1769,7 +1773,9 @@
         "evaluator": "coraza/src/transaction/variables.rs:Transaction::get_variable",
         "go_reference": "internal/corazawaf/transaction.go",
         "fixtures": [],
-        "differences": []
+        "differences": [
+          "Follows Go Coraza 3.9.0, not the pinned reference: taken from the decoded path, also of a target that does not parse (ledger, request target)."
+        ]
       },
       "REQUEST_BODY": {
         "state": "implemented",
@@ -1809,7 +1815,9 @@
         "evaluator": "coraza/src/transaction/variables.rs:Transaction::get_variable",
         "go_reference": "internal/corazawaf/transaction.go",
         "fixtures": [],
-        "differences": []
+        "differences": [
+          "Follows Go Coraza 3.9.0, not the pinned reference: the decoded path, also of a target that does not parse (ledger, request target)."
+        ]
       },
       "REQUEST_HEADERS": {
         "state": "implemented",
@@ -1857,7 +1865,9 @@
         "evaluator": "coraza/src/transaction/variables.rs:Transaction::get_variable",
         "go_reference": "internal/variables/variables.go",
         "fixtures": [],
-        "differences": []
+        "differences": [
+          "Follows Go Coraza 3.9.0, not the pinned reference: the path and query without scheme and authority, percent-decoded once with + kept (ledger, request target)."
+        ]
       },
       "REQUEST_URI_RAW": {
         "state": "implemented",
@@ -2146,7 +2156,9 @@
         "evaluator": "coraza/src/transaction/variables.rs:Transaction::get_variable",
         "go_reference": "internal/corazawaf/transaction.go:885",
         "fixtures": [],
-        "differences": []
+        "differences": [
+          "Follows Go Coraza 3.9.0, not the pinned reference: also set for a raw # and a scheme:rest target (ledger, request target)."
+        ]
       },
       "URLENCODED_ERROR": {
         "state": "implemented",

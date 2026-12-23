@@ -18,22 +18,20 @@
 // Copyright 2022 Juan Pablo Tosso and the OWASP Coraza contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! The parts of Go's `net/url` that turn a request target into `REQUEST_URI`.
+//! The parts of Go's `net/url` that accept or reject a request target.
 //!
-//! The engine and the FTW example both render a target the way Go's `url.ParseRequestURI(target).String()` does. This
-//! file depends on nothing else in the crate, so the example includes it with `#[path]` instead of keeping a copy.
+//! The engine uses them for `URI_PARSE_ERROR`, and the FTW example to answer as Go's server does. This file depends on
+//! nothing else in the crate, so the example includes it with `#[path]` instead of keeping a copy.
 
-/// The URL components that decide how Go re-encodes a value.
+/// What the bytes to decode are, which decides what Go refuses in them.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum EscapeMode {
-    /// A URL path.
+    /// A URL path or userinfo.
     Path,
     /// A host name.
     Host,
     /// An IPv6 zone identifier.
     Zone,
-    /// A userinfo user name or password.
-    UserPassword,
 }
 
 /// Split the scheme from a target, lowercased, following Go's `getScheme`.
@@ -61,55 +59,23 @@ pub(super) fn split_scheme(target: &[u8]) -> Option<(Vec<u8>, &[u8])> {
     Some((Vec::new(), target))
 }
 
-/// Split a trailing query from the rest of the target.
-pub(super) fn split_query(rest: &[u8]) -> (&[u8], &[u8], bool) {
-    if rest.ends_with(b"?") && rest.iter().filter(|&&byte| byte == b'?').count() == 1 {
-        (rest.get(..rest.len().saturating_sub(1)).unwrap_or_default(), b"", true)
-    } else {
-        match rest.iter().position(|&byte| byte == b'?') {
-            Some(index) => (
-                rest.get(..index).unwrap_or_default(),
-                rest.get(index.saturating_add(1)..).unwrap_or_default(),
-                false,
-            ),
-            None => (rest, b"", false),
-        }
-    }
-}
-
-/// A user name and optional password, both decoded.
-type UserInfo = (Vec<u8>, Option<Vec<u8>>);
-
-/// Parse an authority into optional userinfo and a host.
-pub(super) fn parse_authority(authority: &[u8]) -> Option<(Option<UserInfo>, Vec<u8>)> {
-    let at = authority.iter().rposition(|&byte| byte == b'@');
-    let host_part = match at {
-        Some(index) => authority.get(index.saturating_add(1)..).unwrap_or_default(),
-        None => authority,
-    };
-    let host = parse_host(host_part)?;
-    let Some(at) = at else {
-        return Some((None, host));
+/// The decoded host of the authority that starts `part`, what follows `scheme://`, or `None` when Go rejects it.
+pub(super) fn authority_host(scheme: &[u8], part: &[u8]) -> Option<Vec<u8>> {
+    let authority = part.split(|&byte| byte == b'/').next().unwrap_or_default();
+    let Some(at) = authority.iter().rposition(|&byte| byte == b'@') else {
+        return parse_host(scheme, authority);
     };
     let userinfo = authority.get(..at).unwrap_or_default();
     if !valid_userinfo(userinfo) {
         return None;
     }
-    let userinfo = match userinfo.iter().position(|&byte| byte == b':') {
-        None => (unescape(userinfo, EscapeMode::UserPassword)?, None),
-        Some(colon) => (
-            unescape(userinfo.get(..colon).unwrap_or_default(), EscapeMode::UserPassword)?,
-            Some(unescape(
-                userinfo.get(colon.saturating_add(1)..).unwrap_or_default(),
-                EscapeMode::UserPassword,
-            )?),
-        ),
-    };
-    Some((Some(userinfo), host))
+    // Go decodes the name and the password apart, which rejects the same: no escape spans the `:` between them.
+    unescape(userinfo, EscapeMode::Path)?;
+    parse_host(scheme, authority.get(at.saturating_add(1)..).unwrap_or_default())
 }
 
 /// Validate and decode a host, rejecting the malformed ports and IP literals Go rejects.
-fn parse_host(host: &[u8]) -> Option<Vec<u8>> {
+fn parse_host(scheme: &[u8], host: &[u8]) -> Option<Vec<u8>> {
     if let Some(open) = host.iter().rposition(|&byte| byte == b'[') {
         if open > 0 {
             return None;
@@ -139,9 +105,14 @@ fn parse_host(host: &[u8]) -> Option<Vec<u8>> {
         host.extend_from_slice(&colon_port);
         return Some(host);
     }
-    if let Some(colon) = host.iter().rposition(|&byte| byte == b':') {
-        // The pinned Coraza module declares Go 1.25, so net/url keeps its historical
-        // last-colon port split instead of the stricter Go 1.26 multi-colon rule.
+    if let Some(first) = host.iter().position(|&byte| byte == b':') {
+        // Go 1.26, which Go Coraza 3.9.0 requires, takes one colon in an `http` or `https` host; in another scheme's
+        // the last one starts the port.
+        let colon = if matches!(scheme, b"http" | b"https") {
+            first
+        } else {
+            host.iter().rposition(|&byte| byte == b':').unwrap_or(first)
+        };
         if !valid_optional_port(host.get(colon..).unwrap_or_default()) {
             return None;
         }
@@ -206,39 +177,16 @@ fn valid_optional_port(port: &[u8]) -> bool {
     }
 }
 
-/// Whether bytes form an escaped path Go would return unchanged from `EscapedPath`.
-pub(super) fn valid_encoded(bytes: &[u8]) -> bool {
-    bytes.iter().all(|&byte| {
-        matches!(
+/// Whether Go refuses `byte` unencoded in a host name or zone, as its `shouldEscape` does.
+fn should_escape(byte: u8) -> bool {
+    !(byte.is_ascii_alphanumeric()
+        || matches!(
             byte,
-            b'!' | b'$'
-                | b'&'
-                | b'\''
-                | b'('
-                | b')'
-                | b'*'
-                | b'+'
-                | b','
-                | b';'
-                | b'='
-                | b':'
-                | b'@'
-                | b'['
-                | b']'
-                | b'%'
-        ) || !should_escape(byte, EscapeMode::Path)
-    })
-}
-
-/// Whether `byte` must be percent-encoded in `mode`, following Go's `shouldEscape`.
-fn should_escape(byte: u8, mode: EscapeMode) -> bool {
-    if byte.is_ascii_alphanumeric() {
-        return false;
-    }
-    if matches!(mode, EscapeMode::Host | EscapeMode::Zone)
-        && matches!(
-            byte,
-            b'!' | b'$'
+            b'-' | b'_'
+                | b'.'
+                | b'~'
+                | b'!'
+                | b'$'
                 | b'&'
                 | b'\''
                 | b'('
@@ -254,39 +202,7 @@ fn should_escape(byte: u8, mode: EscapeMode) -> bool {
                 | b'<'
                 | b'>'
                 | b'"'
-        )
-    {
-        return false;
-    }
-    match byte {
-        b'-' | b'_' | b'.' | b'~' => false,
-        b'$' | b'&' | b'+' | b',' | b'/' | b':' | b';' | b'=' | b'?' | b'@' => match mode {
-            EscapeMode::Path => byte == b'?',
-            EscapeMode::UserPassword => matches!(byte, b'@' | b'/' | b'?' | b':'),
-            EscapeMode::Host | EscapeMode::Zone => true,
-        },
-        _ => true,
-    }
-}
-
-/// Percent-encode `bytes` for `mode` with upper-case hex digits.
-pub(super) fn escape(bytes: &[u8], mode: EscapeMode) -> Vec<u8> {
-    let mut escaped = Vec::with_capacity(bytes.len());
-    for &byte in bytes {
-        if should_escape(byte, mode) {
-            escaped.push(b'%');
-            escaped.push(hex_digit(byte >> 4));
-            escaped.push(hex_digit(byte & 0x0F));
-        } else {
-            escaped.push(byte);
-        }
-    }
-    escaped
-}
-
-/// The upper-case hex digit of a nibble.
-const fn hex_digit(value: u8) -> u8 {
-    if value < 10 { b'0' + value } else { b'A' + value - 10 }
+        ))
 }
 
 /// Percent-decode `bytes`, enforcing the mode-specific restrictions Go applies.
@@ -306,18 +222,14 @@ pub(super) fn unescape(bytes: &[u8], mode: EscapeMode) -> Option<Vec<u8>> {
                 if mode == EscapeMode::Host && unhex(high) < 8 && escaped != Some(&b"%25"[..]) {
                     return None;
                 }
-                if mode == EscapeMode::Zone
-                    && escaped != Some(&b"%25"[..])
-                    && value != b' '
-                    && should_escape(value, EscapeMode::Host)
-                {
+                if mode == EscapeMode::Zone && escaped != Some(&b"%25"[..]) && value != b' ' && should_escape(value) {
                     return None;
                 }
                 decoded.push(value);
                 offset = offset.saturating_add(3);
             },
             byte => {
-                if matches!(mode, EscapeMode::Host | EscapeMode::Zone) && byte < 0x80 && should_escape(byte, mode) {
+                if matches!(mode, EscapeMode::Host | EscapeMode::Zone) && byte < 0x80 && should_escape(byte) {
                     return None;
                 }
                 decoded.push(byte);

@@ -421,6 +421,17 @@ adding them requires a shared-corpus fixture first.
   `coraza/src/transaction.rs`). Both log `pass` as a warning. The full error
   line differs when a rule has more than eight extra matches with a message or
   data; see the error line match pairs entry below.
+- Request target. The pinned Go Coraza publishes `REQUEST_URI` as `url.URL`
+  renders the target, keeps a target it cannot parse as sent in
+  `REQUEST_FILENAME`, and cuts the whole target at a raw `#`. This engine follows
+  `ProcessURI` of Go Coraza 3.9.0 instead: `REQUEST_URI` is the path and query
+  percent-decoded once, the path of an unparsed target is decoded too, a raw `#`
+  leaves the query whole and sets `URI_PARSE_ERROR`, as a `scheme:rest` target
+  does, and the audit log records `REQUEST_URI_RAW` (`Transaction::process_uri`
+  in `coraza/src/transaction.rs`; pinned by
+  `process_uri_matches_go_on_connect_opaque_and_rejected_targets`). This is a
+  deliberate change of reference with no engine case ID or fixture hash yet.
+
 - Error line match pairs and URI. Go Coraza's `MatchedRule.ErrorLog` appends a
   `[msg_match_N ...] [data_match_N ...]` pair for every match after the first
   that has a message or data (`internal/corazarules/rule_match.go`,

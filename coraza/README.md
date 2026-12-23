@@ -38,7 +38,8 @@ baseline a body the engine could not parse is neither inspected nor blocked:
   (`MULTIPART_STRICT_ERROR`).
 - 200004 and 200005 deny a request whose arguments or cookies were dropped at
   `SecArgumentsLimit` (`ARGUMENTS_LIMIT_REACHED`).
-- 200009 denies a request target that does not parse (`URI_PARSE_ERROR`).
+- 200009 denies a request target that does not parse (`URI_PARSE_ERROR`), one
+  with a raw `#` and a `scheme:rest` one included.
 - 200000, 200001 and 200006 select the XML and JSON body processors, which the
   engine does not pick from the content type on its own.
 
@@ -480,6 +481,23 @@ The rules below describe observable behavior of selectors, variables,
 interruptions, limits and body processors, including where it differs from Go
 Coraza.
 
+- The request target is published as Go Coraza 3.9.0 publishes it.
+  `REQUEST_URI` is the path and query, without scheme and authority,
+  percent-decoded once with `+` kept: `/a%2Fb?x=%2541` reads `/a/b?x=%41`.
+  `REQUEST_FILENAME` and `REQUEST_BASENAME` are decoded the same way, also for
+  a target that does not parse. `REQUEST_URI_RAW`, `REQUEST_LINE` and the audit
+  log keep the target as sent. A CONNECT `host:port` has an empty
+  `REQUEST_FILENAME`, and `host:port/path` reads `/path`. A raw `#` ends the
+  path, and the whole query, `#` included, reaches `QUERY_STRING` and
+  `ARGS_GET`. `URI_PARSE_ERROR` is set for a raw `#`, a `scheme:rest` target, a
+  CONNECT target that names no host and a target Go's `net/url` rejects,
+  several colons in an `http` or `https` host included. A rule that matches
+  text as sent (`%2e%2e`, a scheme or a host) has to read `REQUEST_URI_RAW`;
+  `t:urlDecode` and `t:urlDecodeUni` on `REQUEST_URI` decode a second time; and
+  a rule that allows requests by their `REQUEST_URI` also matches the encoded
+  spelling and the absolute form of that target. A `redirect:` that expands
+  `%{REQUEST_URI}` gets the decoded text too, so `/%2Fhost` becomes `//host`:
+  expand `%{REQUEST_URI_RAW}` there.
 - Argument regex selectors and exceptions do not fold case: the pattern runs as
   written against the folded lookup key, so `ARGS:/^userId$/` matches neither
   `UserId` nor `USERID`. `case_sensitive_args_keys` only selects the argument

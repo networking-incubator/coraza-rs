@@ -43,7 +43,7 @@ use std::{
 
 use body_buffer::BodyBuffer;
 pub use body_buffer::BodyIngestionStats;
-use go_url::{EscapeMode, escape, parse_authority, split_query, split_scheme, unescape, valid_encoded};
+use go_url::{EscapeMode, authority_host, split_scheme, unescape};
 use request_body::{decode_pair, split_urlencoded};
 use variables::BodyProcessor;
 pub use variables::VariableCollection;
@@ -65,7 +65,7 @@ use crate::{
     rules::{RuleGroup, VariableException},
     transformations::text_of,
     types::{AuditEngineStatus, AuditLogPart, AuditLogParts, RuleEngineStatus, RulePhase, RuleSeverity, RuleVariable},
-    utils::{lowercase::lowercases_to, time::LocalTime},
+    utils::{lowercase::lowercases_to, strings::percent_decode_lenient, time::LocalTime},
     waf::ConfigError,
 };
 
@@ -2178,7 +2178,11 @@ impl Transaction {
             request: AuditRequest {
                 method: self.request_method.get().into_owned(),
                 protocol: self.request_protocol.get().into_owned(),
-                uri: self.request_uri.get().into_owned(),
+                // The target as sent, as Go 3.9.0 records it. `set_request_uri` alone leaves it empty.
+                uri: {
+                    let raw = self.computed.request_uri_raw.get();
+                    if raw.is_empty() { self.request_uri.get() } else { raw }.into_owned()
+                },
                 http_version: self.request_protocol.get().into_owned(),
                 length: i32::try_from(request_body.map_or(0, <[u8]>::len)).unwrap_or(i32::MAX),
                 args: self
@@ -2577,11 +2581,13 @@ impl Transaction {
 
     /// Set the request line fields and populate the URI and query variables.
     ///
-    /// This mirrors Go Coraza's `ProcessURI`: the target is parsed as an absolute URI or
-    /// absolute path, URI derivatives come from the parsed form, and a target Go would
-    /// reject still populates `QUERY_STRING` and `ARGS_GET` from a best-effort split.
-    /// The target keeps its exact bytes, as Go's `url` package does, so a target that
-    /// is not valid UTF-8 still yields `REQUEST_FILENAME` and `ARGS_GET`.
+    /// This mirrors Go Coraza 3.9.0's `ProcessURI`. `REQUEST_URI` is the target's path and query, without scheme and
+    /// authority, percent-decoded once with `+` kept; `REQUEST_FILENAME` is that path. `REQUEST_URI_RAW`,
+    /// `REQUEST_LINE` and `QUERY_STRING` keep the bytes as sent. `URI_PARSE_ERROR` is set for a raw `#`, which is
+    /// dropped from the path only, for a `scheme:rest` target and for a target Go's `net/url` rejects; the other
+    /// variables are filled either way. A CONNECT `host:port` stays as sent and has no path; a CONNECT target with a
+    /// path or query is read as `http://` plus the target, as Go's `net/http` reads it. A target that is not valid
+    /// UTF-8 keeps its exact bytes.
     pub fn process_uri(&mut self, uri: impl AsRef<[u8]>, method: &str, protocol: &str) {
         let uri = uri.as_ref();
         let mut request_line =
@@ -2596,30 +2602,22 @@ impl Transaction {
         self.set_request_method(method);
         self.set_request_protocol(protocol);
 
-        // Go removes the anchor before parsing.
-        let target = match uri.iter().position(|&byte| byte == b'#') {
-            Some(hash) => uri.get(..hash).unwrap_or_default(),
-            None => uri,
-        };
-        if let Some(parsed) = parse_request_target(target) {
-            self.set_single(RuleVariable::RequestURI, &parsed.request_uri);
-            self.set_single(RuleVariable::QueryString, &parsed.raw_query);
-            self.set_request_path(&parsed.path);
-            self.add_query_arguments(&parsed.raw_query);
-        } else {
+        let target = RequestTarget::split(uri, method == "CONNECT");
+        if target.parse_error {
             self.set_single(RuleVariable::URIParseError, "1");
-            self.set_single(RuleVariable::RequestURI, target);
-            let (path, query) = match target.iter().position(|&byte| byte == b'?') {
-                Some(question) => (
-                    target.get(..question).unwrap_or_default(),
-                    target.get(question.saturating_add(1)..).unwrap_or_default(),
-                ),
-                None => (target, &b""[..]),
-            };
-            self.set_single(RuleVariable::QueryString, query);
-            self.set_request_path(path);
-            self.add_query_arguments(query);
         }
+        let mut request_uri = percent_decode_lenient(target.path).0;
+        // A CONNECT `host:port` has no path.
+        let path_len = if target.authority_form { 0 } else { request_uri.len() };
+        if let Some(query) = target.query {
+            request_uri.push(b'?');
+            request_uri.extend_from_slice(&percent_decode_lenient(query).0);
+        }
+        self.set_single(RuleVariable::RequestURI, &request_uri);
+        self.set_request_path(request_uri.get(..path_len).unwrap_or_default());
+        let query = target.query.unwrap_or_default();
+        self.set_single(RuleVariable::QueryString, query);
+        self.add_query_arguments(query);
     }
 
     /// Store `REQUEST_FILENAME` and `REQUEST_BASENAME` for a decoded path.
@@ -2863,128 +2861,73 @@ fn trim_cookie(bytes: &[u8]) -> &[u8] {
     bytes.get(start..end).unwrap_or_default()
 }
 
-/// A request target parsed the way Go's `net/url.ParseRequestURI` parses one.
-struct ParsedRequestTarget {
-    /// `REQUEST_URI`, rendered the way Go's `URL.String` renders the parsed URL.
-    request_uri: Vec<u8>,
-    /// `REQUEST_FILENAME`, the decoded path.
-    path: Vec<u8>,
-    /// `QUERY_STRING`, without the leading `?`.
-    raw_query: Vec<u8>,
+/// A request target split as Go Coraza 3.9.0's `ProcessURI` splits it. Nothing is decoded yet.
+struct RequestTarget<'a> {
+    /// The path, without scheme and authority; a CONNECT `host:port` as sent.
+    path: &'a [u8],
+    /// The bytes after the first `?`.
+    query: Option<&'a [u8]>,
+    /// Whether the target is a CONNECT `host:port`.
+    authority_form: bool,
+    /// Whether `URI_PARSE_ERROR` is set.
+    parse_error: bool,
 }
 
-/// Parse an absolute URI or absolute path as Go's `ParseRequestURI` does.
-///
-/// Returns `None` for targets Go rejects, including empty targets, relative paths,
-/// raw control bytes, malformed escapes, malformed ports and invalid IP literals.
-fn parse_request_target(target: &[u8]) -> Option<ParsedRequestTarget> {
-    if target.iter().any(|&byte| byte < 0x20 || byte == 0x7F) {
-        return None;
-    }
-    if target.is_empty() {
-        return None;
-    }
-    if matches!(target, b"*") {
-        return Some(ParsedRequestTarget {
-            request_uri: b"*".to_vec(),
-            path: b"*".to_vec(),
-            raw_query: Vec::new(),
-        });
-    }
-
-    let (scheme, rest) = split_scheme(target)?;
-    let (rest, raw_query, force_query) = split_query(rest);
-
-    if !rest.starts_with(b"/") {
-        // A rootless target after a scheme is opaque; without a scheme it is invalid.
-        if scheme.is_empty() {
-            return None;
-        }
-        let mut request_uri = scheme;
-        request_uri.push(b':');
-        request_uri.extend_from_slice(rest);
-        if force_query || !raw_query.is_empty() {
-            request_uri.push(b'?');
-            request_uri.extend_from_slice(raw_query);
-        }
-        return Some(ParsedRequestTarget {
-            request_uri,
-            path: Vec::new(),
-            raw_query: raw_query.to_vec(),
-        });
-    }
-
-    let (host, userinfo, path_source, omit_host) = if !scheme.is_empty() && rest.starts_with(b"//") {
-        let after_slashes = rest.strip_prefix(b"//").unwrap_or_default();
-        let (authority, path) = match after_slashes.iter().position(|&byte| byte == b'/') {
-            Some(index) => (
-                after_slashes.get(..index).unwrap_or_default(),
-                after_slashes.get(index..).unwrap_or_default(),
-            ),
-            None => (after_slashes, &b""[..]),
+impl<'a> RequestTarget<'a> {
+    /// Split `uri`, cutting scheme and authority off the bytes as sent: an encoded `//` never starts a host.
+    fn split(uri: &'a [u8], connect: bool) -> Self {
+        let (head, query) = match uri.iter().position(|&byte| byte == b'?') {
+            Some(index) => (uri.get(..index).unwrap_or_default(), uri.get(index.saturating_add(1)..)),
+            None => (uri, None),
         };
-        let (userinfo, host) = parse_authority(authority)?;
-        (Some(host), userinfo, path, false)
-    } else if !scheme.is_empty() {
-        (None, None, rest, true)
-    } else {
-        (None, None, rest, false)
+        // A raw `#` is not valid in a target and servers read it differently: end the path there, keep the query.
+        let head = head.split(|&byte| byte == b'#').next().unwrap_or_default();
+        // Go's `net/http` reads a CONNECT target that does not start with `/` as `http://` plus the target.
+        let connect = connect && !head.starts_with(b"/");
+        let authority_form = connect && query.is_none() && !head.contains(&b'/');
+        let (path, accepted) = if authority_form {
+            // Go accepts `""`, `:443` and `@`, which name no host; Go Coraza flags them.
+            let named = |host: Vec<u8>| !host.is_empty() && host.iter().rposition(|&byte| byte == b':') != Some(0);
+            (head, authority_host(b"http", head).is_some_and(named))
+        } else if connect {
+            (path_after_authority(head), authority_host(b"http", head).is_some())
+        } else {
+            let asterisk = head == b"*" && query.is_none();
+            let (path, accepted) = origin_form(head);
+            (path, asterisk || accepted)
+        };
+        let mut bytes = head.iter().chain(query.unwrap_or_default());
+        let control = bytes.any(|&byte| byte < 0x20 || byte == 0x7F);
+        Self {
+            path,
+            query,
+            authority_form,
+            parse_error: control || !accepted || unescape(path, EscapeMode::Path).is_none() || uri.contains(&b'#'),
+        }
+    }
+}
+
+/// The path of a target's bytes before the query, and whether Go reads them as a URL with that path: an absolute
+/// path, or `scheme:` followed by nothing, an absolute path or a valid authority. Anything else after a scheme is an
+/// opaque part, which is the path here.
+fn origin_form(head: &[u8]) -> (&[u8], bool) {
+    let Some((scheme, rest)) = split_scheme(head) else {
+        return (head, false);
     };
-
-    let path = unescape(path_source, EscapeMode::Path)?;
-    let escaped = escape(&path, EscapeMode::Path);
-    let raw_path = (path_source != escaped.as_slice()).then_some(path_source);
-    let request_uri = match raw_path {
-        Some(raw) if valid_encoded(raw) && unescape(raw, EscapeMode::Path).as_deref() == Some(path.as_slice()) => raw,
-        _ => escaped.as_slice(),
-    };
-
-    let mut rendered = Vec::new();
-    if !scheme.is_empty() {
-        rendered.extend_from_slice(&scheme);
-        rendered.push(b':');
+    if scheme.is_empty() {
+        return (head, head.starts_with(b"/"));
     }
-    if scheme.is_empty() && host.is_none() && userinfo.is_none() {
-        rendered.extend_from_slice(request_uri);
-    } else if omit_host {
-        match request_uri.strip_prefix(b"//") {
-            Some(path) => {
-                rendered.extend_from_slice(b"%2F");
-                rendered.extend_from_slice(path);
-            },
-            None => rendered.extend_from_slice(request_uri),
-        }
-    } else {
-        let host_present = host.as_ref().is_some_and(|value| !value.is_empty());
-        if host_present || !request_uri.is_empty() || userinfo.is_some() {
-            rendered.extend_from_slice(b"//");
-        }
-        if let Some((username, password)) = userinfo {
-            rendered.extend_from_slice(&escape(&username, EscapeMode::UserPassword));
-            if let Some(password) = password {
-                rendered.push(b':');
-                rendered.extend_from_slice(&escape(&password, EscapeMode::UserPassword));
-            }
-            rendered.push(b'@');
-        }
-        if let Some(host) = host {
-            rendered.extend_from_slice(&escape(&host, EscapeMode::Host));
-        }
-        if !request_uri.is_empty() && !request_uri.starts_with(b"/") && host_present {
-            rendered.push(b'/');
-        }
-        rendered.extend_from_slice(request_uri);
+    match rest.strip_prefix(b"//") {
+        Some(part) => (path_after_authority(part), authority_host(&scheme, part).is_some()),
+        None if rest.is_empty() => (b"/", true),
+        None => (rest, rest.starts_with(b"/")),
     }
-    if force_query || !raw_query.is_empty() {
-        rendered.push(b'?');
-        rendered.extend_from_slice(raw_query);
-    }
+}
 
-    Some(ParsedRequestTarget {
-        request_uri: rendered,
-        path,
-        raw_query: raw_query.to_vec(),
-    })
+/// The path in `authority/path`, what follows `scheme://`: `/` when there is none.
+fn path_after_authority(part: &[u8]) -> &[u8] {
+    let slash = part.iter().position(|&byte| byte == b'/');
+    slash.and_then(|index| part.get(index..)).unwrap_or(b"/")
 }
 
 impl Drop for Transaction {
@@ -3739,6 +3682,18 @@ Content-Disposition: form-data; name=\"text\"; filename=\"ok.txt\"\r\n\
             files.iter().find(|file| file.name == "ok.txt").map(|file| file.size),
             Some(2)
         );
+    }
+
+    #[test]
+    fn audit_log_records_the_request_target_as_sent() {
+        let mut tx = Transaction::new("audit-target");
+        tx.process_uri("http://h/a%20b c?x=%41", "GET", "HTTP/1.1");
+        assert_eq!(tx.audit_log().transaction.request.uri, "http://h/a%20b c?x=%41");
+
+        // A connector that only sets `REQUEST_URI` still gets it recorded.
+        let mut tx = Transaction::new("audit-target-set");
+        tx.set_request_uri("/set");
+        assert_eq!(tx.audit_log().transaction.request.uri, "/set");
     }
 
     #[test]
@@ -6584,7 +6539,7 @@ v\r\n\
             entry
                 .pointer("/transaction/request/uri")
                 .and_then(serde_json::Value::as_str),
-            Some("/?q=attack")
+            Some("/?q=attack#fragment")
         );
         assert_eq!(
             entry
@@ -6604,7 +6559,7 @@ v\r\n\
         );
         assert_eq!(
             entry.pointer("/messages/0/message").and_then(serde_json::Value::as_str),
-            Some("found attack")
+            Some("found attack#fragment")
         );
         assert_eq!(callback_lines.lock().unwrap().len(), 1);
 
@@ -7729,13 +7684,13 @@ content\r\n\
     }
 
     #[test]
-    fn process_uri_populates_decoded_query_arguments_without_the_fragment() {
+    fn process_uri_populates_decoded_query_arguments_with_a_fragment_in_the_query() {
         let mut tx = Transaction::new("process-uri");
         tx.process_uri("/search?q=hello+world&encoded=%ff#section", "GET", "HTTP/1.1");
 
         assert_eq!(
             tx.get_variable(RuleVariable::RequestURI, None).as_deref(),
-            Some("/search?q=hello+world&encoded=%ff")
+            Some("/search?q=hello+world&encoded=\u{fffd}#section")
         );
         assert_eq!(
             tx.get_variable(RuleVariable::ArgsGet, Some("q")).as_deref(),
@@ -7743,12 +7698,12 @@ content\r\n\
         );
         assert_eq!(
             tx.get_variable(RuleVariable::ArgsGet, Some("encoded")).as_deref(),
-            Some("\u{fffd}")
+            Some("\u{fffd}#section")
         );
         assert_eq!(tx.get_variable(RuleVariable::RemotePort, None), Some(String::new()));
     }
 
-    /// The URI derivatives Go's `ProcessURI` produces for each kind of request target.
+    /// The URI derivatives Go Coraza 3.9.0's `ProcessURI` produces for each kind of request target.
     #[test]
     #[expect(clippy::too_many_lines, reason = "one reviewed row per Go request-target shape")]
     fn process_uri_populates_go_uri_derivatives() {
@@ -7765,16 +7720,16 @@ content\r\n\
         let cases = [
             Case {
                 target: "/search?q=hello+world&encoded=%ff#section",
-                request_uri: "/search?q=hello+world&encoded=%ff",
+                request_uri: "/search?q=hello+world&encoded=\u{fffd}#section",
                 request_uri_raw: "/search?q=hello+world&encoded=%ff#section",
                 filename: "/search",
                 basename: "search",
-                query: "q=hello+world&encoded=%ff",
-                parse_error: "0",
+                query: "q=hello+world&encoded=%ff#section",
+                parse_error: "1",
             },
             Case {
                 target: "/foo%20bar",
-                request_uri: "/foo%20bar",
+                request_uri: "/foo bar",
                 request_uri_raw: "/foo%20bar",
                 filename: "/foo bar",
                 basename: "foo bar",
@@ -7810,7 +7765,7 @@ content\r\n\
             },
             Case {
                 target: "/a%2Fb",
-                request_uri: "/a%2Fb",
+                request_uri: "/a/b",
                 request_uri_raw: "/a%2Fb",
                 filename: "/a/b",
                 basename: "b",
@@ -7819,7 +7774,7 @@ content\r\n\
             },
             Case {
                 target: "/a\\b",
-                request_uri: "/a%5Cb",
+                request_uri: "/a\\b",
                 request_uri_raw: "/a\\b",
                 filename: "/a\\b",
                 basename: "b",
@@ -7828,7 +7783,7 @@ content\r\n\
             },
             Case {
                 target: "/foo bar",
-                request_uri: "/foo%20bar",
+                request_uri: "/foo bar",
                 request_uri_raw: "/foo bar",
                 filename: "/foo bar",
                 basename: "foo bar",
@@ -7837,7 +7792,7 @@ content\r\n\
             },
             Case {
                 target: "/h%C3%A9llo",
-                request_uri: "/h%C3%A9llo",
+                request_uri: "/héllo",
                 request_uri_raw: "/h%C3%A9llo",
                 filename: "/héllo",
                 basename: "héllo",
@@ -7846,7 +7801,7 @@ content\r\n\
             },
             Case {
                 target: "/héllo",
-                request_uri: "/h%C3%A9llo",
+                request_uri: "/héllo",
                 request_uri_raw: "/héllo",
                 filename: "/héllo",
                 basename: "héllo",
@@ -7909,16 +7864,16 @@ content\r\n\
             },
             Case {
                 target: "/foo?bar=baz#qux",
-                request_uri: "/foo?bar=baz",
+                request_uri: "/foo?bar=baz#qux",
                 request_uri_raw: "/foo?bar=baz#qux",
                 filename: "/foo",
                 basename: "foo",
-                query: "bar=baz",
-                parse_error: "0",
+                query: "bar=baz#qux",
+                parse_error: "1",
             },
             Case {
                 target: "http://example.com/path/to/file.html?query=string&other=value",
-                request_uri: "http://example.com/path/to/file.html?query=string&other=value",
+                request_uri: "/path/to/file.html?query=string&other=value",
                 request_uri_raw: "http://example.com/path/to/file.html?query=string&other=value",
                 filename: "/path/to/file.html",
                 basename: "file.html",
@@ -7927,7 +7882,7 @@ content\r\n\
             },
             Case {
                 target: "HTTP://Example.COM/A?b=1",
-                request_uri: "http://Example.COM/A?b=1",
+                request_uri: "/A?b=1",
                 request_uri_raw: "HTTP://Example.COM/A?b=1",
                 filename: "/A",
                 basename: "A",
@@ -7936,16 +7891,16 @@ content\r\n\
             },
             Case {
                 target: "http://example.com",
-                request_uri: "http://example.com",
+                request_uri: "/",
                 request_uri_raw: "http://example.com",
-                filename: "",
-                basename: "",
+                filename: "/",
+                basename: "/",
                 query: "",
                 parse_error: "0",
             },
             Case {
                 target: "http://example.com/",
-                request_uri: "http://example.com/",
+                request_uri: "/",
                 request_uri_raw: "http://example.com/",
                 filename: "/",
                 basename: "/",
@@ -7954,7 +7909,7 @@ content\r\n\
             },
             Case {
                 target: "http://user:pass@example.com/a",
-                request_uri: "http://user:pass@example.com/a",
+                request_uri: "/a",
                 request_uri_raw: "http://user:pass@example.com/a",
                 filename: "/a",
                 basename: "a",
@@ -7963,7 +7918,7 @@ content\r\n\
             },
             Case {
                 target: "http://user:pa%73s@example.com/a",
-                request_uri: "http://user:pass@example.com/a",
+                request_uri: "/a",
                 request_uri_raw: "http://user:pa%73s@example.com/a",
                 filename: "/a",
                 basename: "a",
@@ -7972,7 +7927,7 @@ content\r\n\
             },
             Case {
                 target: "http://user:p%40ss@example.com/a",
-                request_uri: "http://user:p%40ss@example.com/a",
+                request_uri: "/a",
                 request_uri_raw: "http://user:p%40ss@example.com/a",
                 filename: "/a",
                 basename: "a",
@@ -7981,16 +7936,16 @@ content\r\n\
             },
             Case {
                 target: "http://example.com:bad/path?q=1",
-                request_uri: "http://example.com:bad/path?q=1",
+                request_uri: "/path?q=1",
                 request_uri_raw: "http://example.com:bad/path?q=1",
-                filename: "http://example.com:bad/path",
+                filename: "/path",
                 basename: "path",
                 query: "q=1",
                 parse_error: "1",
             },
             Case {
                 target: "http://example.com:8080/path",
-                request_uri: "http://example.com:8080/path",
+                request_uri: "/path",
                 request_uri_raw: "http://example.com:8080/path",
                 filename: "/path",
                 basename: "path",
@@ -7999,7 +7954,7 @@ content\r\n\
             },
             Case {
                 target: "http://[::1]:8080/a?b=1",
-                request_uri: "http://[::1]:8080/a?b=1",
+                request_uri: "/a?b=1",
                 request_uri_raw: "http://[::1]:8080/a?b=1",
                 filename: "/a",
                 basename: "a",
@@ -8008,16 +7963,16 @@ content\r\n\
             },
             Case {
                 target: "http://[1.2.3.4]/a",
-                request_uri: "http://[1.2.3.4]/a",
+                request_uri: "/a",
                 request_uri_raw: "http://[1.2.3.4]/a",
-                filename: "http://[1.2.3.4]/a",
+                filename: "/a",
                 basename: "a",
                 query: "",
                 parse_error: "1",
             },
             Case {
                 target: "http://[fe80::1%25eth0]/a",
-                request_uri: "http://[fe80::1%25eth0]/a",
+                request_uri: "/a",
                 request_uri_raw: "http://[fe80::1%25eth0]/a",
                 filename: "/a",
                 basename: "a",
@@ -8026,9 +7981,9 @@ content\r\n\
             },
             Case {
                 target: "http://[::1/a",
-                request_uri: "http://[::1/a",
+                request_uri: "/a",
                 request_uri_raw: "http://[::1/a",
-                filename: "http://[::1/a",
+                filename: "/a",
                 basename: "a",
                 query: "",
                 parse_error: "1",
@@ -8037,36 +7992,36 @@ content\r\n\
             // after it that is not `:digits`, and an empty zone.
             Case {
                 target: "http://[]/a",
-                request_uri: "http://[]/a",
+                request_uri: "/a",
                 request_uri_raw: "http://[]/a",
-                filename: "http://[]/a",
+                filename: "/a",
                 basename: "a",
                 query: "",
                 parse_error: "1",
             },
             Case {
                 target: "http://[::1]x/a",
-                request_uri: "http://[::1]x/a",
+                request_uri: "/a",
                 request_uri_raw: "http://[::1]x/a",
-                filename: "http://[::1]x/a",
+                filename: "/a",
                 basename: "a",
                 query: "",
                 parse_error: "1",
             },
             Case {
                 target: "http://[fe80::1%25]/a",
-                request_uri: "http://[fe80::1%25]/a",
+                request_uri: "/a",
                 request_uri_raw: "http://[fe80::1%25]/a",
-                filename: "http://[fe80::1%25]/a",
+                filename: "/a",
                 basename: "a",
                 query: "",
                 parse_error: "1",
             },
             Case {
                 target: "http://[fe80::1%eth0]/a",
-                request_uri: "http://[fe80::1%eth0]/a",
+                request_uri: "/a",
                 request_uri_raw: "http://[fe80::1%eth0]/a",
-                filename: "http://[fe80::1%eth0]/a",
+                filename: "/a",
                 basename: "a",
                 query: "",
                 parse_error: "1",
@@ -8074,25 +8029,25 @@ content\r\n\
             // Go's parseAuthority rejects a userinfo containing a space or `[`.
             Case {
                 target: "http://us er@example.com/a",
-                request_uri: "http://us er@example.com/a",
+                request_uri: "/a",
                 request_uri_raw: "http://us er@example.com/a",
-                filename: "http://us er@example.com/a",
+                filename: "/a",
                 basename: "a",
                 query: "",
                 parse_error: "1",
             },
             Case {
                 target: "http://u[ser@example.com/a",
-                request_uri: "http://u[ser@example.com/a",
+                request_uri: "/a",
                 request_uri_raw: "http://u[ser@example.com/a",
-                filename: "http://u[ser@example.com/a",
+                filename: "/a",
                 basename: "a",
                 query: "",
                 parse_error: "1",
             },
             Case {
                 target: "http:/foo",
-                request_uri: "http:/foo",
+                request_uri: "/foo",
                 request_uri_raw: "http:/foo",
                 filename: "/foo",
                 basename: "foo",
@@ -8101,12 +8056,12 @@ content\r\n\
             },
             Case {
                 target: "mailto:user@example.com",
-                request_uri: "mailto:user@example.com",
+                request_uri: "user@example.com",
                 request_uri_raw: "mailto:user@example.com",
-                filename: "",
-                basename: "",
+                filename: "user@example.com",
+                basename: "user@example.com",
                 query: "",
-                parse_error: "0",
+                parse_error: "1",
             },
             Case {
                 target: "/foo?",
@@ -8128,18 +8083,18 @@ content\r\n\
             },
             Case {
                 target: "http://exa mple.com/a",
-                request_uri: "http://exa mple.com/a",
+                request_uri: "/a",
                 request_uri_raw: "http://exa mple.com/a",
-                filename: "http://exa mple.com/a",
+                filename: "/a",
                 basename: "a",
                 query: "",
                 parse_error: "1",
             },
             Case {
                 target: "http://a:b:c/d",
-                request_uri: "http://a:b:c/d",
+                request_uri: "/d",
                 request_uri_raw: "http://a:b:c/d",
-                filename: "http://a:b:c/d",
+                filename: "/d",
                 basename: "d",
                 query: "",
                 parse_error: "1",
@@ -8153,50 +8108,48 @@ content\r\n\
                 query: "",
                 parse_error: "0",
             },
-            // The pinned Coraza module declares Go 1.25, where net/url keeps splitting
-            // the port at the last colon even for http(s) hosts with several colons.
+            // Go 1.26, which Go Coraza 3.9.0 requires, rejects several colons in an http(s) host.
             Case {
                 target: "https://127.0:.0.1:80/a/./b?a=?b#",
-                request_uri: "https://127.0:.0.1:80/a/./b?a=?b",
+                request_uri: "/a/./b?a=?b#",
                 request_uri_raw: "https://127.0:.0.1:80/a/./b?a=?b#",
                 filename: "/a/./b",
                 basename: "b",
-                query: "a=?b",
-                parse_error: "0",
+                query: "a=?b#",
+                parse_error: "1",
             },
             Case {
                 target: "HTTP://K::1/é?=x#?a=b",
-                request_uri: "http://K::1/%C3%A9?=x",
+                request_uri: "/é?=x#?a=b",
                 request_uri_raw: "HTTP://K::1/é?=x#?a=b",
                 filename: "/é",
                 basename: "é",
-                query: "=x",
-                parse_error: "0",
+                query: "=x#?a=b",
+                parse_error: "1",
             },
             Case {
                 target: "http://a:b:/a\\b?a=b;c=d#f",
-                request_uri: "http://a:b:/a%5Cb?a=b;c=d",
+                request_uri: "/a\\b?a=b;c=d#f",
                 request_uri_raw: "http://a:b:/a\\b?a=b;c=d#f",
                 filename: "/a\\b",
                 basename: "b",
-                query: "a=b;c=d",
-                parse_error: "0",
+                query: "a=b;c=d#f",
+                parse_error: "1",
             },
             Case {
                 target: "https://a:b:/#",
-                request_uri: "https://a:b:/",
+                request_uri: "/",
                 request_uri_raw: "https://a:b:/#",
                 filename: "/",
                 basename: "/",
                 query: "",
-                parse_error: "0",
+                parse_error: "1",
             },
-            // A non-numeric segment after the last colon is still an invalid port.
             Case {
                 target: "http://a:b:bad/x",
-                request_uri: "http://a:b:bad/x",
+                request_uri: "/x",
                 request_uri_raw: "http://a:b:bad/x",
-                filename: "http://a:b:bad/x",
+                filename: "/x",
                 basename: "x",
                 query: "",
                 parse_error: "1",
@@ -8252,6 +8205,66 @@ content\r\n\
         }
     }
 
+    /// Request targets from Go Coraza 3.9.0's tests and the edges of its rules, with its values.
+    #[test]
+    fn process_uri_matches_go_on_connect_opaque_and_rejected_targets() {
+        // Method, target, `REQUEST_URI`, `REQUEST_FILENAME`, `URI_PARSE_ERROR`.
+        for (method, target, request_uri, filename, parse_error) in [
+            // Go's `TestProcessURIOpaqueAndEmptyPath`.
+            (
+                "GET",
+                "x:http://shop.example/.git/c%6fnfig?a=b",
+                "http://shop.example/.git/config?a=b",
+                "http://shop.example/.git/config",
+                "1",
+            ),
+            ("GET", "x:.git/config", ".git/config", ".git/config", "1"),
+            ("GET", "x:a%41%zz", "aA%zz", "aA%zz", "1"),
+            ("connect", "x:.git/config", ".git/config", ".git/config", "1"),
+            ("CONNECT", "127.0.0.1:443", "127.0.0.1:443", "", "0"),
+            ("CONNECT", "a b:443", "a b:443", "", "1"),
+            ("CONNECT", "", "", "", "1"),
+            ("CONNECT", ":", ":", "", "1"),
+            ("CONNECT", "@", "@", "", "1"),
+            ("CONNECT", "shop.example:443?x=1", "/?x=1", "/", "0"),
+            ("CONNECT", "shop.example:443/admin?x=1", "/admin?x=1", "/admin", "0"),
+            ("GET", "http:", "/", "/", "0"),
+            ("GET", "http://example.com?bar=baz", "/?bar=baz", "/", "0"),
+            ("GET", "x:?bar=baz", "/?bar=baz", "/", "0"),
+            // Go's `TestProcessURIRequestURIHasNoSchemeOrHost`.
+            ("GET", "https://user:pw@example.com:8443/a?x=1", "/a?x=1", "/a", "0"),
+            ("GET", "http:/admin?x=1", "/admin?x=1", "/admin", "0"),
+            ("GET", "http://u%2Fx@example.com/p?y=%41", "/p?y=A", "/p", "0"),
+            ("GET", "http://example.com/a\0b?x=1", "/a\0b?x=1", "/a\0b", "1"),
+            // Decoded once with `+` kept, also where Go rejects the target; a raw `#` ends the path only.
+            ("GET", "/f%41+b?q=a+b", "/fA+b?q=a+b", "/fA+b", "0"),
+            ("GET", "/%2541", "/%41", "/%41", "0"),
+            ("GET", "/%2F%2Fevil/x", "///evil/x", "///evil/x", "0"),
+            ("GET", "/a%2e%2e/%zz?q=%3C", "/a../%zz?q=<", "/a../%zz", "1"),
+            ("GET", "/a#b?c=1", "/a?c=1", "/a", "1"),
+            ("GET", "/a?b#c", "/a?b#c", "/a", "1"),
+            ("GET", "*?a=1", "*?a=1", "*", "1"),
+            ("CONNECT", "/rpc?x=1", "/rpc?x=1", "/rpc", "0"),
+            ("CONNECT", "h#/p", "h", "", "1"),
+            // Only `http` and `https` hosts are held to one colon.
+            ("GET", "ftp://a:b:/d", "/d", "/d", "0"),
+        ] {
+            let mut tx = Transaction::new("uri-targets");
+            tx.process_uri(target, method, "HTTP/1.1");
+            let value = |variable| tx.get_variable(variable, None).unwrap_or_default();
+            let derived = (
+                value(RuleVariable::RequestURI),
+                value(RuleVariable::RequestFilename),
+                value(RuleVariable::URIParseError),
+            );
+            assert_eq!(
+                derived,
+                (request_uri.to_owned(), filename.to_owned(), parse_error.to_owned()),
+                "{method} {target:?}"
+            );
+        }
+    }
+
     #[test]
     fn process_uri_recovers_query_arguments_and_byte_values() {
         let mut tx = Transaction::new("uri-recovery");
@@ -8296,14 +8309,12 @@ content\r\n\
 
     #[test]
     fn process_uri_keeps_non_utf8_target_bytes() {
-        // Go Coraza v3.8.1, which passes the target to `url.ParseRequestURI` as a
-        // byte string, reports `/a%FFb?%ff=x&%fe=y` as REQUEST_URI, `/a\xffb`
-        // as REQUEST_FILENAME and the two decoded `\xff`/`\xfe` ARGS_GET keys.
+        // Go Coraza 3.9.0 reports the same bytes, none of them checked as UTF-8.
         let mut tx = Transaction::new("uri-non-utf8");
         tx.process_uri(b"/a\xffb?%ff=x&%fe=y", "GET", "HTTP/1.1");
 
         assert_eq!(tx.computed.uri_parse_error.get_bytes(), b"0");
-        assert_eq!(tx.request_uri.get_bytes(), b"/a%FFb?%ff=x&%fe=y");
+        assert_eq!(tx.request_uri.get_bytes(), b"/a\xffb?\xff=x&\xfe=y");
         assert_eq!(tx.computed.request_uri_raw.get_bytes(), b"/a\xffb?%ff=x&%fe=y");
         assert_eq!(tx.computed.query_string.get_bytes(), b"%ff=x&%fe=y");
         assert_eq!(tx.computed.request_filename.get_bytes(), b"/a\xffb");
@@ -8316,13 +8327,12 @@ content\r\n\
     #[test]
     fn process_uri_accepts_non_utf8_ipv6_zone_bytes_like_go() {
         // Go's parseHost unescapes the zone without a UTF-8 requirement, and
-        // netip.ParseAddr only rejects an empty zone; URL.String then escapes the
-        // raw byte. The pinned oracle accepted this target.
+        // netip.ParseAddr only rejects an empty zone. The pinned oracle accepted this target.
         let mut tx = Transaction::new("uri-zone-bytes");
         tx.process_uri(b"http://[fe80::1%25a\x87b]/a", "GET", "HTTP/1.1");
 
         assert_eq!(tx.computed.uri_parse_error.get_bytes(), b"0");
-        assert_eq!(tx.request_uri.get_bytes(), b"http://[fe80::1%25a%87b]/a");
+        assert_eq!(tx.request_uri.get_bytes(), b"/a");
         assert_eq!(tx.computed.request_filename.get_bytes(), b"/a");
     }
 

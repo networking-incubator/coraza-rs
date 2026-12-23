@@ -240,7 +240,7 @@ could not parse is neither inspected nor blocked.
 | 200002 | Denies with 400 when the request body processor fails (`REQBODY_ERROR`). |
 | 200003 | Denies with 400 when a multipart body fails strict validation (`MULTIPART_STRICT_ERROR`). |
 | 200004, 200005 | Deny with 400 when arguments or cookies were dropped at `SecArgumentsLimit` (`ARGUMENTS_LIMIT_REACHED`); cookies are dropped in phase 1, so rule 200004 answers for them. |
-| 200009 | Denies with 400 when the request target does not parse (`URI_PARSE_ERROR`). |
+| 200009 | Denies with 400 when the request target does not parse, holds a raw `#` or is `scheme:rest` (`URI_PARSE_ERROR`). |
 
 The file has a single source, the engine copy
 [`coraza/coraza.conf-recommended`](../coraza/coraza.conf-recommended), which
