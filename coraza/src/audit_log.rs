@@ -196,7 +196,7 @@ pub struct AuditRequest {
     pub method: String,
     /// `REQUEST_PROTOCOL`, e.g. `HTTP/1.1`.
     pub protocol: String,
-    /// `REQUEST_URI`.
+    /// `REQUEST_URI_RAW`, the target as sent.
     pub uri: String,
     /// `REQUEST_PROTOCOL`, e.g. `HTTP/1.1`.
     pub http_version: String,

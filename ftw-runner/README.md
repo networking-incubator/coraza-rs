@@ -152,14 +152,14 @@ CRS tests that expect Apache's answers fail against this runner, which applies
 no overrides; see
 [Why these failures are expected](testdata/crs/README.md#why-these-failures-are-expected).
 
-Go Coraza's middleware hands the WAF `req.URL.String()`, not the bytes on the
-wire, so the server renders the target the same way before `ProcessURI`: `<`,
-`>`, `"`, `#` and non-ASCII bytes in the path are percent-escaped, a valid
-`RawPath` is preserved, the query stays as sent, and an absolute-form or
-`CONNECT` authority becomes the request's `Host`/`SERVER_NAME`. Absolute-form and
-opaque targets such as `http:///x`, `http:/x`, `h:1/x` and `a:b?c=d` reach the
-WAF the same way: only an origin-form target is forwarded to hyper, so hyper's
-URI parser cannot answer 400 before the WAF runs. It sets
+The server passes `ProcessURI` the target as sent, but for a raw `#` in a path,
+which becomes `%23` as in Go Coraza 3.9.0's middleware. Go also normalizes the
+scheme and authority of an absolute target, so `REQUEST_URI_RAW` and
+`REQUEST_LINE` can differ there. An absolute-form or
+`CONNECT` authority becomes the request's `Host`/`SERVER_NAME`. hyper always
+sees the target `/`, so its URI parser cannot answer 400 before the WAF runs on
+a target Go's server takes, such as `/x<y>`, `http:/x`, `h:1/x` or `a:b?c=d`.
+It sets
 `REMOTE_ADDR`, `REMOTE_PORT`, `SERVER_ADDR` and `SERVER_PORT` from the connection
 before the URI. Each connection serves one request, so the capture of the raw
 request head is per connection.

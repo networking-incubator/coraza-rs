@@ -33,6 +33,7 @@ use super::{
 use crate::{
     body_processors::budget::{self, MemoryBudget},
     collection::{ALLOCATION_OVERHEAD_BYTES, allocation_bytes},
+    utils::strings::percent_decode_lenient,
 };
 
 /// What a parse asks before it copies a header block: whether the host's memory budget has room for it.
@@ -1272,34 +1273,6 @@ fn has_filename_continuation(params: &[HeaderParam]) -> bool {
         key.strip_prefix(b"filename*")
             .is_some_and(|digits| !digits.is_empty() && digits.iter().all(u8::is_ascii_digit))
     })
-}
-
-/// `value` with its `%XX` escapes decoded, and whether it held an invalid one, which is
-/// kept as written.
-fn percent_decode_lenient(value: &[u8]) -> (Vec<u8>, bool) {
-    let mut decoded = Vec::with_capacity(value.len());
-    let mut invalid = false;
-    let mut i = 0;
-    while let Some(&byte) = value.get(i) {
-        let escaped = (byte == b'%')
-            .then(|| {
-                i.checked_add(1)
-                    .and_then(|start| value.get(start..start.checked_add(2)?))
-            })
-            .flatten()
-            // Only ASCII hex digits, as Go's `fromHex` accepts: `u8::from_str_radix`
-            // would also take the leading `+` of `%+1`.
-            .and_then(crate::utils::strings::x2c);
-        if let Some(escaped) = escaped {
-            decoded.push(escaped);
-            i += 3;
-        } else {
-            invalid |= byte == b'%';
-            decoded.push(byte);
-            i += 1;
-        }
-    }
-    (decoded, invalid)
 }
 
 /// One `name=value` parameter of a header.

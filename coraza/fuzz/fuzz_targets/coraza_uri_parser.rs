@@ -22,11 +22,12 @@ fuzz_target!(|data: &[u8]| {
 
     let mut tx = Transaction::new("uri-fuzz");
 
-    let (method, protocol) = match mode % 5 {
+    let (method, protocol) = match mode % 6 {
         0 => ("GET", "HTTP/1.1"),
         1 => ("POST", "HTTP/1.1"),
         2 => ("OPTIONS", "HTTP/1.1"),
         3 => ("PROPFIND", "HTTP/1.1"),
+        4 => ("CONNECT", "HTTP/1.1"),
         _ => ("GET", "HTTP/2.0"),
     };
     tx.process_uri(target, method, protocol);

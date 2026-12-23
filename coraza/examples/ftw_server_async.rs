@@ -26,8 +26,8 @@
 //! - Loads CRS rules via SecLang parser
 //! - Reads the raw request line itself and parses the header block with httparse, so the targets Go's server accepts
 //!   reach the WAF, validates the head as Go's server does, and answers 400/501/505 before any handler where Go does
-//! - Renders the target with Go's `url.ParseRequestURI(...).String()`, the form Go Coraza's middleware passes to
-//!   `ProcessURI`, instead of the raw request bytes
+//! - Passes `ProcessURI` the target as sent, but for a raw `#` in a path, close to Go Coraza 3.9.0's middleware (see
+//!   `read_target`)
 //! - Sets the connection variables and processes HTTP requests through the WAF (async)
 //! - Writes Go Coraza's error log line for every matched rule with `log` and every engine stop, as its CRS test harness
 //!   does, and answers `/reflect` as CRS's albedo test backend
@@ -57,6 +57,7 @@ use std::{
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use coraza::{config::WafConfig, seclang::Parser, types::RuleEngineStatus, waf::Waf};
+use go_url::{EscapeMode, authority_host, split_scheme, unescape};
 use http_body_util::{BodyExt as _, Full};
 use hyper::{
     Request, Response, StatusCode,
@@ -248,7 +249,7 @@ const MAX_HEAD_BYTES: usize = 64 * 1024;
 /// The request line and headers as the client sent them.
 ///
 /// Hyper's `Uri` rejects request targets Go's server accepts (`<`, `>`, `"` and other bytes
-/// outside RFC 3986), so the raw line is parsed here and only a form hyper accepts is forwarded.
+/// outside RFC 3986), so the raw line is parsed here and hyper gets the target `/`.
 #[derive(Debug)]
 struct RequestHead {
     /// Request method, as sent.
@@ -259,9 +260,8 @@ struct RequestHead {
     protocol: String,
     /// What Go's server answers before running any handler.
     verdict: Verdict,
-    /// Go's rendering of the target, `url.ParseRequestURI(target).String()`, which its
-    /// middleware passes to `ProcessURI`.
-    rendered: Vec<u8>,
+    /// The target as Go Coraza's middleware passes it to `ProcessURI` ([`read_target`]).
+    uri: Vec<u8>,
     /// The decoded path, as Go's handler reads it from `req.URL.Path`.
     path: Vec<u8>,
     /// `req.Host`: the target's authority when it has one, else the `Host` header.
@@ -300,8 +300,8 @@ impl RequestHead {
     /// The request line is split from its raw bytes because httparse only exposes a target that
     /// is valid UTF-8; its header parser validates the header block. Returns `None` for a head
     /// hyper would reject: a malformed request line, method, version or headers. The forwarded
-    /// head is always rebuilt with CRLF line endings, an HTTP/1.x request line and an
-    /// origin-form target, so hyper answers 400 instead of stalling on the bare-LF heads Go
+    /// head is always rebuilt with CRLF line endings, an HTTP/1.x request line and the
+    /// target `/`, so hyper answers 400 instead of stalling on the bare-LF heads Go
     /// accepts, an unsupported version still reaches the handler, which answers 505, and a
     /// target hyper would reject cannot preempt the WAF.
     #[expect(
@@ -339,26 +339,9 @@ impl RequestHead {
             return (None, forwarded_head(b"GET / HTTP/1.1", header_lines));
         }
 
-        // Go renders the target through `net/url` before its middleware sees it.
-        let target_rendering = go_url::render_target(method, target);
-        // The handler reads only the captured head, so hyper gets an origin-form target it
-        // accepts: an absolute, authority-form or opaque target Go serves is forwarded as
-        // `/`, and cannot be rejected by hyper's URI parser before the WAF runs.
-        let forwarded_target = target_rendering
-            .as_ref()
-            .map(|rendering| rendering.rendered.as_slice())
-            .filter(|rendered| rendered.starts_with(b"/") && is_forwardable_target(rendered))
-            .unwrap_or(b"/");
-        let mut forwarded_line = Vec::with_capacity(
-            method
-                .len()
-                .saturating_add(forwarded_target.len())
-                .saturating_add(b" HTTP/1.1".len()),
-        );
-        forwarded_line.extend_from_slice(method);
-        forwarded_line.push(b' ');
-        forwarded_line.extend_from_slice(forwarded_target);
-        forwarded_line.push(b' ');
+        // The handler reads only the captured head, so hyper gets `/`: it rejects targets Go's server takes, and must
+        // not answer before the WAF runs.
+        let mut forwarded_line = [method, b" / "].concat();
         // hyper only understands HTTP/1.x.
         forwarded_line.extend_from_slice(if matches!(version, b"HTTP/1.0" | b"HTTP/1.1") {
             version
@@ -411,20 +394,19 @@ impl RequestHead {
             .filter(|(name, _)| name.eq_ignore_ascii_case("host"))
             .map(|(_, value)| value.as_slice())
             .collect();
-        let target_valid = target_rendering.is_some();
+        let request_target = read_target(method, target);
+        let target_valid = request_target.is_some();
+        let RequestTarget {
+            uri,
+            path,
+            host: authority,
+        } = request_target.unwrap_or_default();
         let method = String::from_utf8_lossy(method).into_owned();
         // Go uses the target's authority as `req.Host` and falls back to the header when that
         // authority is empty (`net/http/request.go:1158-1163`).
-        let host = target_rendering
-            .as_ref()
-            .and_then(|rendering| rendering.host.as_deref())
+        let host = authority
             .filter(|host| !host.is_empty())
-            .map(<[u8]>::to_vec)
             .or_else(|| hosts.first().map(|host| (*host).to_vec()));
-        let path = target_rendering
-            .as_ref()
-            .map_or_else(Vec::new, |rendering| rendering.path.clone());
-        let rendered = target_rendering.map_or_else(Vec::new, |rendering| rendering.rendered);
 
         // Go's `isH2Upgrade` accepts the HTTP/2 preface only with no headers at all; the
         // HTTP/1 server then skips its missing-Host check for it
@@ -458,7 +440,7 @@ impl RequestHead {
                 target: target.to_vec(),
                 protocol: String::from_utf8_lossy(version).into_owned(),
                 verdict,
-                rendered,
+                uri,
                 path,
                 host,
                 headers,
@@ -618,187 +600,58 @@ fn trim_ascii_whitespace(bytes: &[u8]) -> &[u8] {
 
 // The engine's own `net/url` helpers; the engine keeps them private, so the example includes the file.
 #[path = "../src/transaction/go_url.rs"]
-mod go_url_helpers;
+mod go_url;
 
-/// Go's `net/url` rendering of a request target.
-///
-/// Go Coraza's middleware passes `req.URL.String()` to `ProcessURI`, so the target the WAF sees is the
-/// escaped, re-rendered URL rather than the bytes on the wire (`http/middleware.go:48`, v3.8.1). The
-/// parsing and escaping come from the engine's `go_url_helpers` above; this module adds the host and
-/// the CONNECT form the example needs.
-mod go_url {
-    use super::go_url_helpers::{
-        EscapeMode, escape, parse_authority, split_query, split_scheme, unescape, valid_encoded,
-    };
-
-    /// Go's rendering of one target: `url.ParseRequestURI(target).String()`.
-    pub(super) struct RequestTarget {
-        /// The escaped target.
-        pub(super) rendered: Vec<u8>,
-        /// The decoded path, as Go's handler reads it from `req.URL.Path`.
-        pub(super) path: Vec<u8>,
-        /// The authority's host for absolute-form targets, as `req.URL.Host`.
-        pub(super) host: Option<Vec<u8>>,
-    }
-
-    /// Parse and render a request target as Go's server does before its handler runs.
-    ///
-    /// Returns `None` for the targets `url.ParseRequestURI` rejects, which Go answers with
-    /// 400 (`net/http/request.go:1141-1147`, `net/url/url.go:432-620`, go1.27).
-    #[expect(
-        clippy::too_many_lines,
-        reason = "The steps follow Go's `net/url` parse and `URL.String` in order."
-    )]
-    pub(super) fn render_target(method: &[u8], target: &[u8]) -> Option<RequestTarget> {
-        if target.is_empty() || target.iter().any(|&byte| byte < 0x20 || byte == 0x7F) {
-            return None;
-        }
-
-        // Go reads a CONNECT target as authority-form by prefixing `http://`, then strips
-        // the scheme back off.
-        let mut prefixed = Vec::new();
-        let authority_form = method == b"CONNECT" && !target.starts_with(b"/");
-        // `ParseRequestURI` treats `*` as the asterisk-form path, unless CONNECT made the
-        // target part of an authority.
-        if target == b"*" && !authority_form {
-            return Some(RequestTarget {
-                rendered: b"*".to_vec(),
-                path: b"*".to_vec(),
-                host: None,
-            });
-        }
-        let raw = if authority_form {
-            prefixed.extend_from_slice(b"http://");
-            prefixed.extend_from_slice(target);
-            prefixed.as_slice()
-        } else {
-            target
-        };
-
-        let (scheme, rest) = split_scheme(raw)?;
-        let (rest, raw_query, force_query) = split_query(rest);
-        if !rest.starts_with(b"/") {
-            if scheme.is_empty() {
-                // `ParseRequestURI` only accepts absolute URIs or absolute paths.
-                return None;
-            }
-            // A rootless path after a scheme is opaque.
-            let mut rendered = scheme;
-            rendered.push(b':');
-            rendered.extend_from_slice(rest);
-            if force_query || !raw_query.is_empty() {
-                rendered.push(b'?');
-                rendered.extend_from_slice(raw_query);
-            }
-            return Some(RequestTarget {
-                rendered,
-                path: Vec::new(),
-                host: None,
-            });
-        }
-
-        let (host, userinfo, path_source, omit_host) = if !scheme.is_empty() && rest.starts_with(b"//") {
-            let after_slashes = rest.strip_prefix(b"//").unwrap_or_default();
-            let (authority, path) = match after_slashes.iter().position(|&byte| byte == b'/') {
-                Some(index) => (
-                    after_slashes.get(..index).unwrap_or_default(),
-                    after_slashes.get(index..).unwrap_or_default(),
-                ),
-                None => (after_slashes, &b""[..]),
-            };
-            let (userinfo, host) = parse_authority(authority)?;
-            (Some(host), userinfo, path, false)
-        } else if scheme.is_empty() {
-            (None, None, rest, false)
-        } else {
-            (None, None, rest, true)
-        };
-        let scheme = if authority_form { Vec::new() } else { scheme };
-
-        let path = unescape(path_source, EscapeMode::Path)?;
-        // `setPath` keeps the raw path only when Go's default encoding of it differs and the
-        // raw form is already valid, and `EscapedPath` then returns it unchanged.
-        let escaped_path = if valid_encoded(path_source) {
-            path_source.to_vec()
-        } else {
-            escape(&path, EscapeMode::Path)
-        };
-
-        let mut rendered = Vec::new();
-        if !scheme.is_empty() {
-            rendered.extend_from_slice(&scheme);
-            rendered.push(b':');
-        }
-        if scheme.is_empty() && host.is_none() && userinfo.is_none() {
-            rendered.extend_from_slice(&escaped_path);
-        } else if omit_host {
-            match escaped_path.strip_prefix(b"//") {
-                Some(path) => {
-                    // Escape the first slash so re-parsing does not read an authority.
-                    rendered.extend_from_slice(b"%2F");
-                    rendered.extend_from_slice(path);
-                },
-                None => rendered.extend_from_slice(&escaped_path),
-            }
-        } else {
-            let host_present = host.as_ref().is_some_and(|host| !host.is_empty());
-            if host_present || !escaped_path.is_empty() || userinfo.is_some() {
-                rendered.extend_from_slice(b"//");
-            }
-            if let Some((username, password)) = &userinfo {
-                rendered.extend_from_slice(&escape(username, EscapeMode::UserPassword));
-                if let Some(password) = password {
-                    rendered.push(b':');
-                    rendered.extend_from_slice(&escape(password, EscapeMode::UserPassword));
-                }
-                rendered.push(b'@');
-            }
-            if let Some(host) = &host {
-                rendered.extend_from_slice(&escape(host, EscapeMode::Host));
-            }
-            if !escaped_path.is_empty() && !escaped_path.starts_with(b"/") && host_present {
-                rendered.push(b'/');
-            }
-            rendered.extend_from_slice(&escaped_path);
-        }
-        if force_query || !raw_query.is_empty() {
-            rendered.push(b'?');
-            rendered.extend_from_slice(raw_query);
-        }
-
-        Some(RequestTarget { rendered, path, host })
-    }
+/// What the example reads from a target Go's server accepts.
+#[derive(Default)]
+struct RequestTarget {
+    /// The target as Go Coraza's middleware passes it to `ProcessURI`.
+    uri: Vec<u8>,
+    /// The decoded path, `req.URL.Path`.
+    path: Vec<u8>,
+    /// The authority's host, `req.URL.Host`.
+    host: Option<Vec<u8>>,
 }
 
-/// Whether hyper's URI parser accepts every byte of an origin-form request target.
-fn is_forwardable_target(target: &[u8]) -> bool {
-    target.iter().all(|&byte| {
-        byte.is_ascii_alphanumeric()
-            || matches!(
-                byte,
-                b'-' | b'.'
-                    | b'_'
-                    | b'~'
-                    | b':'
-                    | b'/'
-                    | b'?'
-                    | b'['
-                    | b']'
-                    | b'@'
-                    | b'!'
-                    | b'$'
-                    | b'&'
-                    | b'\''
-                    | b'('
-                    | b')'
-                    | b'*'
-                    | b'+'
-                    | b','
-                    | b';'
-                    | b'='
-                    | b'%'
-            )
-    })
+/// Read a target as Go's server does, or `None` when `url.ParseRequestURI` rejects it, which Go answers with 400.
+///
+/// Go Coraza's middleware passes on what the client sent, except that it escapes a raw `#` in a path as `%23`
+/// (`requestURI` in `http/middleware.go`, v3.9.0). It also lowercases the scheme, re-escapes the authority and drops an
+/// empty one; the example keeps those bytes as sent. So `REQUEST_URI_RAW` and `REQUEST_LINE` can differ from Go for an
+/// absolute target, and a raw non-ASCII byte in an IPv6 zone is not flagged.
+fn read_target(method: &[u8], target: &[u8]) -> Option<RequestTarget> {
+    if target.is_empty() || target.iter().any(|&byte| byte < 0x20 || byte == 0x7F) {
+        return None;
+    }
+    let question = target.iter().position(|&byte| byte == b'?').unwrap_or(target.len());
+    let (head, query) = target.split_at_checked(question)?;
+    // Go reads a CONNECT target that does not start with `/` as `http://` plus the target.
+    let (scheme, authority, rest) = if method == b"CONNECT" && !target.starts_with(b"/") {
+        (b"http".to_vec(), Some(head), head)
+    } else {
+        let (scheme, rest) = split_scheme(head)?;
+        let authority = rest.strip_prefix(b"//").filter(|_| !scheme.is_empty());
+        (scheme, authority, rest)
+    };
+    let (host, path) = match authority {
+        Some(part) => {
+            let slash = part.iter().position(|&byte| byte == b'/').unwrap_or(part.len());
+            (Some(authority_host(&scheme, part)?), part.get(slash..)?)
+        },
+        None if rest.starts_with(b"/") || target == b"*" => (None, rest),
+        // Anything else after a scheme is opaque: it has no path, and nothing in it is checked or escaped.
+        None if !scheme.is_empty() => {
+            return Some(RequestTarget {
+                uri: target.to_vec(),
+                ..RequestTarget::default()
+            });
+        },
+        None => return None,
+    };
+    let path = unescape(path, EscapeMode::Path)?;
+    let mut uri = head.split(|&byte| byte == b'#').collect::<Vec<_>>().join(&b"%23"[..]);
+    uri.extend_from_slice(query);
+    Some(RequestTarget { uri, path, host })
 }
 
 /// Whether `byte` is a valid HTTP method character (RFC 7230 `tchar`).
@@ -1090,8 +943,7 @@ async fn handle_request(
     let mut tx = waf.new_transaction();
     // Go sets the connection before the URI.
     set_connection(&mut tx, peer_addr, local_addr);
-    // Go's middleware processes `req.URL.String()`, not the bytes on the wire.
-    tx.process_uri(&head.rendered, method, protocol);
+    tx.process_uri(&head.uri, method, protocol);
     if let Some(host) = head.host.as_deref().filter(|host| !host.is_empty()) {
         tx.set_server_name(host);
     }
@@ -1431,7 +1283,7 @@ mod tests {
 
     use super::{
         BackendResponse, Logfile, Options, RequestHead, Verdict, add_request_headers, collect_body_prefix,
-        create_blocking_response, find_head_end, go_url, load_policy, response, rules_folder, serve_connection,
+        create_blocking_response, find_head_end, load_policy, read_target, response, rules_folder, serve_connection,
         set_connection, write_inventory,
     };
 
@@ -1723,20 +1575,15 @@ SecRule REQUEST_HEADERS:Host \"@streq header.example\" \"id:998003,phase:1,deny,
     }
 
     #[test]
-    fn request_head_keeps_target_bytes_and_forwards_go_rendering() {
-        let (parsed, forwarded) = RequestHead::parse(b"GET /x<y>\"z HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    fn request_head_keeps_target_bytes_and_forwards_a_slash() {
+        let (parsed, forwarded) = RequestHead::parse(b"GET /x<y>\"z\xff?q=1 HTTP/1.1\r\nHost: localhost\r\n\r\n");
         let parsed = parsed.unwrap();
-        assert_eq!(parsed.target, b"/x<y>\"z");
-        assert_eq!(parsed.rendered, b"/x%3Cy%3E%22z");
-        assert_eq!(parsed.path, b"/x<y>\"z");
+        assert_eq!(parsed.target, b"/x<y>\"z\xff?q=1");
+        assert_eq!(parsed.uri, parsed.target);
+        assert_eq!(parsed.path, b"/x<y>\"z\xff");
         assert_eq!(parsed.protocol, "HTTP/1.1");
         assert_eq!(parsed.verdict, Verdict::Serve);
-        // hyper's URI parser rejects the raw bytes, so it sees Go's rendering.
-        assert!(forwarded.starts_with(b"GET /x%3Cy%3E%22z HTTP/1.1\r\n"));
-
-        let (parsed, forwarded) = RequestHead::parse(b"GET http://localhost HTTP/1.1\r\nHost: localhost\r\n\r\n");
-        assert_eq!(parsed.unwrap().target, b"http://localhost");
-        // Only origin-form targets are forwarded, so hyper cannot reject the target first.
+        // hyper's URI parser rejects these bytes, so it sees `/`.
         assert!(forwarded.starts_with(b"GET / HTTP/1.1\r\n"));
     }
 
@@ -1799,54 +1646,36 @@ SecRule REQUEST_HEADERS:Host \"@streq header.example\" \"id:998003,phase:1,deny,
     }
 
     #[test]
-    fn target_rendering_matches_go_url_string() {
-        // Expected values come from Go 1.27.3 `url.ParseRequestURI(target).String()`.
-        for (method, target, rendered, path) in [
-            (
-                b"GET".as_slice(),
-                b"/x<y".as_slice(),
-                b"/x%3Cy".as_slice(),
-                b"/x<y".as_slice(),
-            ),
-            (b"GET", b"/x>y", b"/x%3Ey", b"/x>y"),
-            (b"GET", b"/x\"y", b"/x%22y", b"/x\"y"),
-            (b"GET", b"/x|{}^", b"/x%7C%7B%7D%5E", b"/x|{}^"),
-            (b"GET", b"/a#frag", b"/a%23frag", b"/a#frag"),
-            (b"GET", b"/a?b#frag", b"/a?b#frag", b"/a"),
-            (b"GET", b"/a?q=%zz", b"/a?q=%zz", b"/a"),
-            (b"GET", b"/a%2fb", b"/a%2fb", b"/a/b"),
-            (b"GET", b"/a%2Fb", b"/a%2Fb", b"/a/b"),
-            (b"GET", b"/caf\xff", b"/caf%FF", b"/caf\xff"),
-            (b"GET", b"/x?", b"/x?", b"/x"),
-            (b"GET", b"//x", b"//x", b"//x"),
-            (b"GET", b"*", b"*", b"*"),
-            (b"GET", b"http://localhost", b"http://localhost", b""),
-            (
-                b"GET",
-                b"HTTP://User:Pa%20ss@LocalHost:8080/A%2fb?Q=%zz#f",
-                b"http://User:Pa%20ss@LocalHost:8080/A%2fb?Q=%zz#f",
-                b"/A/b",
-            ),
-            (b"GET", b"abc:def", b"abc:def", b""),
-            (b"GET", b"http:///x", b"http:///x", b"/x"),
-            (b"GET", b"http://", b"http:", b""),
-            (b"GET", b"http:/x", b"http:/x", b"/x"),
-            (b"CONNECT", b"www.example.com:443", b"//www.example.com:443", b""),
-            (b"CONNECT", b"/rpc", b"/rpc", b"/rpc"),
-            (b"CONNECT", b"*", b"//*", b""),
+    fn request_targets_read_as_go_reads_them() {
+        // What Go Coraza 3.9.0's middleware passes to `ProcessURI`, and `req.URL.Path`, with Go 1.26 or later.
+        for (method, target, uri, path) in [
+            ("GET", "/a%2Fb/^", "/a%2Fb/^", "/a/b/^"),
+            ("GET", "/a#b?c#d", "/a%23b?c#d", "/a#b"),
+            ("GET", "http://h:80/a#b", "http://h:80/a%23b", "/a#b"),
+            ("GET", "a:b#c", "a:b#c", ""),
+            ("GET", "//x", "//x", "//x"),
+            ("GET", "*", "*", "*"),
+            ("GET", "postgres://a:1,b:2/x", "postgres://a:1,b:2/x", "/x"),
+            ("CONNECT", "www.example.com:443", "www.example.com:443", ""),
+            ("CONNECT", "h:443/a#b", "h:443/a%23b", "/a#b"),
+            ("CONNECT", "/rpc", "/rpc", "/rpc"),
         ] {
-            let rendering = go_url::render_target(method, target).expect("target should parse");
-            assert_eq!(rendering.rendered, rendered, "{target:?}");
-            assert_eq!(rendering.path, path, "{target:?}");
+            let read = read_target(method.as_bytes(), target.as_bytes()).expect("Go accepts the target");
+            assert_eq!(read.uri, uri.as_bytes(), "{method} {target}");
+            assert_eq!(read.path, path.as_bytes(), "{method} {target}");
         }
-    }
-
-    #[test]
-    fn target_rendering_rejects_what_go_rejects() {
-        for target in [b"/a%2".as_slice(), b"http://host:bad/x", b"/a\tb"] {
+        for (method, target) in [
+            ("GET", "/a%2"),
+            ("GET", "/a\tb"),
+            ("GET", "*?a"),
+            ("GET", "http://host:bad/x"),
+            ("GET", "http://a:b:80/d"),
+            ("GET", "http://u%zz@h/"),
+            ("CONNECT", "a:b:443"),
+        ] {
             assert!(
-                go_url::render_target(b"GET", target).is_none(),
-                "{target:?} was accepted"
+                read_target(method.as_bytes(), target.as_bytes()).is_none(),
+                "{method} {target}"
             );
         }
     }
@@ -1992,19 +1821,7 @@ Transfer-Encoding: chunked\r\n\r\n",
 
         assert_eq!(parsed.verdict, Verdict::Serve);
         assert_eq!(parsed.header("host"), Some(b"localhost".as_slice()));
-        assert_eq!(forwarded, b"GET /x HTTP/1.1\r\nHost: localhost\r\nX-Test: 1\r\n\r\n");
-    }
-
-    #[test]
-    fn request_head_keeps_non_utf8_targets() {
-        let (parsed, forwarded) = RequestHead::parse(b"GET /a\xffb?q=1 HTTP/1.1\r\nHost: localhost\r\n\r\n");
-        let parsed = parsed.unwrap();
-
-        assert_eq!(parsed.target, b"/a\xffb?q=1");
-        assert_eq!(parsed.rendered, b"/a%FFb?q=1");
-        assert_eq!(parsed.path, b"/a\xffb");
-        // Go escapes the non-UTF-8 byte, so hyper can parse the forwarded target.
-        assert!(forwarded.starts_with(b"GET /a%FFb?q=1 HTTP/1.1\r\n"));
+        assert_eq!(forwarded, b"GET / HTTP/1.1\r\nHost: localhost\r\nX-Test: 1\r\n\r\n");
     }
 
     #[test]
@@ -2074,27 +1891,17 @@ Transfer-Encoding: chunked\r\n\r\n",
     }
 
     #[tokio::test]
-    async fn escaped_targets_reach_the_waf_as_go_renders_them() {
-        // Go's middleware processes `req.URL.String()`, so the unescaped `<`, `>` and `"`
-        // never reach the WAF: Go 1.27.3 renders `GET /x<y` as `GET /x%3Cy HTTP/1.1`.
-        let rules = r#"SecRule REQUEST_LINE "@rx [<>\"]" "id:998232,phase:1,deny,status:418""#;
-        for target in ["/x<y", "/x>y", "/x\"y"] {
+    async fn targets_reach_the_waf_as_sent() {
+        for target in ["/x<y", "/x>y", "/x|{}^", "/a%2Fb/^"] {
+            let rules = format!(r#"SecRule REQUEST_URI_RAW "@streq {target}" "id:998232,phase:1,deny,status:403""#);
             let request = format!("GET {target} HTTP/1.1\r\nHost: localhost\r\n\r\n");
-            let response = exchange(rules, request.as_bytes()).await;
-            assert!(response.starts_with("HTTP/1.1 200"), "target {target}: {response}");
+            assert_status(&rules, request.as_bytes(), "HTTP/1.1 403").await;
         }
-
-        let request = b"GET /x<y HTTP/1.1\r\nHost: localhost\r\n\r\n";
-        let rules = r#"SecRule REQUEST_URI_RAW "@contains /x%3Cy" "id:998233,phase:1,deny,status:403""#;
-        assert_status(rules, request, "HTTP/1.1 403").await;
-
-        let rules = r#"SecRule REQUEST_LINE "@contains GET /x%3Cy HTTP/1.1" "id:998234,phase:1,deny,status:403""#;
-        assert_status(rules, request, "HTTP/1.1 403").await;
     }
 
     #[tokio::test]
     async fn fragment_is_escaped_as_in_go() {
-        // Go renders `/a#frag` as `/a%23frag`, so a rule matching the raw fragment cannot fire.
+        // Go passes `/a#frag` on as `/a%23frag`, so a rule matching the raw fragment cannot fire.
         let request = b"GET /a#frag HTTP/1.1\r\nHost: localhost\r\n\r\n";
         let rules = r#"SecRule REQUEST_URI_RAW "@rx [#]" "id:998235,phase:1,deny,status:418""#;
         assert_status(rules, request, "HTTP/1.1 200").await;
@@ -2276,8 +2083,8 @@ SecRule REQUEST_HEADERS:Host \"@rx ^$\" \"id:998221,phase:1,deny,status:418\"\n"
         let rules = r#"SecRule REQUEST_LINE "@rx ." "id:998227,phase:1,deny,status:418""#;
         assert_status(rules, b"CONNECT \\ HTTP/1.1\r\nHost: localhost\r\n\r\n", "HTTP/1.1 400").await;
 
-        // A valid CONNECT target reaches the WAF as Go renders it: `//host:port`.
-        let rules = r#"SecRule REQUEST_URI_RAW "@contains //www.example.com:443" "id:998228,phase:1,deny,status:403""#;
+        // A valid CONNECT target reaches the WAF as sent.
+        let rules = r#"SecRule REQUEST_URI_RAW "@streq www.example.com:443" "id:998228,phase:1,deny,status:403""#;
         let request = b"CONNECT www.example.com:443 HTTP/1.1\r\nHost: localhost\r\n\r\n";
         assert_status(rules, request, "HTTP/1.1 403").await;
     }
