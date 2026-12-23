@@ -506,6 +506,20 @@ as text of the field before it. A host that refuses file uploads refuses such
 bodies. A body that ends right after a delimiter line (GHSA-3pmc-j95f-gx8g) is a
 body error too, where 3.9.0 sets only the strict error.
 
+## Multipart boundary parameter
+
+A `Content-Type` in which other parsers may find another boundary sets
+`MULTIPART_STRICT_ERROR`, as in Go Coraza 3.9.0 (GHSA-f4pr-472q-gvj5,
+GHSA-j4wj-cxgv-hhv8) and not in 3.8.1; the body is still split at the boundary Go
+reads. Stricter than 3.9.0, so do a blank before the `=`, a second `boundary` outside
+the value or `boundary=` inside it, a backslash, a control character other than tab or
+a non-ASCII byte anywhere, and a quoted boundary that ends in a blank, holds `?=` (the
+end of an RFC 2047 encoded word) or holds a character RFC 2046 does not allow:
+multiparty takes the last `boundary=`, Werkzeug decodes `%22`, and Python's `email`
+drops the blank and decodes the word. 3.9.0 also sets `MULTIPART_INVALID_QUOTING` for
+an RFC 2231 form, an unquoted special character and a backslash before a closing
+quote; this engine sets only the strict error.
+
 ## Multipart quoted-printable parts
 
 A part that declares `Content-Transfer-Encoding: quoted-printable` is decoded as

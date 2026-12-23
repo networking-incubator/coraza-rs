@@ -174,6 +174,25 @@ fn multipart_text_another_parser_may_read_as_a_part_is_denied() {
 }
 
 #[test]
+fn a_multipart_boundary_another_parser_may_read_differently_is_denied() {
+    let body = b"--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nv\r\n--b--\r\n";
+    let waf = enforcing();
+    for (parameters, denied) in [
+        ("boundary=\"b\"; charset=utf-8", None),
+        ("boundary= b", Some((200_003, 400))),
+        ("boundary*=utf-8''b", Some((200_003, 400))),
+        ("x=\"boundary=zz\"; boundary=b", Some((200_003, 400))),
+    ] {
+        let content_type = format!("multipart/form-data; {parameters}");
+        assert_eq!(
+            interruption(&waf, "/", Some(&content_type), body),
+            denied,
+            "{parameters}"
+        );
+    }
+}
+
+#[test]
 fn multipart_bodies_of_ordinary_clients_are_allowed() {
     // Captured from each client; `@` stands for the boundary.
     for (client, boundary, body) in [
