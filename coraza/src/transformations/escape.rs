@@ -275,21 +275,42 @@ pub fn url_decode_uni(input: &[u8]) -> TransformationResult {
 }
 
 /// Encodes non-ASCII UTF-8 characters as IIS-style `%uHHHH` escapes.
+///
+/// An overlong form is escaped as the character it stands for, since a lenient decoder reads it so. Another byte
+/// that is not UTF-8 becomes `%uffHH`, which `t:urlDecodeUni` turns back into that byte; `%u00HH` would give the
+/// letter it looks like. Go keeps the byte, so CRS 942100, which has `multiMatch`, misses `1'\xff OR 1=1--` there.
 pub(crate) fn utf8_to_unicode(input: &[u8]) -> TransformationResult {
     if input.is_ascii() {
         return (input.to_vec(), false, None);
     }
 
     let mut output = Vec::with_capacity(input.len());
-    for chunk in input.utf8_chunks() {
+    let mut rest = input;
+    while let Some(chunk) = rest.utf8_chunks().next() {
         for character in chunk.valid().chars() {
             append_character(&mut output, character);
         }
-        for _ in 0..chunk.invalid().len() {
-            append_character(&mut output, char::REPLACEMENT_CHARACTER);
-        }
+        rest = rest.get(chunk.valid().len()..).unwrap_or_default();
+        let Some(&byte) = rest.first() else {
+            break;
+        };
+        let (code, length) = decode_overlong(rest).unwrap_or_else(|| (0xFF00 | u32::from(byte), 1));
+        append_unicode_escape(&mut output, code);
+        rest = rest.get(length..).unwrap_or_default();
     }
     (output, true, None)
+}
+
+/// Decodes an overlong two, three or four byte UTF-8 form at the start of `bytes` to its code point and length.
+fn decode_overlong(bytes: &[u8]) -> Option<(u32, usize)> {
+    let (code, length) = match *bytes {
+        [lead @ 0xC0..=0xC1, a @ 0x80..=0xBF, ..] => ([0, lead & 0x1F, a], 2),
+        [0xE0, a @ 0x80..=0x9F, b @ 0x80..=0xBF, ..] => ([0, a, b], 3),
+        [0xF0, a @ 0x80..=0x8F, b @ 0x80..=0xBF, c @ 0x80..=0xBF, ..] => ([a, b, c], 4),
+        _ => return None,
+    };
+    let code = code.iter().fold(0, |code, &byte| (code << 6) | u32::from(byte & 0x3F));
+    Some((code, length))
 }
 
 /// Returns the decoded byte for a recognized C-style simple escape.
@@ -548,12 +569,32 @@ mod tests {
     }
 
     #[test]
-    fn utf8_to_unicode_preserves_ascii_and_replaces_invalid_bytes() {
+    fn utf8_to_unicode_escapes_characters_and_invalid_bytes() {
         assert_result(utf8_to_unicode, b"Hello", b"Hello", false);
         assert_result(utf8_to_unicode, b"caf\xc3\xa9", b"caf%u00e9", true);
         assert_result(utf8_to_unicode, b"\xe4\xb8\xad", b"%u4e2d", true);
         // One escape per code point, not a UTF-16 surrogate pair.
         assert_result(utf8_to_unicode, b"\xf0\x9f\x98\x80", b"%u1f600", true);
-        assert_result(utf8_to_unicode, b"a\xff\xfe", b"a%ufffd%ufffd", true);
+        assert_result(utf8_to_unicode, b"a\xff\xa0b", b"a%uffff%uffa0b", true);
+        assert_result(
+            utf8_to_unicode,
+            b"\xa0\xc3\xa9\xe2\x82",
+            b"%uffa0%u00e9%uffe2%uff82",
+            true,
+        );
+        for overlong in [b"\xc0\xaf".as_slice(), b"\xe0\x80\xaf", b"\xf0\x80\x80\xaf"] {
+            assert_result(utf8_to_unicode, overlong, b"%u002f", true);
+        }
+        assert_result(utf8_to_unicode, b"\xe0\x9f\xbf\xf0\x8f\xbf\xbf", b"%u07ff%uffff", true);
+        // Truncated forms and surrogates are not overlong.
+        assert_result(
+            utf8_to_unicode,
+            b"\xc0a\xe0\x80\xed\xa0\x80",
+            b"%uffc0a%uffe0%uff80%uffed%uffa0%uff80",
+            true,
+        );
+        // `t:urlDecodeUni`, which follows in CRS, gives the bytes back.
+        let bytes: Vec<u8> = (0x80..=0xFF).collect();
+        assert_eq!(url_decode_uni(&utf8_to_unicode(&bytes).0).0, bytes);
     }
 }

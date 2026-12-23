@@ -438,6 +438,18 @@ fn crs_942100_sees_a_mariadb_executable_comment() {
     }
 }
 
+/// A backend that drops bytes that are not UTF-8 reads `1' OR 1=1-- `.
+#[test]
+fn crs_942100_sees_an_injection_split_by_a_byte_that_is_not_utf8() {
+    for value in [
+        "1'%ff%20OR%201=1--%20",
+        "1%80%20AND%201=1--%20",
+        "1'%20having%201%9c=1--",
+    ] {
+        assert_blocked_by(1, 942_100, &format!("/?x={value}"), None, b"");
+    }
+}
+
 /// Control bytes that SQL Server reads as blanks did not end a word in the detector, so `1<0x01>or<0x01>1=1`
 /// passed every CRS rule at PL1. The detector's lexer reads a missed value again with them ending words, and
 /// `@detectSQLi` gets that from `libperfusion::sqli_with_strict_fallback`; the operator no longer retries itself.

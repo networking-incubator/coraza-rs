@@ -28,8 +28,8 @@ use super::{Datasets, Macro, MacroError, Operator, Outputs, simple::contains_byt
 use crate::{
     rule_data::{FileSystem, RuleData},
     transaction::Transaction,
-    transformations::{RegexText, lowercase},
-    utils::strings::x2c,
+    transformations::RegexText,
+    utils::{lowercase::push_lowercase_like_go, lowercase_like_go, strings::x2c},
 };
 
 /// Regular expression operator: dot-all, and multi-line unless the rule negates it.
@@ -491,7 +491,7 @@ pub struct Pm {
 /// The last macro-expanded phrase set evaluated by one transaction.
 #[derive(Debug)]
 pub(crate) struct DynamicPmMatcher {
-    /// The lowercase macro expansion this matcher represents.
+    /// The [`phrase_forms`] of the macro expansion this matcher represents.
     patterns: String,
     /// Matcher compilation can fail for an oversized state graph.
     matcher: Option<AhoCorasick>,
@@ -500,7 +500,7 @@ pub(crate) struct DynamicPmMatcher {
 }
 
 impl DynamicPmMatcher {
-    /// Build a matcher for one lowercase macro expansion.
+    /// Build a matcher for the [`phrase_forms`] of one macro expansion.
     pub(crate) fn new(patterns: String) -> Self {
         Self {
             matcher: compile_pm_matcher(&patterns),
@@ -552,7 +552,7 @@ impl DynamicPmMatcher {
 impl Operator for Pm {
     fn evaluate(&self, tx: &Transaction, input: &[u8], out: &mut Outputs) -> bool {
         if self.dynamic {
-            let patterns = self.macro_param.expand_for_operator(tx).to_lowercase();
+            let patterns = phrase_forms(&self.macro_param.expand_for_operator(tx));
             if input.len() < shortest_phrase(&patterns) {
                 return false;
             }
@@ -572,7 +572,7 @@ impl Operator for Pm {
 pub fn pm(patterns: &str) -> Result<Pm, MacroError> {
     let macro_param = Macro::new(patterns)?;
     let dynamic = patterns.contains("%{");
-    let patterns = patterns.to_lowercase();
+    let patterns = phrase_forms(patterns);
     let min_pattern_len = shortest_phrase(&patterns);
     let cached_matcher = if dynamic { None } else { compile_pm_matcher(&patterns) };
     Ok(Pm {
@@ -581,6 +581,30 @@ pub fn pm(patterns: &str) -> Result<Pm, MacroError> {
         dynamic,
         min_pattern_len,
     })
+}
+
+/// The phrases, and lower-cased too those that have other than ASCII letters to lower: `t:lowercase` and the matcher
+/// fold only ASCII letters, so a phrase such as `É` is searched for in both forms.
+///
+/// The full mapping of a final `Σ` or of `İ` gives another text than Go's, which is searched for as well.
+fn phrase_forms(patterns: &str) -> String {
+    if patterns.is_ascii() {
+        return patterns.to_ascii_lowercase();
+    }
+    let mut forms = patterns.to_owned();
+    let (go, full) = (lowercase_like_go(patterns), patterns.to_lowercase());
+    // Lower-casing neither adds nor removes a space, so the phrases pair up.
+    for ((phrase, go), full) in patterns.split(' ').zip(go.split(' ')).zip(full.split(' ')) {
+        for (lower, known) in [(go, phrase), (full, go)] {
+            if !lower.eq_ignore_ascii_case(known) {
+                forms.push(' ');
+                forms.push_str(lower);
+            }
+        }
+    }
+    // The matcher built for the phrases is kept only while its size, spare capacity included, is within a limit.
+    forms.shrink_to_fit();
+    forms
 }
 
 /// Compile phrases split the way Go's `strings.Split` does, retaining empty phrases.
@@ -638,12 +662,26 @@ struct Phrases {
 }
 
 impl Phrases {
-    /// Build a matcher from phrases.
+    /// Build a matcher from phrases, each also lower-cased when it has other than ASCII letters to lower, as in
+    /// [`phrase_forms`]. Bytes that are not UTF-8 are kept.
     ///
     /// # Errors
     ///
     /// Returns an error if the phrase set cannot be compiled.
-    fn new(patterns: Vec<Vec<u8>>) -> Result<Self, String> {
+    fn new(mut patterns: Vec<Vec<u8>>) -> Result<Self, String> {
+        for index in 0..patterns.len() {
+            let Some(phrase) = patterns.get(index).filter(|phrase| !phrase.is_ascii()) else {
+                continue;
+            };
+            let mut lower = Vec::with_capacity(phrase.len());
+            for chunk in phrase.utf8_chunks() {
+                push_lowercase_like_go(&mut lower, chunk.valid());
+                lower.extend_from_slice(chunk.invalid());
+            }
+            if !lower.eq_ignore_ascii_case(phrase) {
+                patterns.push(lower);
+            }
+        }
         let matcher = AhoCorasick::builder()
             .match_kind(MatchKind::LeftmostLongest)
             .ascii_case_insensitive(true)
@@ -702,7 +740,7 @@ impl PmFromFile {
             .split(|byte| *byte == b'\n')
             .map(crate::utils::strings::trim_space)
             .filter(|line| !line.is_empty() && !line.starts_with(b"#"))
-            .map(|line| lowercase(line).0)
+            .map(<[u8]>::to_vec)
             .collect();
         Ok(Self {
             phrases: Phrases::new(patterns)?,
@@ -1362,9 +1400,16 @@ mod tests {
         let tx = Transaction::new("operator-test");
         let directory = tempfile::tempdir().unwrap();
         let phrases = directory.path().join("phrases.data");
-        std::fs::write(&phrases, b"# comment\nBAD\xffWORD\nNeedle\n").unwrap();
+        std::fs::write(&phrases, b"# comment\nBAD\xffWORD\nNeedle\n\xC3\x89T\xC3\xA9\n").unwrap();
         let operator = super::PmFromFile::new(&phrases).unwrap();
         assert!(operator.evaluate(&tx, b"a NEEDLE here", &mut Outputs::default()));
+        // A phrase that is not ASCII matches as `t:lowercase` leaves it, and lower-cased.
+        assert!(operator.evaluate(&tx, b"bad\xffword", &mut Outputs::default()));
+        for input in ["\u{c9}t\u{e9}", "\u{e9}t\u{e9}"] {
+            assert!(operator.evaluate(&tx, input.as_bytes(), &mut Outputs::default()));
+            let listed = pm("x \u{c9}T\u{e9}").unwrap();
+            assert!(listed.evaluate(&tx, input.as_bytes(), &mut Outputs::default()));
+        }
 
         let empty = directory.path().join("empty.data");
         std::fs::write(&empty, " \u{2003}# only comments\n\u{a0}\n").unwrap();
@@ -1374,6 +1419,44 @@ mod tests {
             " \u{2003}# only comments\n\u{a0}\n".as_bytes(),
             &mut Outputs::default()
         ));
+    }
+
+    #[test]
+    fn only_a_phrase_with_other_than_ascii_letters_to_lower_is_searched_for_in_two_forms() {
+        for (patterns, forms) in [
+            ("Foo  BAR", "foo  bar"),
+            ("\u{e9}t\u{e9}  \u{f1} abc", "\u{e9}t\u{e9}  \u{f1} abc"),
+            ("\u{c9}t\u{e9}  Abc T\u{e9}", "\u{c9}t\u{e9}  Abc T\u{e9} \u{e9}t\u{e9}"),
+            // Go's mapping and the full one differ.
+            ("\u{39f}\u{3a3}", "\u{39f}\u{3a3} \u{3bf}\u{3c3} \u{3bf}\u{3c2}"),
+            ("\u{130}", "\u{130} i i\u{307}"),
+        ] {
+            let found = super::phrase_forms(patterns);
+            assert_eq!(found, forms);
+            assert_eq!(
+                found.capacity(),
+                found.len(),
+                "spare capacity counts against the matcher cache"
+            );
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let phrases = directory.path().join("phrases.data");
+        std::fs::write(&phrases, "\u{e9}t\u{e9}\nT\u{e9}\nAbc\n\u{c9}\n").unwrap();
+        let operator = super::PmFromFile::new(&phrases).unwrap();
+        assert_eq!(
+            operator.phrases.matcher.patterns_len(),
+            5,
+            "four lines, and one lower-cased"
+        );
+
+        let datasets = super::Datasets::from([("phrases".to_owned(), vec!["\u{c9}T\u{c9}".to_owned()])]);
+        let operator = super::pm_from_dataset("phrases", &datasets).unwrap();
+        assert!(operator.phrases.matcher.is_match("\u{e9}t\u{e9}"));
+
+        // `É` is lowered next to a byte that is not UTF-8.
+        let phrases = super::Phrases::new(vec![b"\xc3\x89\xff".to_vec()]).unwrap();
+        assert!(phrases.matcher.is_match(b"\xc3\xa9\xff"));
     }
 
     #[test]
