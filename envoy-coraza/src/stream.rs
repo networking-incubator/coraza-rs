@@ -132,6 +132,7 @@ impl TerminalOutcome {
     fn decision_phase(&self) -> &'static str {
         match self {
             Self::Unsupported("response-upgrade" | "response-content-encoding") => "response-headers",
+            Self::Unsupported("request-trailers") => "request-trailers",
             Self::UnmatchedAuthority
             | Self::UnmatchedAuthorityRefused
             | Self::EngineOff
@@ -414,6 +415,7 @@ impl CorazaHttp {
                 ..
             } => Some("set_missing_client_address_allow"),
             TerminalOutcome::UnmatchedAuthorityRefused => Some("set_unmatched_authority_allow"),
+            TerminalOutcome::Unsupported("request-trailers") => Some("set_request_trailers_allow"),
             _ => None,
         };
         let first_of_kind = self.generation.as_ref().is_some_and(|generation| match outcome {
@@ -424,6 +426,7 @@ impl CorazaHttp {
             TerminalOutcome::UnmatchedAuthority | TerminalOutcome::UnmatchedAuthorityRefused => {
                 generation.first_unmatched_request()
             },
+            TerminalOutcome::Unsupported("request-trailers") => generation.first_request_trailers_refusal(),
             _ => false,
         });
         self.emit_connector_decision(observability::ConnectorDecision {
@@ -889,6 +892,31 @@ impl CorazaHttp {
     }
 
     fn request_trailers(&mut self, num_trailers: usize) -> Action {
+        // Before the finalized check: a response that completes first finalizes a stream whose request still runs.
+        if num_trailers > 0
+            && self.request_mode == RequestMode::Inspect
+            && self.response_mode == ResponseMode::Inspect
+            && self
+                .generation
+                .as_ref()
+                .is_some_and(|generation| generation.rejects_request_trailers())
+        {
+            // Phase 2 first, so that its rules match, log and deny on a body the filter still holds.
+            if !self.lifecycle.finalized && matches!(self.lifecycle.request, RequestStage::Headers | RequestStage::Body)
+            {
+                let action = self.complete_request_body(self.request_body_size);
+                if action != Action::Continue {
+                    return action;
+                }
+            }
+            let outcome = TerminalOutcome::Unsupported("request-trailers");
+            // A response the filter holds stays held, also when the reply could not be sent.
+            return if self.lifecycle.response == ResponseStage::Waiting {
+                self.reject_request(400, outcome)
+            } else {
+                self.refuse_response(400, None, outcome)
+            };
+        }
         if self.lifecycle.finalized {
             return self.released_request_action();
         }
@@ -1373,8 +1401,9 @@ impl CorazaHttp {
     }
 
     /// Refuses the upstream response with a local reply, which Envoy sends to the client in its place: the response
-    /// headers are still held, so nothing of the response has reached the client. From here on every response callback
-    /// pauses, also when the reply could not be sent, since what arrives is upstream's.
+    /// headers are still held, so nothing of the response has reached the client, unless a trailer refusal follows a
+    /// response that completed first. From here on every response callback pauses, also when the reply could not be
+    /// sent, since what arrives is upstream's.
     fn refuse_response(&mut self, status: u16, location: Option<&str>, outcome: TerminalOutcome) -> Action {
         self.response_mode = ResponseMode::Refused;
         self.log_connector_decision(true, &outcome, status);
@@ -2218,7 +2247,8 @@ mod tests {
 
     #[test]
     fn request_trailers_are_validated_after_body_phase_completed() {
-        let mut stream = CorazaHttp::new(None, Rc::new(Cell::new(0)));
+        let generation = generation(r#"{"directives_map": {}, "request_trailers": "allow"}"#);
+        let mut stream = CorazaHttp::new(Some(generation), Rc::new(Cell::new(0)));
         stream.lifecycle.request = RequestStage::Complete;
 
         let action = stream.request_trailers(MAX_HEADER_COUNT + 1);
@@ -3016,6 +3046,17 @@ mod scripted_host_tests {
         warning_messages()
     }
 
+    /// Scripts a known-host request refused for its trailer.
+    fn request_trailers_warnings(generation: &Rc<Generation>, root: &Rc<Cell<usize>>) -> Vec<String> {
+        let mut stream = CorazaHttp::new(Some(Rc::clone(generation)), Rc::clone(root));
+        let count = script_request("known.example", "http");
+        stream.on_http_request_headers(count, false);
+
+        assert_eq!(stream.on_http_request_trailers(1), Action::Pause);
+        assert_eq!(test_hostcalls::local_reply_statuses(), [400]);
+        warning_messages()
+    }
+
     #[test]
     fn a_non_default_port_key_matches_a_request_to_that_port() {
         let config = STRICT_AND_OPEN.replace("victim.example", "b.example:8080");
@@ -3418,6 +3459,12 @@ mod scripted_host_tests {
         old_warnings.extend(unmatched_authority_warnings(&old_generation, &root));
         old_warnings.extend(content_encoding_warnings(&old_generation, &root, "known.example"));
         old_warnings.extend(missing_client_address_warnings(&old_generation, &root));
+        old_warnings.extend(request_trailers_warnings(&old_generation, &root));
+        assert!(
+            request_trailers_warnings(&old_generation, &root).is_empty(),
+            "the old generation has already logged its first request-trailers refusal"
+        );
+        old_warnings.extend(content_encoding_warnings(&old_generation, &root, "known.example"));
         assert!(
             unmatched_authority_warnings(&old_generation, &root).is_empty(),
             "the old generation has already logged its first unmatched-authority decision"
@@ -3436,6 +3483,9 @@ mod scripted_host_tests {
                 "envoy-coraza: refused (outcome=unsupported phase=request-headers status=415 count=4)",
                 "envoy-coraza: refused (outcome=incomplete phase=request-client-address status=503 count=5 \
                  hint=set_missing_client_address_allow)",
+                "envoy-coraza: refused (outcome=unsupported phase=request-trailers status=400 count=6 \
+                 hint=set_request_trailers_allow)",
+                "envoy-coraza: refused (outcome=unsupported phase=request-headers status=415 count=8)",
             ],
             "the old generation logs first-of-kind warnings and then stays sampled"
         );
@@ -3447,6 +3497,12 @@ mod scripted_host_tests {
         new_warnings.extend(unmatched_authority_warnings(&new_generation, &root));
         new_warnings.extend(content_encoding_warnings(&new_generation, &root, "known.example"));
         new_warnings.extend(missing_client_address_warnings(&new_generation, &root));
+        new_warnings.extend(request_trailers_warnings(&new_generation, &root));
+        assert!(
+            request_trailers_warnings(&new_generation, &root).is_empty(),
+            "the new generation logs request trailers only once between samples"
+        );
+        new_warnings.extend(content_encoding_warnings(&new_generation, &root, "known.example"));
         assert!(
             unmatched_authority_warnings(&new_generation, &root).is_empty(),
             "the new generation logs unmatched authority only once between samples"
@@ -3457,7 +3513,7 @@ mod scripted_host_tests {
         );
         assert_eq!(
             new_warnings, old_warnings,
-            "both independent first-of-kind warnings re-arm in a new generation, at non-power-of-two counts"
+            "the independent first-of-kind warnings re-arm in a new generation, at non-power-of-two counts"
         );
         assert!(
             new_warnings
@@ -5331,7 +5387,8 @@ mod scripted_host_tests {
         assert_eq!(published(), denied, "nothing of the body went through");
         test_hostcalls::set_request_body(b"abc");
         assert_eq!(post.on_http_request_body(3, true), Action::Pause, "the body is held");
-        assert_eq!(post.on_http_request_trailers(0), Action::Pause, "and its trailers");
+        assert_eq!(post.on_http_request_trailers(1), Action::Pause, "and its trailers");
+        assert!(refused_with(502), "the trailers send no second reply");
         assert_eq!(published(), denied);
 
         // Refused after body bytes went through: those reached the backend unread, and the rest is held.
@@ -5362,7 +5419,8 @@ mod scripted_host_tests {
     #[test]
     fn a_request_that_ends_with_trailers_and_no_body_is_not_an_unread_one() {
         // HTTP/2 can end a request with trailers alone, after headers without END_STREAM.
-        let mut post = stream(BODY_OFF);
+        let config = BODY_OFF.replacen('{', r#"{"request_trailers": "allow", "#, 1);
+        let mut post = stream(&config);
         let count = script_request("a.example", "http");
         assert_eq!(post.on_http_request_headers(count, false), Action::Continue);
         test_hostcalls::set_request_trailers(&[("x-checksum", b"0")]);
@@ -5371,7 +5429,7 @@ mod scripted_host_tests {
         assert_eq!(post.on_http_response_headers(1, true), Action::Continue);
         assert_eq!(published(), health("complete", "completed", "true"), "no body");
         // Bytes before the trailers stay unread.
-        let mut post = stream(BODY_OFF);
+        let mut post = stream(&config);
         let count = script_request("a.example", "http");
         assert_eq!(post.on_http_request_headers(count, false), Action::Continue);
         test_hostcalls::set_request_body(b"abc");
@@ -5384,6 +5442,164 @@ mod scripted_host_tests {
             test_hostcalls::published_property("io.coraza.waf.v1.inspection_reason").as_deref(),
             Some("request_body_not_inspected")
         );
+    }
+
+    #[test]
+    fn a_request_with_a_trailer_field_is_refused_whatever_was_already_released() {
+        const OFF: &str = r#", "SecRequestBodyAccess Off""#;
+        let unsupported = health("unsupported", "unsupported", "false");
+        let unread = health("request_body_not_inspected", "unsupported", "false");
+        // The response completed first, so its health is published before the trailers come.
+        let completed = health("request_body_not_inspected", "completed", "false");
+        for (label, directives, body, response_first, count, expected) in [
+            ("no body", "", 0, false, 1, &unsupported),
+            ("released headers", OFF, 0, false, 1, &unsupported),
+            ("released body", OFF, 3, false, 1, &unread),
+            ("completed response", OFF, 3, true, 2, &completed),
+        ] {
+            let mut post = stream(&enforcing_policy(directives));
+            let headers = script_request("a.example", "http");
+            let released = post.on_http_request_headers(headers, false);
+            if body > 0 {
+                test_hostcalls::set_request_body(&vec![b'x'; body]);
+                assert_eq!(post.on_http_request_body(body, false), released, "{label}");
+            }
+            if response_first {
+                test_hostcalls::set_response_headers(&[(":status", b"200")]);
+                assert_eq!(post.on_http_response_headers(1, false), Action::Continue, "{label}");
+            }
+            // The scripted host has no trailer map: the refusal comes before the map is read.
+            for _ in 0..2 {
+                let action = post.on_http_request_trailers(1);
+                assert_eq!(action, Action::Pause, "{label}: the trailers are not forwarded");
+                assert!(refused_with(400), "{label}: one local reply");
+            }
+            // Envoy's 400 runs through the response callbacks, unless the backend's response came first: that one is
+            // held.
+            let response = if response_first {
+                Action::Pause
+            } else {
+                Action::Continue
+            };
+            assert_eq!(post.on_http_response_body(0, true), response, "{label}: response");
+            assert_eq!(&published(), expected, "{label}");
+            assert_eq!(
+                warning_messages().last(),
+                Some(&format!(
+                    "envoy-coraza: refused (outcome=unsupported phase=request-trailers status=400 count={count} \
+                     hint=set_request_trailers_allow)"
+                )),
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn phase_two_runs_on_a_held_body_before_a_trailer_refusal() {
+        const DETECTION: &str = r#", "SecRuleEngine DetectionOnly""#;
+        const CUT: &str = r#", "SecRequestBodyLimit 1", "SecRequestBodyLimitAction ProcessPartial""#;
+        const JSON: &str = r#", "SecAction \"id:2,phase:1,pass,nolog,ctl:requestBodyProcessor=JSON\"""#;
+        const ONE_ARGUMENT: &str = r#", "SecArgumentsLimit 1""#;
+        const NO_ARGUMENT: &str = r#", "SecRule &ARGS_POST \"@eq 0\" \"id:10,phase:2,deny,status:403\"""#;
+        let rows = [
+            ("no match", "", "x=1", 400, "unsupported"),
+            ("denied", "", "x=attack", 403, "denied"),
+            ("no body", NO_ARGUMENT, "", 403, "denied"),
+            ("detection only", DETECTION, "x=attack", 400, "unsupported"),
+            ("argument limit", ONE_ARGUMENT, "x=1&y=2", 413, "incomplete"),
+            // The reason stays what the inspection of the body found.
+            ("cut body", CUT, "x=1", 400, "body_partially_inspected"),
+            ("failed processor", JSON, "x=1", 400, "request_body_not_inspected"),
+        ];
+        for ((label, directives, body, status, reason), trailers) in rows
+            .into_iter()
+            .flat_map(|row| [1, MAX_HEADER_COUNT + 1].map(|trailers| (row, trailers)))
+        {
+            let label = format!("{label}, {trailers} trailers");
+            let mut post = stream(&enforcing_policy(&format!(
+                r#", "SecRule ARGS \"@contains attack\" \"id:9,phase:2,deny,status:403,log\""{directives}"#
+            )));
+            let size = begin_post(&mut post, FORM, body.as_bytes());
+            if size > 0 {
+                assert_eq!(post.on_http_request_body(size, false), Action::Pause, "{label}");
+            }
+            for _ in 0..2 {
+                let action = post.on_http_request_trailers(trailers);
+                assert_eq!(action, Action::Pause, "{label}: nothing is released");
+                assert!(refused_with(status), "{label}: one local reply");
+            }
+            let (outcome, complete, refusals) = match status {
+                403 => ("denied", "true", 0),
+                413 => ("incomplete", "false", 0),
+                _ => ("unsupported", "false", 1),
+            };
+            assert_eq!(published(), health(reason, outcome, complete), "{label}");
+            let logs = test_hostcalls::log_messages();
+            let lines = |text: &str| logs.iter().filter(|(_, message)| message.contains(text)).count();
+            let matches = usize::from(body == "x=attack");
+            assert_eq!(lines("[id \"9\"]"), matches, "{label}: {logs:?}");
+            assert_eq!(lines("phase=request-trailers"), refusals, "{label}: {logs:?}");
+            assert_eq!(lines("envoy-coraza: passed"), 0, "{label}: {logs:?}");
+        }
+    }
+
+    #[test]
+    fn a_held_response_stays_held_after_a_trailer_refusal() {
+        // The reply can fail to be sent, so the filter's own answers must keep the uninspected response back.
+        let config = response_policy(
+            r#", "SecRequestBodyAccess Off", "SecRule RESPONSE_BODY \"@contains secret\" \"id:8,phase:4,deny,status:502\"""#,
+        );
+        for ends_with_trailers in [false, true] {
+            let mut post = stream(&config);
+            let count = script_request("a.example", "http");
+            assert_eq!(post.on_http_request_headers(count, false), Action::Continue);
+            test_hostcalls::set_response_headers(&[(":status", b"200"), ("content-type", b"text/plain")]);
+            assert_eq!(post.on_http_response_headers(2, false), Action::Pause);
+            assert_eq!(post.on_http_request_trailers(1), Action::Pause);
+            assert_eq!(published(), health("unsupported", "unsupported", "false"));
+
+            let action = if ends_with_trailers {
+                post.on_http_response_trailers(0)
+            } else {
+                test_hostcalls::set_response_body(b"secret");
+                post.on_http_response_body(6, true)
+            };
+            assert_eq!(action, Action::Pause, "response trailers: {ends_with_trailers}");
+            assert!(refused_with(400), "one local reply");
+        }
+    }
+
+    #[test]
+    fn trailers_pass_when_allowed_without_fields_or_on_an_uninspected_stream() {
+        let field: &[(&str, &[u8])] = &[("x-checksum", b"0")];
+        let policy = |engine: &str, setting: &str| {
+            format!(r#"{{"directives_map": {{"p": ["SecRuleEngine {engine}"]}}, {setting}}}"#)
+        };
+        for (label, config, trailers) in [
+            (
+                "allowed",
+                policy("On", r#""default_directives": "p", "request_trailers": "allow""#),
+                field,
+            ),
+            ("no field", policy("On", r#""default_directives": "p""#), &[]),
+            ("engine off", policy("Off", r#""default_directives": "p""#), field),
+            (
+                "unmatched authority",
+                policy("On", r#""unmatched_authority": "allow""#),
+                field,
+            ),
+        ] {
+            let mut post = stream(&config);
+            let headers = script_request("a.example", "http");
+            post.on_http_request_headers(headers, false);
+            test_hostcalls::set_request_trailers(trailers);
+            assert_eq!(
+                post.on_http_request_trailers(trailers.len()),
+                Action::Continue,
+                "{label}"
+            );
+            assert!(test_hostcalls::local_reply_statuses().is_empty(), "{label}");
+        }
     }
 
     #[test]

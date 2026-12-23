@@ -14,10 +14,11 @@ filter cannot tell a first load from a reload, and accepting blank input would
 let a cleared configuration disable inspection. The one deliberate way to run
 an uninspected filter is an explicit `{"directives_map": {}}`, which the filter
 accepts and logs as a warning. A document whose recognised keys are all settings
-(`unmatched_authority`, `missing_client_address`, `enable_filter_state_logs`,
-`rule_data`, `metric_labels`) is rejected too: it needs one of `directives_map`,
-`default_directives` or `per_authority_directives`, so a misspelled policy key
-beside a setting cannot load as a filter that inspects nothing.
+(`unmatched_authority`, `missing_client_address`, `request_trailers`,
+`enable_filter_state_logs`, `rule_data`, `metric_labels`) is rejected too: it
+needs one of `directives_map`, `default_directives` or
+`per_authority_directives`, so a misspelled policy key beside a setting cannot
+load as a filter that inspects nothing.
 
 A configuration with policies but neither `default_directives` nor
 `per_authority_directives` is rejected: nothing could select its policies. Add
@@ -165,16 +166,18 @@ Connector decisions are written at `Warn` using fixed values only:
 The square brackets mark an optional template suffix; emitted lines contain no
 brackets, and omit `hint=` when there is no fixed hint.
 The hints are mnemonics, not JSON keys: `set_missing_client_address_allow`
-means the top-level setting `"missing_client_address": "allow"`, and
-`set_unmatched_authority_allow` means `"unmatched_authority": "allow"`.
+means the top-level setting `"missing_client_address": "allow"`,
+`set_unmatched_authority_allow` means `"unmatched_authority": "allow"`, and
+`set_request_trailers_allow` means `"request_trailers": "allow"`.
 The counter is shared by streams pinned to one compiled generation in its root
 context; separate root contexts count independently, so this is not a
 cluster-wide limit. It emits at counts 1, 2, 4, 8, and so on; the first
-missing-client-address rejection and first unmatched-authority decision in each
-generation are also logged when their counts fall between those samples. A
-local refusal uses its reply status; `status=0` means a pass had no local-reply
-status. Unmatched-authority, engine-off and partially inspected passes are
-logged too, as are passed request bodies that were not inspected. A `passed`
+missing-client-address rejection, unmatched-authority decision and
+request-trailers refusal in each generation are also logged when their counts
+fall between those samples. A local refusal uses its reply status; `status=0`
+means a pass had no local-reply status. Unmatched-authority, engine-off and
+partially inspected passes are logged too, as are passed request bodies that
+were not inspected. A `passed`
 warning records the connector's local decision to allow traffic past this
 filter, with the shown inspection outcome; it does not confirm end-to-end
 delivery or successful transaction finalization. A stream can still end with
@@ -299,8 +302,9 @@ has no body or its body is not inspected, or because the rule reads only
 response-header variables. A request refused before the filter released any of
 its body bytes is reported as the refusal alone,
 such as `inspection_reason=denied`, `inspection_complete=true` for a rule's
-denial. A request that ends without body bytes, with an empty last DATA frame
-or with trailers alone, is not reported unread either.
+denial, except by a [trailer refusal](#request-trailers). A request that ends
+without body bytes, with an empty last DATA frame or with trailers alone, is not
+reported unread either.
 
 With request body access on, as it is for a policy without a
 `SecRequestBodyAccess` line, a CRS-only one included, the filter holds each
@@ -388,6 +392,38 @@ requests with 501, so turning the engine off for a host is the way to let
 WebSockets through. A plain `CONNECT` carries no path, so the filter refuses it
 with 503 (`inspection_reason=incomplete`) in every engine mode; one whose
 authority selects no policy is handled as any such request (421 by default).
+
+## Request trailers
+
+No rule sees a request trailer: the engine has no variable for one, and phase 1
+has run before it arrives. The filter therefore refuses a request with at least
+one trailer field with 400, `inspection_reason=unsupported` and
+`terminal_outcome=unsupported`. This covers HTTP/2 trailers and HTTP/1.1 chunked
+trailers, which Envoy passes on only with `enable_trailers`. The refusal applies
+in `DetectionOnly` too; a request the filter does not inspect, under
+`SecRuleEngine Off` or `"unmatched_authority": "allow"`, keeps its trailers. **A
+client that must send trailers needs the top-level setting
+`"request_trailers": "allow"`** (the other accepted value is `"reject"`, the
+default): it forwards them uninspected and logs a configure-time warning.
+Standard gRPC clients send no request trailers.
+
+A body the filter still holds goes through phase 2 first, so its rules match and
+log as without trailers, and a denial or another refusal of the body keeps its
+own status and outcome instead of the 400. If the body was cut by its limit or
+its processor failed and no rule denied it, the 400 keeps that
+`inspection_reason`: `body_partially_inspected` or `request_body_not_inspected`.
+
+With `SecRequestBodyAccess Off` the headers and body are already released when
+the trailers arrive. The refusal then resets the upstream request, so the
+trailers are not forwarded, but it cannot undo what a streaming backend has
+already processed, and `inspection_reason` is `request_body_not_inspected` when
+body bytes went through. If the client already has response headers, Envoy ends
+the stream instead of answering 400. If the inspection of the response was
+already complete, the health properties keep that outcome, and only the decision
+warning, sampled after the first in each generation, reports the refusal.
+
+This setting does not change response trailers. No rule sees them either, but they
+pass, because gRPC carries its status in them.
 
 ## Refused responses
 
