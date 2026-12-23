@@ -150,6 +150,62 @@ fn multipart_parse_and_strict_errors_fail_closed() {
 }
 
 #[test]
+fn multipart_text_another_parser_may_read_as_a_part_is_denied() {
+    let field = "--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nv";
+    for (body, rule) in [
+        (format!("{field}{field}\r\n--b--\r\n"), 200_003),
+        (format!("junk {field}\r\n{field}\r\n--b--\r\n"), 200_003),
+        (format!("{field}\r\n--b--\r\n{field}\r\n--b--\r\n"), 200_003),
+        (
+            format!("{field}\r\n{}\r\n--b--\r\n", field.replacen("--b", "--b ", 1)),
+            200_003,
+        ),
+        // Incomplete, which is an error of the body as well.
+        (format!("{field}\r\n--b\r\n"), 200_002),
+    ] {
+        let denied = interruption(
+            &enforcing(),
+            "/",
+            Some("multipart/form-data; boundary=b"),
+            body.as_bytes(),
+        );
+        assert_eq!(denied, Some((rule, 400)), "{body:?}");
+    }
+}
+
+#[test]
+fn multipart_bodies_of_ordinary_clients_are_allowed() {
+    // Captured from each client; `@` stands for the boundary.
+    for (client, boundary, body) in [
+        (
+            "requests",
+            "2133d070e62cd3faa5c1af8f4b87db23",
+            "--@\r\nContent-Disposition: form-data; name=\"na me\"\r\n\r\n\u{e9}\r\n--@\r\nContent-Disposition: form-data; \
+             name=\"f\"; filename=\"it's {odd};name.txt\"\r\n\r\nhello\r\nworld\n\r\n--@--\r\n",
+        ),
+        (
+            "curl with two files in one field",
+            "------------------------YEfvAXrn9HBjv3XCnELdbY",
+            "--@\r\nContent-Disposition: form-data; name=\"f\"\r\nContent-Type: multipart/mixed; \
+             boundary=------------------------PuBao6BMLoIUzojRcGlVid\r\n\r\n\
+             --------------------------PuBao6BMLoIUzojRcGlVid\r\nContent-Disposition: attachment; filename=\"a.txt\"\r\n\
+             Content-Type: text/plain\r\n\r\nx\r\n--------------------------PuBao6BMLoIUzojRcGlVid--\r\n\r\n--@--\r\n",
+        ),
+        (
+            "Go with a transfer encoding",
+            "ff29701ad8b84b401c145897625bfe3b309fdec95d92981287b341818f77",
+            "--@\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\n\
+             Content-Transfer-Encoding: binary\r\n\r\nx\r\n--@--\r\n",
+        ),
+    ] {
+        let content_type = format!("multipart/form-data; boundary={boundary}");
+        let body = body.replace('@', boundary);
+        let denied = interruption(&enforcing(), "/", Some(&content_type), body.as_bytes());
+        assert_eq!(denied, None, "{client}");
+    }
+}
+
+#[test]
 fn an_empty_header_part_is_inspected_rather_than_failing() {
     // A part without headers is valid multipart: the baseline must not block it,
     // and the field after it must reach the rules that follow the baseline.

@@ -96,12 +96,29 @@ pub(crate) enum FailureCause {
     MemoryBudget,
 }
 
+/// What [`parse`] read from a body.
+#[derive(Default)]
+pub(crate) struct Parsed<'a> {
+    /// The parts read before parsing stopped: as in Go, a malformed part keeps the parts before it.
+    pub(crate) parts: LinkedList<Part<'a>>,
+    /// Why parsing stopped, if it did.
+    pub(crate) failure: Option<ParseFailure>,
+    /// Whether the limit cut the body before its closing delimiter, without an error, so that parts may be missing.
+    pub(crate) cut_open: bool,
+    /// Whether another parser may read other parts in the body, which is a strict error whatever `failure` says.
+    pub(crate) ambiguous: bool,
+}
+
+impl From<ParseFailure> for Parsed<'_> {
+    fn from(failure: ParseFailure) -> Self {
+        Self {
+            failure: Some(failure),
+            ..Self::default()
+        }
+    }
+}
+
 /// Parse a multipart body using the boundary in its content type.
-///
-/// Returns the parts read before parsing stopped, and why it stopped, and whether a body cut by the limit ended
-/// before its closing delimiter without an error, so that a part may follow the last one read: Go's body processor
-/// publishes each part as `mime/multipart.Reader.NextPart` returns it, so a malformed part
-/// later in the body keeps the parts before it.
 ///
 /// `truncated` reports that `body` is only the prefix a `ProcessPartial` body limit
 /// retained, which Go's body processor inspects up to the last complete part.
@@ -109,12 +126,7 @@ pub(crate) enum FailureCause {
 /// The parts it returns are charged to `memory`, with the list that holds them, and reading stops, as for any other
 /// parse failure, when they would take more than it has left. The caller gives each part's [`Part::owned_bytes`]
 /// back as it drops the part.
-pub(crate) fn parse<'a>(
-    content_type: &[u8],
-    body: &'a [u8],
-    truncated: bool,
-    memory: &mut MemoryBudget,
-) -> (LinkedList<Part<'a>>, Option<ParseFailure>, bool) {
+pub(crate) fn parse<'a>(content_type: &[u8], body: &'a [u8], truncated: bool, memory: &mut MemoryBudget) -> Parsed<'a> {
     // The parsed media type and the parser's boundary markers are held while it reads: charged from the header.
     let setup = if memory.is_limited() {
         parser::setup_cost(content_type)
@@ -127,7 +139,7 @@ pub(crate) fn parse<'a>(
             strict: false,
             cause: FailureCause::MemoryBudget,
         };
-        return (LinkedList::new(), Some(failure), false);
+        return failure.into();
     }
     let parsed = parse_charged(content_type, body, truncated, memory);
     memory.refund(setup);
@@ -135,39 +147,28 @@ pub(crate) fn parse<'a>(
 }
 
 /// [`parse`] once what its setup holds is charged to `memory`.
-fn parse_charged<'a>(
-    content_type: &[u8],
-    body: &'a [u8],
-    truncated: bool,
-    memory: &mut MemoryBudget,
-) -> (LinkedList<Part<'a>>, Option<ParseFailure>, bool) {
+fn parse_charged<'a>(content_type: &[u8], body: &'a [u8], truncated: bool, memory: &mut MemoryBudget) -> Parsed<'a> {
     let content_type = match media_type::parse(content_type) {
         Ok(content_type) => content_type,
         Err(error) => {
-            return (
-                LinkedList::new(),
-                Some(ParseFailure {
-                    message: error.to_owned(),
-                    strict: true,
-                    cause: FailureCause::Malformed,
-                }),
-                false,
-            );
+            return ParseFailure {
+                message: error.to_owned(),
+                strict: true,
+                cause: FailureCause::Malformed,
+            }
+            .into();
         },
     };
     // Go checks the parsed media type with `strings.HasPrefix(mediaType, "multipart/")`
     // and reports this exact error otherwise, without the strict flag
     // (`internal/bodyprocessors/multipart.go:31-34`, v3.8.1).
     if !content_type.media_type().starts_with(b"multipart/") {
-        return (
-            LinkedList::new(),
-            Some(ParseFailure {
-                message: "not a multipart body".to_owned(),
-                strict: false,
-                cause: FailureCause::Malformed,
-            }),
-            false,
-        );
+        return ParseFailure {
+            message: "not a multipart body".to_owned(),
+            strict: false,
+            cause: FailureCause::Malformed,
+        }
+        .into();
     }
     // A missing boundary reaches `multipart.NewReader` as the empty string in Go, whose
     // first `NextPart` reports `multipart: boundary is empty`.
@@ -189,5 +190,10 @@ fn parse_charged<'a>(
         // The line a failure quotes is cut short under a budget, as the message is kept long after the parse.
         message: if memory.is_limited() { error.bounded() } else { error }.go_message(),
     });
-    (parts, failure, parser.cut_open())
+    Parsed {
+        parts,
+        failure,
+        cut_open: parser.cut_open(),
+        ambiguous: parser.ambiguous(),
+    }
 }

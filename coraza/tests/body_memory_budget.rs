@@ -761,6 +761,26 @@ fn a_multipart_body_cut_by_the_limit_is_refused_where_uploads_are_banned_whateve
 }
 
 #[test]
+fn a_file_that_only_another_parser_reads_is_refused_where_uploads_are_banned() {
+    let content_type = "multipart/form-data; boundary=b";
+    let upload = "--b\r\nContent-Disposition: form-data; name=\"x\"; filename=\"evil.php\"\r\n\r\nPAYLOAD\r\n--b--\r\n";
+    let hidden = fields_then(1, &format!("--b--\r\n{upload}"));
+    let strict = "SecRule MULTIPART_STRICT_ERROR \"@eq 1\" \"id:1,phase:2,deny,status:400\"";
+    for (rules, body, status) in [
+        ("", &hidden, Some(413)),
+        // A rule that denies has its own status.
+        (strict, &hidden, Some(400)),
+        (strict, &fields_then(1, "--b--\r\n"), None),
+    ] {
+        let waf = waf_rejecting_uploads(rules);
+        assert_eq!(
+            status_of(&waf, content_type, body.as_bytes(), None),
+            (status, false, false, false)
+        );
+    }
+}
+
+#[test]
 fn error_messages_quote_an_excerpt_under_a_budget_and_all_of_it_without_one() {
     let waf = waf("");
     let name = "b".repeat(5000);
