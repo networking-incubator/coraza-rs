@@ -181,6 +181,7 @@ fn multipart_parse_and_strict_errors_fail_closed() {
 #[test]
 fn multipart_text_another_parser_may_read_as_a_part_is_denied() {
     let field = "--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nv";
+    let long_line = format!("\r\nX: {}\r\n", "a".repeat(4091));
     for (body, rule) in [
         (format!("{field}{field}\r\n--b--\r\n"), 200_003),
         (format!("junk {field}\r\n{field}\r\n--b--\r\n"), 200_003),
@@ -191,7 +192,20 @@ fn multipart_text_another_parser_may_read_as_a_part_is_denied() {
         ),
         // Incomplete, which is an error of the body as well.
         (format!("{field}\r\n--b\r\n"), 200_002),
-    ] {
+    ]
+    .into_iter()
+    .chain(
+        // Header blocks: line endings, a long line, a fold, a space in a name, no headers, a blank at the end.
+        [
+            ("\r\n\r\n", "\n\n"),
+            ("\r\n", long_line.as_str()),
+            ("\r\n\r\n", "\r\n x\r\n\r\n"),
+            ("\r\n", "\r\nX Foo: a\r\n"),
+            ("\r\n", "\r\n\r\n"),
+            ("\r\n\r\n", " \r\n\r\n"),
+        ]
+        .map(|(from, to)| (format!("{}\r\n--b--\r\n", field.replacen(from, to, 1)), 200_003)),
+    ) {
         let denied = interruption(
             &enforcing(),
             "/",
@@ -255,14 +269,15 @@ fn multipart_bodies_of_ordinary_clients_are_allowed() {
 
 #[test]
 fn an_empty_header_part_is_inspected_rather_than_failing() {
-    // A part without headers is valid multipart: the baseline must not block it,
-    // and the field after it must reach the rules that follow the baseline.
+    // Werkzeug skips the blank line and reads the lines after it as headers, so the baseline denies the part. It is
+    // no body error: without that rule, the field after it reaches the rules that follow the baseline.
     let multipart = Some("multipart/form-data; boundary=b");
     assert_eq!(
         interruption(&enforcing(), "/", multipart, EMPTY_HEADER_PART_THEN_SQLI),
-        None
+        Some((200_003, 400))
     );
     let waf = waf("SecRuleEngine On\n\
+         SecRuleRemoveById 200003\n\
          SecRule ARGS_POST \"@detectSQLi\" \"id:1,phase:2,deny,status:403\"");
     assert_eq!(
         interruption(&waf, "/", multipart, EMPTY_HEADER_PART_THEN_SQLI),

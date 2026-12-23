@@ -59,8 +59,8 @@ case ID and fixture hash are kept so the case stays traceable.
 | `transform-compresswhitespace-latin1` | `a2ad3a1ec45ebe0d391a75c57add9aec844e37d912f04c64dc6f5950f90bc458` | Resolved. `t:compressWhitespace` collapses only ASCII whitespace, U+0085, U+00A0 and a stray `0xA0` byte, matching Go Coraza v3.8.1, and not full Unicode whitespace. U+3000 and the other Unicode spaces are preserved, malformed bytes are copied unchanged, and `SELECT\xa01` becomes `SELECT 1` on both sides. `t:removeWhitespace` uses full Unicode whitespace, as in Go. |
 | `multipart-invalid-utf8-names` | `198682754b8b93bd8c634406ae9ecab9b3648501a8124adac6729219e88170a8` | Resolved end to end. Multipart part names are stored as bytes through parsing and published with `Map::add_bytes`, so two names that differ only in invalid UTF-8 bytes (`\xff` and `\xfe`) stay two distinct `ARGS_POST` keys and two distinct `MULTIPART_NAME` keys, and the lossy U+FFFD text is not a key. Go Coraza v3.8.1's `p.FormName()` returns the same raw bytes. Lossy text remains only as a view (text getters, MIME type, audit filename) and does not decide which entries exist. Pinned by `field_names_that_are_not_utf8_are_distinct_keys` in `coraza/src/transaction/request_body.rs`, whose body bytes are the fixture. |
 | `multipart-invalid-utf8-file-names` | `fae6fadf266f0431b5c290e9223eb9793389b2ad5001ea1f04fd8ca778a51966` | Resolved end to end. File part names that differ only in invalid UTF-8 bytes are kept as bytes too: `FILES_NAMES` stores both names as two values under the empty key, matching Go Coraza v3.8.1's `filesNamesCol.Add("", p.FormName())`, while `MULTIPART_NAME` and `MULTIPART_FILENAME` keep the two names as distinct byte keys. This fixture's filenames are ASCII (`a.txt`, `b.txt`), so invalid-UTF-8 `filename*` decoding is not covered here. Pinned by `file_part_names_that_are_not_utf8_are_distinct_keys` in `coraza/src/transaction/request_body.rs`, whose body bytes are the fixture. |
-| `multipart-empty-header-part` | `2533e650bf3459e0419a0749ce9882e2bc4b99c4c36c9b6c094b3866a9a6cbc1` | Resolved end to end. A part with an empty header block, its delimiter line followed directly by a blank line as RFC 2046 allows, is published as the nameless field `ARGS_POST[""]` and the parts after it are parsed, so the SQL injection in the later `q` field is inspected. Go Coraza v3.8.1 does the same: `textproto.ReadMIMEHeader` returns an empty header and `NextPart` reads on. Observed on both sides with Go Coraza's unchanged v3.8.1 multipart processor. Pinned by `an_empty_header_part_does_not_hide_the_fields_after_it` in `coraza/src/transaction/request_body.rs`, whose body bytes are the fixture. |
-| `multipart-empty-header-part-lf` | `b4e4de505591552e9cefb83977eb47a54e63f48531d64a8af0aedf151e3417a2` | Resolved end to end. The same shape with bare LF line endings. Go reads the leading blank line as the empty header block, and so does this engine, so `MARK1 headerless` is the nameless field's value and `q` is inspected. Pinned by `an_empty_header_part_in_lf_mode_does_not_hide_the_fields_after_it` in `coraza/src/transaction/request_body.rs`, whose body bytes are the fixture. |
+| `multipart-empty-header-part` | `2533e650bf3459e0419a0749ce9882e2bc4b99c4c36c9b6c094b3866a9a6cbc1` | Resolved end to end. A part with an empty header block, its delimiter line followed directly by a blank line as RFC 2046 allows, is published as the nameless field `ARGS_POST[""]` and the parts after it are parsed, so the SQL injection in the later `q` field is inspected. Stricter than Go, it also sets `MULTIPART_STRICT_ERROR` (see "Multipart header blocks"). Go Coraza v3.8.1 publishes the same: `textproto.ReadMIMEHeader` returns an empty header and `NextPart` reads on. Observed on both sides with Go Coraza's unchanged v3.8.1 multipart processor. Pinned by `an_empty_header_part_does_not_hide_the_fields_after_it` in `coraza/src/transaction/request_body.rs`, whose body bytes are the fixture. |
+| `multipart-empty-header-part-lf` | `b4e4de505591552e9cefb83977eb47a54e63f48531d64a8af0aedf151e3417a2` | Resolved end to end. The same shape with bare LF line endings. Go reads the leading blank line as the empty header block, and so does this engine, so `MARK1 headerless` is the nameless field's value and `q` is inspected; `MULTIPART_STRICT_ERROR` is set here only. Pinned by `an_empty_header_part_in_lf_mode_does_not_hide_the_fields_after_it` in `coraza/src/transaction/request_body.rs`, whose body bytes are the fixture. |
 
 ## Deliberate deviation classes without engine case IDs yet
 
@@ -522,9 +522,11 @@ quote; this engine sets only the strict error.
 
 ## Ambiguous multipart Content-Disposition
 
-A `Content-Disposition` that other parsers read differently sets
+A `Content-Disposition` in a form checked here, which other parsers read differently, sets
 `MULTIPART_STRICT_ERROR`, and for its quoting `MULTIPART_INVALID_QUOTING`; the part is
-published as before. The checks on how the header is written, and on a `filename*` that decodes
+published as before. A backslash inside a quoted `filename` sets neither, as in 3.9.0:
+Werkzeug 3.1.9 reads `shell.p\hp` as `shell.php`, which 3.9.0 publishes too and this engine
+does not. The checks on how the header is written, and on a `filename*` that decodes
 to nothing, are those of Go Coraza v3.9.0 (`originFileName`), which is newer than the version
 the fixtures pin. Go also flags, and this engine does not, a part that names a file only
 through a `filename*` that is not empty, and `filename*` bytes its `us-ascii` or `iso-8859-1`
@@ -536,6 +538,30 @@ flags more:
 - white space around any value, not only after the `=` of `name`;
 - loose separators next to a `filename*` alone, not only next to a `filename`;
 - a single quote, brace or asterisk in any unquoted value, `filename*` keeping its two quotes.
+
+## Multipart header blocks
+
+A part header block that other parsers read differently sets `MULTIPART_STRICT_ERROR`,
+as in Go Coraza 3.9.0 and not in 3.8.1; the headers and parts read stay the same:
+
+- a delimiter or header line, or the blank line after the headers, that ends in a bare
+  LF in a body framed by CRLF, and a CRLF anywhere in a body framed by bare LFs, file
+  contents included (GHSA-6mcm-5v9h-vh74);
+- a header or closing delimiter line of 4096 bytes or more with its line ending
+  (GHSA-j6rf-42cg-5962);
+- a header line that starts with a space or tab (GHSA-6qr9-75qr-2cxg), which also
+  denies clients that build the form with a mail library that folds long file names,
+  such as Python's `email`;
+- a space in a header name (GHSA-6qxq-vj9m-fwjv), where 3.9.0 also stops with an
+  error and this engine reads the rest of the body.
+
+Two forms are flagged here only:
+
+- A blank line right after the delimiter, an empty header block. Werkzeug skips the
+  blank line and reads the lines after it as headers, so a file there is one nameless
+  value here. RFC 2046 allows such a part, but a `form-data` part needs a name.
+- A space or tab at the end of a `Content-Disposition` line. formidable 1 reads
+  `filename=f0 ` as a field, whose value `ARGS_POST` does not hold as it is a file here.
 
 ## Multipart quoted-printable parts
 

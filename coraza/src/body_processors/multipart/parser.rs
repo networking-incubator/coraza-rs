@@ -273,6 +273,9 @@ const TEXT_PROTO_INITIAL_LINE_LIMIT: usize = 80;
 /// `MULTIPART_PART_HEADERS` without a whole-body budget.
 const MAX_TOTAL_HEADER_BYTES: usize = 10 << 20;
 
+/// Length of a line, with its line ending, from which PHP splits it and so may read other headers.
+const LONG_LINE: usize = 4096;
+
 /// Multipart parser for RFC 7578 multipart/form-data
 pub(super) struct MultipartParser<'a> {
     /// Boundary marker from the content type.
@@ -291,7 +294,7 @@ pub(super) struct MultipartParser<'a> {
     decode_error: Cell<Option<String>>,
     /// Whether a body could not be decoded, kept after `parse` reports a budget stop over that error.
     decode_failed: Cell<bool>,
-    /// Set by text that another parser may read as a delimiter or as another part.
+    /// Set by text that another parser may read as a delimiter, as another part or as other headers.
     ambiguous: Cell<bool>,
 }
 
@@ -349,6 +352,17 @@ impl<'a> MultipartParser<'a> {
             self.ambiguous.set(true);
         }
         end
+    }
+
+    /// Marks the body ambiguous when text follows the closing delimiter, which ends at `pos`, or when padding makes its
+    /// line long; the line is `len` bytes without padding. An opening delimiter line is never long, as
+    /// [`MAX_BOUNDARY_LEN`] bounds it, and its padding is ambiguous anyway.
+    fn check_epilogue(&self, pos: usize, len: usize) {
+        let padding = skip_lwsp(self.data, pos).saturating_sub(pos);
+        let is_long = len.saturating_add(padding) >= LONG_LINE;
+        if is_long || !is_blank(self.data.get(pos..).unwrap_or_default()) {
+            self.ambiguous.set(true);
+        }
     }
 
     /// Takes `bytes` from the budget, or fails with the budget error and takes nothing.
@@ -539,8 +553,10 @@ impl<'a> MultipartParser<'a> {
                 Err(ParseError::Parse("no boundary found".to_owned()))
             };
         };
+        // A parser that splits lines at CRLF only reads other lines in a body framed by bare LFs that holds a CRLF.
+        let mixes_line_endings = nl == b"\n" && memchr::memmem::find(self.data, b"\r\n").is_some();
         self.ambiguous
-            .set(!is_blank(self.data.get(..first_boundary).unwrap_or_default()));
+            .set(mixes_line_endings || !is_blank(self.data.get(..first_boundary).unwrap_or_default()));
         let after_boundary = first_boundary
             .checked_add(boundary_marker.len())
             .ok_or_else(|| ParseError::Parse("boundary position overflow".to_owned()))?;
@@ -573,6 +589,9 @@ impl<'a> MultipartParser<'a> {
                 .data
                 .get(pos..)
                 .ok_or_else(|| ParseError::Parse("missing final boundary".to_owned()))?;
+            if !self.ambiguous.get() && is_ambiguous_header_block(remaining, nl) {
+                self.ambiguous.set(true);
+            }
             let found = find_next_boundary(self, remaining, &boundary_marker, &boundary_table, nl);
             let (part_end, boundary_start) = match found {
                 Some(found) => found,
@@ -637,9 +656,7 @@ impl<'a> MultipartParser<'a> {
 
         if closed {
             // `pos` is at the two closing dashes.
-            if !is_blank(self.data.get(pos.saturating_add(2)..).unwrap_or_default()) {
-                self.ambiguous.set(true);
-            }
+            self.check_epilogue(pos.saturating_add(2), nl_boundary_marker.len().saturating_add(2));
             Ok(())
         } else {
             Err(ParseError::Parse("missing final boundary".to_owned()))
@@ -916,6 +933,40 @@ fn parse_headers(data: &[u8]) -> Result<Headers, ParseError> {
     }
 
     Ok(headers)
+}
+
+/// Whether other parsers may read the header block at the start of `part` differently. `nl` is the line ending of the
+/// body, which holds no CRLF when that is a bare LF, and the last line may be one the limit cut.
+///
+/// They may split or join lines at a line ending other than `nl`, a long line or a fold, skip a blank line before the
+/// headers, take a name with a space for another one, or keep the blanks after a Content-Disposition as part of it.
+fn is_ambiguous_header_block(part: &[u8], nl: &[u8]) -> bool {
+    for (index, line) in part.split_inclusive(|&byte| byte == b'\n').enumerate() {
+        let ended = line.strip_suffix(nl);
+        if ended.is_none() && line.ends_with(b"\n") {
+            return true;
+        }
+        let text = ended.unwrap_or_else(|| strip_carriage_return(line));
+        if text.is_empty() {
+            return index == 0;
+        }
+        let mut name = text.iter().take_while(|&&byte| byte != b':');
+        let padded_disposition = ended.is_some()
+            && matches!(text.last(), Some(b' ' | b'\t'))
+            && text
+                .get(..20)
+                .is_some_and(|name| name.eq_ignore_ascii_case(b"content-disposition:"));
+        // The header parse reports a second carriage return, but not after a budget stop or a cut.
+        if text.ends_with(b"\r")
+            || line.len() >= LONG_LINE
+            || is_fold(text)
+            || name.any(|&byte| byte == b' ')
+            || padded_disposition
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// The physical lines of `data`, without their line endings, split as Go's
@@ -1512,27 +1563,25 @@ fn is_delimiter_candidate(data: &[u8], marker_start: usize, marker: &[u8], nl: &
 
 /// Whether `data` ends inside the delimiter line at `marker_start`.
 fn is_cut_delimiter(data: &[u8], marker_start: usize, marker: &[u8], nl: &[u8]) -> bool {
-    let tail = data.get(marker_start.saturating_add(marker.len())..);
-    data.get(..marker_start).is_some_and(|before| before.ends_with(nl))
-        && tail.is_some_and(|tail| is_cut_tail(tail, nl))
+    data.split_at_checked(marker_start)
+        .is_some_and(|(before, line)| before.ends_with(nl) && is_cut_line(line, marker, nl))
 }
 
-/// Whether `tail`, all that follows a marker, can be the start of the rest of a delimiter line. Only a closing one may
-/// be padded.
-fn is_cut_tail(tail: &[u8], nl: &[u8]) -> bool {
-    match tail.strip_prefix(b"--") {
-        Some(closing) => nl.starts_with(skip_lwsp_slice(closing)),
-        None => tail == b"-" || nl.starts_with(tail),
-    }
+/// Whether `line` starts with `marker` and can be a delimiter line without its line feed. Only a closing one may be
+/// padded, and not so much that the line is a long one.
+fn is_cut_line(line: &[u8], marker: &[u8], nl: &[u8]) -> bool {
+    line.strip_prefix(marker)
+        .is_some_and(|tail| match tail.strip_prefix(b"--") {
+            Some(closing) => line.len().saturating_add(1) < LONG_LINE && nl.starts_with(skip_lwsp_slice(closing)),
+            None => tail == b"-" || nl.starts_with(tail),
+        })
 }
 
 /// Whether `data`, cut before its first delimiter, holds only blanks and the start of that delimiter.
 fn is_cut_before_parts(data: &[u8], marker: &[u8]) -> bool {
     let line_feed = data.iter().rposition(|&byte| byte == b'\n');
     let (before, line) = data.split_at(line_feed.map_or(0, |line_feed| line_feed.saturating_add(1)));
-    let cut_marker = |tail| is_cut_tail(tail, b"\r\n");
-    is_blank(before)
-        && (is_blank(line) || marker.starts_with(line) || line.strip_prefix(marker).is_some_and(cut_marker))
+    is_blank(before) && (is_blank(line) || marker.starts_with(line) || is_cut_line(line, marker, b"\r\n"))
 }
 
 /// Whether `text` holds only spaces, tabs, line endings, vertical tabs and form feeds.
@@ -2893,7 +2942,9 @@ more\r\n\
         // Markers that repeat themselves are found again inside their own delimiter lines.
         for boundary in ["b", "-", "----", "--b--b", "b--"] {
             for (nl, pad) in [("\r\n", ""), ("\r\n", " \t"), ("\n", ""), ("\n", " \t")] {
-                let part = format!("--{boundary}{nl}Content-Disposition: form-data; name=a{nl}{nl}l1\nl2 --{nl}");
+                let part = format!(
+                    "--{boundary}{nl}Content-Disposition: form-data; name=a{nl}Content-Type: {nl}{nl}l1\nl\r2 --{nl}"
+                );
                 let body = format!(" \x0b\x0c{nl}{part}{part}--{boundary}--{pad}{nl} \x0b\x0c{nl}");
                 let whole = MultipartParser::new(boundary, body.as_bytes());
                 assert_eq!(whole.parse_ok().unwrap().len(), 2, "{body:?}");
@@ -2908,22 +2959,112 @@ more\r\n\
     }
 
     #[test]
+    fn header_blocks_other_parsers_read_differently_are_ambiguous() {
+        const CD: &str = "Content-Disposition: form-data; name=\"q\"";
+        let long = |len: usize| format!("X: {}\r\n{CD}\r\n\r\n", "a".repeat(len - 5));
+        let crlf_only = |text: &str| text.replace('\n', "\r\n");
+        for (block, ambiguous) in [
+            // Line endings.
+            (format!("X: a\n{CD}\r\n\r\n"), true),
+            (format!("{CD}\r\n\n"), true),
+            (format!("{CD}\n\r\n"), true),
+            (format!("{CD}\n\n"), true),
+            // Long lines.
+            (long(4095), false),
+            (long(4096), true),
+            // Folds.
+            (crlf_only(&format!("{CD}\n x\n\n")), true),
+            (crlf_only(&format!("{CD}\n\tx\n\n")), true),
+            (crlf_only(&format!("{CD}\n \nX: a\n\n")), true),
+            // Names with a space.
+            (crlf_only(&format!("{CD}\nX Foo: a\n\n")), true),
+            (crlf_only(&format!("{CD}\nContent-Type : a\n\n")), true),
+            (crlf_only(&format!("{CD}\nContent- Disposition: a\n\n")), true),
+            // No headers.
+            ("\r\n".to_owned(), true),
+            (crlf_only(&format!("\n{CD}\n\n")), true),
+            // Blanks at the end of a line.
+            (crlf_only(&format!("{CD} \n\n")), true),
+            (crlf_only(&format!("{}\t\n\n", CD.to_lowercase())), true),
+            (crlf_only(&format!("{CD}\nContent-Type: \nX:a b \t\n\n")), false),
+        ] {
+            for before in ["", "--b\r\nX: a\r\n\r\nv\r\n"] {
+                let body = format!("{before}--b\r\n{block}a\nb\rc\n\nd e\r\n f \r\n--b--\r\n");
+                let parser = MultipartParser::new("b", body.as_bytes());
+                let parts = parser.parse_ok().unwrap();
+                assert_eq!(parser.ambiguous(), ambiguous, "{body:?}");
+                assert!(
+                    parts.last().unwrap().data.ends_with(b"a\nb\rc\n\nd e\r\n f "),
+                    "{body:?}"
+                );
+                // The limit may cut the value, and the lines before the cut still count.
+                let cut = body.len() - 12;
+                let parser = MultipartParser::new("b", body.as_bytes().get(..cut).unwrap()).truncated(true);
+                assert!(parser.parse().1.is_none(), "{body:?}");
+                assert_eq!(parser.ambiguous(), ambiguous, "{cut} of {body:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_crlf_in_a_body_framed_by_bare_line_feeds_is_ambiguous() {
+        let body = "\n--b\nX: a\n\nv\rw\n--b--\n\n";
+        let ambiguous = |body: &str| {
+            let parser = MultipartParser::new("b", body.as_bytes());
+            assert_eq!(parser.parse_ok().unwrap().len(), 1, "{body:?}");
+            parser.ambiguous()
+        };
+        assert!(!ambiguous(body));
+        for (at, _) in body.match_indices('\n') {
+            // A closing delimiter or the first one with another ending is no longer this body's delimiter.
+            let mixed = format!("{}\r{}", body.get(..at).unwrap(), body.get(at..).unwrap());
+            if !mixed.contains("--b\r") && !mixed.contains("--b--\r") {
+                assert!(ambiguous(&mixed), "{mixed:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_closing_delimiter_line_is_ambiguous() {
+        for (padding, ambiguous) in [(4095 - 7, false), (4096 - 7, true)] {
+            for before in [String::new(), field("v\r\n")] {
+                let body = format!("{before}--b--{}\r\n", " ".repeat(padding));
+                // Whole, and cut before its line feed.
+                for (body, cut) in [(body.as_str(), false), (body.trim_end_matches('\n'), true)] {
+                    let parser = MultipartParser::new("b", body.as_bytes()).truncated(cut);
+                    assert!(parser.parse().1.is_none());
+                    assert_eq!(parser.ambiguous(), ambiguous, "{before:?} {padding} {cut}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn ambiguous_text_before_a_cut_an_error_or_a_budget_stop_is_kept() {
         for body in ["junk\r\n--", " --b", "--bX", "--b x", "--b--\r\nx"]
             .map(str::to_owned)
             .into_iter()
             .chain(["x--b", "x\n--b", "x\r\n --b", "x\r\n--bX", "x\r\n--b x", "x--b\r\n--b"].map(field))
+            // Cut inside a header block.
+            .chain(["\r", "\r\n", "X: a\n", "X: a\r\n ", "X Y"].map(|block| format!("--b\r\n{block}")))
         {
             let parser = MultipartParser::new("b", body.as_bytes()).truncated(true);
             assert!(parser.parse().1.is_none(), "{body:?}");
             assert!(parser.ambiguous(), "{body:?}");
         }
-        let body = field("x--b\r\n--b\r\nno colon\r\n\r\n\r\n--b--");
-        for budget in [None, Some(1)] {
-            let parser = MultipartParser::new("b", body.as_bytes()).with_memory_budget(MemoryBudget::new(budget));
-            let error = parser.parse().1.unwrap();
-            assert_eq!(error.is_budget(), budget.is_some(), "{error:?}");
-            assert!(parser.ambiguous(), "{error:?}");
+        for body in [
+            field("x--b\r\n--b\r\nno colon\r\n\r\n\r\n--b--"),
+            // A second carriage return makes the line an invalid one, not the end of the headers.
+            "--b\r\n\r\r\n\r\n--b--".to_owned(),
+            "--b\r\nContent-Disposition: form-data; name=\"a\" \r\r\n\r\n--b--".to_owned(),
+            "--b\r\nX: a\r\n\r\r\n fold\r\n\r\n\r\n--b--".to_owned(),
+        ] {
+            for budget in [None, Some(1)] {
+                let parser = MultipartParser::new("b", body.as_bytes()).with_memory_budget(MemoryBudget::new(budget));
+                let error = parser.parse().1.unwrap();
+                assert_eq!(error.is_budget(), budget.is_some(), "{error:?}");
+                assert!(parser.ambiguous(), "{error:?}");
+            }
         }
     }
 

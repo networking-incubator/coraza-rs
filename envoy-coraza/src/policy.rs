@@ -1195,11 +1195,13 @@ mod tests {
     }
 
     #[test]
-    fn the_baseline_does_not_block_an_empty_header_part_and_the_next_field_is_inspected() {
-        // A part without headers is valid multipart, so the baseline passes it and the
-        // rule after the baseline still sees the injection in the next field.
-        let generation =
-            recommended_generation(&["SecRule ARGS_POST \"@detectSQLi\" \"id:110,phase:2,deny,status:403\""]);
+    fn the_baseline_denies_an_empty_header_part_and_the_next_field_is_inspected() {
+        // Other parsers may read a part without headers differently, so the baseline denies it. Without that rule,
+        // the rule after the baseline still sees the injection in the next field.
+        let generation = recommended_generation(&[
+            "SecRuleRemoveById 200003",
+            "SecRule ARGS_POST \"@detectSQLi\" \"id:110,phase:2,deny,status:403\"",
+        ]);
         assert_eq!(
             interruption(&generation, "/", MULTIPART, EMPTY_HEADER_PART_THEN_SQLI),
             Some((110, 403))
@@ -1211,8 +1213,8 @@ mod tests {
                 MULTIPART,
                 EMPTY_HEADER_PART_THEN_SQLI
             ),
-            None,
-            "the empty-header part is not a body error"
+            Some((200_003, 400)),
+            "the empty-header part is a strict error, not a body error"
         );
     }
 
@@ -1648,6 +1650,20 @@ mod tests {
         let generation = documented_crs();
         assert_eq!(
             interruption(&generation, "/login", MULTIPART, EMPTY_HEADER_PART_THEN_SQLI),
+            Some((200_003, 400)),
+            "the baseline denies the empty-header part before CRS reads the field after it"
+        );
+        let without_strict_rule = crs_policy(
+            &[
+                "Include @recommended-conf",
+                "SecRuleRemoveById 200003",
+                "SecRuleEngine On",
+                "Include crs/crs-setup.conf",
+            ],
+            &[],
+        );
+        assert_eq!(
+            interruption(&without_strict_rule, "/login", MULTIPART, EMPTY_HEADER_PART_THEN_SQLI),
             Some((949_110, 403)),
             "CRS inspects the field after the empty-header part"
         );
