@@ -494,12 +494,19 @@ no longer hides the actions that follow. Text after a closing quote is a load wa
 in 3.9.0. Stricter than 3.9.0, which only warns, a quote that never closes is a load
 error, and so is one that takes in a later action: in `msg:'C:\',deny,tag:'x'` the quote
 that opens the value of `tag` closes that of `msg`, and the rule would load without `deny`.
-So is any quoted value in which an action name follows a comma, when text follows its
-closing quote: `msg:'Attack, pass' deny`, which misses a comma, and `msg:'block, log, and
-don't care',deny`, which loads with the apostrophe escaped (`don\'t`). With
+So is any quoted value with text after its closing quote in which an action name is the
+first word after a comma, or the last word before a final colon (`msg:'C:\' deny tag:'x'`)
+unless a blank and an action that is split off follow the quote (`msg:'Bad id:' deny` loads).
+This refuses `msg:'Attack, pass' deny`, which misses a comma, and `msg:'block, log, and
+don't care',deny`, which loads with the apostrophe escaped (`don\'t`). A comma missing after
+a closing quote is a load error too when the text up to the next comma holds an action name
+and is not split off as an action: 3.9.0 loads `msg:'a' log deny` and `msg:'a';deny` without
+`deny`. This also refuses `msg:'don't log it',deny`, until its apostrophe is escaped. In an
+unquoted value, an action name after a blank (`tag:foo deny`) is a load warning, because it
+may be prose (`msg:Please log in,deny`); 3.9.0 says nothing. With
 `SecIgnoreRuleCompilationErrors On` a `SecRule` refused for its quotes is skipped, not
-loaded without its actions. An escaped quote keeps its backslash in the value, which
-3.9.0 removes.
+loaded without its actions; `msg:'don't log it',deny`, which 3.9.0 keeps, then no longer
+denies. An escaped quote keeps its backslash in the value, which 3.9.0 removes.
 
 ## Rust-only multipart parser hardening budgets
 
