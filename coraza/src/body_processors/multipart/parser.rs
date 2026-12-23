@@ -290,6 +290,8 @@ pub(super) struct MultipartParser<'a> {
     decode_error: Cell<Option<String>>,
     /// Whether a body could not be decoded, kept after `parse` reports a budget stop over that error.
     decode_failed: Cell<bool>,
+    /// Set by text that another parser may read as a delimiter or as another part.
+    ambiguous: Cell<bool>,
 }
 
 impl<'a> MultipartParser<'a> {
@@ -303,6 +305,7 @@ impl<'a> MultipartParser<'a> {
             cut_open: Cell::new(false),
             decode_error: Cell::new(None),
             decode_failed: Cell::new(false),
+            ambiguous: Cell::new(false),
         }
     }
 
@@ -330,6 +333,21 @@ impl<'a> MultipartParser<'a> {
     /// Whether the parse of a body cut by the limit stopped before the closing delimiter, with no error.
     pub(super) fn cut_open(&self) -> bool {
         self.cut_open.get()
+    }
+
+    /// Whether another parser may read other parts in the body, however the parse ended.
+    pub(super) fn ambiguous(&self) -> bool {
+        self.ambiguous.get()
+    }
+
+    /// The position after the spaces and tabs at `pos`, which follows the marker of a delimiter that opens a part. Some
+    /// parsers take a padded line for content, so padding makes the body ambiguous.
+    fn skip_padding(&self, pos: usize) -> usize {
+        let end = skip_lwsp(self.data, pos);
+        if end != pos {
+            self.ambiguous.set(true);
+        }
+        end
     }
 
     /// Takes `bytes` from the budget, or fails with the budget error and takes nothing.
@@ -514,17 +532,20 @@ impl<'a> MultipartParser<'a> {
             // `NextPart` wraps that `io.EOF` and the processor keeps zero parts.
             return if self.truncated {
                 self.cut_open.set(true);
+                self.ambiguous.set(!is_cut_before_parts(self.data, &boundary_marker));
                 Ok(())
             } else {
                 Err(ParseError::Parse("no boundary found".to_owned()))
             };
         };
+        self.ambiguous
+            .set(!is_blank(self.data.get(..first_boundary).unwrap_or_default()));
         let after_boundary = first_boundary
             .checked_add(boundary_marker.len())
             .ok_or_else(|| ParseError::Parse("boundary position overflow".to_owned()))?;
         // Skip the linear whitespace Go allows between a boundary and its
         // line ending, then look for a closing marker before the line ending.
-        let mut pos = skip_lwsp(self.data, after_boundary);
+        let mut pos = self.skip_padding(after_boundary);
         // Go fixes the line ending at the first delimiter and keeps it for every later
         // one: it starts in CRLF mode, and a first delimiter line that ends in a bare LF
         // switches it to LF (`mime/multipart/multipart.go`, `isBoundaryDelimiterLine`,
@@ -551,15 +572,8 @@ impl<'a> MultipartParser<'a> {
                 .data
                 .get(pos..)
                 .ok_or_else(|| ParseError::Parse("missing final boundary".to_owned()))?;
-            if remaining.is_empty() {
-                // A body that ends right after a delimiter line is not truncated: Go's
-                // `NextPart` reports a plain `io.EOF` and the processor ends without a
-                // strict error.
-                self.cut_open.set(self.truncated);
-                return Ok(());
-            }
-            let (part_end, boundary_start) = match find_next_boundary(remaining, &boundary_marker, &boundary_table, nl)
-            {
+            let found = find_next_boundary(self, remaining, &boundary_marker, &boundary_table, nl);
+            let (part_end, boundary_start) = match found {
                 Some(found) => found,
                 None if self.truncated => {
                     // Go reads this last part until the limit's `io.ErrUnexpectedEOF`,
@@ -605,6 +619,7 @@ impl<'a> MultipartParser<'a> {
             // the strict error follows a published part.
             let delimiter = delimiter_kind(self.data, boundary_marker_pos, &boundary_marker, nl, self.is_bounded())?;
             if matches!(delimiter, Delimiter::Final) {
+                pos = boundary_marker_pos.saturating_add(boundary_marker.len());
                 closed = true;
                 break;
             }
@@ -614,12 +629,16 @@ impl<'a> MultipartParser<'a> {
             pos = boundary_marker_pos
                 .checked_add(boundary_marker.len())
                 .ok_or_else(|| ParseError::Parse("boundary position overflow".to_owned()))?;
-            pos = skip_lwsp(self.data, pos);
+            pos = self.skip_padding(pos);
 
             pos = skip_line_ending(self.data, pos);
         }
 
         if closed {
+            // `pos` is at the two closing dashes.
+            if !is_blank(self.data.get(pos.saturating_add(2)..).unwrap_or_default()) {
+                self.ambiguous.set(true);
+            }
             Ok(())
         } else {
             Err(ParseError::Parse("missing final boundary".to_owned()))
@@ -1330,15 +1349,32 @@ fn first_delimiter_nl(data: &[u8], marker_start: usize, marker: &[u8]) -> Option
 ///
 /// `nl` is the line ending of the body's first delimiter: Go's part reader ends a part
 /// where such a line ending is followed by the marker, so a marker behind another line
-/// ending stays part of the body.
+/// ending stays part of the body. Another parser may end the part at such a marker, so it makes the body ambiguous,
+/// unless it is a delimiter line that the limit cut.
 ///
 /// Kept out of line: inlined into [`MultipartParser::parse`], the per-byte scan spills registers to the stack, which
 /// costs about 6 % more instructions on a 1 `MiB` upload.
 #[inline(never)]
-fn find_next_boundary(data: &[u8], marker: &[u8], table: &[usize], nl: &[u8]) -> Option<(usize, usize)> {
+fn find_next_boundary(
+    parser: &MultipartParser<'_>,
+    data: &[u8],
+    marker: &[u8],
+    table: &[usize],
+    nl: &[u8],
+) -> Option<(usize, usize)> {
+    let mut cut = false;
     let marker_pos = find_subsequence_where(data, marker, table, |data, start| {
-        is_delimiter_candidate(data, start, marker, nl)
-    })?;
+        if is_delimiter_candidate(data, start, marker, nl) {
+            return true;
+        }
+        // The search ends at a cut delimiter: a marker of dashes only would be found again inside it.
+        cut = parser.truncated && is_cut_delimiter(data, start, marker, nl);
+        if !cut {
+            parser.ambiguous.set(true);
+        }
+        cut
+    })
+    .filter(|_| !cut)?;
     let line_feed_pos = marker_pos.checked_sub(1)?;
     // In CRLF mode the carriage return belongs to the delimiter; in LF mode Go's reader
     // looks for a bare LF, so the carriage return stays in the part body.
@@ -1385,6 +1421,36 @@ fn is_delimiter_candidate(data: &[u8], marker_start: usize, marker: &[u8], nl: &
         return false;
     }
     tail.contains(&b'\n') || closing_marker_at_eof(tail)
+}
+
+/// Whether `data` ends inside the delimiter line at `marker_start`.
+fn is_cut_delimiter(data: &[u8], marker_start: usize, marker: &[u8], nl: &[u8]) -> bool {
+    let tail = data.get(marker_start.saturating_add(marker.len())..);
+    data.get(..marker_start).is_some_and(|before| before.ends_with(nl))
+        && tail.is_some_and(|tail| is_cut_tail(tail, nl))
+}
+
+/// Whether `tail`, all that follows a marker, can be the start of the rest of a delimiter line. Only a closing one may
+/// be padded.
+fn is_cut_tail(tail: &[u8], nl: &[u8]) -> bool {
+    match tail.strip_prefix(b"--") {
+        Some(closing) => nl.starts_with(skip_lwsp_slice(closing)),
+        None => tail == b"-" || nl.starts_with(tail),
+    }
+}
+
+/// Whether `data`, cut before its first delimiter, holds only blanks and the start of that delimiter.
+fn is_cut_before_parts(data: &[u8], marker: &[u8]) -> bool {
+    let line_feed = data.iter().rposition(|&byte| byte == b'\n');
+    let (before, line) = data.split_at(line_feed.map_or(0, |line_feed| line_feed.saturating_add(1)));
+    let cut_marker = |tail| is_cut_tail(tail, b"\r\n");
+    is_blank(before)
+        && (is_blank(line) || marker.starts_with(line) || line.strip_prefix(marker).is_some_and(cut_marker))
+}
+
+/// Whether `text` holds only spaces, tabs, line endings, vertical tabs and form feeds.
+fn is_blank(text: &[u8]) -> bool {
+    text.iter().all(|byte| matches!(byte, b' ' | b'\t'..=b'\r'))
 }
 
 /// Whether `tail`, which starts just after a boundary marker, is `--` followed by linear
@@ -1759,19 +1825,20 @@ DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD
     fn find_next_boundary_follows_the_bodys_line_ending() {
         let marker = b"--boundary";
         let table = prefix_table(marker);
+        let parser = MultipartParser::new("boundary", b"");
         // CRLF mode: the carriage return belongs to the delimiter.
         assert_eq!(
-            find_next_boundary(b"payload\r\n--boundary\r\n", marker, &table, b"\r\n"),
+            find_next_boundary(&parser, b"payload\r\n--boundary\r\n", marker, &table, b"\r\n"),
             Some((7, 9))
         );
         // LF mode: it stays in the body, as Go's reader looks for a bare LF.
         assert_eq!(
-            find_next_boundary(b"payload\r\n--boundary\n", marker, &table, b"\n"),
+            find_next_boundary(&parser, b"payload\r\n--boundary\n", marker, &table, b"\n"),
             Some((8, 9))
         );
         // A marker behind another line ending is body text, as in Go.
         assert_eq!(
-            find_next_boundary(b"payload\n--boundary\r\n", marker, &table, b"\r\n"),
+            find_next_boundary(&parser, b"payload\n--boundary\r\n", marker, &table, b"\r\n"),
             None
         );
     }
@@ -2575,16 +2642,111 @@ more\r\n\
     }
 
     #[test]
-    fn a_body_ending_after_a_delimiter_is_not_malformed() {
-        // Go's `NextPart` sees a plain `io.EOF` after a delimiter line and reports no
-        // strict error; only a cut part is `io.ErrUnexpectedEOF`.
+    fn a_body_ending_after_a_delimiter_lacks_the_final_one_unless_it_was_cut() {
         for body in [
             b"--b\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\nv\r\n--b\r\n".as_slice(),
             b"--b\r\n".as_slice(),
         ] {
             let (parts, error) = MultipartParser::new("b", body).parse();
             assert!(parts.is_empty() || parts.front().is_some_and(|part| part.data == b"v"));
-            assert!(error.is_none(), "{error:?}");
+            assert!(matches!(error, Some(ParseError::Parse(message)) if message == "missing final boundary"));
+            let cut = MultipartParser::new("b", body).truncated(true);
+            assert!(cut.parse().1.is_none() && cut.cut_open());
+        }
+    }
+
+    /// A field that holds `value`, from its delimiter line on.
+    fn field(value: &str) -> String {
+        format!("--b\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\n{value}")
+    }
+
+    #[test]
+    fn text_another_parser_may_read_as_a_part_is_ambiguous() {
+        let hidden = field("attack\r\n");
+        for (before, value, after) in [
+            ("", format!("x{hidden}"), ""),
+            ("", format!("x\r\n {hidden}"), ""),
+            ("", format!("x\n{hidden}"), ""),
+            ("", format!("x\r{hidden}"), ""),
+            ("", "x\r\n--bX\r\n".to_owned(), ""),
+            ("", "x\r\n--b-\r\n".to_owned(), ""),
+            ("", "x\r\n--b\x0c\r\n".to_owned(), ""),
+            (&format!("junk {hidden}"), "v".to_owned(), ""),
+            (&format!(" {hidden}"), "v".to_owned(), ""),
+            ("a: b\r\n", "v".to_owned(), ""),
+            ("\u{a0}\r\n", "v".to_owned(), ""),
+            ("", "v".to_owned(), &format!("{hidden}--b--")),
+            ("", "v".to_owned(), " \r\nattack"),
+        ] {
+            let body = format!("{before}{}\r\n--b-- \r\n{after}", field(&value));
+            for truncated in [false, true] {
+                let parser = MultipartParser::new("b", body.as_bytes()).truncated(truncated);
+                let parts = parser.parse_ok().unwrap();
+                assert!(parser.ambiguous(), "{body:?}");
+                // The value is read as it is without the flag.
+                assert_eq!(parts.len(), 1, "{body:?}");
+                assert_eq!(parts.first().unwrap().data, value.as_bytes(), "{body:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn padding_after_a_delimiter_that_opens_a_part_is_ambiguous() {
+        // formidable and multiparty read one field, which holds the second part.
+        let padded = |pad: &str| field("attack\r\n--b--").replacen("--b", &format!("--b{pad}"), 1);
+        for (body, values) in [
+            (padded(" "), &[&b"attack"[..]][..]),
+            (field(&format!("v\r\n{}", padded("\t"))), &[b"v", b"attack"]),
+            // Cut inside the padding.
+            ("--b ".to_owned(), &[]),
+            (field("v\r\n--b \t"), &[b"v\r\n--b \t"]),
+        ] {
+            let parser = MultipartParser::new("b", body.as_bytes()).truncated(true);
+            let parts = parser.parse_ok().unwrap();
+            assert!(
+                parts.iter().map(|part| part.data).eq(values.iter().copied()),
+                "{body:?}"
+            );
+            assert!(parser.ambiguous(), "{body:?}");
+        }
+    }
+
+    #[test]
+    fn a_valid_body_is_not_ambiguous_wherever_the_limit_cuts_it() {
+        // Markers that repeat themselves are found again inside their own delimiter lines.
+        for boundary in ["b", "-", "----", "--b--b", "b--"] {
+            for (nl, pad) in [("\r\n", ""), ("\r\n", " \t"), ("\n", ""), ("\n", " \t")] {
+                let part = format!("--{boundary}{nl}Content-Disposition: form-data; name=a{nl}{nl}l1\nl2 --{nl}");
+                let body = format!(" \x0b\x0c{nl}{part}{part}--{boundary}--{pad}{nl} \x0b\x0c{nl}");
+                let whole = MultipartParser::new(boundary, body.as_bytes());
+                assert_eq!(whole.parse_ok().unwrap().len(), 2, "{body:?}");
+                assert!(!whole.ambiguous(), "{body:?}");
+                for cut in 0..=body.len() {
+                    let parser = MultipartParser::new(boundary, body.as_bytes().get(..cut).unwrap()).truncated(true);
+                    assert!(parser.parse().1.is_none(), "{cut} of {body:?}");
+                    assert!(!parser.ambiguous(), "{cut} of {body:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ambiguous_text_before_a_cut_an_error_or_a_budget_stop_is_kept() {
+        for body in ["junk\r\n--", " --b", "--bX", "--b x", "--b--\r\nx"]
+            .map(str::to_owned)
+            .into_iter()
+            .chain(["x--b", "x\n--b", "x\r\n --b", "x\r\n--bX", "x\r\n--b x", "x--b\r\n--b"].map(field))
+        {
+            let parser = MultipartParser::new("b", body.as_bytes()).truncated(true);
+            assert!(parser.parse().1.is_none(), "{body:?}");
+            assert!(parser.ambiguous(), "{body:?}");
+        }
+        let body = field("x--b\r\n--b\r\nno colon\r\n\r\n\r\n--b--");
+        for budget in [None, Some(1)] {
+            let parser = MultipartParser::new("b", body.as_bytes()).with_memory_budget(MemoryBudget::new(budget));
+            let error = parser.parse().1.unwrap();
+            assert_eq!(error.is_budget(), budget.is_some(), "{error:?}");
+            assert!(parser.ambiguous(), "{error:?}");
         }
     }
 

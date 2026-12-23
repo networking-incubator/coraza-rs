@@ -313,7 +313,7 @@ impl Transaction {
         &mut self,
         parts: &LinkedList<multipart::Part<'_>>,
         failure: Option<&multipart::ParseFailure>,
-        cut_open: bool,
+        may_miss_parts: bool,
     ) -> Option<bool> {
         let published_upload = self.config.reject_multipart_file_uploads
             && parts
@@ -338,9 +338,10 @@ impl Transaction {
         // their say: the stop is a body error that a rule may deny with its own status, and the ban must not depend
         // on there being one. A body that was not multipart at all has no parts for an upload to hide in.
         // A body that a `ProcessPartial` limit cut before its closing delimiter is the same without a failure to
-        // say so: what the limit discarded could be a file, and it ends the parse as no error.
+        // say so: what the limit discarded could be a file, and it ends the parse as no error. So is an ambiguous
+        // body: another parser may find a file in it.
         let parts_unread = failure.is_some_and(|failure| failure.strict || failure.cause == FailureCause::MemoryBudget);
-        if self.config.reject_multipart_file_uploads && !published_upload && (cut_open || parts_unread) {
+        if self.config.reject_multipart_file_uploads && !published_upload && (may_miss_parts || parts_unread) {
             self.computed.unchecked_multipart_upload = true;
         }
         Some(published_upload)
@@ -354,20 +355,22 @@ impl Transaction {
     fn process_multipart_body(&mut self, body: &[u8], partial: bool, discarded: bool) -> Result<(), String> {
         let mut memory = self.memory_budget();
         let content_type = self.request_headers.first("content-type").unwrap_or_default();
-        let (mut parts, failure, cut_open) = multipart::parse(content_type, body, partial, &mut memory);
+        let parsed = multipart::parse(content_type, body, partial, &mut memory);
+        let (mut parts, failure) = (parsed.parts, parsed.failure);
         let parse_stopped = failure
             .as_ref()
             .is_some_and(|failure| failure.cause == FailureCause::MemoryBudget);
         self.note_budget_stop(true, parse_stopped);
         // A body that ends exactly at the limit is read as cut by it, but nothing of it was left out, so no part
         // can be hiding past its end.
-        let Some(reject_uploads) = self.ban_multipart_uploads(&parts, failure.as_ref(), cut_open && discarded) else {
+        let may_miss_parts = parsed.ambiguous || (parsed.cut_open && discarded);
+        let Some(reject_uploads) = self.ban_multipart_uploads(&parts, failure.as_ref(), may_miss_parts) else {
             return Ok(());
         };
         // Go's `NextPart` loop sets the strict error as soon as a part fails, but it
         // has already published the parts before it (`internal/bodyprocessors/multipart.go:52-70`,
         // v3.8.1), so publishing continues here and the error is reported afterwards.
-        if failure.as_ref().is_some_and(|failure| failure.strict) {
+        if parsed.ambiguous || failure.as_ref().is_some_and(|failure| failure.strict) {
             self.multipart_strict_error.set("1");
         }
         let mut total_size = 0_u64;

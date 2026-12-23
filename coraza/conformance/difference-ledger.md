@@ -494,6 +494,18 @@ not parity claims; no shared-corpus case IDs exist yet.
   Rust-only: Go Coraza accumulates all parts' headers in
   `MULTIPART_PART_HEADERS` without a whole-body budget.
 
+## Multipart text that is not a delimiter
+
+Boundary text that is no delimiter, and text before the first or after the closing
+delimiter, sets `MULTIPART_STRICT_ERROR`, as in Go Coraza 3.9.0
+(GHSA-cg77-q7qh-7w58) and not in 3.8.1; the parts read stay the same. It does so
+also in a body that an error, a budget or the body limit ends early. Stricter than
+3.9.0, a space or tab after a delimiter that opens a part sets it too: formidable
+and multiparty do not take `--b ` for a delimiter, and read a part after the first
+as text of the field before it. A host that refuses file uploads refuses such
+bodies. A body that ends right after a delimiter line (GHSA-3pmc-j95f-gx8g) is a
+body error too, where 3.9.0 sets only the strict error.
+
 ## Multipart quoted-printable parts
 
 A part that declares `Content-Transfer-Encoding: quoted-printable` is decoded as
