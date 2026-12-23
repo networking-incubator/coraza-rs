@@ -166,6 +166,20 @@ adding them requires a shared-corpus fixture first.
   dot-all and takes the same multi-line choice. Go's `newBinaryRX` compiles the
   raw pattern without flags (`internal/operators/rx.go:186-194`). CRS 933180
   sees `$f(` and `)` split by a newline.
+- `t:normalizePath` and `t:normalizePathWin` end a relative path in a slash when it ends in `/.` or `/..`, as they do a
+  rooted one: `x/.git/.` becomes `x/.git/`. Go Coraza v3.9.0 gives `x/.git`, which CRS 930120 does not match.
+  A value such as `perl/.` is then blocked as `perl/` is.
+- `t:normalizePathWin` sets a leading drive aside before it cleans the path, so
+  a path after `C:/` is rooted: `C:\u\.ssh\.` becomes `C:/u/.ssh/` and `C:\..\x`
+  becomes `C:/x`. Go Coraza v3.9.0 does so only for a drive-relative path
+  (`C:..\x`) and gives `C:/u/.ssh` and `x`, which CRS 930120 does not match for
+  the first.
+- `t:normalizePathWin` reads a drive followed by `./` as rooted, unless a leading `..` element is left:
+  `C:./.history` becomes `C:/.history`. Go Coraza v3.9.0 gives `C:.history`, which CRS 930120 does not match.
+- `t:normalizePathWin` drops an element that is `.` or empty without its index stream suffix, and keeps a slash after
+  a last element that names a directory index stream: `/etc/.::$INDEX_ALLOCATION/passwd` becomes `/etc/passwd` and
+  `/.git::$INDEX_ALLOCATION` becomes `/.git/`. Go Coraza v3.9.0 gives `/etc/./passwd` and `/.git`, which CRS 930120
+  and 930130 do not match.
 - `t:cmdLine` removes the backtick as it removes `"`, `'`, `\` and `^`; Go's
   `cmdLine` keeps it (`internal/transformations/cmd_line.go:45`). One backtick
   of a run stays, as in Go, in three cases only: when the next byte after it
