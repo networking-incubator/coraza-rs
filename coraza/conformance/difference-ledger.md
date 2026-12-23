@@ -672,6 +672,34 @@ If writing a temporary file fails, this engine includes the file in
 `FILES_COMBINED_SIZE` because it has already published it in `FILES`. Go
 returns before adding the file or updating the total (`internal/bodyprocessors/multipart.go`).
 
+## XML elements with the names of empty HTML ones
+
+Go's XML processor sets `AutoClose` to `HTMLAutoClose`, so v3.8.1 and v3.9.0 close
+`basefont`, `br`, `area`, `link`, `img`, `param`, `hr`, `input`, `col`, `frame`,
+`isindex`, `base` and `meta`, in any case and with any prefix, where they open. An end
+tag after their content is then unexpected, and valid XML such as the RSS
+`<link>https://e/</link>` or the XML-RPC `<params><param>...</param></params>` is a
+body error. This engine reads them as any other element, with these effects, all but the
+last two on a body that is not valid XML:
+
+- `<a>un<br>ion</a>` is accepted and gives the values it gives with `AutoClose`: the
+  text after the element is also joined to that of the element around it.
+- Without its end tag the element stays open until an outer one, so it counts towards
+  the depth limit: `SecRequestBodyJsonDepthLimit` of them in one element, which counts
+  too, are a body error, and nothing past the limit is published. It also takes from the
+  body memory budget until then.
+- Where one with content has its end tag, a missing end tag of any element in the body
+  is a body error (`<r><q><link>x</link></r>`), which keeps the values, as parsers
+  disagree on whose text the content is. Go refuses it too.
+- As the root without its end tag it is an incomplete document (`<br>` and a line feed),
+  an error where Go accepts it.
+- The content of one with its end tag is not also read as text of the element around it,
+  as for any other name, although an HTML parser does: two in a row are not joined.
+- A body limit's cut inside a root with one of these names (`<link>x`) is accepted, as in
+  any other root.
+
+The code is `joined.rs` and `mod.rs` in `coraza/src/body_processors/xml/`.
+
 ## Row format
 
 Every row has exactly five columns:

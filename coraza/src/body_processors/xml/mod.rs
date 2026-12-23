@@ -21,7 +21,8 @@
 //! XML body parsing with the behavior of Go Coraza's XML body processor, but for what it refuses that Go reads: a
 //! DOCTYPE with more than its name and comments, any other
 //! directive, a character XML does not allow in a comment or instruction, a body that ends in a token unless a body
-//! limit cut it there, and values past the argument limit.
+//! limit cut it there, and values past the argument limit. It reads content in the elements that HTML has always empty,
+//! such as `<link>`, which Go refuses.
 
 mod decoder;
 mod joined;
@@ -177,7 +178,7 @@ pub(crate) enum Stop {
     /// reading ends; the message is of the first.
     Syntax(String),
     /// The body is not one complete document: its root element is missing or not closed, or has text or another
-    /// element outside it.
+    /// element outside it, or end tags are missing in it where a void element of HTML has content.
     NotDocument,
 }
 
@@ -235,7 +236,11 @@ fn read(
 fn read_tokens(decoder: &mut Decoder<'_>, truncated: bool, sink: &mut impl Sink) -> Result<Option<Stop>, DecodeError> {
     let mut joined = Joined::default();
     let (mut has_root, mut has_more_outside) = (false, false);
+    // Parsers disagree on whose text the content of a void element is, and on what a missing end tag leaves open. Go
+    // refuses the first, and this a body with both, as what is published is only one reading of it.
+    let (mut has_void_content, mut has_missing_end) = (false, false);
     loop {
+        let is_empty = decoder.ended_in_start_tag();
         match decoder.token(sink) {
             Ok(Some(Token::CharData(text))) => {
                 let text_outside = || !matches!(text.trim_matches([' ', '\t', '\r', '\n']), "" | "\u{feff}");
@@ -244,15 +249,20 @@ fn read_tokens(decoder: &mut Decoder<'_>, truncated: bool, sink: &mut impl Sink)
             },
             // A start tag that the budget or the limit ended in, or that the budget has no room to open, gives nothing:
             // here and below, the attributes it had handed over are taken back.
-            Ok(Some(Token::Start { .. })) => {
+            Ok(Some(Token::Start { name })) => {
                 has_more_outside |= has_root && !joined.is_open();
                 has_root = true;
                 joined.node(decoder, sink)?;
                 joined
-                    .start(decoder)
+                    .start(name.is_void(), decoder)
                     .inspect_err(|_| sink.discard_attributes(decoder.unfinished_attributes()))?;
             },
-            Ok(Some(Token::End(_))) => joined.end(decoder, sink)?,
+            Ok(Some(Token::End(_))) => {
+                let has_end_tag = !decoder.closes_outer_element();
+                has_missing_end |= !has_end_tag;
+                has_void_content |= has_end_tag && !is_empty && joined.is_in_void();
+                joined.end(has_end_tag, decoder, sink)?;
+            },
             Ok(Some(Token::Other)) => {},
             Ok(None) => break,
             // Between tokens, with elements open, the document is incomplete, but what it holds is read. Within a
@@ -277,9 +287,10 @@ fn read_tokens(decoder: &mut Decoder<'_>, truncated: bool, sink: &mut impl Sink)
         }
     }
     // A body limit's cut may leave a document without its end, or with no root element yet.
-    let is_document = !has_more_outside && (truncated || has_root && !joined.is_open());
+    let is_document =
+        !has_more_outside && !(has_void_content && has_missing_end) && (truncated || has_root && !joined.is_open());
     while joined.is_open() {
-        joined.end(decoder, sink)?;
+        joined.end(false, decoder, sink)?;
     }
     joined.finish(decoder, sink)?;
     Ok(match decoder.kept_error() {
@@ -1330,10 +1341,11 @@ mod tests {
     fn a_document_nested_past_the_depth_limit_is_an_error_even_when_cut() {
         let limits = Limits { depth: 10, ..NO_LIMITS };
         for (open, accepted) in [(10, true), (11, false)] {
-            // Elements that are closed do not add up.
-            let body = format!("{}<br><i/><i/>{}", "<a>".repeat(open - 1), "</a>".repeat(open - 1));
+            // Elements that are closed do not add up, but void elements of HTML without their end tags stay open.
+            let body = format!("{}<br/><i/><i/>{}", "<a>".repeat(open - 1), "</a>".repeat(open - 1));
+            let unclosed = format!("<a>{}</a>", "<br>".repeat(open - 1));
             let cut = "<a>".repeat(open);
-            for (body, truncated) in [(body, false), (cut, true)] {
+            for (body, truncated) in [(body, false), (unclosed, false), (cut, true)] {
                 let result = super::parse_into(
                     body.as_bytes(),
                     MemoryBudget::default(),
@@ -1447,6 +1459,128 @@ mod tests {
         }
         assert_eq!(verdict("<a>1' UN<!---->ION SELECT 1</a>"), Some((1, 403)));
         assert_eq!(verdict("<a>1' UN<b>IO</b>N SELECT 1</a>"), Some((1, 403)));
+    }
+
+    #[test]
+    fn a_void_element_of_html_has_content_as_any_other() {
+        let names = [
+            "basefont", "br", "area", "link", "img", "param", "hr", "input", "col", "frame", "isindex", "base", "meta",
+        ];
+        let cased = names.map(str::to_uppercase);
+        // U+212A, the Kelvin sign, folds to `k`.
+        for name in names
+            .into_iter()
+            .chain(cased.iter().map(String::as_str))
+            .chain(["n:link", "lin\u{212A}"])
+        {
+            for (body, attributes, text) in [
+                ("<r><NAME a=\"v\">x</NAME></r>", &["v"][..], &["x"][..]),
+                ("<NAME>x</NAME>", &[], &["x"]),
+                ("<NAME> </NAME>", &[], &[]),
+                ("<r><NAME a=\"v\"/><NAME></NAME>x</r>", &["v"], &["x"]),
+                ("<NAME>1<NAME a=\"v\"><b>2</b></NAME></NAME>", &["v"], &["1", "2", "12"]),
+                // The text of two of them is not joined.
+                ("<r><NAME>1</NAME><NAME>2</NAME></r>", &[], &["1", "2"]),
+                (
+                    "<r>un<NAME>x</NAME>ion</r>",
+                    &[],
+                    &["un", "x", "ion", "union", "unxion"],
+                ),
+                // Without its end tag, the text after it is also its parent's.
+                (
+                    "<r>x<a>un<NAME>ion</a></r>",
+                    &[],
+                    &["x", "un", "ion", "union", "xunion"],
+                ),
+            ] {
+                let body = body.replace("NAME", name);
+                let document = parse(body.as_bytes()).unwrap();
+                assert_eq!(document.stop, None, "{body}");
+                assert_eq!(document.attribute_values, attributes, "{body}");
+                assert_eq!(document.text, text, "{body}");
+            }
+        }
+        assert_eq!(verdict("<r><link>https://e/</link></r>"), None);
+        assert_eq!(verdict("<r><link>1' UNION SELECT 1</link></r>"), Some((1, 403)));
+    }
+
+    #[test]
+    fn text_after_a_void_element_of_html_without_its_end_tag_is_also_its_parents() {
+        for (body, text) in [
+            ("<a>un<br>ion</a>", &["un", "ion", "union"][..]),
+            ("<a>u<br>ni<hr><img/>on</a>", &["u", "ni", "on", "union"]),
+            // The parent's text is not only in that of an outer element, or with a child's.
+            ("<a>un<br><b>x</b>ion</a>", &["un", "x", "ion", "union", "unxion"]),
+            ("<r>x<q>un<br>ion</r>", &["x", "un", "ion", "union", "xunion"]),
+            // What blanks were before it are before the text after it.
+            ("<a>union <br>select</a>", &["union", "select", "union select"]),
+            ("<a>\nun<br>ion</a>", &["un", "\nun", "ion", "\nunion", "union"]),
+            ("<a>\n<br>un<!---->ion</a>", &["un", "ion", "union", "\nunion", "union"]),
+            // Text without a leading line break is joined once.
+            ("<a><br>un<!---->ion</a>", &["un", "ion", "union"]),
+            ("<a>x<br>un<!---->ion</a>", &["x", "un", "ion", "union", "xunion"]),
+            ("<a><br>1</a>", &["1"]),
+        ] {
+            let document = parse(body.as_bytes()).unwrap();
+            assert_eq!(
+                (document.stop, document.text),
+                (None, text.iter().map(ToString::to_string).collect()),
+                "{body}"
+            );
+            // A body limit's cut leaves the elements open.
+            let cut = body.rfind("</").and_then(|end| body.get(..end)).unwrap();
+            let mut document = Document::default();
+            read(cut.as_bytes(), MemoryBudget::default(), NO_LIMITS, true, &mut document).unwrap();
+            assert_eq!(document.text, text, "{cut}");
+        }
+        assert_eq!(verdict("<r>x<a>1' UN<br>ION SELECT 1</a></r>"), Some((1, 403)));
+        // As the root it has no parent, and what the elements in it publish stays.
+        let root = parse(b"<br>x<b>un<i>ion</i></b>").unwrap();
+        assert_eq!(root.stop, Some(Stop::NotDocument));
+        assert_eq!(root.text, ["x", "un", "ion", "union", "xunion"]);
+        // Each piece is joined once, however many elements are open.
+        let nested = format!("<a>{}</a>", "<br>xx".repeat(500));
+        let published: usize = parse(nested.as_bytes()).unwrap().text.iter().map(String::len).sum();
+        assert_eq!(published, 2 * 1_000);
+    }
+
+    #[test]
+    fn content_in_a_void_element_of_html_is_an_error_where_an_end_tag_is_missing() {
+        let accepted = |body: &str, truncated| {
+            let mut map = collection();
+            let stop = parse_into(body.as_bytes(), MemoryBudget::default(), LIMIT, truncated, &mut map).unwrap();
+            assert!(matches!(stop, None | Some(Stop::NotDocument)), "{body}: {stop:?}");
+            assert_eq!(map.values(b"/*").next().is_some(), body.contains('x'), "{body}");
+            stop.is_none()
+        };
+        for (body, expected) in [
+            ("<a>x<b>y</b><br><hr>z</br></a>", false),
+            ("<a><br>x<b>y</b><br>z</br></a>", false),
+            ("<a><br>x<b>y</b><hr>z</hr></a>", false),
+            ("<r><br>x<a>y</br>z</r>", false),
+            // Whichever comes first, and wherever the missing one is.
+            ("<r><q><link>x</link></r>", false),
+            ("<r><a><q></a><link>x</link></r>", false),
+            ("<r><link>x</link><a><q></a></r>", false),
+            ("<r>x<br><!----></br><q></r>", false),
+            ("<r>x<br> </br><q></r>", false),
+            // Either alone.
+            ("<r><link>x</link><q></q></r>", true),
+            ("<a><br></br><br>x</a>", true),
+            ("<a><br/><br></br><q>x</a>", true),
+        ] {
+            assert_eq!(accepted(body, false), expected, "{body}");
+            assert_eq!(accepted(body, true), expected, "{body} cut");
+        }
+        // A body limit's cut, which leaves elements open, does not make end tags missing.
+        let nested = "<r>x<link>y<hr>z</hr></link><br/><b><meta>1</meta></b></r>";
+        for end in 4..nested.len() {
+            assert!(accepted(nested.split_at(end).0, true), "{end}");
+        }
+        assert_eq!(
+            verdict("<a>1' UN<b>junk</b><br><hr>ION SELECT 1</br></a>"),
+            Some((200_002, 400))
+        );
     }
 
     #[test]

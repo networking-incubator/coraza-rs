@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 //! The part of Go's `encoding/xml` `Decoder` (`src/encoding/xml/xml.go`) that Go
-//! Coraza's XML body processor uses, set up as it sets it up: `Strict` off, `AutoClose`
-//! with the HTML elements. Name spaces aren't translated, since
-//! the body processor reads no names. Unlike Go, it refuses what would make a backend's parser
+//! Coraza's XML body processor uses, set up as it sets it up: `Strict` off, but without the HTML elements as
+//! `AutoClose`, which closes them where they open and so refuses `<link>https://e/</link>`. Name spaces aren't
+//! translated, since the body processor reads no names. Unlike Go, it also refuses what would make a backend's parser
 //! see other text than it does: a reference that is not to a predefined entity or a character, a
 //! DOCTYPE with more than its name and comments, any other directive, and a character XML does
 //! not allow in a comment or instruction; and it tells an input that ends within a token, which
@@ -15,7 +15,7 @@ use std::fmt;
 
 use super::{
     Limits,
-    tables::{AUTO_CLOSE, FIRST, SECOND},
+    tables::{FIRST, HTML_VOID, SECOND},
 };
 use crate::{
     body_processors::budget::{self, MemoryBudget},
@@ -31,14 +31,11 @@ pub(super) struct Name {
     local: String,
 }
 
-/// An open element
-#[derive(Debug)]
-struct Open {
-    /// Parsed element name.
-    name: Name,
-    /// The name of [`AUTO_CLOSE`] it has, if any: the element is then closed before the
-    /// next token, unless that token is its end tag
-    auto_close: Option<&'static str>,
+impl Name {
+    /// Whether it is that of an HTML element that is always empty, in any case and with any prefix.
+    pub(super) fn is_void(&self) -> bool {
+        HTML_VOID.iter().any(|html| equal_fold(html, &self.local))
+    }
 }
 
 /// What [`Decoder::token`] reads, as far as the body processor needs it
@@ -50,7 +47,7 @@ pub(super) enum Token {
         name: Name,
     },
 
-    /// An end tag, or the end of an element the decoder closed itself
+    /// An end tag, or the end of an element that the end tag of an outer one closes
     End(Name),
 
     /// Text, from character data or a CDATA section, its references replaced
@@ -136,16 +133,14 @@ pub(super) struct Decoder<'a> {
     offset: usize,
     /// One-based line number at the current offset.
     line: usize,
-    /// The elements open, innermost last
-    open: Vec<Open>,
+    /// The names of the elements open, innermost last
+    open: Vec<Name>,
     /// The end tag to give before reading on: the end of `<a/>`, or one that closed an
     /// element of another name first (Go's `needClose` and `toClose`)
     pending_end: Option<Name>,
     /// What `pending_end` was charged while it waits, which a limited budget keeps reserved until the name is read
     /// again: a long mismatched end tag name is held across tokens, after the scratch it was read in was given back
     pending_charged: usize,
-    /// The token read before the end of an element closed automatically
-    next_token: Option<Token>,
     /// The memory its host allows it, which charges everything the decoder holds, values and scratch alike
     memory: MemoryBudget,
     /// The most values the sink may hold, and elements that may be open
@@ -196,7 +191,6 @@ impl<'a> Decoder<'a> {
             open: Vec::new(),
             pending_end: None,
             pending_charged: 0,
-            next_token: None,
             memory,
             limits,
             cut,
@@ -322,9 +316,7 @@ impl<'a> Decoder<'a> {
     /// The next token, or `None` at the end of the input when no element is open, or at a start tag nested past the
     /// depth limit, which `kept_error` then reports.
     ///
-    /// An end tag closes the elements open until one of its local name, and the open
-    /// HTML elements that are always empty, such as `<br>`, are closed before the next
-    /// token unless it is their end tag.
+    /// An end tag closes the elements open until one of its local name.
     ///
     /// # Errors
     ///
@@ -338,25 +330,15 @@ impl<'a> Decoder<'a> {
 
     /// [`Decoder::token`], before the scratch it reserved is given back.
     fn next_checked_token(&mut self, sink: &mut dyn super::Sink) -> Result<Option<Token>, DecodeError> {
-        let token = match self.next_token.take() {
+        let token = match self.raw_token(sink)? {
             Some(token) => token,
-            None => match self.raw_token(sink)? {
-                Some(token) => token,
-                None if self.open.is_empty() => return Ok(None),
-                None => {
-                    return Err(DecodeError::UnexpectedEof {
-                        line: self.line,
-                        in_token: false,
-                    });
-                },
+            None if self.open.is_empty() => return Ok(None),
+            None => {
+                return Err(DecodeError::UnexpectedEof {
+                    line: self.line,
+                    in_token: false,
+                });
             },
-        };
-        let token = match self.auto_close(&token) {
-            Some(end) => {
-                self.next_token = Some(token);
-                end
-            },
-            None => token,
         };
         Ok(Some(match token {
             Token::Start { name } => {
@@ -371,9 +353,9 @@ impl<'a> Decoder<'a> {
                     // Two entries a level pay for the grown stack, the first allocation's four at level one; the old
                     // one beside it while it grows is covered by `name_bytes` of the levels below, their tokens gone.
                     self.reserve(match self.open_charged {
-                        0 => allocation_bytes(4 * size_of::<Open>()),
+                        0 => allocation_bytes(4 * size_of::<Name>()),
                         1 => 0,
-                        _ => 2 * size_of::<Open>(),
+                        _ => 2 * size_of::<Name>(),
                     })?;
                     self.open_charged = self.open.len().saturating_add(1);
                 }
@@ -383,11 +365,7 @@ impl<'a> Decoder<'a> {
                     self.name_bytes_charged = self.open_name_bytes;
                 }
                 self.past_prolog = true;
-                let auto_close = AUTO_CLOSE.iter().copied().find(|html| equal_fold(html, &name.local));
-                self.open.push(Open {
-                    name: name.clone(),
-                    auto_close,
-                });
+                self.open.push(name.clone());
                 Token::Start { name }
             },
             Token::End(name) => Token::End(self.pop_element(name)?),
@@ -399,7 +377,7 @@ impl<'a> Decoder<'a> {
     /// element it closed. An end tag of another local name closes it all the same, and is
     /// read again for the next element out (Go's `popElement`, not `Strict`).
     fn pop_element(&mut self, name: Name) -> Result<Name, DecodeError> {
-        let Some(Open { name: open, .. }) = self.open.pop() else {
+        let Some(open) = self.open.pop() else {
             let shown = self.shown(&name.local);
             return Err(self.syntax_error(format!("unexpected end element </{shown}>")));
         };
@@ -417,17 +395,6 @@ impl<'a> Decoder<'a> {
             )));
         }
         Ok(name)
-    }
-
-    /// The end of the innermost element, if it is one of [`AUTO_CLOSE`] and `token` isn't
-    /// its end tag (Go's `autoClose`).
-    fn auto_close(&self, token: &Token) -> Option<Token> {
-        let open = self.open.last()?;
-        let html = open.auto_close?;
-        match token {
-            Token::End(name) if equal_fold(html, &name.local) => None,
-            _ => Some(Token::End(open.name.clone())),
-        }
     }
 
     /// The next token as written (Go's `rawToken`), or `None` at the end of the input.
@@ -766,7 +733,13 @@ impl<'a> Decoder<'a> {
         Ok(Token::Start { name })
     }
 
-    /// Whether an input that ended in a token ended in a start tag.
+    /// Whether the end tag that closed the element whose end was read last is that of an outer one, which it closes
+    /// next.
+    pub(super) const fn closes_outer_element(&self) -> bool {
+        self.pending_end.is_some()
+    }
+
+    /// Whether what was read last is a start tag, or the part of one that an input ended in.
     pub(super) const fn ended_in_start_tag(&self) -> bool {
         self.tag_attributes.is_some()
     }
