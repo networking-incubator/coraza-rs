@@ -599,8 +599,8 @@ done
 grep --quiet --fixed-strings $'location: /blocked?u=a%0D%0ASet-Cookie: x=1\r' "$temp_dir/refused-headers" \
     || fail 'the response-side redirect target was not percent-encoded'
 
-# A part with an empty header block, then a SQL injection in the next field: the
-# multipart parser must read past the empty part, or no rule sees the injection.
+# A part with an empty header block, which other parsers can read as headers, then a
+# SQL injection in the next field.
 printf '%b' "--X\r\n\r\nx\r\n--X\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\n1' UNION SELECT password FROM users--\r\n--X--\r\n" \
     >"$temp_dir/empty-header-sqli"
 # A multipart body without its final delimiter, which the engine cannot parse.
@@ -650,14 +650,14 @@ if [[ $envoy_target == build-envoy-wasm-crs ]]; then
     [[ $(backend_count /crs-json-sqli-case) == "$before" ]] \
         || fail 'embedded CRS sent a denied mixed-case JSON request to the backend'
 
-    # The crs policy loads @recommended-conf first: CRS inspects the field after an
-    # empty-header part, and a body the engine cannot parse is denied by 200002.
+    # The crs policy loads @recommended-conf first: 200003 denies an empty-header part,
+    # and 200002 a body the engine cannot parse.
     before=$(backend_count /crs-empty-header)
     status=$(request "$temp_dir/response" --header 'Host: crs.local' \
         --header 'content-type: multipart/form-data; boundary=X' \
         --data-binary "@$temp_dir/empty-header-sqli" http://127.0.0.1:10001/crs-empty-header)
-    check_status 403 "$status" 'embedded CRS SQLi after an empty-header multipart part'
-    require_rule_log /crs-empty-header 949110
+    check_status 400 "$status" 'embedded CRS policy denies an empty-header multipart part'
+    require_rule_log /crs-empty-header 200003
     [[ $(backend_count /crs-empty-header) == "$before" ]] \
         || fail 'embedded CRS sent the field after an empty-header part to the backend'
 
@@ -703,8 +703,8 @@ before=$(backend_count /recommended-empty-header)
 status=$(request "$temp_dir/response" --header 'Host: recommended.local' \
     --header 'content-type: multipart/form-data; boundary=X' \
     --data-binary "@$temp_dir/empty-header-sqli" http://127.0.0.1:10001/recommended-empty-header)
-check_status 403 "$status" 'SQLi after an empty-header multipart part'
-require_rule_log /recommended-empty-header 110
+check_status 400 "$status" 'recommended baseline denies an empty-header multipart part'
+require_rule_log /recommended-empty-header 200003
 [[ $(backend_count /recommended-empty-header) == "$before" ]] \
     || fail 'the field after an empty-header multipart part reached the backend'
 

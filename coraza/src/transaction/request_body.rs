@@ -2908,7 +2908,7 @@ mod multipart_tests {
         );
 
         assert_eq!(tx.reqbody_error.get(), "0");
-        assert_eq!(tx.multipart_strict_error.get(), "0");
+        assert_eq!(tx.multipart_strict_error.get(), "1");
         assert_eq!(tx.files.first(""), Some(&b"shell.php"[..]));
         assert_eq!(tx.files_names.first(""), Some(&b"u"[..]));
         assert_eq!(tx.multipart_filename.first(b"u"), Some(&b"shell.php"[..]));
@@ -2928,12 +2928,13 @@ mod multipart_tests {
         // RFC 2046 allows a part with no header fields. Go Coraza publishes it as the
         // nameless field `ARGS_POST[""]` and inspects every part after it. Rejecting
         // it as malformed used to stop parsing there, so `q` was never inspected and
-        // a policy without a rule on the error flags let the injection through.
+        // a policy without a rule on the error flags let the injection through. The strict error is set because
+        // Werkzeug skips the blank line and reads the lines after it as headers.
         let body = b"--b\r\n\r\nx\r\n--b\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\n1' UNION SELECT password FROM users--\r\n--b--\r\n";
         let tx = process_with_rules(body, SQLI_RULES);
 
         assert_eq!(tx.reqbody_error.get(), "0");
-        assert_eq!(tx.multipart_strict_error.get(), "0");
+        assert_eq!(tx.multipart_strict_error.get(), "1");
         assert_eq!(tx.args_post.first(b""), Some(&b"x"[..]));
         assert_eq!(tx.args_post.first(b"q"), Some(SQLI_FIELD));
         assert_eq!(
@@ -2950,7 +2951,7 @@ mod multipart_tests {
         let tx = process_with_rules(body, SQLI_RULES);
 
         assert_eq!(tx.reqbody_error.get(), "0");
-        assert_eq!(tx.multipart_strict_error.get(), "0");
+        assert_eq!(tx.multipart_strict_error.get(), "1");
         assert_eq!(tx.args_post.first(b""), Some(&b"MARK1 headerless"[..]));
         assert_eq!(tx.args_post.first(b"q"), Some(SQLI_FIELD));
         assert_eq!(
@@ -3397,7 +3398,7 @@ DATA\r\n\
         assert_eq!(tx.args_post.first(b""), Some(&b"DATA"[..]));
         assert_eq!(tx.files.value_count(), 0);
         assert_eq!(tx.reqbody_error.get(), "0");
-        assert_eq!(tx.multipart_strict_error.get(), "0");
+        assert_eq!(tx.multipart_strict_error.get(), "1");
     }
 
     #[test]
@@ -3414,7 +3415,7 @@ DATA\r\n\
 --b--\r\n";
         let tx = process(body);
         assert_eq!(tx.args_post.first(b"f"), Some(&b"DATA"[..]));
-        assert_eq!(tx.multipart_strict_error.get(), "0");
+        assert_eq!(tx.multipart_strict_error.get(), "1");
         assert_eq!(tx.multipart_duplicate_part_header.get(), "0");
         let headers: Vec<&[u8]> = tx.multipart_part_headers.values(b"f").collect();
         assert!(
@@ -3607,7 +3608,8 @@ one\r\n\
             ]
         );
         // Distinct header names, as Go's header map, so no duplicate-header flag.
-        assert_eq!(tx.multipart_strict_error.get_bytes(), b"0");
+        assert_eq!(tx.multipart_duplicate_part_header.get(), "0");
+        assert_eq!(tx.multipart_strict_error.get(), "1");
     }
 
     #[test]

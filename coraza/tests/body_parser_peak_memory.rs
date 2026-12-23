@@ -873,19 +873,17 @@ fn the_smallest_budget_that_admits_a_body_covers_its_peak() {
     }
 }
 
-/// A multipart body whose one part has a Content-Disposition of `disposition_len` bytes.
-fn multipart_with_header(disposition_len: usize) -> Vec<u8> {
-    let mut body = b"--b\r\nContent-Disposition: form-data; name=\"a\"; filename=\"".to_vec();
-    body.resize(body.len() + disposition_len, b'f');
-    body.extend_from_slice(b"\"\r\n\r\ndata\r\n--b--\r\n");
-    body
+/// A multipart body whose one part has `kib` header lines of 1024 bytes, each too short to be a strict error.
+fn multipart_with_headers(kib: usize) -> Vec<u8> {
+    let line = format!("X: {}\r\n", "f".repeat(1019));
+    format!("--b\r\n{}\r\ndata\r\n--b--\r\n", line.repeat(kib)).into_bytes()
 }
 
 #[test]
 fn a_multipart_header_block_is_reserved_before_it_is_parsed_and_a_budget_stop_is_not_a_strict_error() {
     let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
     // Within the 10 MiB header limit, so only the budget can stop it.
-    let case = case("multipart", "multipart", "", multipart_with_header(9 * MIB));
+    let case = case("multipart", "multipart", "", multipart_with_headers(9 * 1024));
     for budget in [0, 64 * 1024] {
         let measured = measure(&case, Some(budget));
         assert!(measured.errored, "budget {budget}: the budget error is reported");
