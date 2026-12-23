@@ -107,4 +107,6 @@ cargo test -p coraza --test go_profiles_replay -- --nocapture
 The replay runs both build profiles by default. Each of the two tests asserts
 the profile, test and stage counts of its fixture (the `FIXTURE_*` constants in
 `../go_profiles_replay.rs`). Each profile must compile, and every stage
-compares rule IDs, interruption details, and log text.
+compares rule IDs, interruption details, and log text. The replay closes the quote
+that `multipart_error.yaml` leaves open in its last rule: Go only warns about it, and
+this crate refuses the rule.

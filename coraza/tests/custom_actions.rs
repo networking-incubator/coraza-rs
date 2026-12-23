@@ -193,6 +193,18 @@ fn custom_disruptive_action_interrupts_with_rule_metadata() {
 }
 
 #[test]
+fn custom_action_after_a_missing_comma_is_an_action_of_its_own() {
+    let mut parser = Parser::new();
+    register_interrupt(&mut parser);
+    parser
+        .from_string("SecRule ARGS \"@streq hit\" \"id:7,phase:1,msg:'a' HostDeny\"")
+        .unwrap();
+
+    assert_eq!(parser.warnings().len(), 1);
+    assert!(matched_transaction(&parser.compile().unwrap()).interruption().is_some());
+}
+
+#[test]
 fn the_last_disruptive_action_wins_across_builtin_and_custom_actions() {
     for (actions, expected_action) in [("deny,hostdeny", "custom"), ("hostdeny,deny", "deny")] {
         let mut parser = Parser::new();

@@ -465,6 +465,21 @@ adding them requires a shared-corpus fixture first.
   taken from the budget the rules have left. Without a budget, the crate's
   default, nothing differs.
 
+## Quotes in action lists
+
+Action lists split as in Go Coraza 3.9.0 (GHSA-92h4-p5g8-m828) and not as in 3.8.1: an
+escaped backslash, an apostrophe inside a value or a missing comma after a closing quote
+no longer hides the actions that follow. Text after a closing quote is a load warning, as
+in 3.9.0. Stricter than 3.9.0, which only warns, a quote that never closes is a load
+error, and so is one that takes in a later action: in `msg:'C:\',deny,tag:'x'` the quote
+that opens the value of `tag` closes that of `msg`, and the rule would load without `deny`.
+So is any quoted value in which an action name follows a comma, when text follows its
+closing quote: `msg:'Attack, pass' deny`, which misses a comma, and `msg:'block, log, and
+don't care',deny`, which loads with the apostrophe escaped (`don\'t`). With
+`SecIgnoreRuleCompilationErrors On` a `SecRule` refused for its quotes is skipped, not
+loaded without its actions. An escaped quote keeps its backslash in the value, which
+3.9.0 removes.
+
 ## Rust-only multipart parser hardening budgets
 
 The multipart parser fails closed with `ParseError::Limit` when a body exceeds
