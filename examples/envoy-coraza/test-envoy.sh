@@ -95,6 +95,43 @@ finally:
 PY
 }
 
+# Sends a POST over HTTP/2 that ends with a trailer, which curl cannot, and prints 400 or the raw status field.
+http2_request_with_trailer() {
+    python3 - "$1" <<'PY'
+import socket
+import sys
+from urllib.parse import urlsplit
+
+
+def frame(kind, flags, payload, stream=1):
+    return len(payload).to_bytes(3, "big") + bytes([kind, flags]) + stream.to_bytes(4, "big") + payload
+
+
+def header_block(*fields):
+    # HPACK literals without indexing; every string is shorter than 127 bytes.
+    return b"".join(b"\0" + b"".join(bytes([len(text)]) + text.encode() for text in field) for field in fields)
+
+
+url = urlsplit(sys.argv[1])
+headers = header_block((":method", "POST"), (":scheme", "http"), (":authority", url.netloc), (":path", url.path))
+with socket.create_connection((url.hostname, url.port), timeout=10) as connection:
+    connection.sendall(
+        b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+        + frame(4, 0, b"", 0)  # SETTINGS
+        + frame(1, 4, headers)  # HEADERS, END_HEADERS
+        + frame(0, 0, b"q=ok")  # DATA
+        + frame(1, 5, header_block(("x-client-trailer", "passed")))  # HEADERS, END_HEADERS and END_STREAM
+    )
+    stream = connection.makefile("rb")
+    kind = None
+    while kind != 1:
+        head = stream.read(9)
+        kind, payload = head[3], stream.read(int.from_bytes(head[:3], "big"))
+# `:status` comes first, and 0x8C is `:status: 400` in HPACK's static table.
+print(400 if payload[0] == 0x8C else f"status field {payload[0]:#x}")
+PY
+}
+
 abort_held_http1_request() {
     local url=$1
     python3 - "$url" <<'PY'
@@ -248,6 +285,15 @@ envoy_logs() {
     "${compose[@]}" logs --no-color --no-log-prefix envoy 2>/dev/null || true
 }
 
+# Phase 2 denies the body of a request that ends with a trailer, whatever `request_trailers` says.
+check_trailer_request_denial() {
+    before=$(backend_count /phase2-deny)
+    status=$(request_with_trailer "$temp_dir/response" "$temp_dir/headers" denied \
+        "$temp_dir/deny-body" http://127.0.0.1:10001/phase2-deny)
+    check_status 403 "$status" 'phase-2 denial on trailer-terminated request'
+    [[ $(backend_count /phase2-deny) == "$before" ]] || fail 'trailer-terminated denied request reached the backend'
+}
+
 access_log_count() {
     envoy_logs | grep -c --fixed-strings 'coraza_observability' || true
 }
@@ -306,6 +352,15 @@ require_rule_log() {
     wait_for_log 50 "rule $2 did not log for $1" rule_log_has "$1" "$2"
 }
 
+wait_until_ready() {
+    for _attempt in {1..60}; do
+        status=$(curl --silent --output /dev/null --write-out '%{http_code}' http://127.0.0.1:9901/ready || true)
+        [[ $status == 200 ]] && return
+        sleep 1
+    done
+    fail 'Envoy did not become ready'
+}
+
 target_dir=${CARGO_TARGET_DIR:-"$repo_root/target"}
 if [[ $target_dir != /* ]]; then
     target_dir="$repo_root/$target_dir"
@@ -338,12 +393,7 @@ done
 "${compose[@]}" run --rm --no-deps envoy --mode validate -c /etc/envoy/envoy.yaml
 "${compose[@]}" up --detach --force-recreate
 
-for _attempt in {1..60}; do
-    status=$(curl --silent --output /dev/null --write-out '%{http_code}' http://127.0.0.1:9901/ready || true)
-    [[ $status == 200 ]] && break
-    sleep 1
-done
-[[ ${status:-} == 200 ]] || fail 'Envoy did not become ready'
+wait_until_ready
 
 if [[ $interactive == 1 ]]; then
     trap - EXIT
@@ -490,26 +540,18 @@ check_status 200 "$status" 'header-only empty EOS'
 [[ ! -s $temp_dir/response ]] || fail 'empty response acquired a body'
 
 : >"$temp_dir/empty-request"
-status=$(request_with_trailer "$temp_dir/response" "$temp_dir/headers" passed \
-    "$temp_dir/empty-request" http://127.0.0.1:10001/echo)
-check_status 200 "$status" 'empty request with trailer EOS'
-grep --ignore-case --quiet '^x-client-trailer-seen: passed' "$temp_dir/headers" \
-    || fail 'request trailer was not passed through to the backend'
-[[ ! -s $temp_dir/response ]] || fail 'empty trailer-terminated request returned an unexpected body'
-
 printf 'q=ok' >"$temp_dir/trailer-body"
-status=$(request_with_trailer "$temp_dir/response" "$temp_dir/headers" passed \
-    "$temp_dir/trailer-body" http://127.0.0.1:10001/echo)
-check_status 200 "$status" 'request trailer pass-through'
-grep --ignore-case --quiet '^x-client-trailer-seen: passed' "$temp_dir/headers" \
-    || fail 'request trailer was not passed through to the backend'
-cmp --silent "$temp_dir/trailer-body" "$temp_dir/response" || fail 'trailer request body changed in transit'
-
-before=$(backend_count /phase2-deny)
-status=$(request_with_trailer "$temp_dir/response" "$temp_dir/headers" denied \
-    "$temp_dir/deny-body" http://127.0.0.1:10001/phase2-deny)
-check_status 403 "$status" 'phase-2 denial on trailer-terminated request'
-[[ $(backend_count /phase2-deny) == "$before" ]] || fail 'trailer-terminated denied request reached the backend'
+before=$(backend_count /trailers)
+for body in empty-request trailer-body; do
+    status=$(request_with_trailer "$temp_dir/response" "$temp_dir/headers" refused \
+        "$temp_dir/$body" http://127.0.0.1:10001/trailers)
+    check_status 400 "$status" "HTTP/1.1 request trailer after $body"
+done
+status=$(http2_request_with_trailer http://127.0.0.1:10001/trailers)
+check_status 400 "$status" 'HTTP/2 request trailer'
+[[ $(backend_count /trailers) == "$before" ]] || fail 'a request with a trailer reached the backend'
+require_log 'refused (outcome=unsupported phase=request-trailers status=400'
+check_trailer_request_denial
 
 status=$(request "$temp_dir/response" --dump-header "$temp_dir/headers" \
     http://127.0.0.1:10001/response-trailers)
@@ -779,5 +821,27 @@ sleep 1
 envoy_logs >"$temp_dir/envoy.log"
 grep --quiet --fixed-strings 'test blocked' "$temp_dir/envoy.log" \
     || fail 'RelevantOnly audit output did not reach the bounded Proxy-Wasm log sink'
+
+# `"request_trailers": "allow"` forwards trailers. The key applies to a whole plugin configuration, so Envoy restarts.
+sed 's/"enable_filter_state_logs": true,/"request_trailers": "allow", &/' "$ENVOY_CORAZA_CONFIG" >"$temp_dir/allow.yaml"
+ENVOY_CORAZA_CONFIG="$temp_dir/allow.yaml" "${compose[@]}" up --detach --no-deps --force-recreate envoy
+wait_until_ready
+require_log 'request_trailers is "allow"'
+
+status=$(request_with_trailer "$temp_dir/response" "$temp_dir/headers" passed \
+    "$temp_dir/empty-request" http://127.0.0.1:10001/echo)
+check_status 200 "$status" 'empty request with trailer EOS'
+grep --ignore-case --quiet '^x-client-trailer-seen: passed' "$temp_dir/headers" \
+    || fail 'request trailer was not passed through to the backend'
+[[ ! -s $temp_dir/response ]] || fail 'empty trailer-terminated request returned an unexpected body'
+
+status=$(request_with_trailer "$temp_dir/response" "$temp_dir/headers" passed \
+    "$temp_dir/trailer-body" http://127.0.0.1:10001/echo)
+check_status 200 "$status" 'request trailer pass-through'
+grep --ignore-case --quiet '^x-client-trailer-seen: passed' "$temp_dir/headers" \
+    || fail 'request trailer was not passed through to the backend'
+cmp --silent "$temp_dir/trailer-body" "$temp_dir/response" || fail 'trailer request body changed in transit'
+
+check_trailer_request_denial
 
 printf 'Envoy 1.40 Coraza connector lifecycle checks passed\n'

@@ -17,7 +17,7 @@
 //! The accepted keys are the ones the upstream connector reads at
 //! `corazawaf/coraza-proxy-wasm@b1770f5` (`wasmplugin/config.go`), plus the
 //! fork's `enable_filter_state_logs` switch and this connector's own
-//! `rule_data`, `unmatched_authority` and `missing_client_address` keys.
+//! `rule_data`, `unmatched_authority`, `missing_client_address` and `request_trailers` keys.
 //!
 //! # Accepted values
 //!
@@ -56,6 +56,9 @@
 //!   rejected. For a selected request, `"reject"` answers 503 before the policy's rules when `source.address` is absent
 //!   or is neither a socket address nor an IP address. This refusal applies regardless of `SecRuleEngine`, including
 //!   `DetectionOnly` and `Off`. `"allow"` passes an empty `REMOTE_ADDR`; property hostcall failures still fail closed.
+//! * `request_trailers` is `"reject"` (the default when absent) or `"allow"`; any other value or type is rejected.
+//!   `"reject"` answers 400 to an inspected request with a trailer field, unless phase 2 refuses its body first;
+//!   `"allow"` forwards the trailers uninspected.
 //! * Policy, authority and `rule_data` names are at most [`MAX_NAME_BYTES`] bytes; a configured name over the limit is
 //!   rejected rather than embedded in a log line.
 //! * The legacy flat `rules` key is unsupported. Its presence is rejected with guidance to use `directives_map` and
@@ -105,10 +108,10 @@
 //! The connector publishes v1 terminal health for every stream pinned to a configured generation, including
 //! engine-off and allowed unmatched-authority bypasses before their request callback returns. Its connector-decision
 //! warnings use fixed outcome and phase strings, a numeric status, and power-of-two rate limiting per compiled
-//! generation in its root context. The first missing-client-address rejection and first unmatched-authority decision
-//! in each generation are also logged when their counts fall between those samples. Without a pinned generation,
-//! terminal health cannot be published and connector-decision warnings cannot be emitted. The warnings contain no
-//! request data.
+//! generation in its root context. The first missing-client-address rejection, unmatched-authority decision and
+//! request-trailers refusal in each generation are also logged when their counts fall between those samples. Without a
+//! pinned generation, terminal health cannot be published and connector-decision warnings cannot be emitted. The
+//! warnings contain no request data.
 //! Legacy interruption `status` is the validated local-reply status: 200 through 599, including 204, are accepted. A
 //! policy using `deny,status:200` still blocks the request from upstream but returns a 2xx local reply that can look
 //! successful to clients.
@@ -165,6 +168,9 @@
 //!   `ctl:requestBodyAccess=Off` rule scoped to the paths concerned, lets them through unread, and `SecArgumentsLimit`
 //!   reads larger forms (see the README's "Request body access" section). The built-in `@recommended-conf` does not set
 //!   `SecRuleEngine`, so the engine default `On` applies where upstream's file starts in `DetectionOnly`.
+//! * A request with a trailer field is refused with 400 in every engine mode except `Off`, because no rule sees a
+//!   trailer, unless `request_trailers` is `"allow"`. corazawaf/coraza-proxy-wasm forwards request trailers
+//!   uninspected.
 //! * A request body that a body processor stopped reading at the memory budget the root left it is refused with 503, in
 //!   every engine mode, unless a rule denied it first. Upstream has no such budget.
 //! * The audit-engine lock is host policy too: `WafConfig::audit_engine_locked` is installed so a request-time
@@ -192,7 +198,7 @@ use serde_json::{Map, Value};
 ///
 /// `rules` is listed so its dedicated rejection is reported rather than the generic one, and `metric_labels` is
 /// accepted for upstream compatibility.
-pub(crate) const RECOGNISED_KEYS: [&str; 10] = [
+pub(crate) const RECOGNISED_KEYS: [&str; 11] = [
     "directives_map",
     "default_directives",
     "per_authority_directives",
@@ -203,6 +209,7 @@ pub(crate) const RECOGNISED_KEYS: [&str; 10] = [
     "config_gzip_b64",
     "unmatched_authority",
     "missing_client_address",
+    "request_trailers",
 ];
 
 /// The [`RECOGNISED_KEYS`] that can carry a policy; the others only configure how a policy is applied. A plain
@@ -293,6 +300,16 @@ pub(crate) enum MissingClientAddress {
     Allow,
 }
 
+/// What happens to an inspected request with trailers, which no rule sees.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum RequestTrailers {
+    /// Refuse with 400.
+    #[default]
+    Reject,
+    /// Forward the trailers uninspected.
+    Allow,
+}
+
 /// A validated plugin configuration.
 #[derive(Debug, Default)]
 pub(crate) struct Config {
@@ -310,6 +327,8 @@ pub(crate) struct Config {
     pub(crate) unmatched_authority: UnmatchedAuthority,
     /// What happens when a selected request has no usable source IP address.
     pub(crate) missing_client_address: MissingClientAddress,
+    /// What happens to an inspected request with trailers.
+    pub(crate) request_trailers: RequestTrailers,
 }
 
 /// A configuration that cannot be used.
@@ -386,6 +405,8 @@ pub(crate) enum ConfigError {
     },
     /// `missing_client_address` is neither `"reject"` nor `"allow"`.
     InvalidMissingClientAddress,
+    /// `request_trailers` is neither `"reject"` nor `"allow"`.
+    InvalidRequestTrailers,
     /// A `rule_data` entry breaks a bound.
     RuleData {
         /// Offending file name.
@@ -518,6 +539,7 @@ impl Display for ConfigError {
                 write!(f, "enable_filter_state_logs must be a boolean, not {found}")
             },
             Self::InvalidMissingClientAddress => f.write_str("missing_client_address must be \"reject\" or \"allow\""),
+            Self::InvalidRequestTrailers => f.write_str("request_trailers must be \"reject\" or \"allow\""),
             Self::RuleData { name, reason } => write!(f, "rule_data {}: {reason}", display_name(name)),
             Self::EmptyBase64 => f.write_str("config_gzip_b64 must be a non-empty base64 string"),
             Self::InvalidBase64 => f.write_str("config_gzip_b64 is not standard padded base64; use `base64 -w0`"),
@@ -627,6 +649,11 @@ impl Config {
                 None | Some(Some("reject")) => MissingClientAddress::Reject,
                 Some(Some("allow")) => MissingClientAddress::Allow,
                 Some(_) => return Err(ConfigError::InvalidMissingClientAddress),
+            },
+            request_trailers: match object.get("request_trailers").map(Value::as_str) {
+                None | Some(Some("reject")) => RequestTrailers::Reject,
+                Some(Some("allow")) => RequestTrailers::Allow,
+                Some(_) => return Err(ConfigError::InvalidRequestTrailers),
             },
         };
         Ok(config)
@@ -1102,9 +1129,9 @@ mod tests {
 
     use super::{
         add_rule_data, check_json_value_count, check_rule_data_name, compressed, crc32, display_name, gzip_fixture,
-        wrap_b64, Config, ConfigError, MissingClientAddress, RuleDataLimits, UnmatchedAuthority, GZIP_HEADER_BYTES,
-        GZIP_TRAILER_BYTES, MAX_AUTHORITIES, MAX_CONFIGURATION_BYTES, MAX_DISPLAY_NAME_BYTES, MAX_JSON_VALUES,
-        MAX_NAME_BYTES, MAX_RULE_DATA_FILES, MAX_RULE_DATA_FILE_BYTES, RULE_DATA_LIMITS,
+        wrap_b64, Config, ConfigError, MissingClientAddress, RequestTrailers, RuleDataLimits, UnmatchedAuthority,
+        GZIP_HEADER_BYTES, GZIP_TRAILER_BYTES, MAX_AUTHORITIES, MAX_CONFIGURATION_BYTES, MAX_DISPLAY_NAME_BYTES,
+        MAX_JSON_VALUES, MAX_NAME_BYTES, MAX_RULE_DATA_FILES, MAX_RULE_DATA_FILE_BYTES, RULE_DATA_LIMITS,
     };
 
     /// Parses a document that must be accepted.
@@ -1559,6 +1586,7 @@ mod tests {
                 r#""directives_map": {"p": []}, "default_directives": "p""#,
             ),
             ("missing_client_address", r#""directives_map": {}"#),
+            ("request_trailers", r#""directives_map": {}"#),
         ] {
             for value in [
                 r#""Allow""#,
@@ -1589,6 +1617,7 @@ mod tests {
             r#""missing_client_address": "reject""#,
             r#""missing_client_address": "allow""#,
             r#""unmatched_authority": "allow""#,
+            r#""request_trailers": "allow""#,
             r#""enable_filter_state_logs": true"#,
             r#""rule_data": {"data.txt": "attack\n"}"#,
             r#""metric_labels": {"a": "b"}"#,
@@ -1596,7 +1625,7 @@ mod tests {
         let misspelled = r#""directive_map": {"p": []}, "default_directive": "p", "unknown": 1"#;
         let mut documents: Vec<String> = settings.iter().map(|setting| format!("{{{setting}}}")).collect();
         documents.extend(settings.iter().map(|setting| format!("{{{setting}, {misspelled}}}")));
-        documents.push(format!("{{{}}}", settings[..4].join(", ")));
+        documents.push(format!("{{{}}}", settings[..5].join(", ")));
         for document in documents {
             for input in [document.clone(), compressed(&document)] {
                 let error = Config::parse(input.as_bytes()).unwrap_err();
@@ -1649,6 +1678,18 @@ mod tests {
             parse(r#"{"directives_map": {}, "missing_client_address": "allow"}"#).missing_client_address,
             MissingClientAddress::Allow
         );
+    }
+
+    #[test]
+    fn request_trailers_default_to_reject_and_read_allow() {
+        for (value, expected) in [
+            ("", RequestTrailers::Reject),
+            (r#", "request_trailers": "reject""#, RequestTrailers::Reject),
+            (r#", "request_trailers": "allow""#, RequestTrailers::Allow),
+        ] {
+            let config = parse(&format!(r#"{{"directives_map": {{}}{value}}}"#));
+            assert_eq!(config.request_trailers, expected, "{value:?}");
+        }
     }
 
     #[test]

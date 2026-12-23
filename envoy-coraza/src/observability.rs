@@ -48,7 +48,7 @@ pub(crate) struct ConnectorDecision {
     pub(crate) status: u16,
     /// Optional fixed configuration hint.
     pub(crate) hint: Option<&'static str>,
-    /// Whether this is the first missing-address or unmatched-authority decision in the generation.
+    /// Whether this is the first missing-address, unmatched-authority or request-trailers decision in the generation.
     pub(crate) first_of_kind: bool,
 }
 

@@ -90,7 +90,12 @@ Envoy's 60-second timeout answers 408, checks that the client gets that 408,
 then sends the rest of the body and checks that the backend never receives the
 request; this case takes about a minute.
 
-Trailer callbacks complete body phases and leave Envoy's trailer maps untouched.
+The runner checks that a request with a trailer is refused with 400 over
+HTTP/1.1 and HTTP/2, and with 403 over HTTP/1.1 when phase 2 denies its body,
+and never reaches the backend. At the end it restarts Envoy with `"request_trailers": "allow"` and
+checks that HTTP/1.1 trailers pass and that phase 2 still denies; see
+[Request trailers](../../envoy-coraza/README.md#request-trailers). Response
+trailer callbacks complete the body phase and leave the trailer map untouched.
 The locally pinned Go Coraza v3.8.1 public transaction API has no request or
 response trailer ingestion method and exports no `REQUEST_TRAILERS` or
 `RESPONSE_TRAILERS` variables, so trailer values are not Coraza rule inputs.

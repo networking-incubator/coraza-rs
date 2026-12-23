@@ -42,8 +42,8 @@ use coraza::{
 
 use crate::{
     config::{
-        add_rule_data, display_name, normalize_rule_data_name, Config, MissingClientAddress, UnmatchedAuthority,
-        RULE_DATA_LIMITS,
+        add_rule_data, display_name, normalize_rule_data_name, Config, MissingClientAddress, RequestTrailers,
+        UnmatchedAuthority, RULE_DATA_LIMITS,
     },
     observability::{self, Diagnostics},
 };
@@ -263,10 +263,14 @@ pub(crate) struct Generation {
     unmatched_reported: Cell<bool>,
     /// Whether a missing-client-address rejection has already received its actionable warning.
     missing_client_address_reported: Cell<bool>,
+    /// Whether a request-trailers refusal has already received its actionable warning.
+    request_trailers_reported: Cell<bool>,
     /// What happens to a request whose authority selects no policy.
     unmatched_authority: UnmatchedAuthority,
     /// What happens when a selected request has no usable source IP address.
     missing_client_address: MissingClientAddress,
+    /// What happens to an inspected request with trailers.
+    request_trailers: RequestTrailers,
 }
 
 /// A generation that cannot be built.
@@ -586,6 +590,11 @@ fn selection_warnings(config: &Config) -> Result<Vec<String>, CompileError> {
                 .to_owned(),
         );
     }
+    if config.request_trailers == RequestTrailers::Allow {
+        warnings.push(
+            "envoy-coraza: request_trailers is \"allow\"; request trailers reach the backend uninspected".to_owned(),
+        );
+    }
     Ok(warnings)
 }
 
@@ -629,6 +638,7 @@ impl Generation {
             mut rule_data,
             unmatched_authority,
             missing_client_address,
+            request_trailers,
         } = config;
         let unlisted = builtin_rule_data(&mut rule_data)?;
         let diagnostics = Arc::new(Diagnostics::default());
@@ -686,8 +696,10 @@ impl Generation {
             switches,
             unmatched_reported: Cell::new(false),
             missing_client_address_reported: Cell::new(false),
+            request_trailers_reported: Cell::new(false),
             unmatched_authority,
             missing_client_address,
+            request_trailers,
         })
     }
 
@@ -714,6 +726,11 @@ impl Generation {
     /// Whether a selected request without a usable source IP address is refused.
     pub(crate) fn rejects_missing_client_address(&self) -> bool {
         self.missing_client_address == MissingClientAddress::Reject
+    }
+
+    /// Whether an inspected request with trailers is refused.
+    pub(crate) fn rejects_request_trailers(&self) -> bool {
+        self.request_trailers == RequestTrailers::Reject
     }
 
     /// Selects the policy for a normalized `authority`, as [`Self::select_named`] does.
@@ -745,6 +762,11 @@ impl Generation {
     /// Records a missing-client-address rejection and returns whether it is the first in this generation.
     pub(crate) fn first_missing_client_address_request(&self) -> bool {
         !self.missing_client_address_reported.replace(true)
+    }
+
+    /// Records a request-trailers refusal and returns whether it is the first in this generation.
+    pub(crate) fn first_request_trailers_refusal(&self) -> bool {
+        !self.request_trailers_reported.replace(true)
     }
 
     /// Whether the interruption and health filter-state properties are published.
@@ -933,6 +955,23 @@ mod tests {
             "default rejection has no allow-mode warning: {:?}",
             default.warnings().collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn allowing_request_trailers_warns_that_they_are_uninspected() {
+        for (value, expected) in [
+            ("reject", None),
+            (
+                "allow",
+                Some("envoy-coraza: request_trailers is \"allow\"; request trailers reach the backend uninspected"),
+            ),
+        ] {
+            let generation = parse_generation(&format!(
+                r#"{{"directives_map": {{"p": ["SecRuleEngine On"]}}, "default_directives": "p",
+                    "request_trailers": "{value}"}}"#
+            ));
+            assert_eq!(generation.warnings().next(), expected, "{value}");
+        }
     }
 
     #[test]
