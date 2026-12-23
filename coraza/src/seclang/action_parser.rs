@@ -27,14 +27,7 @@
 //! - `msg:'Attack detected'` - Quoted value
 //! - `msg:'O\'Reilly'` - Escaped quotes
 
-use winnow::{
-    combinator::{alt, opt, preceded, repeat},
-    error::EmptyError,
-    prelude::*,
-    token::{any, take_till, take_while},
-};
-
-use crate::seclang::CompileError;
+use crate::{actions::ActionCompileContext, seclang::CompileError};
 
 /// Fallible result returned by the action parser.
 type ParseResult<T> = Result<T, CompileError>;
@@ -68,142 +61,261 @@ impl ParsedAction {
 
 /// Parse the comma-separated actions of a `SecRule`, in order, as name/value pairs.
 ///
-/// Whether each name is a known action is checked when the rule is compiled. As in Go Coraza, which only warns about
-/// it, a quote left open runs to the end of the line; the value then keeps its opening quote, so a comma inside it
-/// doesn't separate.
-pub(crate) fn parse_actions(input: &str) -> ParseResult<Vec<ParsedAction>> {
+/// Whether each name is a known action is checked when the rule is compiled. Text after the closing quote of a value,
+/// where a comma may be missing, adds one warning to `warnings`.
+///
+/// # Errors
+///
+/// If a quote never closes, or closes with text after it in a value where an action name follows a comma, so that it
+/// may be the quote that opens a later value: the actions in between would be lost in the value.
+pub(crate) fn parse_actions(
+    input: &str,
+    context: ActionCompileContext<'_>,
+    warnings: &mut Vec<String>,
+) -> ParseResult<Vec<ParsedAction>> {
     if input.trim().is_empty() {
         return Ok(Vec::new());
     }
-    // The grammar accepts every non-empty line; report a failure instead of panicking on
-    // hostile input if one ever slips through.
-    action_list
-        .parse(input)
-        .map_err(|_error| CompileError::new(format!("invalid action line: {input}")))
+    let list = ActionList::split(input, context);
+    if let Some(action) = list.unclosed.and_then(|index| list.actions.get(index)) {
+        return Err(CompileError::new(format!(
+            "unclosed or misplaced quote in the value of action '{}'",
+            action.key
+        )));
+    }
+    if list.text_after_quote {
+        warnings.push(format!(
+            "text after the closing quote of an action value, a comma may be missing: {input}"
+        ));
+    }
+    Ok(list.actions)
 }
 
-/// `KEY[:VALUE]` actions separated by commas.
-///
-/// A comma, or a colon, doesn't separate between quotes (`'`) or after a backslash. As in
-/// Go Coraza, the list's first character never separates nor opens a quote.
-fn action_list(input: &mut &str) -> winnow::Result<Vec<ParsedAction>, EmptyError> {
-    let first_key = (alt((escaped, any.take())), segment([',', ':'])).take();
-    let mut actions = vec![action(first_key).parse_next(input)?];
-    repeat(0.., preceded(',', action(segment([',', ':']))))
-        .fold(|| (), |(), action| actions.push(action))
-        .parse_next(input)?;
-    Ok(actions)
+/// Whether the action list `input` has a `chain` action, also when [`parse_actions`] rejects the list. As in Go Coraza,
+/// a `chain` inside a badly closed quote (`msg:'open,chain`) is part of that value and does not count.
+pub(super) fn declares_chain(input: &str, context: ActionCompileContext<'_>) -> bool {
+    ActionList::split(input, context)
+        .actions
+        .iter()
+        .any(|action| action.key == "chain")
 }
 
-/// An action, its key read by `key`: `KEY`, or `KEY:VALUE` where VALUE runs to the next
-/// separating comma.
-fn action<'i>(key: impl Parser<&'i str, &'i str, EmptyError>) -> impl Parser<&'i str, ParsedAction, EmptyError> {
-    (key, opt(preceded(':', segment([','])))).map(|(key, value)| ParsedAction::new(key, value.unwrap_or_default()))
+/// An action list split into its actions, and what is wrong with how it is written.
+#[derive(Default)]
+struct ActionList {
+    /// The actions, in order
+    actions: Vec<ParsedAction>,
+    /// Index of the first action whose value misses its closing quote
+    unclosed: Option<usize>,
+    /// The closing quote of a value is followed by something other than a comma or blanks
+    text_after_quote: bool,
 }
 
-/// Text up to the first of `separators` that is neither quoted nor escaped.
-fn segment<'i, const N: usize>(separators: [char; N]) -> impl Parser<&'i str, &'i str, EmptyError> {
-    let unquoted = take_till(1.., move |c| matches!(c, '\\' | '\'') || separators.contains(&c));
-    repeat::<_, _, (), _, _>(0.., alt((unquoted, quoted, escaped))).take()
+impl ActionList {
+    /// Splits `KEY[:VALUE]` actions at their commas, as Go Coraza 3.9.0 does.
+    ///
+    /// Only a value that starts with a quote (`'`) can hold a comma. Text after its closing quote belongs to the
+    /// value, unless it starts with the name of a known action: that is an action of its own.
+    fn split(input: &str, context: ActionCompileContext<'_>) -> Self {
+        let mut list = Self::default();
+        let mut rest = input;
+        loop {
+            // As in Go Coraza, the first character of the list never separates
+            let (key, after_key) = split_at(rest, key_len(rest, usize::from(list.actions.is_empty())));
+            let (value, after) = match after_key.strip_prefix(':') {
+                Some(text) => split_at(text, list.value_len(text, context)),
+                None => ("", after_key),
+            };
+            list.actions.push(ParsedAction::new(key, value));
+            if after.is_empty() {
+                return list;
+            }
+            rest = after.strip_prefix(',').unwrap_or(after);
+        }
+    }
+
+    /// Length of the value that `text` starts with, noting what is wrong with it.
+    fn value_len(&mut self, text: &str, context: ActionCompileContext<'_>) -> usize {
+        let Some(quoted) = text.trim_start().strip_prefix('\'') else {
+            return text.find(',').unwrap_or(text.len());
+        };
+        let mut escaped = false;
+        let Some((content, after)) = quoted.split_once(|c| {
+            let closes = c == '\'' && !escaped;
+            escaped = c == '\\' && !escaped;
+            closes
+        }) else {
+            self.unclosed.get_or_insert(self.actions.len());
+            return text.len();
+        };
+        // Reads up to the next separator only: a list without commas is not read again for every value
+        let starts_with_action = |text: &str| {
+            let name = text.split([',', ':']).next().unwrap_or_default().trim();
+            !name.is_empty() && context.is_action(name)
+        };
+        if !matches!(after.trim_start().chars().next(), None | Some(',')) {
+            self.text_after_quote = true;
+            // `msg:'C:\',deny,tag:'x'`: the closing quote is the one that opens the value of `tag`.
+            // Only the first word counts: `deny` is lost in `msg:'C:\',deny tag:'x'` too.
+            let first_word = |part: &str| starts_with_action(part.split_whitespace().next().unwrap_or_default());
+            if content.split(',').skip(1).any(first_word) {
+                self.unclosed.get_or_insert(self.actions.len());
+            }
+        }
+        let quoted_len = text.len() - after.len();
+        if starts_with_action(after) {
+            quoted_len
+        } else {
+            quoted_len + after.find(',').unwrap_or(after.len())
+        }
+    }
 }
 
-/// `'...'`, in which a backslash escapes the closing quote. A quote left open takes the
-/// rest of the line, as in Go Coraza: the value keeps its opening quote, which
-/// [`ParsedAction::new`] then leaves alone.
-fn quoted<'i>(input: &mut &'i str) -> winnow::Result<&'i str, EmptyError> {
-    alt((('\'', quote_body, '\'').take(), ('\'', quote_body).take())).parse_next(input)
+/// Length of the key `list` starts with: up to a comma, or a colon with no backslash before it, at byte `from` or
+/// later.
+fn key_len(list: &str, from: usize) -> usize {
+    list.match_indices([',', ':'])
+        .find(|&(at, separator)| at >= from && (separator == "," || !split_at(list, at).0.ends_with('\\')))
+        .map_or(list.len(), |(at, _)| at)
 }
 
-/// Text up to the closing quote, escapes kept.
-fn quote_body<'i>(input: &mut &'i str) -> winnow::Result<&'i str, EmptyError> {
-    let unescaped = take_till(1.., |c| matches!(c, '\\' | '\''));
-    repeat::<_, _, (), _, _>(0.., alt((unescaped, escaped)))
-        .take()
-        .parse_next(input)
-}
-
-/// Backslashes and the character after them, which they escape: as in Go Coraza, a
-/// character after a backslash is escaped even when that backslash is.
-fn escaped<'i>(input: &mut &'i str) -> winnow::Result<&'i str, EmptyError> {
-    (take_while(1.., '\\'), opt(any)).take().parse_next(input)
+/// `text` split at the character boundary `at`.
+fn split_at(text: &str, at: usize) -> (&str, &str) {
+    text.split_at_checked(at).unwrap_or((text, ""))
 }
 
 #[cfg(test)]
-#[expect(
-    clippy::unwrap_used,
-    clippy::indexing_slicing,
-    reason = "action parser tests use fixed inputs"
-)]
+#[expect(clippy::unwrap_used, reason = "action parser tests use fixed inputs")]
 mod tests {
     use super::*;
 
-    /// The action list as the `(key, value)` pairs the compiler sees.
-    fn pairs(actions: &[ParsedAction]) -> Vec<(&str, &str)> {
-        actions.iter().map(|a| (a.key.as_str(), a.value.as_str())).collect()
-    }
+    /// `(key, value)` pairs.
+    type Pairs<'a> = &'a [(&'a str, &'a str)];
 
-    #[test]
-    fn actions_parse_into_trimmed_lowercase_keys_and_unquoted_values() {
-        for (input, expected) in [
-            ("deny", &[("deny", "")][..]),
-            ("id:123", &[("id", "123")]),
-            ("id:1,deny,log", &[("id", "1"), ("deny", ""), ("log", "")]),
-            ("msg:'Attack detected'", &[("msg", "Attack detected")]),
-            ("msg:'O\\'Reilly'", &[("msg", "O\\'Reilly")]),
-            ("msg:'Hello, World'", &[("msg", "Hello, World")]),
-            ("msg:'Error: Bad request'", &[("msg", "Error: Bad request")]),
-            ("DENY,Log,ID:1", &[("deny", ""), ("log", ""), ("id", "1")]),
-            ("id : 123 , deny , log", &[("id", "123"), ("deny", ""), ("log", "")]),
-            ("msg:\"Double quoted\"", &[("msg", "Double quoted")]),
-        ] {
-            assert_eq!(pairs(&parse_actions(input).unwrap()), expected, "{input}");
+    /// Asserts the actions of each list, and whether it warns.
+    fn assert_actions(cases: &[(&str, Pairs<'_>)], warns: bool) {
+        for (input, expected) in cases {
+            let mut warnings = Vec::new();
+            let actions = parse_actions(input, ActionCompileContext::default(), &mut warnings).unwrap();
+            let actions: Vec<_> = actions.iter().map(|a| (a.key.as_str(), a.value.as_str())).collect();
+            assert_eq!(actions, *expected, "{input}");
+            assert_eq!(warnings.len(), usize::from(warns), "{input}: {warnings:?}");
+            assert!(warnings.iter().all(|warning| warning.contains(input)), "{warnings:?}");
         }
     }
 
     #[test]
-    fn test_parse_unterminated_quote_runs_to_end_of_line() {
-        // As in Go Coraza, which warns about the quote left open instead of rejecting it:
-        // the value keeps that quote, as its closing one is missing.
-        let actions = parse_actions("msg:'Multipart request body failed strict validation.").unwrap();
-        assert_eq!(actions.len(), 1);
-        assert_eq!(actions[0].key, "msg");
-        assert_eq!(actions[0].value, "'Multipart request body failed strict validation.");
-    }
-
-    #[test]
-    fn test_parse_unterminated_quote_keeps_commas() {
-        let actions = parse_actions("id:1,msg:'a,b,deny").unwrap();
-        assert_eq!(pairs(&actions), [("id", "1"), ("msg", "'a,b,deny")]);
-    }
-
-    #[test]
-    fn test_parse_empty_action_string() {
-        assert!(parse_actions("").unwrap().is_empty());
-        assert!(parse_actions("  ").unwrap().is_empty());
-    }
-
-    #[test]
-    fn test_parse_separators_escaped_or_quoted() {
-        let actions = parse_actions("msg:a\\,b,tag:'x:y,z',setvar:tx.a=b:c").unwrap();
-        assert_eq!(
-            pairs(&actions),
-            [("msg", "a\\,b"), ("tag", "x:y,z"), ("setvar", "tx.a=b:c")]
+    fn actions_parse_into_trimmed_lowercase_keys_and_unquoted_values() {
+        assert_actions(
+            &[
+                ("", &[]),
+                ("  ", &[]),
+                ("deny", &[("deny", "")]),
+                ("id:123", &[("id", "123")]),
+                ("id:1,deny,log", &[("id", "1"), ("deny", ""), ("log", "")]),
+                ("msg:'Attack detected'", &[("msg", "Attack detected")]),
+                ("msg:'O\\'Reilly'", &[("msg", "O\\'Reilly")]),
+                ("msg:'Hello, World'", &[("msg", "Hello, World")]),
+                ("msg: 'Hello, World' ,deny", &[("msg", "Hello, World"), ("deny", "")]),
+                ("msg:'Error: Bad request'", &[("msg", "Error: Bad request")]),
+                ("DENY,Log,ID:1", &[("deny", ""), ("log", ""), ("id", "1")]),
+                ("id : 123 , deny , log", &[("id", "123"), ("deny", ""), ("log", "")]),
+                ("msg:\"Double quoted\"", &[("msg", "Double quoted")]),
+                (
+                    "tag:'x:y,z',setvar:tx.a=b:c",
+                    &[("tag", "x:y,z"), ("setvar", "tx.a=b:c")],
+                ),
+                // As in Go Coraza, the first character never separates, nor does an escaped colon in a key
+                (",deny", &[(",deny", "")]),
+                ("a\\:b,deny", &[("a\\:b", ""), ("deny", "")]),
+            ],
+            false,
         );
     }
 
     #[test]
-    fn test_parse_escaped_backslash_still_escapes() {
-        // As in Go Coraza, the quote after `\\` is escaped, so its value is left open and
-        // runs to the end of the line, commas included
-        let actions = parse_actions("msg:'a\\\\',deny").unwrap();
-        assert_eq!(pairs(&actions), [("msg", "'a\\\\',deny")]);
+    fn a_backslash_or_an_apostrophe_in_a_value_does_not_hide_the_next_action() {
+        assert_actions(
+            &[
+                ("msg:'C:\\\\',deny", &[("msg", "C:\\\\"), ("deny", "")]),
+                ("msg:'it\\'s C:\\\\',deny", &[("msg", "it\\'s C:\\\\"), ("deny", "")]),
+                ("msg:'a\\\\\\',b',deny", &[("msg", "a\\\\\\',b"), ("deny", "")]),
+                ("setvar:tx.d=C:\\\\,deny", &[("setvar", "tx.d=C:\\\\"), ("deny", "")]),
+                ("setvar:tx.d=C:\\,deny", &[("setvar", "tx.d=C:\\"), ("deny", "")]),
+                ("tag:O'Reilly,deny", &[("tag", "O'Reilly"), ("deny", "")]),
+                (
+                    "tag:O'Reilly,deny,tag:O'Brien",
+                    &[("tag", "O'Reilly"), ("deny", ""), ("tag", "O'Brien")],
+                ),
+                ("msg:\\'a,deny", &[("msg", "\\'a"), ("deny", "")]),
+            ],
+            false,
+        );
     }
 
     #[test]
-    fn test_parse_first_character_never_separates() {
-        // As in Go Coraza
-        let actions = parse_actions(",deny").unwrap();
-        assert_eq!(actions.len(), 1);
-        assert_eq!(actions[0].key, ",deny");
+    fn text_after_a_closing_quote_warns() {
+        assert_actions(
+            &[
+                ("msg:'it's bad',deny", &[("msg", "it's bad"), ("deny", "")]),
+                ("msg:'no, it's bad',deny", &[("msg", "no, it's bad"), ("deny", "")]),
+                ("msg:'a' deny", &[("msg", "a"), ("deny", "")]),
+                ("msg:'a'Deny,log", &[("msg", "a"), ("deny", ""), ("log", "")]),
+                (
+                    "msg:'a' tag:'b,c' status:403,deny",
+                    &[("msg", "a"), ("tag", "b,c"), ("status", "403"), ("deny", "")],
+                ),
+                ("msg:'a' dney,deny", &[("msg", "'a' dney"), ("deny", "")]),
+                ("msg:'a' x:'b,deny", &[("msg", "'a' x:'b"), ("deny", "")]),
+            ],
+            true,
+        );
+    }
+
+    #[test]
+    fn an_unclosed_quote_is_an_error_naming_its_action() {
+        for (input, action) in [
+            ("deny,msg:'open", "msg"),
+            ("id:1,msg:'a,b,deny", "msg"),
+            ("msg:'C:\\',deny", "msg"),
+            ("msg:'a\\", "msg"),
+            ("deny,Tag: '", "tag"),
+            ("msg:'a' logdata:'b,deny", "logdata"),
+            // Closed by the quote that opens a later value, or by an apostrophe
+            ("msg:'C:\\',deny,tag:'x'", "msg"),
+            ("msg:'open,deny,tag:'x',log", "msg"),
+            ("msg:'C:\\',deny,logdata:'tag: x'", "msg"),
+            ("msg:'C:\\',deny tag:'x'", "msg"),
+            ("msg:'a b,status:403,deny,tag:O'Reilly", "msg"),
+        ] {
+            let error = parse_actions(input, ActionCompileContext::default(), &mut Vec::new()).unwrap_err();
+            assert_eq!(
+                error.message,
+                format!("unclosed or misplaced quote in the value of action '{action}'"),
+                "{input}"
+            );
+        }
+    }
+
+    #[test]
+    fn chain_is_found_as_the_rule_parser_splits_the_list() {
+        for (input, expected) in [
+            ("id:1,Chain", true),
+            ("tag:O'Reilly,chain", true),
+            ("msg:'C:\\\\',chain", true),
+            ("msg:'a' chain", true),
+            // Rejected lists too: the links of a skipped rule are skipped with it
+            ("chain,msg:'open", true),
+            ("chain,noSuchAction", true),
+            ("msg:'a,chain'", false),
+            ("msg:chain", false),
+            ("", false),
+        ] {
+            assert_eq!(
+                declares_chain(input, ActionCompileContext::default()),
+                expected,
+                "{input}"
+            );
+        }
     }
 }

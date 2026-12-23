@@ -583,7 +583,8 @@ impl Parser {
     ///
     /// A warning says a directive loaded but has no effect: `initcol` and `expirevar`
     /// (persistent collections are unsupported), or `block` with no applicable
-    /// `SecDefaultAction`.
+    /// `SecDefaultAction`; or that text follows the closing quote of an action value,
+    /// where a comma may be missing.
     pub fn warnings(&self) -> &[String] {
         &self.warnings
     }
@@ -736,7 +737,10 @@ impl Parser {
                 && (rule_name.eq_ignore_ascii_case("secrule") || rule_name.eq_ignore_ascii_case("secaction"));
             if self.dropping_chain
                 && dispatches_as_rule
-                && let Some(has_chain) = super::rule_compiler::directive_chain_status(&directive)
+                && let Some(has_chain) = super::rule_compiler::directive_chain_status(
+                    &directive,
+                    ActionCompileContext::default().with_actions(&self.custom_actions),
+                )
             {
                 if !self.skip_failed {
                     // Go fails the whole configuration here: a rule that is a link of a
@@ -768,7 +772,10 @@ impl Parser {
                 // `SecAction`, `SecMarker`, configuration directive or unknown directive
                 // must still stop the parse.
                 Err(e) if self.skip_failed && !self.budget_exhausted && skippable_directive(&directive) => {
-                    let chain_status = super::rule_compiler::directive_chain_status(&directive);
+                    let chain_status = super::rule_compiler::directive_chain_status(
+                        &directive,
+                        ActionCompileContext::default().with_actions(&self.custom_actions),
+                    );
                     let discarded_chain = self.rules.discard_open_chain();
                     if let Some(has_chain) = chain_status {
                         self.dropping_chain = has_chain;
@@ -1170,10 +1177,10 @@ fn directive_sec_rule_remove_by_tag(options: &mut DirectiveOptions<'_>) -> Resul
 fn directive_sec_rule_update_action_by_id(options: &mut DirectiveOptions<'_>) -> Result<(), String> {
     let (ids, actions) =
         split_last_argument(&options.opts).ok_or("syntax error: SecRuleUpdateActionById ID \"ACTIONS\"")?;
-    let actions = parse_actions(actions).map_err(|e| e.message)?;
     // Collect warnings from the staged copy only; a failed update must not publish
     // warnings for actions that never reach the live rule set.
     let mut added_warnings = Vec::new();
+    let actions = parse_actions(actions, options.action_compile_context, &mut added_warnings).map_err(|e| e.message)?;
 
     if actions.iter().any(|action| action.key == "id") {
         let ranges = ids
@@ -3157,6 +3164,49 @@ UnknownDirective
     }
 
     #[test]
+    fn every_action_list_is_split_alike() {
+        for (value, warnings) in [
+            ("setvar:'tx.d=C:\\\\',", 0),
+            ("setvar:tx.d=C:\\\\,", 0),
+            ("setvar:tx.d=O'Reilly,", 0),
+            ("setvar:'tx.d=it's',", 1),
+            ("setvar:'tx.d=a' ", 1),
+        ] {
+            for directives in [
+                format!("SecRule ARGS \"@contains attack\" \"id:1,phase:1,{value}deny\""),
+                format!("SecAction \"id:1,phase:1,{value}deny\""),
+                format!("SecDefaultAction \"phase:1,{value}deny\"\nSecAction \"id:1,phase:1\""),
+                format!("SecAction \"id:1,phase:1,pass\"\nSecRuleUpdateActionById 1 \"{value}deny\""),
+                format!("SecAction \"id:1,phase:1,{value}chain,deny\"\nSecRule ARGS \"@contains attack\" \"nolog\""),
+            ] {
+                let mut parser = Parser::new();
+                parser.from_string(&format!("SecRuleEngine On\n{directives}")).unwrap();
+                assert_eq!(parser.rule_count(), 1, "{directives}");
+                assert_eq!(parser.warnings().len(), warnings, "{directives}");
+                assert_eq!(interruption_of(parser, "/?q=attack"), Some((1, 403)), "{directives}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_quote_left_open_is_a_load_error_in_every_action_list() {
+        for directive in [
+            "SecRule ARGS \"@contains x\" \"id:2,phase:1,deny,msg:'open\"",
+            "SecAction \"id:2,phase:1,setvar:'tx.a=1' deny,msg:'open\"",
+            "SecDefaultAction \"phase:1,deny,setvar:'tx.a=1\"",
+            "SecRuleUpdateActionById 1 \"deny,msg:'open\"",
+        ] {
+            let mut parser = Parser::new();
+            parser.from_string("SecAction \"id:1,phase:1,pass\"").unwrap();
+            let error = parser.from_string(directive).unwrap_err();
+            assert!(error.message.contains("misplaced quote"), "{directive}: {error:?}");
+            assert!(parser.warnings().is_empty(), "{directive}: {:?}", parser.warnings());
+            assert_eq!(parser.rule_count(), 1, "{directive}");
+            assert_eq!(interruption_of(parser, "/"), None, "{directive}");
+        }
+    }
+
+    #[test]
     fn failed_later_update_id_does_not_commit_earlier_staged_rules() {
         let mut parser = Parser::new();
         parser
@@ -3355,6 +3405,11 @@ UnknownDirective
             (
                 "SecRule ARGS \"@missing x\" \"id:130,phase:1,pass,chain\"\nSecAction \" 'chain' \"",
                 loads,
+            ),
+            // A quote left open, a load error here only, does not hide the chain
+            (
+                "SecRule ARGS \"@contains x\" \"id:130,phase:1,pass,chain,msg:'open\"",
+                None,
             ),
         ] {
             assert_eq!(

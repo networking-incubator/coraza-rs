@@ -94,6 +94,16 @@ impl<'a> ActionCompileContext<'a> {
         self.custom_body_processors = Some(custom_body_processors);
         self
     }
+
+    /// Whether [`compile_action`] knows an action called `name`, in any case.
+    pub(crate) fn is_action(self, name: &str) -> bool {
+        let name = name.to_lowercase();
+        self.custom_actions.is_some_and(|actions| actions.contains_key(&name))
+            || !matches!(
+                compile_action(&name, "", &mut RuleMetadata::new(), Self::default()),
+                Err(ActionError::UnknownAction(_))
+            )
+    }
 }
 
 /// Errors while compiling an action.

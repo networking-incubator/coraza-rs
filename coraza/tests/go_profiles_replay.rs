@@ -132,9 +132,10 @@ fn replay_go_profiles(fixture_data: &str, inventory: FixtureInventory, multiphas
 
     for profile in profiles {
         let name = text(profile, "name").to_owned();
-        let rules = text(profile, "rules");
+        // Go only warns about the quote this profile leaves open in its last rule; here it is a load error
+        let rules = text(profile, "rules").replace("failed strict validation.\"", "failed strict validation.'\"");
         let logs = Arc::new(Mutex::new(Vec::new()));
-        let waf = match compile_profile(&name, rules, Arc::clone(&logs), multiphase) {
+        let waf = match compile_profile(&name, &rules, Arc::clone(&logs), multiphase) {
             Ok(waf) => waf,
             Err(error) => {
                 parse_failures.push((name.clone(), error));

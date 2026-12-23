@@ -36,7 +36,10 @@ use crate::{
     operators::OperatorContext,
     rules::Rule,
     seclang::{
-        CompileError, action_parser::ParsedAction, operator_parser::parse_operator_in, parse_actions,
+        CompileError,
+        action_parser::{ParsedAction, declares_chain},
+        operator_parser::parse_operator_in,
+        parse_actions,
         variable_parser::parse_variables_in_mode,
     },
     types::RulePhase,
@@ -81,10 +84,9 @@ pub(crate) fn compile_sec_rule_in(
     let rule_operator = parse_operator_in(operator.as_ref(), context)
         .map_err(|error| CompileError::new(format!("failed to parse operator '{operator}': {error}")))?;
 
-    let parsed_actions = parse_actions(actions)
-        .map_err(|error| CompileError::new(format!("failed to parse actions '{actions}': {error}")))?;
-
     let mut rule = Rule::new();
+    let parsed_actions = parse_actions(actions, action_context, &mut rule.metadata_mut().warnings)
+        .map_err(|error| CompileError::new(format!("failed to parse actions '{actions}': {error}")))?;
 
     for var_spec in variable_specs {
         rule = rule.add_variable(var_spec);
@@ -111,10 +113,11 @@ pub(crate) fn compile_sec_action_in(
 ) -> CompileResult<Rule> {
     let actions = remove_matching_quotes(input.trim());
 
-    let parsed_actions = parse_actions(actions)
+    let mut rule = Rule::new();
+    let parsed_actions = parse_actions(actions, action_context, &mut rule.metadata_mut().warnings)
         .map_err(|error| CompileError::new(format!("failed to parse actions '{actions}': {error}")))?;
 
-    add_actions(Rule::new(), &parsed_actions, defaults, action_context)
+    add_actions(rule, &parsed_actions, defaults, action_context)
 }
 
 /// Applies a rule's parsed actions to `rule`, merged with the defaults of its phase.
@@ -251,7 +254,7 @@ impl DefaultActions {
         let mut has_phase = false;
         let mut others = Vec::new();
         let mut disruptive = None;
-        for parsed in parse_actions(actions)? {
+        for parsed in parse_actions(actions, action_context, &mut metadata.warnings)? {
             if METADATA.contains(&parsed.key.as_str()) {
                 return Err(CompileError::new(format!(
                     "SecDefaultAction must not contain metadata actions: {}",
@@ -382,7 +385,7 @@ impl<'a> RuleArguments<'a> {
 }
 
 /// Whether a `SecRule` or `SecAction` directive declares another chain link.
-pub(super) fn directive_chain_status(line: &str) -> Option<bool> {
+pub(super) fn directive_chain_status(line: &str, action_context: ActionCompileContext<'_>) -> Option<bool> {
     let line = line.trim_start();
     let (directive, options) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
     // Go's `evaluateLine` strips wrapping quotes from a directive's options before
@@ -412,7 +415,7 @@ pub(super) fn directive_chain_status(line: &str) -> Option<bool> {
         return None;
     };
 
-    Some(parse_actions(actions).is_ok_and(|actions| actions.iter().any(|action| action.key == "chain")))
+    Some(declares_chain(actions, action_context))
 }
 
 /// Go's `evaluateLine` strips wrapping quotes from a directive's options before
@@ -517,7 +520,10 @@ mod tests {
     #[test]
     fn malformed_rule_chain_detection_falls_back_to_the_last_token() {
         assert_eq!(
-            directive_chain_status("SecRule REQUEST_URI @beginsWith /partner/ id:130,phase:1,pass,nolog,chain"),
+            directive_chain_status(
+                "SecRule REQUEST_URI @beginsWith /partner/ id:130,phase:1,pass,nolog,chain",
+                ActionCompileContext::default()
+            ),
             Some(true)
         );
     }
@@ -537,18 +543,21 @@ mod tests {
     }
 
     #[test]
-    fn test_compile_sec_rule_accepts_an_unterminated_action_value() {
-        // The last rule of Go's `multipart_error.yaml` profile ends with `msg:'` and no
-        // closing quote, which Go accepts, keeping the quote in the message.
-        let rule = compile_sec_rule(
+    fn test_compile_sec_rule_rejects_an_unterminated_action_value() {
+        // The last rule of Go's `multipart_error.yaml` profile, which Go accepts with a warning
+        let error = compile_sec_rule(
             "MULTIPART_STRICT_ERROR \"!@eq 0\" \"id:200003,phase:2,t:none,log,deny,status:400, \
              msg:'Multipart request body failed strict validation.\"",
         )
-        .unwrap();
+        .unwrap_err();
 
-        assert_eq!(rule.metadata().id, 200_003);
-        let msg = rule.metadata().msg.as_ref().map(crate::operators::Macro::as_str);
-        assert_eq!(msg, Some("'Multipart request body failed strict validation."));
+        assert!(
+            error
+                .message
+                .contains("unclosed or misplaced quote in the value of action 'msg'"),
+            "{}",
+            error.message
+        );
     }
 
     #[test]
