@@ -497,7 +497,9 @@ Coraza.
   a rule that allows requests by their `REQUEST_URI` also matches the encoded
   spelling and the absolute form of that target. A `redirect:` that expands
   `%{REQUEST_URI}` gets the decoded text too, so `/%2Fhost` becomes `//host`:
-  expand `%{REQUEST_URI_RAW}` there.
+  expand `%{REQUEST_URI_RAW}` there. The raw target can hold a scheme and host
+  the client chose (`GET http://other.example/`) or start with `//`, so
+  redirect to it only after a rule has checked that it is a local path.
 - Argument regex selectors and exceptions do not fold case: the pattern runs as
   written against the folded lookup key, so `ARGS:/^userId$/` matches neither
   `UserId` nor `USERID`. `case_sensitive_args_keys` only selects the argument
@@ -514,7 +516,12 @@ Coraza.
   regular expression, and matches from the start of the value, as in Go Coraza
   3.9.0. Stricter than Go, `REQUEST_URI` and `REQUEST_FILENAME` match as sent or
   decoded, so `/users%2F1` matches `/users/{id}`, and `!@restpath` lets a request
-  through only when both match.
+  through only when both match. `ARGS_PATH` gets the values of both readings
+  while the variable is untransformed or only lowercased, so `/users/admin%2Fx`
+  gives `admin/x` and `admin`. One value of a name is enough for a rule to match:
+  to let a request through by an `ARGS_PATH` value, do not use `allow` on a
+  match, but deny unless every value passes, as in
+  `SecRule ARGS_PATH:name "!@rx ^[a-z.]+$" "id:1,phase:1,deny"`.
 - `RESPONSE_CONTENT_TYPE` keeps the last `Content-Type` header, as Go does, and
   stores the raw bytes before the first `;` without trimming. Response-body MIME
   selection is an exact comparison, not a case-insensitive one.
@@ -743,9 +750,8 @@ it adds to `MATCHED_VARS` (held until the next rule clears it), the buffers
 `capture` write and the `ENV` entries `setenv` writes (each net of the value it
 replaces, or of the entry `setvar:!tx.key` removes; a removed capture key `TX:0`
 to `TX:9` is charged if a later capture or the next rule has to make it again),
-the path arguments an operator writes into
-`ARGS_PATH` and `ARGS` (a spelling of the name that replaces another is charged
-beside it, and the other is given back), the matched rule's record (the rule's
+the path arguments an operator adds to
+`ARGS_PATH` and `ARGS`, the matched rule's record (the rule's
 metadata the record copies, meaning its text, `msg` and `logdata` templates,
 tags, version and file, and the addresses, URI and id), and, until the rule is
 done, the list of the values it selects, the list that holds them pending, the

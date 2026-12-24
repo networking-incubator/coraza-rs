@@ -22,10 +22,10 @@
 
 use std::{borrow::Cow, mem::size_of};
 
-use super::{TX_CAPTURE_KEYS, Transaction, TransactionInner};
+use super::{TX_CAPTURE_KEYS, Transaction, TransactionInner, request_body::SIZE_TEXT};
 use crate::{
     body_processors::budget,
-    collection::{Growth, Map, MatchData, MatchLocation, MatchRef, Single, allocation_bytes},
+    collection::{Map, MatchData, MatchLocation, MatchRef, Single, allocation_bytes},
     operators::Outputs,
     rules::{CollectionView, VariableSpec},
     transformations::{text_of, text_of_prefix},
@@ -466,62 +466,32 @@ impl Transaction {
             if self.computed.rule_budget.is_stopped() {
                 break;
             }
-            self.set_path_argument(&key, value);
+            self.store_path_argument(&key, &value);
         }
     }
 
-    /// Replace the first stored path argument and its corresponding ARGS value.
-    fn set_path_argument(&mut self, key: &str, value: impl AsRef<[u8]>) {
-        let value = value.as_ref();
-        let lookup = self.args_path.lookup_key(key.as_bytes());
-        let args_index = self
-            .args_path_indices
-            .iter()
-            .find(|(path_key, _)| self.args_path.files_under(path_key, &lookup))
-            .map(|(_, index)| *index);
+    /// Add a path argument an operator made, unless its name already holds that value.
+    fn store_path_argument(&mut self, key: &str, value: &[u8]) {
+        if self.args_path.values(key).any(|held| held == value) {
+            return;
+        }
         // What a rule writes is charged before it is, nothing is written when it does not fit.
-        if self.computed.rule_budget.is_armed() && !self.charge_path_argument(key, value.len(), args_index) {
+        if self.computed.rule_budget.is_armed() && !self.charge_path_argument(key.as_bytes(), value.len()) {
             return;
         }
-        let Some(args_index) = args_index else {
-            self.add_path_argument(key, value);
-            return;
-        };
-        self.args_path.set_index(key, 0, value);
-        self.args.set_index(key, args_index, value);
+        self.add_path_argument(key, value);
     }
 
-    /// Reserves what [`Transaction::set_path_argument`] allocates for a value of `len` bytes under `key`, whose value
-    /// in `ARGS` is at `args_index` if it holds one: the value in each of `ARGS_PATH` and `ARGS` with the entries that
-    /// keep it and the key beside the list of indices for a new argument, only the growth of the buffers for one that
-    /// is rewritten. Kept out of line, as the other charges of a write are.
+    /// Reserves what [`Transaction::add_path_argument`] allocates for a value of `len` bytes under `key`: the value in
+    /// each of `ARGS_PATH` and `ARGS` with the entries that keep it, and the text of `ARGS_COMBINED_SIZE`. Kept out of
+    /// line, as the other charges of a write are.
     #[inline(never)]
-    fn charge_path_argument(&self, key: &str, len: usize, args_index: Option<usize>) -> bool {
-        let key = key.as_bytes();
-        let growth = match args_index {
-            // The value is rewritten in its buffer, and under the spelling of the name it is written with: a new one
-            // is allocated beside the one it replaces, which is given back once it is gone (it was charged, or it was
-            // there before the budget was armed, which counted it).
-            Some(index) => Growth {
-                grown: buffer_growth(self.args_path.value_capacity(key, 0), len)
-                    .saturating_add(buffer_growth(self.args.value_capacity(key, index), len)),
-                freed: 0,
-            }
-            .plus(self.args_path.rewrite_spelling_growth(key, 0))
-            .plus(self.args.rewrite_spelling_growth(key, index)),
-            // An argument past the limit is dropped, and takes nothing.
-            None if self.args_path.value_count() >= self.config.argument_limit => return true,
-            None => budget::insert_growth(&[&self.args_path, &self.args], key, len)
-                .plus(budget::push_growth(
-                    self.args_path_indices.len(),
-                    self.args_path_indices.capacity(),
-                    size_of::<(Vec<u8>, usize)>(),
-                ))
-                .plus(Growth {
-                    grown: allocation_bytes(key.len()),
-                    freed: 0,
-                }),
-        };
+    fn charge_path_argument(&self, key: &[u8], len: usize) -> bool {
+        // An argument past the limit is dropped, and takes nothing.
+        if self.args_path.value_count() >= self.config.argument_limit {
+            return true;
+        }
+        let growth = budget::insert_growth(&[&self.args_path, &self.args], key, len).plus(SIZE_TEXT);
         let budget = &self.computed.rule_budget;
         if !budget.charge(growth.grown) {
             return false;

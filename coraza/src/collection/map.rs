@@ -885,33 +885,6 @@ impl Map {
         })
     }
 
-    /// The capacity of the buffer that holds the value at `index` of `key`, or 0 when there is none.
-    pub(crate) fn value_capacity(&self, key: &[u8], index: usize) -> usize {
-        let lookup = self.lookup_key(key);
-        self.data
-            .get(lookup.as_ref())
-            .and_then(|values| values.get(index))
-            .map_or(0, |value| value.value.capacity())
-    }
-
-    /// What [`Map::set_index`] of `key` at `index` allocates for the spelling of the key besides the value, and what it
-    /// frees: when the spelling of a value it rewrites differs, the new one is allocated beside the old one, which is
-    /// freed once it is replaced, unless another value holds it too (and the map key's own spelling costs nothing).
-    /// Nothing for a value it does not hold.
-    pub(crate) fn rewrite_spelling_growth(&self, key: &[u8], index: usize) -> Growth {
-        let lookup = self.lookup_key(key);
-        match self.data.get_full(lookup.as_ref()) {
-            Some((_, map_key, values)) => match values.get(index) {
-                Some(value) if value.key_bytes(map_key) != key => key_bytes(key, lookup.as_ref(), false).plus(Growth {
-                    grown: 0,
-                    freed: value.spelling.frees(),
-                }),
-                _ => Growth::default(),
-            },
-            None => Growth::default(),
-        }
-    }
-
     /// Removes `key` and all its values, keeping the other keys in insertion order.
     ///
     /// Each removal rebuilds the hash index (see [`index_table_bytes`]), O(N) whichever key it is (one runs per match
@@ -1694,42 +1667,6 @@ mod tests {
     }
 
     #[test]
-    fn a_rewrite_allocates_a_spelling_only_when_the_one_it_replaces_differs() {
-        let mut map = Map::new(RuleVariable::Rule);
-        map.set_index("foo", 0, "1");
-        let spelling = |map: &Map, key: &[u8], index: usize| map.rewrite_spelling_growth(key, index);
-        // The value shares the map key, so another spelling is a new allocation, and it replaces nothing that was one.
-        assert_eq!(
-            spelling(&map, b"Foo", 0),
-            Growth {
-                grown: allocation_bytes(3 + ARC_COUNTS_BYTES),
-                freed: 0
-            }
-        );
-        assert_eq!(spelling(&map, b"foo", 0), Growth::default());
-        // It was written, and the stored spelling is now the one that differs from the map key.
-        map.set_index("Foo", 0, "2");
-        assert_eq!(spelling(&map, b"Foo", 0), Growth::default());
-        // A third spelling is allocated beside it, and the one it replaces is freed.
-        let replaced = Growth {
-            grown: allocation_bytes(3 + ARC_COUNTS_BYTES),
-            freed: allocation_bytes(3 + ARC_COUNTS_BYTES),
-        };
-        assert_eq!(spelling(&map, b"FOO", 0), replaced);
-        // Going back to the map key's own spelling allocates nothing and frees the one that was stored, a value or a
-        // key that is not there neither.
-        assert_eq!(
-            spelling(&map, b"foo", 0),
-            Growth {
-                grown: 0,
-                freed: allocation_bytes(3 + ARC_COUNTS_BYTES)
-            }
-        );
-        assert_eq!(spelling(&map, b"Foo", 1), Growth::default());
-        assert_eq!(spelling(&map, b"bar", 0), Growth::default());
-    }
-
-    #[test]
     fn a_spelling_values_share_is_counted_once_and_freed_with_the_last_of_them() {
         // Longer than a chunk, so that the reference counts show; the second is not UTF-8.
         for (shared, own, folded) in [
@@ -1751,15 +1688,14 @@ mod tests {
                 (3, folded, true),
             ] {
                 let before = map.allocated_bytes();
-                let growth = map.rewrite_spelling_growth(key, index);
-                assert_eq!(growth.freed > 0, frees, "value {index}");
                 map.set_index(key, index, "v");
-                let (after, charged) = (map.allocated_bytes() + growth.freed, before + growth.grown);
-                // The lossy text of a spelling that is not UTF-8 is charged at its longest.
-                assert!(
-                    after == charged || (after < charged && index == 1 && own.ends_with(b"\xff")),
-                    "value {index}"
-                );
+                // Value 1 gets a spelling of its own; the shared one goes only with the last value that holds it.
+                let want = match (index, frees) {
+                    (1, _) => std::cmp::Ordering::Greater,
+                    (_, true) => std::cmp::Ordering::Less,
+                    (_, false) => std::cmp::Ordering::Equal,
+                };
+                assert_eq!(map.allocated_bytes().cmp(&before), want, "value {index}");
             }
         }
     }
@@ -1989,7 +1925,7 @@ mod tests {
     }
 
     #[test]
-    fn a_removal_frees_what_the_key_and_its_values_held_and_a_value_buffer_reports_its_capacity() {
+    fn a_removal_frees_what_the_key_and_its_values_held() {
         use super::{ARC_COUNTS_BYTES, Map, allocation_bytes};
         use crate::types::RuleVariable;
 
@@ -1999,9 +1935,6 @@ mod tests {
         for (round, key) in keys.iter().cycle().take(40).enumerate() {
             map.add_bytes(key, vec![b'x'; round * 37]);
         }
-        assert!(map.value_capacity(b"a", 0) == 0 && map.value_capacity(b"a", 1) >= 37 * 4);
-        assert_eq!(map.value_capacity(b"a", 99), 0, "no such value");
-        assert_eq!(map.value_capacity(b"absent", 0), 0, "no such key");
         assert_eq!(map.removal_frees(b"absent"), 0);
         for key in keys {
             let held = map.allocated_bytes();

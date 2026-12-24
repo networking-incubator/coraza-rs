@@ -1010,7 +1010,7 @@ mod tests {
         collection::MatchData,
         operators::OperatorEnum,
         seclang::Parser,
-        transaction::Transaction,
+        transaction::{Transaction, VariableCollection},
         types::{RulePhase, RuleVariable},
         waf::Waf,
     };
@@ -1621,8 +1621,7 @@ mod tests {
         let waf = build_waf("SecRule ARGS \"@restpath /users/{id}\" \"id:976,phase:1,pass\"");
         let mut tx = waf.new_transaction_with_id("restpath-snapshot");
         tx.add_get_argument("first", "/users/42");
-        // The first match rewrites this existing path argument in `ARGS`; it was selected as
-        // a matching value and must still be evaluated as such.
+        // The first match adds to `ARGS`; what it adds was not selected, so it is not evaluated.
         tx.add_path_argument("id", "/users/43");
 
         assert!(tx.process_request_headers().is_none());
@@ -1634,8 +1633,12 @@ mod tests {
         );
         assert_eq!(matched.matches.get(1).unwrap().value, b"/users/43");
         assert_eq!(
-            tx.get_variable(RuleVariable::ArgsPath, Some("id")).as_deref(),
-            Some("43")
+            tx.collection(RuleVariable::ArgsPath)
+                .and_then(|collection| match collection {
+                    VariableCollection::Map(map) => Some(map.get("id")),
+                    _ => None,
+                }),
+            Some(vec!["/users/43".to_owned(), "42".to_owned(), "43".to_owned()])
         );
     }
 

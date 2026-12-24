@@ -1902,7 +1902,7 @@ fn the_path_arguments_of_an_operator_whose_captures_were_refused_are_not_written
 }
 
 #[test]
-fn the_path_arguments_a_rule_writes_are_charged_and_a_rewritten_one_is_charged_once() {
+fn the_path_arguments_a_rule_writes_are_charged_and_a_repeated_one_is_charged_once() {
     const SIZE: usize = 50_000;
     // The operator writes `per_run` arguments each time it runs, and `limit` is what `SecArgumentsLimit` allows.
     let needed = |operator: Option<(bool, usize, usize)>, limit: usize| {
@@ -1950,7 +1950,7 @@ fn the_path_arguments_a_rule_writes_are_charged_and_a_rewritten_one_is_charged_o
         "three path arguments of {SIZE} bytes need {} more than none, which is less than their values",
         distinct - none
     );
-    // The same key written three times holds one value, whose buffer the next rewrites.
+    // The same key and value written three times are held once.
     let (same, tx) = needed(Some((false, SIZE, 1)), 100_000);
     assert_eq!(values_of(&tx, RuleVariable::ArgsPath).len(), 1);
     assert!(
@@ -1960,7 +1960,7 @@ fn the_path_arguments_a_rule_writes_are_charged_and_a_rewritten_one_is_charged_o
     );
     assert!(
         same + SIZE <= distinct,
-        "a rewritten path argument is charged once: {same} against {distinct} for three"
+        "a repeated path argument is charged once: {same} against {distinct} for three"
     );
     // An argument past `SecArgumentsLimit` is dropped, and takes nothing: one run writes four, and two are kept.
     let (limited, tx) = needed(Some((true, SIZE, 4)), 2);

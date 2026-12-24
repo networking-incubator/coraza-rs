@@ -712,7 +712,7 @@ fn published_values<'p>(part: &'p multipart::Part<'_>) -> (&'p [u8], Option<&'p 
 const SIZE_TEXT_BYTES: usize = 20;
 
 /// The buffer the text of a size is built in, which is given back once the text is stored.
-const SIZE_TEXT: Growth = Growth {
+pub(super) const SIZE_TEXT: Growth = Growth {
     grown: allocation_bytes(SIZE_TEXT_BYTES),
     freed: allocation_bytes(SIZE_TEXT_BYTES),
 };
