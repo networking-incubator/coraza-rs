@@ -171,6 +171,16 @@ fn multipart_parse_and_strict_errors_fail_closed() {
         ),
         Some((200_003, 400))
     );
+    // Only `filename*` names this file, so the part is a field to PHP.
+    assert_eq!(
+        interruption(
+            &waf,
+            "/",
+            multipart,
+            b"--b\r\nContent-Disposition: form-data; name=q; filename*=utf-8''a.txt\r\n\r\nvalue\r\n--b--\r\n"
+        ),
+        Some((200_003, 400))
+    );
     assert_eq!(interruption(&waf, "/", multipart, BENIGN_MULTIPART), None);
     assert_eq!(
         interruption(&waf, "/", Some("application/x-www-form-urlencoded"), b"a=1&b=2"),
