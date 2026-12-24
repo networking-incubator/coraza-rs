@@ -422,7 +422,8 @@ impl OperatorEnum {
     ///
     /// A built-in `@rx` is rebuilt from `argument` without the multi-line flag, so `^` and
     /// `$` anchor the whole value; a built-in `@restpath` has to match the request target both as
-    /// sent and decoded; every other operator, a registered custom `rx` included, is returned unchanged.
+    /// sent and decoded, up to its end or a query; every other operator, a registered custom `rx` included, is returned
+    /// unchanged.
     ///
     /// `argument` must be the argument `self` was built from: the regex is compiled from it,
     /// not from the operator. Public only because `coraza-fuzz` compiles `operator_parser.rs`

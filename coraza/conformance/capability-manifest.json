@@ -323,6 +323,7 @@
         "differences": [
           "Under t:lowercase, an encoded separator right after a % in a query, such as %%2F, is decoded in the captured value; Go keeps it encoded.",
           "REQUEST_URI and REQUEST_FILENAME match as sent or decoded, so /users%2F1 matches /users/{id}; !@restpath lets a request through only when both match. Go matches them as sent only.",
+          "!@restpath also needs the template to reach the end of the path, so /users/1/x does not pass /users/{id}; Go lets it through. A query may follow only a template without one, and one that holds a query has to match to the very end. A target with a raw # before its query never passes. A rule that relied on the open end needs a template for each longer path.",
           "Untransformed or under t:lowercase, REQUEST_URI and REQUEST_FILENAME publish the captures of both readings, so /users/admin%2Fx gives admin/x and admin, where Go publishes the as-sent ones only.",
           "A placeholder name that starts with a digit, or is used twice, is a load error; Go accepts both."
         ]

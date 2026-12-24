@@ -34,13 +34,14 @@ use crate::{
 
 /// Match a path template such as `/users/{id}` and publish each placeholder in `ARGS_PATH`, as Go Coraza 3.9.0.
 ///
-/// The template is literal text apart from `{name}`, starts at the first byte of the value and leaves its end open. A
-/// placeholder takes one or more bytes up to `/` or `?`. An encoded `/`, `?` or `%` stays in it and is decoded in the
-/// captured value. `REQUEST_URI` and `REQUEST_FILENAME` are decoded already, so that holds for them only while a rule
-/// leaves the value untransformed or only lowercases it; after another change, match `REQUEST_URI_RAW`. For those two
-/// variables, while that holds, the value as sent and the decoded one are both read, in a path also with a `?` from
-/// `%3F` as part of its segment; `REQUEST_URI_RAW` and other values are read as sent only. A name keeps each distinct
-/// value.
+/// The template is literal text apart from `{name}`, starts at the first byte of the value and leaves its end open. For
+/// `!@restpath`, stricter than Go, it also has to reach the end of the value, or the query if the template holds none,
+/// and a target with a raw `#` before its query never matches. A placeholder takes one or more bytes up to `/` or `?`,
+/// `..` included. An encoded `/`, `?` or `%` stays in it and is decoded in the captured value.
+/// `REQUEST_URI` and `REQUEST_FILENAME` are decoded already, so that holds for them only while a rule leaves the value
+/// untransformed or only lowercases it; after another change, match `REQUEST_URI_RAW`. For those two variables, while
+/// that holds, the value as sent and the decoded one are both read, in a path also with a `?` from `%3F` as part of its
+/// segment; `REQUEST_URI_RAW` and other values are read as sent only. A name keeps each distinct value.
 #[derive(Debug, Clone)]
 pub struct RestPath {
     /// The template, optionally after `scheme://host`.
@@ -53,11 +54,13 @@ pub struct RestPath {
     decoded_path: Regex,
     /// Whether the rule is `!@restpath`, where a match lets the request through.
     negated: bool,
+    /// Whether the template holds a query, after which a `?` starts no new one.
+    query: bool,
 }
 
 impl Operator for RestPath {
     fn evaluate(&self, _tx: &Transaction, input: &[u8], out: &mut Outputs) -> bool {
-        capture(&self.any, &canonical_path(input), true, out)
+        self.counts(capture(&self.any, &canonical_path(input), true, out)) && !self.fragment(input)
     }
 }
 
@@ -65,6 +68,19 @@ impl RestPath {
     /// The operator of a `!@restpath` rule.
     pub(crate) fn for_negated_rule(self) -> Self {
         Self { negated: true, ..self }
+    }
+
+    /// Whether a match that leaves `rest` of the value decides the rule. A match lets a request past `!@restpath`, so
+    /// there only a query may follow the template,
+    /// and nothing after a template that holds one.
+    fn counts(&self, rest: Option<&[u8]>) -> bool {
+        rest.is_some_and(|rest| !self.negated || rest.is_empty() || !self.query && rest.starts_with(b"?"))
+    }
+
+    /// Whether `target` holds a `#` that lets nothing past `!@restpath`: some servers end the target there, others keep
+    /// it. In the query of a target it matters only to a template that holds one.
+    fn fragment(&self, target: &[u8]) -> bool {
+        self.negated && if self.query { target } else { before(target, b'?') }.contains(&b'#')
     }
 
     /// [`Operator::evaluate`] for a value read from `variable`, as Go's `EvaluateVariable`.
@@ -81,13 +97,14 @@ impl RestPath {
                 let head = before(input, b'?');
                 let query = input.get(head.len()..).unwrap_or_default();
                 let cut = [origin_form(head).0, query].concat();
-                capture(&self.target, &canonical_path(&cut), true, out)
+                self.counts(capture(&self.target, &canonical_path(&cut), true, out)) && !self.fragment(input)
             },
             RuleVariable::RequestURI | RuleVariable::RequestFilename => {
                 let filename = variable == RuleVariable::RequestFilename;
                 // The target as sent, cut as `process_uri` cuts it: encoded separators are still encoded there.
                 let connect = single(tx, RuleVariable::RequestMethod) == b"CONNECT";
-                let cut = RequestTarget::split(single(tx, RuleVariable::RequestURIRaw), connect);
+                let raw = single(tx, RuleVariable::RequestURIRaw);
+                let cut = RequestTarget::split(raw, connect);
                 let sent = match cut.query {
                     Some(query) if !filename => Cow::Owned([cut.path, b"?", query].concat()),
                     _ => Cow::Borrowed(cut.path),
@@ -104,10 +121,10 @@ impl RestPath {
                 };
                 let matched = as_sent
                     .as_ref()
-                    .map(|as_sent| capture(&self.target, as_sent, true, out));
+                    .map(|as_sent| self.counts(capture(&self.target, as_sent, true, out)));
                 // Without an escape there is only one reading.
                 if matched == Some(true) && !sent.contains(&b'%') {
-                    return true;
+                    return !self.fragment(raw);
                 }
                 // A path holds `?` only from `%3F`: a server takes it as a byte of the segment or as the start of a
                 // query, so both are published. Where the path of an otherwise transformed `REQUEST_URI` ends is
@@ -121,16 +138,16 @@ impl RestPath {
                 };
                 let wide = path
                     .filter(|path| path.contains(&b'?'))
-                    .is_some_and(|path| capture(&self.decoded_path, path, false, out));
+                    .and_then(|path| capture(&self.decoded_path, path, false, out));
                 // Decoded already, so not decoded again.
-                let decoded = capture(&self.decoded_target, input, false, out);
+                let decoded = self.counts(capture(&self.decoded_target, input, false, out));
                 // Stricter than Go, which looks at the target as sent only: a server that decodes first reads
                 // `/users%2F1` as `/users/1`, and `/users/..%2Fadmin` as `/users/../admin`.
                 if self.negated {
-                    // The wide reading does not count: `!@restpath` lets a request through on a match.
-                    decoded && matched != Some(false)
+                    // The wide reading lets nothing through. It is a path, so its match has no query to stop at.
+                    !self.fragment(raw) && decoded && matched != Some(false) && wide.is_none_or(<[u8]>::is_empty)
                 } else {
-                    matched == Some(true) || wide || decoded
+                    matched == Some(true) || wide.is_some() || decoded
                 }
             },
             _ => self.evaluate(tx, input, out),
@@ -155,6 +172,7 @@ pub(crate) fn rest_path(template: &str) -> Result<RestPath, String> {
         decoded_target: compile("", "[^?/]", true)?,
         decoded_path: compile("", "[^/]", true)?,
         negated: false,
+        query: canonical.contains(&b'?'),
     })
 }
 
@@ -194,12 +212,13 @@ fn compile_template(template: &[u8], prefix: &str, class: &str, decoded: bool) -
     build(&pattern)
 }
 
-/// Match `regex` and publish its placeholders. `canonical` says `value` came from [`canonical_path`], so the
-/// separators it kept encoded are decoded in the captures.
-fn capture(regex: &Regex, value: &[u8], canonical: bool, out: &mut Outputs) -> bool {
-    let Some(captures) = regex.captures(value) else {
-        return false;
-    };
+/// Match `regex`, publish its placeholders and return what follows the match. `canonical` says `value` came from
+/// [`canonical_path`], so the separators it kept encoded are decoded in the captures.
+///
+/// The match returned is the longest one up to a `/` or `?`: a template fixes how many of each it spans, and the last
+/// placeholder is greedy.
+fn capture<'v>(regex: &Regex, value: &'v [u8], canonical: bool, out: &mut Outputs) -> Option<&'v [u8]> {
+    let captures = regex.captures(value)?;
     for name in regex.capture_names().flatten() {
         if let Some(segment) = captures.name(name) {
             let segment = segment.as_bytes();
@@ -211,7 +230,7 @@ fn capture(regex: &Regex, value: &[u8], canonical: bool, out: &mut Outputs) -> b
             out.add_path_argument(name, value);
         }
     }
-    true
+    value.get(captures.get(0)?.end()..)
 }
 
 /// The bytes of a single-value variable.
@@ -430,8 +449,23 @@ mod tests {
         type Case<'a> = (&'a str, &'a str, &'a str, bool, &'a [&'a str]);
         let cases: &[Case<'_>] = &[
             (ID, "none", "/users/1", false, &["1"]),
-            (ID, "none", "/%75sers/a%2Fb", false, &["a/b", "a"]),
-            (ID, "none", "/users/admin%2Fx", false, &["admin/x", "admin"]),
+            (ID, "none", "/users/1?q=x", false, &["1"]),
+            (ID, "none", "/%75sers/a%20b", false, &["a b"]),
+            (ID, "none", "/%75sers/a%2Fb", true, &["a/b", "a"]),
+            (ID, "none", "/users/1%2Fx", true, &["1/x", "1"]),
+            (ID, "none", "/users/1/", true, &["1"]),
+            (ID, "none", "/users/1/x", true, &["1"]),
+            (ID, "none", "/users/1/../admin", true, &["1"]),
+            (ID, "lowercase", "/Users/1/X", true, &["1"]),
+            (ID, "normalizePath", "/x/../users/1", false, &["1"]),
+            (ID, "normalizePath", "/users/1/x/.", true, &["1"]),
+            (ID, "none", "/users/1#/admin", true, &["1"]),
+            (ID, "none", "/users/1#x", true, &["1"]),
+            (ID, "normalizePath", "/x/../users/1#/admin", true, &["1"]),
+            (ID, "none", "/%75sers/1#/admin", true, &["1"]),
+            ("/api/{tenant}/public", "normalizePath", "/api/../public", true, &[]),
+            ("/api/{tenant}/public", "normalizePath", "/api/%2e%2e/public", true, &[]),
+            (ID, "none", "/users/1?q=a#b", false, &["1"]),
             (ID, "none", "/x/users/1", true, &[]),
             (ID, "none", "/users%2F1", true, &["1"]),
             (ID, "none", "/users/%2F../admin", true, &["/.."]),
@@ -459,13 +493,106 @@ mod tests {
                     return Err("not a map".into());
                 };
                 // Only in a path is a decoded `?` known to come from `%3F` after another transformation.
-                let ids = if variable == "REQUEST_FILENAME" && transformation == "normalizePath" {
+                let ids = if variable == "REQUEST_FILENAME" && transformation == "normalizePath" && uri.contains("%3F")
+                {
                     &["a?b"]
                 } else {
                     ids
                 };
                 assert_eq!(map.get("id"), ids, "{variable} {template} {uri}");
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_negated_rule_needs_the_template_to_reach_the_end() -> Result<(), Box<dyn Error>> {
+        const ID: &str = "/users/{id}";
+        const PROFILE: &str = "/users/{id}/profile";
+        const JSON: &str = "/users/{id}.json";
+        let cases = [
+            (ID, "/users/1", false),
+            (ID, "/users/1?q=/x", false),
+            (ID, "/users/1/", true),
+            (ID, "/users/1/x", true),
+            (ID, "/users/1/../admin", true),
+            (PROFILE, "/users/1/profile", false),
+            (PROFILE, "/users/1/profilex", true),
+            (JSON, "/users/a.json.json", false),
+            (JSON, "/users/a.json.bak", true),
+            (ID, "/users/1?q=a#b", false),
+            (ID, "http://host#/users/1", true),
+            (PROFILE, "/users/1#/profile", true),
+            ("/p?q={id}&role=user", "/p?q=1#&role=user", true),
+        ];
+        for variable in [
+            "REQUEST_FILENAME",
+            "REQUEST_URI",
+            "REQUEST_URI_RAW",
+            "REQUEST_HEADERS:X-Path",
+        ] {
+            for (template, uri, denied) in cases {
+                let mut parser = Parser::new();
+                parser.from_string(&format!(
+                    "SecRuleEngine On\nSecRule {variable} \"!@restpath {template}\" \"id:1,phase:1,deny\""
+                ))?;
+                let mut tx = parser.compile()?.new_transaction();
+                tx.process_uri(uri, "GET", "HTTP/1.1");
+                // `REQUEST_FILENAME` has no query, so every variable gets the same verdict.
+                tx.add_request_header("X-Path", uri);
+                assert_eq!(
+                    tx.process_request_headers().is_some(),
+                    denied,
+                    "{variable} {template} {uri}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// A second `?` is a byte of the query, so none may follow a template that holds one.
+    #[test]
+    fn a_negated_rule_with_a_query_needs_the_template_to_reach_the_very_end() -> Result<(), Box<dyn Error>> {
+        let cases = [
+            ("/p?q={id}", "/p?q=safe", false),
+            ("/p?q={id}", "/p?q=safe?&q=evil", true),
+            ("/api?action=view", "/api?action=view?&action=delete", true),
+            ("/a%3Fb/{id}", "/a%3Fb/1?q=x", false),
+        ];
+        for variable in ["REQUEST_URI", "REQUEST_URI_RAW", "REQUEST_HEADERS:X-Path"] {
+            for (template, uri, denied) in cases {
+                let mut parser = Parser::new();
+                parser.from_string(&format!(
+                    "SecRuleEngine On\nSecRule {variable} \"!@restpath {template}\" \"id:1,phase:1,deny\""
+                ))?;
+                let mut tx = parser.compile()?.new_transaction();
+                tx.process_uri(uri, "GET", "HTTP/1.1");
+                tx.add_request_header("X-Path", uri);
+                assert_eq!(
+                    tx.process_request_headers().is_some(),
+                    denied,
+                    "{variable} {template} {uri}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// A `?` from `%3F` in a path starts no query for a server that keeps it in the segment.
+    #[test]
+    fn a_negated_rule_reads_past_an_escaped_question_mark() -> Result<(), Box<dyn Error>> {
+        for (variable, transformation, uri) in [
+            ("REQUEST_FILENAME", "normalizePath", "/x/../users/1%3F/admin"),
+            ("REQUEST_FILENAME", "none", "/users/1%3F%2Fadmin"),
+            ("REQUEST_URI", "none", "/users/1%3F%2Fadmin"),
+        ] {
+            let mut parser = Parser::new();
+            parser.from_string(&format!(
+                "SecRuleEngine On\nSecRule {variable} \"!@restpath /users/{{id}}\" \"id:1,phase:1,deny,t:{transformation}\""
+            ))?;
+            let mut tx = parser.compile()?.new_transaction();
+            tx.process_uri(uri, "GET", "HTTP/1.1");
+            assert!(tx.process_request_headers().is_some(), "{variable} {uri}");
         }
         Ok(())
     }

@@ -517,12 +517,18 @@ Coraza.
 - A `@restpath` template is literal text with `{name}` placeholders, not a
   regular expression, and matches from the start of the value, as in Go Coraza
   3.9.0. Stricter than Go, `REQUEST_URI` and `REQUEST_FILENAME` match as sent or
-  decoded, so `/users%2F1` matches `/users/{id}`, and `!@restpath` lets a request
-  through only when both match. `ARGS_PATH` gets the values of both readings
-  while the variable is untransformed or only lowercased, so `/users/admin%2Fx`
-  gives `admin/x` and `admin`. One value of a name is enough for a rule to match:
-  to let a request through by an `ARGS_PATH` value, do not use `allow` on a
-  match, but deny unless every value passes, as in
+  decoded, so `/users%2F1` matches `/users/{id}`, and `!@restpath` lets a
+  request through only when both match and the template reaches the end of the
+  path. A query may follow a template without one; a template that holds a query
+  has to match to the very end. A target with a raw `#` before its query never
+  passes. So `/users/1/x` does not pass `!@restpath /users/{id}`: a rule that
+  relied on the open end needs a template for each longer path. A placeholder
+  also takes `..`, so add `t:normalizePath` to a `!@restpath` rule on
+  `REQUEST_FILENAME`. `ARGS_PATH` gets the values of both readings while the
+  variable is untransformed or only lowercased, so `/users/admin%2Fx` gives
+  `admin/x` and `admin`. One value of a name is enough for a rule to match: to
+  let a request through by an `ARGS_PATH` value, do not use `allow` on a match,
+  but deny unless every value passes, as in
   `SecRule ARGS_PATH:name "!@rx ^[a-z.]+$" "id:1,phase:1,deny"`.
 - `RESPONSE_CONTENT_TYPE` keeps the last `Content-Type` header, as Go does, and
   stores the raw bytes before the first `;` without trimming. Response-body MIME
