@@ -192,7 +192,7 @@ pub(crate) fn push_go_quoted(quoted: &mut String, character: char) {
         character if (character as u32) < 0x20 || character as u32 == 0x7F => {
             write!(quoted, "\\x{:02x}", character as u32).unwrap_or(());
         },
-        character if character.is_control() => {
+        character if character.is_control() || matches!(character, '\u{2028}' | '\u{2029}') => {
             write!(quoted, "\\u{:04x}", character as u32).unwrap_or(());
         },
         character => quoted.push(character),

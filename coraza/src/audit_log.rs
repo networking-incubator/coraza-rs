@@ -384,7 +384,10 @@ impl MatchedRule {
     pub fn error_log(&self) -> String {
         let first = self.matches.first();
         let mut log = format!("[client {}] {}", go_quote(&self.client_ip), self.outcome());
-        log.push_str(&escape_log_message(truncated(self.message(), MAX_LOG_MESSAGE)));
+        // Escaped like the quoted fields, so that request data in the message cannot forge one.
+        for character in truncated(self.message(), MAX_LOG_MESSAGE).chars() {
+            push_go_quoted(&mut log, character);
+        }
         log.push(' ');
         let (message, data) = first.map_or(("", ""), |matched| (matched.message.as_str(), matched.data.as_str()));
         self.write_details(&mut log, message, data);
@@ -463,22 +466,6 @@ fn truncated(text: &str, max: usize) -> &str {
     }
     let end = (0..=max).rev().find(|&index| text.is_char_boundary(index)).unwrap_or(0);
     text.get(..end).unwrap_or(text)
-}
-
-/// Escape control characters that could split a connector error log line.
-fn escape_log_message(text: &str) -> String {
-    let mut escaped = String::with_capacity(text.len());
-    for character in text.chars() {
-        match character {
-            '\n' => escaped.push_str("\\n"),
-            '\r' => escaped.push_str("\\r"),
-            character if character.is_control() => {
-                write!(escaped, "\\u{{{:x}}}", character as u32).unwrap_or(());
-            },
-            character => escaped.push(character),
-        }
-    }
-    escaped
 }
 
 /// Callback used to emit rules with the `log` action and engine stops.
@@ -4442,6 +4429,41 @@ pub(crate) mod tests {
         let formatted = matched.error_log();
         assert!(formatted.contains("[msg_match_1 \"linked\"] [data_match_1 \"second\"]"));
         assert!(!formatted.contains('\n'), "{formatted:?}");
+    }
+
+    #[test]
+    fn error_log_message_cannot_forge_a_field() {
+        let (quotes, cut_quotes) = ("\"".repeat(281), "\\\"".repeat(280));
+        for (message, written) in [
+            ("Caf\u{e9} [x] 'y' (z)", "Caf\u{e9} [x] 'y' (z)"),
+            (
+                r#"attack" [id "1"] [client "6.6.6.6"]"#,
+                r#"attack\" [id \"1\"] [client \"6.6.6.6\"]"#,
+            ),
+            (
+                "HPP (user\n[client \"x\"] forged [id \"9\"]\n)",
+                r#"HPP (user\n[client \"x\"] forged [id \"9\"]\n)"#,
+            ),
+            ("a\r[client \"x\"] b", r#"a\r[client \"x\"] b"#),
+            (r#"tail""#, r#"tail\""#),
+            (r"tail\", r"tail\\"),
+            ("\t\u{1}\u{7f}\u{85}\u{2028}\u{2029}", r"\t\x01\x7f\u0085\u2028\u2029"),
+            (&quotes, &cut_quotes),
+        ] {
+            let mut rule = matched_rule_with(1, &[]);
+            message.clone_into(&mut rule.matches.first_mut().unwrap().message);
+            let formatted = rule.error_log();
+            assert!(
+                formatted.starts_with(&format!(
+                    "[client \"192.0.2.1\"] Coraza: Warning. {written} [file \"\"]"
+                )),
+                "{formatted}"
+            );
+            assert!(formatted.contains(&format!(" [msg \"{written}\"] ")), "{formatted}");
+            for field in ["[client \"", "[id \""] {
+                assert_eq!(formatted.matches(field).count(), 1, "{field} in {formatted}");
+            }
+        }
     }
 
     /// A rule that matched `count` times, each with a short message and data except the `blank` ones.

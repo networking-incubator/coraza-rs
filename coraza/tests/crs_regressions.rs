@@ -525,3 +525,27 @@ fn crs_pl1_passes_a_quoted_command_line_flag() {
         }
     }
 }
+
+/// Rule 921180 writes the name of a repeated argument into its message, which the error log line has before its fields.
+#[test]
+fn crs_921180_does_not_let_an_argument_name_forge_an_error_log_field() {
+    // `a" [id "1"] [client "6.6.6.6"]`, twice.
+    let name = "a%22%20%5Bid%20%221%22%5D%20%5Bclient%20%226.6.6.6%22%5D";
+    for waf in engines(3) {
+        let mut tx = waf.new_transaction();
+        tx.process_uri(format!("/?{name}=1&{name}=2"), "GET", "HTTP/1.1");
+        tx.process_request_headers();
+        tx.process_request_body(b"");
+        let matched = tx
+            .matched_rules()
+            .iter()
+            .find(|rule| rule.rule_id() == 921_180)
+            .unwrap();
+        let line = matched.error_log();
+        assert!(line.contains("HTTP Parameter Pollution ("), "{line}");
+        for (field, real) in [("[id \"", "[id \"921180\"]"), ("[client \"", "[client \"\"]")] {
+            assert_eq!(line.matches(field).count(), 1, "{line}");
+            assert!(line.contains(real), "{line}");
+        }
+    }
+}

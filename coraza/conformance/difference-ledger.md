@@ -731,6 +731,14 @@ If writing a temporary file fails, this engine includes the file in
 `FILES_COMBINED_SIZE` because it has already published it in `FILES`. Go
 returns before adding the file or updating the total (`internal/bodyprocessors/multipart.go`).
 
+## Escapes in the error log line
+
+The message and the quoted fields of an error log line have the escapes of Go's
+`strconv.Quote`, but only for quotes, backslashes, control characters and the line and
+paragraph separators U+2028 and U+2029. Go also escapes the other characters
+`strconv.IsPrint` refuses, such as U+00A0 and U+202E; this engine writes them as they are
+(`push_go_quoted` in `coraza/src/utils/strings.rs`).
+
 ## XML elements with the names of empty HTML ones
 
 Go's XML processor sets `AutoClose` to `HTMLAutoClose`, so v3.8.1 and v3.9.0 close
