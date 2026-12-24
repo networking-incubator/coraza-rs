@@ -1721,7 +1721,7 @@ fn apply_connection_metadata(
     tx.set_remote_port(source_port);
     tx.set_server_addr(destination_addr.as_bytes());
     tx.set_server_port(destination_port);
-    tx.set_server_name(authority_host(authority).as_bytes());
+    tx.set_server_name(authority);
     Ok(())
 }
 
@@ -1956,17 +1956,6 @@ fn numeric_label(label: &str) -> bool {
     match label.strip_prefix("0x").or_else(|| label.strip_prefix("0X")) {
         Some(hex) => hex.bytes().all(|byte| byte.is_ascii_hexdigit()),
         None => label.bytes().all(|byte| byte.is_ascii_digit()),
-    }
-}
-
-fn authority_host(authority: &str) -> &str {
-    if authority.starts_with('[') {
-        authority
-            .find(']')
-            .and_then(|close| authority.get(1..close))
-            .unwrap_or_default()
-    } else {
-        authority.split_once(':').map_or(authority, |(host, _)| host)
     }
 }
 
@@ -3872,6 +3861,32 @@ mod scripted_host_tests {
                 [418],
                 "{address:?}: the rule saw the client address, which a 503 refusal would not let it"
             );
+        }
+    }
+
+    #[test]
+    fn server_name_is_the_normalised_host_of_the_authority() {
+        for (authority, server_name) in [
+            ("ADMIN.example.com", "admin.example.com"),
+            ("admin.example.com:8080", "admin.example.com"),
+            ("Admin.Example.com.", "admin.example.com"),
+            ("[::1]", "[::1]"),
+            ("[FE80::1]:8080", "[fe80::1]"),
+        ] {
+            let config = format!(
+                r#"{{"directives_map": {{"p": ["SecRuleEngine On",
+                    "SecRule SERVER_NAME \"@streq {server_name}\" \"id:201,phase:1,deny,status:418\""]}},
+                    "default_directives": "p"}}"#
+            );
+            let mut stream = stream(&config);
+            let count = script_request(authority, "http");
+
+            assert_eq!(
+                stream.on_http_request_headers(count, true),
+                Action::Pause,
+                "{authority}"
+            );
+            assert_eq!(test_hostcalls::local_reply_statuses(), [418], "{authority}");
         }
     }
 

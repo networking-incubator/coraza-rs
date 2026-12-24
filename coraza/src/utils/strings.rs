@@ -44,6 +44,25 @@ pub(crate) fn trim_space(value: &[u8]) -> &[u8] {
     value.get(start..end).unwrap_or_default()
 }
 
+/// `bytes` without its leading spaces and tabs.
+pub(crate) fn trim_space_tab_start(bytes: &[u8]) -> &[u8] {
+    let start = bytes
+        .iter()
+        .position(|byte| !matches!(*byte, b' ' | b'\t'))
+        .unwrap_or(bytes.len());
+    bytes.get(start..).unwrap_or_default()
+}
+
+/// `bytes` without its leading and trailing spaces and tabs, which are not part of a header value (RFC 9110, 5.5).
+pub(crate) fn trim_space_tab(bytes: &[u8]) -> &[u8] {
+    let rest = trim_space_tab_start(bytes);
+    let end = rest
+        .iter()
+        .rposition(|byte| !matches!(*byte, b' ' | b'\t'))
+        .map_or(0, |index| index.saturating_add(1));
+    rest.get(..end).unwrap_or_default()
+}
+
 /// Decode the first UTF-8 character of `value`, if it starts with a valid one.
 fn decode_first(value: &[u8]) -> Option<(char, usize)> {
     if let Some(&byte) = value.first()

@@ -33,7 +33,7 @@ use super::{
 use crate::{
     body_processors::budget::{self, MemoryBudget},
     collection::{ALLOCATION_OVERHEAD_BYTES, allocation_bytes},
-    utils::strings::percent_decode_lenient,
+    utils::strings::{percent_decode_lenient, trim_space_tab, trim_space_tab_start},
 };
 
 /// What a parse asks before it copies a header block: whether the host's memory budget has room for it.
@@ -1000,26 +1000,6 @@ fn strip_carriage_return(line: &[u8]) -> &[u8] {
 /// that starts with a space or a tab into that header's value.
 fn is_fold(line: &[u8]) -> bool {
     line.first().is_some_and(|byte| matches!(byte, b' ' | b'\t'))
-}
-
-/// `bytes` without its leading spaces and tabs.
-fn trim_space_tab_start(bytes: &[u8]) -> &[u8] {
-    let start = bytes
-        .iter()
-        .position(|byte| !matches!(*byte, b' ' | b'\t'))
-        .unwrap_or(bytes.len());
-    bytes.get(start..).unwrap_or_default()
-}
-
-/// `bytes` without the leading and trailing spaces and tabs Go's `textproto` `trim`
-/// removes from a header line.
-fn trim_space_tab(bytes: &[u8]) -> &[u8] {
-    let rest = trim_space_tab_start(bytes);
-    let end = rest
-        .iter()
-        .rposition(|byte| !matches!(*byte, b' ' | b'\t'))
-        .map_or(0, |index| index.saturating_add(1));
-    rest.get(..end).unwrap_or_default()
 }
 
 /// The `filename*` charsets rule 200007 of Go Coraza v3.9.0's recommended configuration allows, in any case.

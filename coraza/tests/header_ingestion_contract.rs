@@ -33,7 +33,7 @@ const CONNECTOR_HEADERS: [(&str, &[u8]); 8] = [
     ("X-Duplicate", b"first"),
     ("x-dUPLICATE", b"second\t value"),
     ("X-Raw-Bytes", b"\x80\xff raw"),
-    ("X-Padded", b"  padded  "),
+    ("X-Padded", b" \t\x0cpadded\x0b\t "),
 ];
 
 /// The ids of the rules that matched, in order.
@@ -53,11 +53,19 @@ fn matches_of(tx: &Transaction, id: i32) -> Vec<(&str, Vec<u8>)> {
         .collect()
 }
 
-/// What a rule on the header values matches: every connector header, its value unchanged.
+/// `value` without the spaces and tabs at its ends; other white space stays.
+fn trimmed(mut value: &[u8]) -> &[u8] {
+    while let [b' ' | b'\t', rest @ ..] | [rest @ .., b' ' | b'\t'] = value {
+        value = rest;
+    }
+    value
+}
+
+/// What a rule on the header values matches: every connector header, its value without the blanks at its ends.
 fn expected_values() -> Vec<(&'static str, Vec<u8>)> {
     CONNECTOR_HEADERS
         .iter()
-        .map(|(name, value)| (*name, value.to_vec()))
+        .map(|(name, value)| (*name, trimmed(value).to_vec()))
         .collect()
 }
 
@@ -72,7 +80,8 @@ fn expected_names() -> Vec<(&'static str, Vec<u8>)> {
 /// Connectors forwarding headers must preserve spaces,
 /// tabs, original name casing, empty values, duplicates, and raw value bytes when
 /// calling `Transaction::add_request_header`; these properties feed
-/// `REQUEST_HEADERS` and `REQUEST_HEADERS_NAMES` unchanged.
+/// `REQUEST_HEADERS` and `REQUEST_HEADERS_NAMES`, where only the spaces and tabs
+/// at the ends of a value are dropped.
 #[test]
 fn request_header_ingestion_preserves_connector_supplied_names_and_values() {
     let mut parser = Parser::new();
@@ -140,7 +149,7 @@ fn response_header_ingestion_preserves_connector_supplied_names_and_values() {
     assert_eq!(
         tx.get_variable(RuleVariable::ResponseHeaders, Some("x-padded"))
             .as_deref(),
-        Some("  padded  ")
+        Some("\x0cpadded\x0b")
     );
 }
 
