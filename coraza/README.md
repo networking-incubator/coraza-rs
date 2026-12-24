@@ -68,6 +68,29 @@ exist yet. The envoy-coraza build with the embedded CRS already replaces the
 file that holds them with a comment-only stub; a deployment that supplies the
 CRS through `rule_data` adds the removal itself.
 
+### Full URL as request target
+
+For a target such as `http://admin.example/x`, a server must use the host in the
+URL and ignore `Host` (RFC 9112, section 3.2.2). The engine keeps the `Host`
+that the integration passes. If that is the client's header, a rule on
+`REQUEST_HEADERS:Host` does not see `admin.example`, and neither the recommended
+configuration nor the CRS compares the two hosts. If full URLs can reach the
+engine, add a rule that denies a request when they differ:
+
+```text
+SecRule REQUEST_URI_RAW "@rx ^[A-Za-z][A-Za-z0-9+.-]*://(?:[^/?#]*@)?([^/?#]*)" \
+    "id:1000,phase:1,deny,status:400,capture,chain,msg:'Host differs from the request target'"
+    SecRule TX:1 "!@streq %{REQUEST_HEADERS.Host}"
+```
+
+The rule needs `Host` as the client sent it. An integration that replaces it
+with the host in the URL, as Go's `net/http` does, has nothing to compare: the
+rule never denies a mismatch, but rules on `Host` see the host in the URL.
+
+It also denies a full URL without a `Host` header. The comparison is exact, so
+`example.com:80` and `Example.com` both differ from `example.com`. With several
+`Host` headers it reads the first one.
+
 ## Extension seams
 
 | Seam | Registration/API | Contract |
