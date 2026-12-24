@@ -2862,11 +2862,11 @@ fn trim_cookie(bytes: &[u8]) -> &[u8] {
 }
 
 /// A request target split as Go Coraza 3.9.0's `ProcessURI` splits it. Nothing is decoded yet.
-struct RequestTarget<'a> {
+pub(crate) struct RequestTarget<'a> {
     /// The path, without scheme and authority; a CONNECT `host:port` as sent.
-    path: &'a [u8],
+    pub(crate) path: &'a [u8],
     /// The bytes after the first `?`.
-    query: Option<&'a [u8]>,
+    pub(crate) query: Option<&'a [u8]>,
     /// Whether the target is a CONNECT `host:port`.
     authority_form: bool,
     /// Whether `URI_PARSE_ERROR` is set.
@@ -2875,7 +2875,7 @@ struct RequestTarget<'a> {
 
 impl<'a> RequestTarget<'a> {
     /// Split `uri`, cutting scheme and authority off the bytes as sent: an encoded `//` never starts a host.
-    fn split(uri: &'a [u8], connect: bool) -> Self {
+    pub(crate) fn split(uri: &'a [u8], connect: bool) -> Self {
         let (head, query) = match uri.iter().position(|&byte| byte == b'?') {
             Some(index) => (uri.get(..index).unwrap_or_default(), uri.get(index.saturating_add(1)..)),
             None => (uri, None),
@@ -2910,7 +2910,7 @@ impl<'a> RequestTarget<'a> {
 /// The path of a target's bytes before the query, and whether Go reads them as a URL with that path: an absolute
 /// path, or `scheme:` followed by nothing, an absolute path or a valid authority. Anything else after a scheme is an
 /// opaque part, which is the path here.
-fn origin_form(head: &[u8]) -> (&[u8], bool) {
+pub(crate) fn origin_form(head: &[u8]) -> (&[u8], bool) {
     let Some((scheme, rest)) = split_scheme(head) else {
         return (head, false);
     };
@@ -7413,7 +7413,7 @@ payload\r\n\
         // The first write does not fit and stops the evaluation; the second is a new argument at the limit, which
         // nothing charges and which would set the flag.
         let mut outputs = Outputs::default();
-        outputs.add_path_argument("a", &"y".repeat(10_000));
+        outputs.add_path_argument("a", "y".repeat(10_000));
         outputs.add_path_argument("b", "1");
         tx.store_operator_outputs(&mut outputs);
         assert!(tx.rule_evaluation_stopped_by_memory_budget());

@@ -242,26 +242,26 @@ fn converging_alternatives_are_evaluated_once() {
 }
 
 #[test]
-fn route_updates_respect_key_identity_and_clear_omitted_segments() {
+fn route_updates_respect_key_identity_and_replace_earlier_segments() {
     use coraza::RuleVariable::{Args, ArgsPath};
     for strict in [false, true] {
         let mut parser = Parser::new();
         parser.config_mut().case_sensitive_args_keys = strict;
         parser
-            .from_string(r#"SecRule ARGS:q "@restpath ^/items(?:/{Id})?$" "id:1,phase:1,pass""#)
+            .from_string(r#"SecRule ARGS:q "@restpath /items/{Id}" "id:1,phase:1,pass""#)
             .unwrap();
         let waf = parser.compile().unwrap();
-        for omit in [false, true] {
+        for repeated in [false, true] {
             let mut tx = waf.new_transaction();
             tx.add_get_argument("id", "query");
             tx.add_path_argument("id", "first");
             tx.add_path_argument("Id", "second");
             tx.add_get_argument("q", "/items/42");
-            if omit {
-                tx.add_get_argument("q", "/items");
+            if repeated {
+                tx.add_get_argument("q", "/items/43");
             }
             tx.process_request_headers();
-            let want = if omit { "" } else { "42" };
+            let want = if repeated { "43" } else { "42" };
             if let Some(coraza::transaction::VariableCollection::Map(args)) = tx.collection(Args) {
                 if strict {
                     assert_eq!(args.get("id"), ["query", "first"]);

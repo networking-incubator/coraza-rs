@@ -18,7 +18,7 @@
 // Copyright 2022 Juan Pablo Tosso and the OWASP Coraza contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Pattern operators: `@rx`, `@pm` (inline, file and dataset), `@within`, `@strmatch` and `@restPath`.
+//! Pattern operators: `@rx`, `@pm` (inline, file and dataset), `@within` and `@strmatch`.
 
 use std::{mem::size_of, path::Path};
 
@@ -830,54 +830,10 @@ pub(crate) fn strmatch(pattern: &str) -> Result<StrMatch, MacroError> {
     })
 }
 
-/// Match a path template and return the values captured by its named segments.
-///
-/// A segment such as `{id}` matches up to the next slash or query delimiter. The
-/// rest of the template is a regular expression, matched anywhere in the value.
-#[derive(Debug, Clone)]
-pub struct RestPath {
-    /// Compiled template matcher.
-    regex: regex::Regex,
-}
-
-impl Operator for RestPath {
-    fn evaluate(&self, _tx: &Transaction, input: &[u8], out: &mut Outputs) -> bool {
-        let text = RegexText::new(input);
-        let Some(captures) = self.regex.captures(text.as_str()) else {
-            return false;
-        };
-        for name in self.regex.capture_names().flatten() {
-            if let Some(segment) = captures.name(name) {
-                let range = text.original_range(segment.start(), segment.end());
-                let value = String::from_utf8_lossy(input.get(range).unwrap_or_default());
-                out.add_path_argument(name, &value);
-            } else {
-                out.add_path_argument(name, "");
-            }
-        }
-        true
-    }
-}
-
-/// Create a `restpath` operator from a template.
-///
-/// # Errors
-///
-/// Returns an error if a segment name or the resulting regular expression is invalid.
-pub(crate) fn rest_path(template: &str) -> Result<RestPath, String> {
-    let segment =
-        regex::Regex::new(r"\{([^}]+)\}").map_err(|error| format!("invalid path segment matcher: {error}"))?;
-    let pattern = segment.replace_all(template, "(?P<$1>[^?/]+)");
-    let pattern = ascii_perl_classes(&pattern);
-    regex::Regex::new(pattern.as_ref())
-        .map(|regex| RestPath { regex })
-        .map_err(|error| format!("invalid @restpath template {template:?}: {error}"))
-}
-
 #[cfg(test)]
 #[expect(clippy::unwrap_used, reason = "operator tests use fixed valid patterns")]
 mod tests {
-    use super::{Operator as _, Outputs, Rx, pm, rest_path, rx, rx_for_negated_rule, strmatch, within};
+    use super::{Operator as _, Outputs, Rx, pm, rx, rx_for_negated_rule, strmatch, within};
     use crate::transaction::Transaction;
 
     #[test]
@@ -1508,44 +1464,5 @@ mod tests {
 
         let empty_phrase = pm(" phrase").unwrap();
         assert!(empty_phrase.evaluate(&tx, b"", &mut Outputs::default()));
-    }
-
-    #[test]
-    fn restpath_extracts_segments_before_slashes_and_queries() {
-        let tx = Transaction::new("operator-test");
-        let operator = rest_path("/users/{id}/{name}").unwrap();
-        let mut out = Outputs::default();
-
-        assert!(operator.evaluate(&tx, b"/users/42/Alice?active=1", &mut out));
-        assert_eq!(
-            out.take_path_arguments().collect::<Vec<_>>(),
-            [
-                ("id".to_owned(), "42".to_owned()),
-                ("name".to_owned(), "Alice".to_owned())
-            ]
-        );
-        assert!(!operator.evaluate(&tx, b"/groups/42/Alice", &mut Outputs::default()));
-    }
-
-    #[test]
-    fn a_missing_optional_segment_publishes_an_empty_route_value() {
-        let mut out = Outputs::default();
-        let op = rest_path("^/items(?:/{id})?$").unwrap();
-        assert!(op.evaluate(&Transaction::new("optional"), b"/items", &mut out));
-        assert_eq!(out.take_path_arguments().next(), Some(("id".to_owned(), String::new())));
-    }
-
-    #[test]
-    fn restpath_rejects_invalid_segment_names() {
-        assert!(rest_path("/users/{user-id}").is_err());
-    }
-
-    #[test]
-    fn restpath_perl_classes_are_ascii_only_like_go() {
-        let tx = Transaction::new("operator-test");
-        let operator = rest_path(r"/users/\w+").unwrap();
-
-        assert!(operator.evaluate(&tx, b"/users/Alice_9", &mut Outputs::default()));
-        assert!(!operator.evaluate(&tx, "/users/é".as_bytes(), &mut Outputs::default()));
     }
 }

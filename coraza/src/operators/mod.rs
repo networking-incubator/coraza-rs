@@ -32,6 +32,7 @@ mod macros;
 mod pattern;
 #[cfg(feature = "rbl")]
 pub mod rbl;
+mod restpath;
 mod simple;
 #[cfg(feature = "validate-schema")]
 pub mod validate_schema;
@@ -48,12 +49,14 @@ pub(crate) use inspect_file::inspect_file;
 pub use ip::{IpMatch, IpMatchFromDataset, IpMatchFromFile};
 pub(crate) use ip::{ip_match, ip_match_from_dataset};
 pub use macros::{Macro, MacroError};
-pub(crate) use pattern::{DynamicPmMatcher, pm_from_dataset, rest_path, strmatch};
-pub use pattern::{Pm, PmFromDataset, PmFromFile, RestPath, Rx, StrMatch, Within, pm, rx, within};
+pub(crate) use pattern::{DynamicPmMatcher, pm_from_dataset, strmatch};
+pub use pattern::{Pm, PmFromDataset, PmFromFile, Rx, StrMatch, Within, pm, rx, within};
 #[cfg(feature = "rbl")]
 pub use rbl::Rbl;
 #[cfg(feature = "rbl")]
 pub(crate) use rbl::rbl;
+pub use restpath::RestPath;
+pub(crate) use restpath::rest_path;
 pub use simple::{BeginsWith, Contains, EndsWith, Eq, Ge, Gt, Le, Lt, StrEq, contains, streq};
 pub(crate) use simple::{begins_with, ends_with, eq, ge, gt, le, lt};
 #[cfg(feature = "validate-schema")]
@@ -224,7 +227,7 @@ pub struct Outputs {
     /// Captured bytes indexed by regex group number.
     captures: Vec<(usize, Vec<u8>)>,
     /// Path arguments extracted by operators such as `@restpath`.
-    path_arguments: Vec<(String, String)>,
+    path_arguments: Vec<(String, Vec<u8>)>,
 }
 
 impl Outputs {
@@ -254,8 +257,8 @@ impl Outputs {
     }
 
     /// Add a path argument extracted from the input.
-    pub fn add_path_argument(&mut self, key: &str, value: &str) {
-        self.path_arguments.push((key.to_owned(), value.to_owned()));
+    pub fn add_path_argument(&mut self, key: &str, value: impl AsRef<[u8]>) {
+        self.path_arguments.push((key.to_owned(), value.as_ref().to_vec()));
     }
 
     /// Take the captures in the order they were produced.
@@ -264,7 +267,7 @@ impl Outputs {
     }
 
     /// Take the path arguments in the order they were produced.
-    pub(crate) fn take_path_arguments(&mut self) -> std::vec::Drain<'_, (String, String)> {
+    pub(crate) fn take_path_arguments(&mut self) -> std::vec::Drain<'_, (String, Vec<u8>)> {
         self.path_arguments.drain(..)
     }
 }
@@ -418,8 +421,8 @@ impl OperatorEnum {
     /// The operator of a negated rule (`!@NAME`), as the rule parser compiles it.
     ///
     /// A built-in `@rx` is rebuilt from `argument` without the multi-line flag, so `^` and
-    /// `$` anchor the whole value; every other operator, a registered custom `rx` included,
-    /// is returned unchanged.
+    /// `$` anchor the whole value; a built-in `@restpath` has to match the request target both as
+    /// sent and decoded; every other operator, a registered custom `rx` included, is returned unchanged.
     ///
     /// `argument` must be the argument `self` was built from: the regex is compiled from it,
     /// not from the operator. Public only because `coraza-fuzz` compiles `operator_parser.rs`
@@ -434,6 +437,7 @@ impl OperatorEnum {
             Self::Rx(_) => pattern::rx_for_negated_rule(argument)
                 .map(Self::Rx)
                 .map_err(|error| error.to_string()),
+            Self::RestPath(operator) => Ok(Self::RestPath(operator.for_negated_rule())),
             operator => Ok(operator),
         }
     }
