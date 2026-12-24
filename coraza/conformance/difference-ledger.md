@@ -74,7 +74,7 @@ case ID and fixture hash are kept so the case stays traceable.
 
 ## Deliberate deviation classes without engine case IDs yet
 
-The detector ledger also records nine deliberate classes. They have no Coraza
+The detector ledger also records ten deliberate classes. They have no Coraza
 engine case ID or fixture hash yet, so they are not rows in the table above;
 adding them requires a shared-corpus fixture first.
 
@@ -104,6 +104,10 @@ adding them requires a shared-corpus fixture first.
   nothing, so `@detectXSS` flags `<% <script>alert(1)</script>`; Go Coraza and
   libinjection only read the comment. Template code with a flagged tag inside
   `<% ... %>` is flagged too. Cases are pinned in `libperfusion/tests/regressions.rs`.
+- End-tag mode lasts for one tag, as in the HTML standard, so `@detectXSS` flags
+  `<b></b ><script>alert(1)</script>`; in Go Coraza and libinjection an end tag such as
+  `</b >`, `</b/>` or `</>` can hide the name of the tag after it. Cases are pinned in
+  `libperfusion/tests/regressions.rs`.
 - `1&n` fingerprint added; three-token suppression kept only for `s&n` and `n&1`.
   `@detectSQLi` flags short numeric booleans such as `1 or id`, `1 or 1` and
   `1 or 2`, including the false positives `5 or more` and `2019 or 2020`. Cases are
