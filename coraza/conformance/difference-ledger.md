@@ -45,6 +45,16 @@ must state which side was observed.
 | `request-xml-root-selector` | `f707b8592127823f559f353e1bed7900ec284294e55b9a1e56d47d6eececcad5` | matches every XML entry, attributes included (empty regex) | matches all text segments stored under `/*`, exactly as XML:/* | Observed on both sides for the fixture `<a id="1">x</a>`: Go's regex path drops the trailing byte of a selector with no closing slash, so `REQUEST_XML:/*` parses as the empty regex and selects both XML entries (`//@*` and `/*`); this engine parses it as the XPath `/*` and selects only the text segments stored under that literal key. Every XML/JSON selector Go's regex path leaves empty collapses the same way, such as `/*`, `/x` and `//`. |
 | `xml-lowercase-selector` | `f707b8592127823f559f353e1bed7900ec284294e55b9a1e56d47d6eececcad5` | matches every XML entry, attributes included (empty regex) | matches all text segments stored under `/*`, exactly as XML:/* | Observed on both sides for the fixture `<a id="1">x</a>` with `xml:/*` and `request_xml:/*`: Go matched `REQUEST_XML://@*` (`1`) and `REQUEST_XML:/*` (`x`), because its rule parser enters the path branch only for the exact spellings `XML` and `JSON` (`internal/seclang/rule_parser.go:124`) and sends every other spelling down its regex path, where a selector with no closing slash loses its last byte and `/*` becomes the empty regex; this engine folds the name case before the same guard (the `eq_ignore_ascii_case` checks in `written_variable`, `coraza/src/seclang/variable_parser.rs`), so only the text segments stored under `/*` match. The folded guard also admits lower-case `json:` selectors, which Go's exact check does not. |
 
+## Rule files that end inside a directive
+
+A file, an included file or a configuration string that ends while a directive is still
+continued with `\` is a load error that names the file and the continued line, also under
+`SecIgnoreRuleCompilationErrors On`. Go Coraza 3.9.0 evaluates what was read
+(GHSA-wxqm-h544-5x9f), so a file cut inside a rule can load there with that rule changed.
+A comment after the `\` does not end the directive, and neither does blank space that the
+input ends in without a newline, such as a cut indentation, which does in 3.9.0. A blank line
+that ends with a newline does, as in 3.9.0, and the directive is then evaluated.
+
 ## Resolved differences
 
 These rows were reviewed differences and have been removed from this engine. The
