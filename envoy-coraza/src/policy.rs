@@ -496,7 +496,11 @@ impl PolicyCompiler {
             ));
         }
         for warning in parser_warnings {
-            warnings.push(format!("envoy-coraza: policy {}: {warning}", display_name(name)));
+            warnings.push(format!(
+                "envoy-coraza: policy {}: {}",
+                display_name(name),
+                truncate_message(&warning)
+            ));
         }
         let policy = Policy::new(waf).map_err(|reason| CompileError::Unsafe {
             policy: name.to_owned(),
@@ -877,8 +881,8 @@ mod tests {
 
     use super::{
         builtin_rule_data, check_limits, truncate_message, CompileError, CompileLimits, CountingRuleData, Generation,
-        COMPILE_LIMITS, MAX_POLICIES, MAX_REQUEST_BODY_LIMIT, MAX_RESPONSE_BODY_LIMIT, MAX_RULES_PER_GENERATION,
-        MAX_RULES_PER_POLICY,
+        COMPILE_LIMITS, MAX_DIRECTIVE_MESSAGE_BYTES, MAX_POLICIES, MAX_REQUEST_BODY_LIMIT, MAX_RESPONSE_BODY_LIMIT,
+        MAX_RULES_PER_GENERATION, MAX_RULES_PER_POLICY,
     };
     use crate::config::Config;
 
@@ -2389,21 +2393,24 @@ mod tests {
 
     #[test]
     fn parser_warnings_are_forwarded_with_the_policy_name() {
+        let long_argument = "x".repeat(2 * MAX_DIRECTIVE_MESSAGE_BYTES);
         let generation = parse_generation(
-            r#"{
+            &serde_json::json!({
                 "directives_map": {
                     "p": [
                         "SecRuleEngine DetectionOnly",
-                        "SecRule ARGS \"@contains x\" \"id:1,phase:1,pass,initcol:IP=x\""
+                        "SecRule ARGS \"@contains x\" \"id:1,phase:1,pass,initcol:IP=x\"",
+                        format!("SecRule ARGS \"@contains {long_argument} \" \"id:2,phase:1,pass\""),
                     ]
                 },
                 "default_directives": "p"
-            }"#,
+            })
+            .to_string(),
         );
         let warnings = generation.warnings().collect::<Vec<_>>();
         assert_eq!(
             warnings.len(),
-            2,
+            3,
             "mode and parser warnings are both kept: {warnings:?}"
         );
         assert!(
@@ -2417,6 +2424,14 @@ mod tests {
                 .iter()
                 .any(|warning| warning.contains("policy \"p\"") && warning.contains("initcol")),
             "{warnings:?}"
+        );
+        assert!(
+            warnings.iter().any(|warning| {
+                warning.contains("policy \"p\"")
+                    && warning.contains("remove it if it is not intended")
+                    && warning.len() < long_argument.len()
+            }),
+            "a warning that quotes a long argument is cut after its explanation: {warnings:?}"
         );
     }
 
