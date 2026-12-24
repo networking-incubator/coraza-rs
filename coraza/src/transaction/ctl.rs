@@ -22,13 +22,11 @@
 
 use std::{ops::RangeInclusive, sync::Arc};
 
-use regex::Regex;
-
 use super::Transaction;
 use crate::{
     body_processors::BodyProcessorFactory,
     debug_log::{DebugField, DebugLevel},
-    rules::{VariableException, lowercase_like_go},
+    rules::{KeyRegex, KeyTexts, VariableException},
     types::{AuditEngineStatus, RuleEngineStatus, RulePhase, RuleVariable},
 };
 
@@ -205,8 +203,7 @@ impl Transaction {
         let key = key.trim();
         let exception = match key.strip_prefix('/').and_then(|key| key.strip_suffix('/')) {
             Some(pattern) if !pattern.is_empty() => {
-                // Go compiles the pattern as written and lower-cases the key instead.
-                let Ok(regex) = Regex::new(pattern) else {
+                let Ok(regex) = KeyRegex::new(variable, pattern, self.config.case_sensitive_args_keys) else {
                     return;
                 };
                 VariableException::new_regex(regex)
@@ -261,17 +258,15 @@ impl Transaction {
     }
 
     /// Whether `ctl` excluded this variable key from a rule for this transaction.
-    pub(super) fn is_rule_target_removed(&self, id: i32, variable: RuleVariable, key: &str) -> bool {
+    pub(super) fn is_rule_target_removed(&self, id: i32, variable: RuleVariable, key: &[u8]) -> bool {
         let Some(targets) = self.removed_rule_targets.get(&id) else {
             return false;
         };
-        // Go lower-cases the key with its simple mapping, so a pattern keeps the case it was written with.
         // This runs per selected value, and most targets name another variable (CRS 941010 puts a
-        // `REQUEST_FILENAME` one on many rules), so the key is lower-cased only once a target names this one.
-        let mut lowered = None;
+        // `REQUEST_FILENAME` one on many rules), so the key is converted only once a target names this one.
+        let mut texts = None;
         targets.iter().any(|(removed_variable, exception)| {
-            *removed_variable == variable
-                && exception.matches_lowered(lowered.get_or_insert_with(|| lowercase_like_go(key)))
+            *removed_variable == variable && exception.excludes(texts.get_or_insert_with(|| KeyTexts::new(key)))
         })
     }
 }
@@ -473,13 +468,13 @@ mod tests {
 
         assert_eq!(
             interrupting_rule(rules, |transaction| transaction.add_get_argument("ABC", "bad")),
-            Some(81),
-            "the key is lower-cased, so an upper-case class does not match it"
+            None,
+            "a class ignores case, as the keys do"
         );
     }
 
     #[test]
-    fn literal_targets_lower_case_but_regex_targets_keep_their_case() {
+    fn literal_and_regex_targets_ignore_case() {
         let literal = "SecAction \"id:80,phase:1,ctl:ruleRemoveTargetById=81;ARGS:User,pass\"\n\
                        SecRule ARGS \"@contains bad\" \"id:81,phase:1,deny\"";
         let regex = "SecAction \"id:80,phase:1,ctl:ruleRemoveTargetById=81;ARGS:/^User$/,pass\"\n\
@@ -492,9 +487,48 @@ mod tests {
         );
         assert_eq!(
             interrupting_rule(regex, |transaction| transaction.add_get_argument("user", "bad")),
-            Some(81),
-            "a regex target is compiled as written like Go's"
+            None,
+            "a regex target with a capital ignores case like Go's"
         );
+    }
+
+    #[test]
+    fn regex_targets_that_differ_only_in_case_handling_both_apply() {
+        // Only the second pattern has a capital, so only it ignores case and matches `ſ`.
+        let (word, letters) = (r"/^\w$/", "/^[0-9A-Za-z_]$/");
+        for (first, second) in [(word, letters), (letters, word)] {
+            let rules = format!(
+                "SecAction \"id:79,phase:1,ctl:ruleRemoveTargetById=81;ARGS:{first},pass\"\n\
+                 SecAction \"id:80,phase:1,ctl:ruleRemoveTargetById=81;ARGS:{second},pass\"\n\
+                 SecRule ARGS \"@contains bad\" \"id:81,phase:1,deny\""
+            );
+            assert_eq!(
+                interrupting_rule(&rules, |transaction| transaction.add_get_argument("\u{17f}", "bad")),
+                None,
+                "{first} then {second}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_regex_key_keeps_its_case_with_case_sensitive_argument_keys() {
+        let rule = "SecRule ARGS \"@contains bad\" \"id:81,phase:1,deny,tag:'t'\"\n";
+        for rules in [
+            "SecRule ARGS|!ARGS:/^User$/ \"@contains bad\" \"id:81,phase:1,deny\"".to_owned(),
+            format!("{rule}SecRuleUpdateTargetById 81 \"!ARGS:/^User$/\""),
+            format!("{rule}SecRuleUpdateTargetByTag t \"!ARGS:/^User$/\""),
+            format!("SecAction \"id:80,phase:1,ctl:ruleRemoveTargetById=81;ARGS:/^User$/,pass\"\n{rule}"),
+        ] {
+            for (name, interrupted) in [("User", false), ("user", true)] {
+                let mut transaction = transaction_with_config(&rules, |config| config.case_sensitive_args_keys = true);
+                transaction.add_get_argument(name, "bad");
+                assert_eq!(
+                    transaction.process_request_headers().is_some(),
+                    interrupted,
+                    "{name} in {rules}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -49,7 +49,7 @@ pub(crate) use inspect_file::inspect_file;
 pub use ip::{IpMatch, IpMatchFromDataset, IpMatchFromFile};
 pub(crate) use ip::{ip_match, ip_match_from_dataset};
 pub use macros::{Macro, MacroError};
-pub(crate) use pattern::{DynamicPmMatcher, pm_from_dataset, strmatch};
+pub(crate) use pattern::{DynamicPmMatcher, ascii_perl_classes, pm_from_dataset, strmatch};
 pub use pattern::{Pm, PmFromDataset, PmFromFile, Rx, StrMatch, Within, pm, rx, within};
 #[cfg(feature = "rbl")]
 pub use rbl::Rbl;

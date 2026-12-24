@@ -33,6 +33,7 @@ use winnow::{
 
 use crate::{
     actions::{ActionCompileContext, ActionType, RuleMetadata, compile_action},
+    config::WafConfig,
     operators::{IpMatch, OperatorContext},
     rules::Rule,
     seclang::{
@@ -59,7 +60,7 @@ pub(crate) fn compile_sec_rule(input: &str) -> CompileResult<Rule> {
         &OperatorContext::default(),
         &DefaultActions::default(),
         ActionCompileContext::default(),
-        false,
+        &WafConfig::default(),
     )
 }
 
@@ -71,7 +72,7 @@ pub(crate) fn compile_sec_rule_in(
     context: &OperatorContext<'_>,
     defaults: &DefaultActions,
     action_context: ActionCompileContext<'_>,
-    multiphase: bool,
+    config: &WafConfig,
 ) -> CompileResult<Rule> {
     let RuleArguments {
         variables: vars,
@@ -86,7 +87,7 @@ pub(crate) fn compile_sec_rule_in(
         )));
     }
 
-    let variable_specs = parse_variables_in_mode(vars, multiphase)
+    let variable_specs = parse_variables_in_mode(vars, config.case_sensitive_args_keys, config.multiphase_evaluation)
         .map_err(|error| CompileError::new(format!("failed to parse variables '{vars}': {error}")))?;
 
     let mut rule = Rule::new();
@@ -802,7 +803,7 @@ mod tests {
             &context,
             &defaults,
             ActionCompileContext::default(),
-            false,
+            &WafConfig::default(),
         )
         .unwrap();
         let names: Vec<&str> = rule.actions().iter().map(|action| action.name.as_str()).collect();
@@ -816,7 +817,7 @@ mod tests {
             &context,
             &defaults,
             ActionCompileContext::default(),
-            false,
+            &WafConfig::default(),
         )
         .unwrap();
         let names: Vec<&str> = rule.actions().iter().map(|action| action.name.as_str()).collect();

@@ -22,16 +22,14 @@
 
 use std::borrow::Cow;
 
-use regex::Regex;
-
+use super::{KeyRegex, KeyTexts};
 #[cfg(test)]
 use crate::collection::MatchData;
-// Re-exported for `rules` and `transaction::ctl`, which import it from here.
-pub(crate) use crate::utils::lowercase_like_go;
 use crate::{
     body_processors::budget::{RuleBudget, push_growth},
     collection::{IndexedValue, Map, MatchLocation, MatchRef, Single},
     types::RuleVariable,
+    utils::lowercase_like_go,
 };
 
 /// A borrowed collection selected for a rule variable.
@@ -62,16 +60,16 @@ pub(crate) enum VariableKey {
     /// Match one key, respecting the collection's case sensitivity.
     String(String),
     /// Match keys selected by a regular expression.
-    Regex(Regex),
+    Regex(KeyRegex),
 }
 
 /// A key excluded from a variable's matches.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct VariableException {
     /// A literal key to exclude, or `None` when using a regex.
     key: Option<String>,
     /// A regex matching keys to exclude, or `None` when using a literal.
-    regex: Option<Regex>,
+    regex: Option<KeyRegex>,
 }
 
 impl VariableException {
@@ -84,30 +82,21 @@ impl VariableException {
     }
 
     /// Create a regex-key exception.
-    pub(crate) fn new_regex(regex: Regex) -> Self {
+    pub(crate) fn new_regex(regex: KeyRegex) -> Self {
         Self {
             key: None,
             regex: Some(regex),
         }
     }
 
-    /// Check whether an already-lowered key is excluded.
-    ///
-    /// Callers lower the key exactly once, with [`lowercase_like_go`]: Go runs exception
-    /// regexes against `strings.ToLower(c.Key())` (`internal/corazawaf/transaction.go:684-698`).
-    pub(crate) fn matches_lowered(&self, key_lower: &str) -> bool {
+    /// Whether `key` is excluded.
+    pub(crate) fn excludes(&self, key: &mut KeyTexts<'_>) -> bool {
         if let Some(regex) = &self.regex {
-            return regex.is_match(key_lower);
+            return key.matches(regex);
         }
         self.key
             .as_ref()
-            .is_some_and(|excluded| excluded.is_empty() || excluded == key_lower)
-    }
-}
-
-impl PartialEq for VariableException {
-    fn eq(&self, other: &Self) -> bool {
-        self.key == other.key && self.regex.as_ref().map(Regex::as_str) == other.regex.as_ref().map(Regex::as_str)
+            .is_some_and(|excluded| excluded.is_empty() || key.lowers_to(excluded))
     }
 }
 
@@ -154,7 +143,7 @@ impl VariableSpec {
     /// `count_key` is the selector Go reports for a count-mode match: its `KeyStr` keeps the
     /// surrounding slashes and is lower-cased for every variable outside
     /// `caseSensitiveVariable` (`internal/corazawaf/rule.go:562-570`).
-    pub(crate) fn new_regex(variable: RuleVariable, regex: Regex, count_key: String) -> Self {
+    pub(crate) fn new_regex(variable: RuleVariable, regex: KeyRegex, count_key: String) -> Self {
         Self {
             variable,
             key: Some(VariableKey::Regex(regex)),
@@ -175,7 +164,7 @@ impl VariableSpec {
     }
 
     /// Exclude keys matched by `regex`, using its configured case sensitivity.
-    pub(crate) fn add_exception_regex(&mut self, regex: Regex) {
+    pub(crate) fn add_exception_regex(&mut self, regex: KeyRegex) {
         self.exceptions.push(VariableException::new_regex(regex));
     }
 
@@ -199,7 +188,7 @@ impl VariableSpec {
     pub(crate) fn get_matches_filter(
         &self,
         collection: Option<CollectionView<'_>>,
-        excluded: impl FnMut(RuleVariable, &str) -> bool,
+        excluded: impl FnMut(RuleVariable, &[u8]) -> bool,
     ) -> Vec<MatchData> {
         self.get_match_refs_filter(collection, excluded, &RuleBudget::default())
             .iter()
@@ -208,14 +197,9 @@ impl VariableSpec {
     }
 
     /// Whether an exception of this specification names `key`.
-    fn excepts(&self, key: &str) -> bool {
-        if self.exceptions.is_empty() {
-            return false;
-        }
-        let lowered = lowercase_like_go(key);
-        self.exceptions
-            .iter()
-            .any(|exception| exception.matches_lowered(&lowered))
+    fn excepts(&self, key: &[u8]) -> bool {
+        let mut key = KeyTexts::new(key);
+        self.exceptions.iter().any(|exception| exception.excludes(&mut key))
     }
 
     /// Return borrowed matches after excluding transaction-local targets before count aggregation.
@@ -227,7 +211,7 @@ impl VariableSpec {
     pub(crate) fn get_match_refs_filter<'a>(
         &'a self,
         collection: Option<CollectionView<'a>>,
-        mut excluded: impl FnMut(RuleVariable, &str) -> bool,
+        mut excluded: impl FnMut(RuleVariable, &[u8]) -> bool,
         budget: &RuleBudget,
     ) -> Vec<MatchRef<'a>> {
         let Some(collection) = collection.filter(|view| {
@@ -266,21 +250,21 @@ impl VariableSpec {
             };
             // Values added in a row under one name share it, so what the exceptions said of it holds for all of them:
             // a client sends a multipart part name once, and it is the key of every header of the part.
-            let mut last: Option<(&'a str, bool)> = None;
-            let mut keep = |variable: RuleVariable, key: &'a str| {
+            let mut last: Option<(&'a [u8], bool)> = None;
+            let mut keep = |variable: RuleVariable, key: &'a [u8]| {
                 if let Some((name, kept)) = last
                     && std::ptr::eq(name, key)
                 {
                     return kept;
                 }
-                let kept = !self.excepts(key) && !excluded(variable, key);
+                let kept = (self.exceptions.is_empty() || !self.excepts(key)) && !excluded(variable, key);
                 last = Some((key, kept));
                 kept
             };
 
             match (collection, &self.key) {
                 (CollectionView::Map(map), _) => self.select(map, false, |selected| {
-                    if keep(self.variable, selected.key_text) {
+                    if keep(self.variable, selected.key) {
                         record(
                             self.variable,
                             selected.key_text,
@@ -295,7 +279,7 @@ impl VariableSpec {
                     }
                 }),
                 (CollectionView::Names(variable, map), _) => self.select(map, true, |selected| {
-                    if keep(variable, selected.key_text) {
+                    if keep(variable, selected.key) {
                         // Go exposes the raw name bytes as the value, so keep them exact.
                         record(
                             variable,
@@ -311,7 +295,7 @@ impl VariableSpec {
                     }
                 }),
                 (CollectionView::Single(single), None) => {
-                    if keep(single.variable(), "") {
+                    if keep(single.variable(), b"") {
                         record(
                             single.variable(),
                             "",
@@ -376,7 +360,9 @@ impl VariableSpec {
     /// a value view folds the selector through the map's own key.
     fn select<'a>(&'a self, map: &'a Map, exact: bool, found: impl FnMut(IndexedValue<'a>)) {
         match &self.key {
-            Some(VariableKey::Regex(regex)) => map.iter_regex_bytes_indexed(regex).for_each(found),
+            Some(VariableKey::Regex(regex)) => map
+                .iter_matching_indexed(|key, text| regex.is_match(key, text))
+                .for_each(found),
             // The parser has already folded a selector that Go folds, and the map is keyed by the folded bytes
             // (case-insensitive) or the raw bytes (case-sensitive), so a single exact-byte lookup covers both cases
             // and allocates nothing on this path.
@@ -394,14 +380,20 @@ impl VariableSpec {
 #[cfg(test)]
 #[expect(clippy::expect_used, reason = "test regex patterns are fixed and valid")]
 mod tests {
-    use regex::Regex;
-
-    use super::{CollectionView, VariableException, VariableSpec};
+    use super::{CollectionView, KeyRegex, KeyTexts, VariableException, VariableSpec};
     use crate::{
         body_processors::budget::RuleBudget,
         collection::{Map, Single},
         types::RuleVariable,
     };
+
+    fn key_regex(pattern: &str) -> KeyRegex {
+        KeyRegex::new(RuleVariable::Args, pattern, false).expect("test regex is valid")
+    }
+
+    fn excludes(exception: &VariableException, key: &str) -> bool {
+        exception.excludes(&mut KeyTexts::new(key.as_bytes()))
+    }
 
     fn args() -> Map {
         let mut map = Map::new_case_sensitive(RuleVariable::Args);
@@ -492,7 +484,7 @@ mod tests {
         ] {
             map.add(key, value);
         }
-        let values = |spec: &VariableSpec, excluded: &dyn Fn(&str) -> bool| -> String {
+        let values = |spec: &VariableSpec, excluded: &dyn Fn(&[u8]) -> bool| -> String {
             spec.get_matches_filter(Some(CollectionView::Map(&map)), |_, key| excluded(key))
                 .iter()
                 .map(|matched| String::from_utf8_lossy(&matched.value).into_owned())
@@ -502,13 +494,13 @@ mod tests {
         let mut by_name = all.clone();
         by_name.add_exception_string("foo");
         let mut by_regex = all.clone();
-        by_regex.add_exception_regex(Regex::new("^b").expect("valid regex"));
+        by_regex.add_exception_regex(key_regex("^b"));
         assert_eq!(values(&all, &|_| false), "123456789");
         assert_eq!(values(&by_name, &|_| false), "56789");
         assert_eq!(values(&by_regex, &|_| false), "123489");
         assert_eq!(values(&by_name, &|key| key.is_empty()), "567");
         // `ctl` is asked for each spelling, not for the key they are filed under.
-        assert_eq!(values(&all, &|key| key == "FOO" || key == "BAR"), "34589");
+        assert_eq!(values(&all, &|key| key == b"FOO" || key == b"BAR"), "34589");
     }
 
     #[test]
@@ -576,7 +568,7 @@ mod tests {
     #[test]
     fn selects_regex_keys() {
         let map = args();
-        let regex = Regex::new("us.*").expect("test regex is valid");
+        let regex = key_regex("us.*");
         let matches = VariableSpec::new_regex(RuleVariable::Args, regex, "/us.*/".to_owned())
             .get_matches(Some(CollectionView::Map(&map)));
 
@@ -614,29 +606,32 @@ mod tests {
         let exception = VariableException::new_string("\u{130}");
 
         assert_eq!(exception.key.as_deref(), Some("i"));
-        assert!(exception.matches_lowered("i"));
-        assert!(!exception.matches_lowered("i\u{307}"));
+        assert!(excludes(&exception, "\u{130}"));
+        assert!(!excludes(&exception, "i\u{307}"));
     }
 
     #[test]
     fn regex_exceptions_match_the_lowered_key() {
-        let lower = VariableException::new_regex(Regex::new("^user$").expect("test regex is valid"));
-
-        assert!(lower.matches_lowered("user"));
-        assert!(!lower.matches_lowered("user2"));
-        // Callers fold U+0130 to `i`, as `strings.ToLower` does, so the pattern sees `i`.
-        let single = VariableException::new_regex(Regex::new("^i$").expect("test regex is valid"));
-        assert!(single.matches_lowered("i"));
-        // Go matches the pattern against the lowered key, so an upper-case pattern never
-        // excludes the key it was written for.
-        let upper = VariableException::new_regex(Regex::new("^USER$").expect("test regex is valid"));
-        assert!(!upper.matches_lowered("user"));
+        // Go folds U+0130 to `i`, as `strings.ToLower` does, so the pattern sees `i`.
+        for (pattern, key, excluded) in [
+            ("^user$", "user", true),
+            ("^user$", "USER", true),
+            ("^user$", "user2", false),
+            ("^i$", "\u{130}", true),
+            ("^USER$", "user", true),
+        ] {
+            assert_eq!(
+                excludes(&VariableException::new_regex(key_regex(pattern)), key),
+                excluded,
+                "{pattern:?} against {key:?}"
+            );
+        }
     }
 
     #[test]
     fn regex_exceptions_and_count_mode_apply_after_selection() {
         let map = args();
-        let exception = Regex::new("^user$").expect("test regex is valid");
+        let exception = key_regex("^user$");
         let mut spec = VariableSpec::new(RuleVariable::Args);
         spec.add_exception_regex(exception);
         spec.set_count(true);
@@ -763,7 +758,7 @@ mod tests {
     fn count_mode_reports_the_constructor_selector_text() {
         let mut map = Map::new_case_sensitive(RuleVariable::Args);
         map.add("re1", b"one");
-        let regex = Regex::new("re").expect("test regex is valid");
+        let regex = key_regex("re");
         let mut spec = VariableSpec::new_regex(RuleVariable::Args, regex, "/re/".to_owned());
         spec.set_count(true);
 
@@ -790,13 +785,9 @@ mod tests {
         );
         assert_eq!(get.exceptions, post.exceptions);
 
-        let mut regex = VariableSpec::new_regex(
-            RuleVariable::ArgsNames,
-            Regex::new("^user").expect("test regex is valid"),
-            "/^user/".to_owned(),
-        );
+        let mut regex = VariableSpec::new_regex(RuleVariable::ArgsNames, key_regex("^user"), "/^user/".to_owned());
         regex.set_count(true);
-        regex.add_exception_regex(Regex::new("blocked").expect("test regex is valid"));
+        regex.add_exception_regex(key_regex("blocked"));
         let [get_names, post_names] = regex.split_args().expect("ARGS_NAMES splits");
         assert_eq!(get_names.variable(), RuleVariable::ArgsGetNames);
         assert_eq!(post_names.variable(), RuleVariable::ArgsPostNames);
@@ -811,7 +802,7 @@ mod tests {
         let mut args = Map::new_case_sensitive(RuleVariable::Args);
         args.add_bytes(b"id\xff", b"a");
         args.add_bytes(b"id\xfe", b"b");
-        let regex = Regex::new("^id").expect("test regex is valid");
+        let regex = key_regex("^id");
 
         let matches = VariableSpec::new_regex(RuleVariable::Args, regex, "/^id/".to_owned())
             .get_matches(Some(CollectionView::Map(&args)));
@@ -824,7 +815,7 @@ mod tests {
         let mut headers = Map::new(RuleVariable::RequestHeaders);
         headers.add_bytes(b"X-Key\xff", b"a");
         headers.add_bytes(b"X-Key\xfe", b"b");
-        let regex = Regex::new("^x-key").expect("test regex is valid");
+        let regex = key_regex("^x-key");
 
         let matches = VariableSpec::new_regex(RuleVariable::RequestHeaders, regex, "/^x-key/".to_owned())
             .get_matches(Some(CollectionView::Map(&headers)));

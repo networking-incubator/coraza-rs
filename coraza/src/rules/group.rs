@@ -50,11 +50,8 @@ pub(crate) struct RuleGroup {
     compiled: usize,
     /// The argument-map mode recorded when these rules were compiled.
     ///
-    /// Key selectors do not depend on it: the variable parser lowers a selector from its
-    /// variable alone (`RuleVariable::has_case_sensitive_selectors`), as Go's
-    /// `caseSensitiveVariable` does. This records only the `case_sensitive_args_keys`
-    /// setting the compiled rules were built under, so `Waf::with_rules` can reject a
-    /// configuration that changed afterwards.
+    /// A regex key of an argument variable is compiled for it (see `KeyRegex`), so
+    /// `Waf::with_rules` rejects a configuration that changed afterwards.
     case_sensitive_args_keys: Option<bool>,
     /// The multiphase mode under which this group was compiled, when any rule exists.
     multiphase_evaluation: Option<bool>,
@@ -70,7 +67,7 @@ impl RuleGroup {
     ///
     /// Returns an error when rules were already compiled under a different mode, so a
     /// rule set is never paired with a configuration that would build its argument maps
-    /// the other way. Selectors are compiled independently of this mode.
+    /// the other way.
     pub(crate) fn record_case_sensitive_args_keys(&mut self, case_sensitive_args_keys: bool) -> Result<(), String> {
         match self.case_sensitive_args_keys {
             Some(compiled) if compiled != case_sensitive_args_keys => Err(format!(

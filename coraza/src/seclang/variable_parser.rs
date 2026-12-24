@@ -22,7 +22,6 @@
 
 use std::{borrow::Cow, str::FromStr as _};
 
-use regex::Regex;
 use winnow::{
     combinator::{alt, eof, not, opt, repeat, terminated},
     error::EmptyError,
@@ -31,7 +30,7 @@ use winnow::{
 };
 
 use crate::{
-    rules::{VariableKey, VariableSpec},
+    rules::{KeyRegex, VariableKey, VariableSpec},
     seclang::CompileError,
     types::RuleVariable,
     utils::lowercase_like_go,
@@ -43,17 +42,21 @@ type ParseResult<T> = Result<T, CompileError>;
 /// Parse variable expressions such as `ARGS|ARGS:id|&TX:score`.
 #[cfg(test)]
 pub(crate) fn parse_variables(input: &str) -> ParseResult<Vec<VariableSpec>> {
-    parse_variables_in_mode(input, false)
+    parse_variables_in_mode(input, false, false)
 }
 
-/// Parse variable expressions under the selected multiphase compilation mode.
+/// Parse variable expressions under the selected argument key and multiphase compilation modes.
 ///
 /// In multiphase, a negated selector excludes from the variables its own family is split
 /// into, as the runtime `ctl:ruleRemoveTarget*` path does: `!ARGS_NAMES:x` leaves the
 /// values of `x` inspected. Go's load-time path applies it to both families.
-pub(crate) fn parse_variables_in_mode(input: &str, multiphase: bool) -> ParseResult<Vec<VariableSpec>> {
+pub(crate) fn parse_variables_in_mode(
+    input: &str,
+    case_sensitive_args_keys: bool,
+    multiphase: bool,
+) -> ParseResult<Vec<VariableSpec>> {
     let mut variables = Vec::new();
-    VariableList::parse(input)?.apply_to(&mut variables, multiphase);
+    VariableList::parse(input, case_sensitive_args_keys)?.apply_to(&mut variables, multiphase);
     Ok(variables)
 }
 
@@ -62,7 +65,7 @@ pub(crate) struct VariableList(Vec<Element>);
 
 impl VariableList {
     /// Parse all expressions in a variable list.
-    pub(crate) fn parse(input: &str) -> ParseResult<Self> {
+    pub(crate) fn parse(input: &str, case_sensitive_args_keys: bool) -> ParseResult<Self> {
         if input.is_empty() {
             return Err(CompileError::new("empty variable specification".to_owned()));
         }
@@ -76,7 +79,7 @@ impl VariableList {
             .collect::<ParseResult<Vec<_>>>()?;
         parsed
             .into_iter()
-            .map(|variable| build_element(&variable))
+            .map(|variable| build_element(&variable, case_sensitive_args_keys))
             .collect::<ParseResult<Vec<_>>>()
             .map(Self)
     }
@@ -310,11 +313,11 @@ enum Element {
 }
 
 /// Build a selector or exclusion from one parsed expression.
-fn build_element(variable: &ParsedVariable) -> ParseResult<Element> {
+fn build_element(variable: &ParsedVariable, case_sensitive_args_keys: bool) -> ParseResult<Element> {
     let key = variable
         .key
         .as_deref()
-        .map(|key| parse_key(variable.variable, key))
+        .map(|key| parse_key(variable.variable, key, case_sensitive_args_keys))
         .transpose()?;
 
     if variable.markers.is_negation {
@@ -349,22 +352,13 @@ fn count_key(variable: RuleVariable, key: &str) -> String {
     }
 }
 
-/// Parse a slash-delimited key as a regex, using the variable's key sensitivity.
+/// Parse a slash-delimited key as a regex, and any other key as a literal.
 ///
-/// Go compiles every selector and exception regex as written, without the
-/// case-insensitive flag. For every variable outside `caseSensitiveVariable` it first
-/// lower-cases the pattern source with its simple mapping, which changes what escapes and
-/// classes match: `REQUEST_HEADERS:/^\S+$/` becomes `^\s+$` and selects nothing
-/// (`internal/corazawaf/rule.go:575-589`). Argument patterns keep the written source and
-/// run against the folded lookup key, so `ARGS:/^userId$/` never matches even when the
-/// argument is spelled `userId`; selectors and exceptions share that rule
-/// (`internal/corazawaf/rule.go:562`, `internal/corazawaf/transaction.go:684-698`).
-///
-/// A literal key is lowered the same way. Go lowers `KeyStr` before it looks a literal up
-/// (`rule.go:562-570`), which only changes a case-sensitive map such as `ARGS_PATH` under
-/// `coraza.rule.case_sensitive_args_keys`: `ARGS_PATH:UserId` becomes `userid` and no
-/// longer selects the stored `UserId`.
-fn parse_key(variable: RuleVariable, key: &str) -> ParseResult<VariableKey> {
+/// A literal key is lowered for every variable outside
+/// [`RuleVariable::has_case_sensitive_selectors`], which only changes a case-sensitive map
+/// such as `ARGS_PATH` under `coraza.rule.case_sensitive_args_keys`: `ARGS_PATH:UserId`
+/// becomes `userid` and no longer selects the stored `UserId`.
+fn parse_key(variable: RuleVariable, key: &str, case_sensitive_args_keys: bool) -> ParseResult<VariableKey> {
     let Some(pattern) = key
         .strip_prefix('/')
         .and_then(|key| key.strip_suffix('/'))
@@ -373,14 +367,9 @@ fn parse_key(variable: RuleVariable, key: &str) -> ParseResult<VariableKey> {
         return Ok(VariableKey::String(count_key(variable, key)));
     };
 
-    let source = if variable.has_case_sensitive_selectors() {
-        Cow::Borrowed(pattern)
-    } else {
-        Cow::Owned(lowercase_like_go(pattern))
-    };
-    Regex::new(&source)
+    KeyRegex::new(variable, pattern, case_sensitive_args_keys)
         .map(VariableKey::Regex)
-        .map_err(|error| CompileError::new(format!("invalid regex pattern '{source}': {error}")))
+        .map_err(|error| CompileError::new(format!("invalid regex pattern '{pattern}': {error}")))
 }
 
 #[cfg(test)]
@@ -401,6 +390,18 @@ mod tests {
             .flat_map(|spec| spec.get_matches(Some(CollectionView::Map(map))))
             .map(|matched| String::from_utf8_lossy(&matched.value).into_owned())
             .collect()
+    }
+
+    /// The sorted values `input` selects from `map` under `case_sensitive_args_keys`.
+    fn matches_case_sensitive(input: &str, map: &Map) -> Vec<String> {
+        let mut values: Vec<String> = parse_variables_in_mode(input, true, false)
+            .expect("test variable expression is valid")
+            .iter()
+            .flat_map(|spec| spec.get_matches(Some(CollectionView::Map(map))))
+            .map(|matched| String::from_utf8_lossy(&matched.value).into_owned())
+            .collect();
+        values.sort_unstable();
+        values
     }
 
     #[test]
@@ -428,18 +429,15 @@ mod tests {
             matches("REQUEST_HEADERS:/^x-forwarded/", RuleVariable::RequestHeaders, &headers),
             ["1.2.3.4"]
         );
-        // Go compiles the argument pattern as written and runs it against the folded key,
-        // so `^Foo$` never matches the folded `foo`; a lower-cased pattern matches both
-        // spellings.
-        assert!(matches("ARGS:/^Foo$/", RuleVariable::Args, &args).is_empty());
+        assert_eq!(matches("ARGS:/^Foo$/", RuleVariable::Args, &args), ["1", "2"]);
         assert_eq!(matches("ARGS:/^foo$/", RuleVariable::Args, &args), ["1", "2"]);
 
         let mut strict = Map::new_case_sensitive(RuleVariable::Args);
         strict.add("Foo", b"1");
         strict.add("foo", b"2");
-        assert_eq!(matches("ARGS:/^Foo$/", RuleVariable::Args, &strict), ["1"]);
-        assert_eq!(matches("ARGS:/^foo$/", RuleVariable::Args, &strict), ["2"]);
-        assert!(matches("ARGS:/^FOO$/", RuleVariable::Args, &strict).is_empty());
+        assert_eq!(matches_case_sensitive("ARGS:/^Foo$/", &strict), ["1"]);
+        assert_eq!(matches_case_sensitive("ARGS:/^foo$/", &strict), ["2"]);
+        assert!(matches_case_sensitive("ARGS:/^FOO$/", &strict).is_empty());
     }
 
     #[test]
@@ -447,17 +445,14 @@ mod tests {
         let mut args = Map::new(RuleVariable::Args);
         args.add("USERID", b"value");
 
-        // Lowercasing the pattern source would turn `\S` into `\s`, which cannot match.
         assert_eq!(matches("ARGS:/^user\\Sd$/", RuleVariable::Args, &args), ["value"]);
     }
 
     #[test]
-    fn non_argument_regex_keys_are_lowered() {
+    fn non_argument_regex_keys_ignore_case() {
         let mut headers = Map::new(RuleVariable::RequestHeaders);
         headers.add("X-Trace", b"value");
 
-        // Go lower-cases the pattern source instead of enabling case-insensitive matching,
-        // so a lower-cased literal still selects the header.
         assert_eq!(
             matches("REQUEST_HEADERS:/^X-TRACE$/", RuleVariable::RequestHeaders, &headers),
             ["value"]
@@ -465,41 +460,36 @@ mod tests {
     }
 
     #[test]
-    fn non_argument_regex_keys_lower_u_0130_like_go() {
+    fn a_regex_key_with_u_0130_matches_no_folded_key_like_go() {
         let mut headers = Map::new(RuleVariable::RequestHeaders);
         headers.add("\u{130}", b"value");
 
-        // Go lowers the pattern source with its simple mapping, so `^İ$` becomes `^i$` and
-        // matches the folded key. Rust's full mapping would keep `i` + U+0307 and match
-        // nothing.
+        // The key is stored as `i`, and `İ` has no other case for a regex.
+        assert!(matches("REQUEST_HEADERS:/^\u{130}$/", RuleVariable::RequestHeaders, &headers).is_empty());
         assert_eq!(
-            matches("REQUEST_HEADERS:/^\u{130}$/", RuleVariable::RequestHeaders, &headers),
+            matches("REQUEST_HEADERS:/^I$/", RuleVariable::RequestHeaders, &headers),
             ["value"]
         );
     }
 
     #[test]
-    fn insensitive_regex_keys_are_lowered_like_go() {
+    fn escapes_of_insensitive_regex_keys_keep_their_meaning() {
         let mut headers = Map::new(RuleVariable::RequestHeaders);
         headers.add("Host", b"example");
         headers.add("Xa", b"2");
         headers.add("X-A", b"1");
 
-        // Go turns `^\S+$` into `^\s+$`, which no header name can match
-        // (`internal/corazawaf/rule.go:586`).
-        assert!(matches("REQUEST_HEADERS:/^\\S+$/", RuleVariable::RequestHeaders, &headers).is_empty());
-        // `\D` becomes `\d`, and no header name is all digits.
-        assert!(matches("REQUEST_HEADERS:/^\\D+$/", RuleVariable::RequestHeaders, &headers).is_empty());
-        // `[A-Z]` becomes `[a-z]`, which only the all-letter header names match.
-        let mut letters = matches("REQUEST_HEADERS:/^[A-Z]+$/", RuleVariable::RequestHeaders, &headers);
-        letters.sort_unstable();
-        assert_eq!(letters, ["2", "example"]);
-        // Literal letters are unaffected once both the pattern and the stored keys are
-        // lower-cased.
-        assert_eq!(
-            matches("REQUEST_HEADERS:/^Host$/", RuleVariable::RequestHeaders, &headers),
-            ["example"]
-        );
+        let sorted = |input: &str| {
+            let mut values = matches(input, RuleVariable::RequestHeaders, &headers);
+            values.sort_unstable();
+            values
+        };
+
+        assert_eq!(sorted("REQUEST_HEADERS:/^\\S+$/"), ["1", "2", "example"]);
+        assert_eq!(sorted("REQUEST_HEADERS:/^\\D+$/"), ["1", "2", "example"]);
+        assert!(sorted("REQUEST_HEADERS:/^\\s+$/").is_empty());
+        assert_eq!(sorted("REQUEST_HEADERS:/^[A-Z]+$/"), ["2", "example"]);
+        assert_eq!(sorted("REQUEST_HEADERS:/^Host$/"), ["example"]);
         // Literal selectors never consult the regex path.
         assert_eq!(
             matches("REQUEST_HEADERS:Host", RuleVariable::RequestHeaders, &headers),
@@ -517,16 +507,12 @@ mod tests {
         strict.add("userXd", b"1");
         strict.add("userxd", b"2");
 
-        // Go leaves the argument pattern as written (`internal/corazawaf/rule.go:562`), so
-        // `\S` keeps its meaning and both spellings of the non-space character match.
-        let mut non_space = matches("ARGS:/^user\\Sd$/", RuleVariable::Args, &strict);
-        non_space.sort_unstable();
-        assert_eq!(non_space, ["1", "2"]);
+        assert_eq!(matches_case_sensitive("ARGS:/^user\\Sd$/", &strict), ["1", "2"]);
         // `\W` still means non-word, so it cannot match the upper-case `X`.
-        assert!(matches("ARGS:/^user\\Wd$/", RuleVariable::Args, &strict).is_empty());
+        assert!(matches_case_sensitive("ARGS:/^user\\Wd$/", &strict).is_empty());
         // An upper-case class stays upper-case.
-        assert!(matches("ARGS:/^[A-Z]+$/", RuleVariable::Args, &strict).is_empty());
-        assert_eq!(matches("ARGS:/^userXd$/", RuleVariable::Args, &strict), ["1"]);
+        assert!(matches_case_sensitive("ARGS:/^[A-Z]+$/", &strict).is_empty());
+        assert_eq!(matches_case_sensitive("ARGS:/^userXd$/", &strict), ["1"]);
     }
 
     #[test]
@@ -534,24 +520,51 @@ mod tests {
         let mut args = Map::new(RuleVariable::Args);
         args.add("Foo", b"1");
         args.add("foo", b"2");
-
-        // Go compiles the exception as written and runs it against the folded key, so
-        // `^Foo$` excludes nothing even though the map folds `Foo` to `foo`.
-        let mut none = matches("ARGS|!ARGS:/^Foo$/", RuleVariable::Args, &args);
-        none.sort_unstable();
-        assert_eq!(none, ["1", "2"]);
+        assert!(matches("ARGS|!ARGS:/^Foo$/", RuleVariable::Args, &args).is_empty());
         assert!(matches("ARGS|!ARGS:/^foo$/", RuleVariable::Args, &args).is_empty());
 
         let mut strict = Map::new_case_sensitive(RuleVariable::Args);
         strict.add("Foo", b"1");
         strict.add("foo", b"2");
-        // Go runs the exception regex against the lowered key, so a written `^Foo$` never
-        // excludes the stored `Foo`, while `^foo$` excludes both spellings
-        // (`internal/corazawaf/transaction.go:689`).
-        let mut both = matches("ARGS|!ARGS:/^Foo$/", RuleVariable::Args, &strict);
-        both.sort_unstable();
-        assert_eq!(both, ["1", "2"]);
-        assert!(matches("ARGS|!ARGS:/^foo$/", RuleVariable::Args, &strict).is_empty());
+        assert_eq!(matches_case_sensitive("ARGS|!ARGS:/^Foo$/", &strict), ["2"]);
+        assert_eq!(matches_case_sensitive("ARGS|!ARGS:/^foo$/", &strict), ["1"]);
+    }
+
+    #[test]
+    fn every_way_to_exclude_a_regex_key_excludes_the_same_keys() {
+        let ways = |target: &str| {
+            let rule = "SecRule ARGS \"@contains attack\" \"id:1,phase:2,deny,tag:'t',msg:'m'\"\n";
+            let ctl =
+                |ctl: &str| format!("SecAction \"id:2,phase:1,pass,nolog,ctl:ruleRemoveTarget{ctl};{target}\"\n{rule}");
+            [
+                format!("SecRule ARGS|!{target} \"@contains attack\" \"id:1,phase:2,deny\""),
+                format!("{rule}SecRuleUpdateTargetById 1 \"!{target}\""),
+                format!("{rule}SecRuleUpdateTargetByTag t \"!{target}\""),
+                ctl("ById=1"),
+                ctl("ByTag=t"),
+                ctl("ByMsg=m"),
+            ]
+        };
+        for (target, name, excluded) in [
+            ("ARGS:/^returnUrl$/", "returnUrl", true),
+            ("ARGS:/^returnUrl$/", "RETURNURL", true),
+            ("ARGS:/^returnUrl$/", "returnUrl2", false),
+            ("ARGS:/^x\\D+$/", "X99", false),
+            ("ARGS:/^x\\D+$/", "Xab", true),
+            ("ARGS:/^a.b$/", "a%0ab", true),
+            ("ARGS:/^\\w$/", "%c3%a9", false),
+            ("ARGS:/^s$/", "%c5%bf", false),
+            ("ARGS:/^a\\xff$/", "A%ff", true),
+            ("ARGS:/^a.$/", "a%e2%82", false),
+        ] {
+            for rules in ways(target) {
+                assert_eq!(
+                    interrupting_rule(&rules, false, &format!("/?{name}=attack"), b""),
+                    (!excluded).then_some(1),
+                    "{name} in {rules}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -671,7 +684,7 @@ mod tests {
 
     #[test]
     fn multiphase_variable_list_splits_count_regex_and_negation() {
-        let list = VariableList::parse("&ARGS:/^user/|!ARGS:blocked").expect("test variable list is valid");
+        let list = VariableList::parse("&ARGS:/^user/|!ARGS:blocked", false).expect("test variable list is valid");
         let mut variables = Vec::new();
         list.apply_to(&mut variables, true);
 
@@ -689,7 +702,7 @@ mod tests {
 
     #[test]
     fn args_negation_leaves_the_names_family_alone() {
-        let list = VariableList::parse("ARGS_GET_NAMES|!ARGS:foo").expect("test variable list is valid");
+        let list = VariableList::parse("ARGS_GET_NAMES|!ARGS:foo", false).expect("test variable list is valid");
         let mut variables = Vec::new();
         list.apply_to(&mut variables, true);
 
@@ -899,8 +912,12 @@ mod tests {
     }
 
     #[test]
-    fn chained_rules_see_the_lowered_selector_patterns() {
-        for (first_selector, id, expected) in [("/^\\S+$/", 90, None), ("/.*/", 91, Some(91))] {
+    fn chained_rules_select_with_the_written_patterns() {
+        for (first_selector, id, expected) in [
+            ("/^\\S+$/", 90, Some(90)),
+            ("/^\\s+$/", 92, None),
+            ("/.*/", 91, Some(91)),
+        ] {
             let rules = format!(
                 "SecRule REQUEST_HEADERS:{first_selector} \"@unconditionalMatch\" \"id:{id},phase:1,deny,chain\"\n\
                  SecRule REQUEST_HEADERS:/^host$/ \"@unconditionalMatch\" \"\""

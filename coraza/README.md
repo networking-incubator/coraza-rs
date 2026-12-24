@@ -526,10 +526,11 @@ Coraza.
   expand `%{REQUEST_URI_RAW}` there. The raw target can hold a scheme and host
   the client chose (`GET http://other.example/`) or start with `//`, so
   redirect to it only after a rule has checked that it is a local path.
-- Argument regex selectors and exceptions do not fold case: the pattern runs as
-  written against the folded lookup key, so `ARGS:/^userId$/` matches neither
-  `UserId` nor `USERID`. `case_sensitive_args_keys` only selects the argument
-  map mode; it does not change how selectors are compiled.
+- A `/regex/` key ignores case, and its dot matches a line feed, as in Go Coraza
+  3.9.0: `ARGS:/^userId$/` matches `userId`, `UserId` and `USERID`. This holds for
+  selectors, exclusions such as `!ARGS:/^userId$/`, `SecRuleUpdateTargetBy*` and
+  `ctl:ruleRemoveTargetBy*`. Under `case_sensitive_args_keys` the argument
+  variables match it as written. A byte escape such as `\xff` matches that byte.
 - `*_NAMES` literal selectors are exact lookups: `ARGS_GET_NAMES:Id` does not
   find a stored `id` in the default folded map. `ARGS_PATH` literals are
   lowered like Go, so `ARGS_PATH:UserId` becomes `userid` and, under

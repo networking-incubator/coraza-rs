@@ -109,7 +109,7 @@ impl CompiledRx {
 /// Go defines `\b`, `\B`, `\w`, `\W`, `\d`, `\D`, `\s` and `\S` in terms of
 /// ASCII. Escaped literals such as `\\w` and `\b` inside a character class
 /// (a backspace there) are left alone.
-pub(super) fn ascii_perl_classes(pattern: &str) -> std::borrow::Cow<'_, str> {
+pub(crate) fn ascii_perl_classes(pattern: &str) -> std::borrow::Cow<'_, str> {
     let mut result = String::with_capacity(pattern.len());
     let mut changed = false;
     let mut offset = 0;
@@ -151,9 +151,9 @@ pub(super) fn ascii_perl_classes(pattern: &str) -> std::borrow::Cow<'_, str> {
                     'W' => result.push_str("[^0-9A-Za-z_]"),
                     'd' => result.push_str("[0-9]"),
                     'D' => result.push_str("[^0-9]"),
-                    // Rust's ASCII `\s` includes vertical tab; Go's does not.
-                    's' => result.push_str(r"[\t\n\x0c\r ]"),
-                    'S' => result.push_str(r"[^\t\n\x0c\r ]"),
+                    // Rust's ASCII `\s` includes vertical tab; Go's does not. `(?x)` ignores a plain space.
+                    's' => result.push_str(r"[\t\n\x0c\r\x20]"),
+                    'S' => result.push_str(r"[^\t\n\x0c\r\x20]"),
                     _ => {
                         result.push('\\');
                         result.push(escaped);
@@ -236,7 +236,7 @@ fn class_end(pattern: &str, start: usize) -> Option<usize> {
 /// Rewrite one character class containing a Perl class or Rust-only class syntax.
 ///
 /// Rust's regex supports class nesting, so `[\s\S]` becomes
-/// `[[\t\n\x0c\r ][^\t\n\x0c\r ]]`, which is exhaustive, and `[^\W]` becomes
+/// `[[\t\n\x0c\r\x20][^\t\n\x0c\r\x20]]`, which is exhaustive, and `[^\W]` becomes
 /// `[^[^0-9A-Za-z_]]`, the ASCII word class. Rust's class-set operators and nested
 /// `[` syntax are escaped so Go's literal reading survives. This preserves Go's
 /// positive and negative semantics without lookaround (which the regex crate does
@@ -275,8 +275,8 @@ fn rewrite_class(class: &str) -> Option<String> {
                 'W' => Some("[^0-9A-Za-z_]"),
                 'd' => Some("[0-9]"),
                 'D' => Some("[^0-9]"),
-                's' => Some(r"[\t\n\x0c\r ]"),
-                'S' => Some(r"[^\t\n\x0c\r ]"),
+                's' => Some(r"[\t\n\x0c\r\x20]"),
+                'S' => Some(r"[^\t\n\x0c\r\x20]"),
                 _ => None,
             };
             if let Some(replacement) = replacement {
@@ -318,7 +318,8 @@ fn rewrite_class(class: &str) -> Option<String> {
                 rewritten.push_str(r"\x5d");
                 changed = true;
             },
-            b'^' => {
+            // After only white space, `^` negates the class under `(?x)` and is literal without the flag.
+            b'^' if rewritten.trim_end() != "[" => {
                 rewritten.push_str(r"\x5e");
                 changed = true;
             },
@@ -1153,6 +1154,34 @@ mod tests {
     }
 
     #[test]
+    fn perl_space_classes_hold_the_space_under_the_x_flag() {
+        let tx = Transaction::new("operator-test");
+        for (pattern, input, matched) in [
+            (r"union\s+select", "union select", true),
+            (r"^\S+$", "a b", false),
+            (r"^[\s_]+$", "_ ", true),
+            (r"^[^\s_]+$", "a b", false),
+            (r"^[\S]+$", "a b", false),
+            (r"^[^\S]+$", " ", true),
+        ] {
+            // Without and with the flag, as text and as bytes.
+            for pattern in [
+                pattern.to_owned(),
+                format!("(?x){pattern}"),
+                format!(r"(?x){pattern}|\xff"),
+            ] {
+                assert_eq!(
+                    rx(&pattern)
+                        .unwrap()
+                        .evaluate(&tx, input.as_bytes(), &mut Outputs::default()),
+                    matched,
+                    "{pattern} against {input:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn class_rewrite_escapes_rust_only_syntax() {
         let tx = Transaction::new("operator-test");
         let matches = |pattern: &str, input: &[u8]| rx(pattern).unwrap().evaluate(&tx, input, &mut Outputs::default());
@@ -1162,6 +1191,9 @@ mod tests {
         assert!(matches(r"[\w~~]", b"~"));
         assert!(matches(r"[\w[]", b"["));
         assert!(matches(r"[\w^]", b"^"));
+        // `(?x)` ignores the space, so this `^` negates the class.
+        assert!(!matches("(?x)^[ ^a]+$", b"a"));
+        assert!(matches("(?x)^[ ^a]+$", b"b"));
         // The rewrite also covers Rust-only class syntax when no Perl class is present.
         assert!(matches("[&&]", b"&"));
         assert!(matches("[a&&b]", b"&"));
@@ -1191,7 +1223,7 @@ mod tests {
 
         assert_eq!(
             ascii_perl_classes(r"\bfoo\b [\b] \\w \d \S"),
-            r"(?-u:\b)foo(?-u:\b) [\b] \\w [0-9] [^\t\n\x0c\r ]"
+            r"(?-u:\b)foo(?-u:\b) [\b] \\w [0-9] [^\t\n\x0c\r\x20]"
         );
         assert_eq!(ascii_perl_classes(r"[\w.-]+"), "[[0-9A-Za-z_].-]+");
         assert_eq!(ascii_perl_classes(r"[[:alpha:]\w]"), "[[:alpha:][0-9A-Za-z_]]");
