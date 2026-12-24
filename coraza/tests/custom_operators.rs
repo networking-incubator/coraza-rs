@@ -242,7 +242,7 @@ fn converging_alternatives_are_evaluated_once() {
 }
 
 #[test]
-fn route_updates_respect_key_identity_and_replace_earlier_segments() {
+fn route_updates_respect_key_identity_and_keep_earlier_segments() {
     use coraza::RuleVariable::{Args, ArgsPath};
     for strict in [false, true] {
         let mut parser = Parser::new();
@@ -261,19 +261,20 @@ fn route_updates_respect_key_identity_and_replace_earlier_segments() {
                 tx.add_get_argument("q", "/items/43");
             }
             tx.process_request_headers();
-            let want = if repeated { "43" } else { "42" };
+            let added: &[&str] = if repeated { &["42", "43"] } else { &["42"] };
             if let Some(coraza::transaction::VariableCollection::Map(args)) = tx.collection(Args) {
                 if strict {
                     assert_eq!(args.get("id"), ["query", "first"]);
-                    assert_eq!(args.get("Id"), [want]);
+                    assert_eq!(args.get("Id"), [&["second"], added].concat());
                 } else {
-                    assert_eq!(args.get("id"), ["query", want, "second"]);
+                    assert_eq!(args.get("id"), [&["query", "first", "second"], added].concat());
                 }
             }
-            assert_eq!(tx.get_variable(ArgsPath, Some("Id")).as_deref(), Some(want));
+            let first = if strict { "second" } else { "first" };
+            assert_eq!(tx.get_variable(ArgsPath, Some("Id")).as_deref(), Some(first));
             assert_eq!(
                 tx.get_variable(Args, Some("Id")).as_deref(),
-                Some(if strict { want } else { "query" })
+                Some(if strict { "second" } else { "query" })
             );
         }
     }

@@ -37,7 +37,10 @@ use crate::{
 /// The template is literal text apart from `{name}`, starts at the first byte of the value and leaves its end open. A
 /// placeholder takes one or more bytes up to `/` or `?`. An encoded `/`, `?` or `%` stays in it and is decoded in the
 /// captured value. `REQUEST_URI` and `REQUEST_FILENAME` are decoded already, so that holds for them only while a rule
-/// leaves the value untransformed or only lowercases it; after another change, match `REQUEST_URI_RAW`.
+/// leaves the value untransformed or only lowercases it; after another change, match `REQUEST_URI_RAW`. For those two
+/// variables, while that holds, the value as sent and the decoded one are both read, in a path also with a `?` from
+/// `%3F` as part of its segment; `REQUEST_URI_RAW` and other values are read as sent only. A name keeps each distinct
+/// value.
 #[derive(Debug, Clone)]
 pub struct RestPath {
     /// The template, optionally after `scheme://host`.
@@ -90,25 +93,44 @@ impl RestPath {
                     _ => Cow::Borrowed(cut.path),
                 };
                 let decoded = percent_decode_lenient(&sent).0;
-                let decoded_template = if filename && !self.negated {
-                    &self.decoded_path
-                } else {
-                    &self.decoded_target
-                };
                 let as_sent = if input == decoded {
-                    canonical_path(&sent)
+                    Some(canonical_path(&sent))
                 } else if input == lowercase(&decoded).0 {
-                    Cow::Owned(lowercase_keeping_escapes(canonical_path(&sent).into_owned()))
+                    Some(Cow::Owned(lowercase_keeping_escapes(
+                        canonical_path(&sent).into_owned(),
+                    )))
                 } else {
-                    // Decoded already, so not decoded again.
-                    return capture(decoded_template, input, false, out);
+                    None
                 };
+                let matched = as_sent
+                    .as_ref()
+                    .map(|as_sent| capture(&self.target, as_sent, true, out));
+                // Without an escape there is only one reading.
+                if matched == Some(true) && !sent.contains(&b'%') {
+                    return true;
+                }
+                // A path holds `?` only from `%3F`: a server takes it as a byte of the segment or as the start of a
+                // query, so both are published. Where the path of an otherwise transformed `REQUEST_URI` ends is
+                // unknown.
+                let path = if filename {
+                    Some(input)
+                } else if as_sent.is_some() && cut.path.contains(&b'%') {
+                    input.get(..percent_decode_lenient(cut.path).0.len())
+                } else {
+                    None
+                };
+                let wide = path
+                    .filter(|path| path.contains(&b'?'))
+                    .is_some_and(|path| capture(&self.decoded_path, path, false, out));
+                // Decoded already, so not decoded again.
+                let decoded = capture(&self.decoded_target, input, false, out);
                 // Stricter than Go, which looks at the target as sent only: a server that decodes first reads
                 // `/users%2F1` as `/users/1`, and `/users/..%2Fadmin` as `/users/../admin`.
                 if self.negated {
-                    decoded_template.is_match(input) && capture(&self.target, &as_sent, true, out)
+                    // The wide reading does not count: `!@restpath` lets a request through on a match.
+                    decoded && matched != Some(false)
                 } else {
-                    capture(&self.target, &as_sent, true, out) || capture(decoded_template, input, false, out)
+                    matched == Some(true) || wide || decoded
                 }
             },
             _ => self.evaluate(tx, input, out),
@@ -375,7 +397,7 @@ mod tests {
     fn the_variable_selects_how_a_value_is_read() -> Result<(), Box<dyn Error>> {
         const USERS: &str = "/users/{id}";
         let cases = [
-            (USERS, RequestFilename, "/users/1?x", Some("1?x")),
+            (USERS, RequestFilename, "/users/1?x", Some("1?x,1")),
             ("/users/{id}/posts", RequestFilename, "/users/1?x/posts", Some("1?x")),
             (USERS, RequestURI, "/users/1?x=2", Some("1")),
             (USERS, RequestURI, "/users/%41", Some("%41")),
@@ -405,19 +427,22 @@ mod tests {
     fn a_negated_rule_needs_the_target_to_match_as_sent_and_decoded() -> Result<(), Box<dyn Error>> {
         const ID: &str = "/users/{id}";
         const PROFILE: &str = "/users/{id}/profile";
-        for (template, transformation, uri, denied) in [
-            (ID, "none", "/users/1", false),
-            (ID, "none", "/%75sers/a%2Fb", false),
-            (ID, "none", "/x/users/1", true),
-            (ID, "none", "/users%2F1", true),
-            (ID, "none", "/users/%2F../admin", true),
-            (ID, "none", "/users/%3Fx", true),
-            ("/100%/{id}", "none", "/100%25/1", false),
-            (PROFILE, "none", "/users/1/profile", false),
-            (PROFILE, "none", "/users/..%2Fadmin/profile", true),
-            (PROFILE, "lowercase", "/Users/..%2Fadmin/profile", true),
-            (PROFILE, "normalizePath", "/x/../users/a%3Fb/profile", true),
-        ] {
+        type Case<'a> = (&'a str, &'a str, &'a str, bool, &'a [&'a str]);
+        let cases: &[Case<'_>] = &[
+            (ID, "none", "/users/1", false, &["1"]),
+            (ID, "none", "/%75sers/a%2Fb", false, &["a/b", "a"]),
+            (ID, "none", "/users/admin%2Fx", false, &["admin/x", "admin"]),
+            (ID, "none", "/x/users/1", true, &[]),
+            (ID, "none", "/users%2F1", true, &["1"]),
+            (ID, "none", "/users/%2F../admin", true, &["/.."]),
+            (ID, "none", "/users/%3Fx", true, &["?x"]),
+            ("/100%/{id}", "none", "/100%25/1", false, &["1"]),
+            (PROFILE, "none", "/users/1/profile", false, &["1"]),
+            (PROFILE, "none", "/users/..%2Fadmin/profile", true, &["../admin"]),
+            (PROFILE, "lowercase", "/Users/..%2Fadmin/profile", true, &["../admin"]),
+            (PROFILE, "normalizePath", "/x/../users/a%3Fb/profile", true, &[]),
+        ];
+        for &(template, transformation, uri, denied, ids) in cases {
             for variable in ["REQUEST_FILENAME", "REQUEST_URI"] {
                 let mut parser = Parser::new();
                 parser.from_string(&format!(
@@ -430,82 +455,25 @@ mod tests {
                     denied,
                     "{variable} {template} {uri}"
                 );
+                let Some(VariableCollection::Map(map)) = tx.collection(ArgsPath) else {
+                    return Err("not a map".into());
+                };
+                // Only in a path is a decoded `?` known to come from `%3F` after another transformation.
+                let ids = if variable == "REQUEST_FILENAME" && transformation == "normalizePath" {
+                    &["a?b"]
+                } else {
+                    ids
+                };
+                assert_eq!(map.get("id"), ids, "{variable} {template} {uri}");
             }
         }
         Ok(())
     }
 
-    /// Through a rule and `process_uri`: the value of `ARGS_PATH:id`, which `ARGS:id` holds too.
-    #[test]
-    fn a_rule_reads_the_segments_of_the_request_target() -> Result<(), Box<dyn Error>> {
-        const RAW: &str = "/files/{id}/raw";
-        const ID: &str = "/files/{id}";
-        type Case<'a> = (RuleVariable, &'a str, &'a str, &'a [u8], Option<&'a [u8]>);
-        let cases: &[Case<'_>] = &[
-            // Untransformed or only lowercased: the segments of the target as sent.
-            (RequestFilename, "none", RAW, b"/files/a%2Fb/raw", Some(b"a/b")),
-            (RequestFilename, "none", RAW, b"/files/a%3Fb/raw?q=1", Some(b"a?b")),
-            (RequestFilename, "none", ID, b"/files/a%FF%2Fb%zz", Some(b"a\xff/b%zz")),
-            (
-                RequestFilename,
-                "lowercase",
-                ID,
-                b"/%46iles/payload%zz",
-                Some(b"payload%zz"),
-            ),
-            (RequestFilename, "lowercase", ID, b"/Files/%FFA%2FB", Some(b"\xffa/b")),
-            (RequestURI, "none", RAW, b"http://h/files/a%2Fb/raw#x?q=1", Some(b"a/b")),
-            // Sent with CONNECT, which reads it as `http://` plus the target.
-            (RequestURI, "none", ID, b"h:443/files/a%2Fb", Some(b"a/b")),
-            (RequestURI, "lowercase", ID, b"/%46iles/payload", Some(b"payload")),
-            (RequestURI, "lowercase", ID, b"/API%2FFiles/1", None),
-            // Not a match as sent, but one for a server that decodes the path first.
-            (RequestFilename, "none", ID, b"/files%2Fa%3Fb", Some(b"a?b")),
-            (RequestFilename, "lowercase", ID, b"/Files%2FAb", Some(b"ab")),
-            (RequestURI, "none", RAW, b"/files/a%2Fraw?q=1", Some(b"a")),
-            (RequestFilename, "none", "/100%/{id}", b"/100%25%2F1", Some(b"1")),
-            (RequestURI, "lowercase", "/a%2Fb/{id}", b"/A%2FB/7", Some(b"7")),
-            (RequestURI, "lowercase", "/%C3%A9/{id}", b"/%C3%89/a%2Fb", None),
-            (RequestURI, "lowercase", "/%C3%89/{id}", b"/%C3%89/A%2FB", Some(b"a/b")),
-            (
-                RequestURI,
-                "lowercase",
-                "/p?q={id}",
-                b"/P?q=..%%2FEtc",
-                Some(b"..%/etc"),
-            ),
-            (
-                RequestURI,
-                "normalizePath",
-                ID,
-                b"http://example.com/files/payload",
-                Some(b"payload"),
-            ),
-            (RequestURI, "normalizePath", ID, b"http://files/1", None),
-            // Changed by more than `t:lowercase`: matched as it is, not decoded again.
-            (
-                RequestFilename,
-                "normalizePath",
-                ID,
-                b"/x/../%66iles/payload%zz",
-                Some(b"payload%zz"),
-            ),
-            (
-                RequestFilename,
-                "normalizePath",
-                ID,
-                b"http://example.com/files/payload?a=\x01",
-                Some(b"payload"),
-            ),
-            (RequestFilename, "normalizePath", ID, b"/x/../files/a%3Fb", Some(b"a?b")),
-            (RequestFilename, "normalizePath", ID, b"/files/x/../../etc", None),
-            (RequestURI, "normalizePath", "/a%2Fb/{id}", b"/x/../a%2Fb/7", Some(b"7")),
-            (RequestURI, "removeNulls", ID, b"\0http:/files/1", None),
-            (RequestURIRaw, "none", ID, b"http://h/files/a%2Fb", Some(b"a/b")),
-            (RequestURIRaw, "none", ID, b"evil:http://h/files/1", None),
-            (RequestLine, "none", ID, b"/files/1", None),
-        ];
+    type Case<'a> = (RuleVariable, &'a str, &'a str, &'a [u8], &'a [&'a [u8]]);
 
+    /// Through a rule and `process_uri`: the values of `ARGS_PATH:id`, which `ARGS:id` holds too.
+    fn check_segments(cases: &[Case<'_>]) -> Result<(), Box<dyn Error>> {
         let mut failures = Vec::new();
         for &(variable, transformation, template, uri, want) in cases {
             let mut parser = Parser::new();
@@ -521,13 +489,250 @@ mod tests {
                 Some(VariableCollection::Map(map)) => map.values("id").map(<[u8]>::to_vec).collect(),
                 _ => Vec::new(),
             });
-            let want: Vec<Vec<u8>> = want.map(<[u8]>::to_vec).into_iter().collect();
+            let want: Vec<Vec<u8>> = want.iter().map(|value| value.to_vec()).collect();
             if values != [want.clone(), want] {
                 let uri = String::from_utf8_lossy(uri);
                 failures.push(format!("{variable:?} {transformation} {uri}: {values:?}"));
             }
         }
         assert!(failures.is_empty(), "{failures:#?}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_rule_reads_the_segments_of_the_request_target() -> Result<(), Box<dyn Error>> {
+        const RAW: &str = "/files/{id}/raw";
+        const ID: &str = "/files/{id}";
+        let cases: &[Case<'_>] = &[
+            // Untransformed or only lowercased: the segments of the target as sent.
+            (RequestFilename, "none", RAW, b"/files/a%2Fb/raw", &[b"a/b"]),
+            (RequestFilename, "none", RAW, b"/files/a%3Fb/raw?q=1", &[b"a?b"]),
+            (
+                RequestFilename,
+                "none",
+                ID,
+                b"/files/a%FF%2Fb%zz",
+                &[b"a\xff/b%zz", b"a\xff"],
+            ),
+            (
+                RequestFilename,
+                "lowercase",
+                ID,
+                b"/%46iles/payload%zz",
+                &[b"payload%zz"],
+            ),
+            (
+                RequestFilename,
+                "lowercase",
+                ID,
+                b"/Files/%FFA%2FB",
+                &[b"\xffa/b", b"\xffa"],
+            ),
+            (RequestURI, "none", RAW, b"http://h/files/a%2Fb/raw#x?q=1", &[b"a/b"]),
+            // Sent with CONNECT, which reads it as `http://` plus the target.
+            (RequestURI, "none", ID, b"h:443/files/a%2Fb", &[b"a/b", b"a"]),
+            (RequestURI, "lowercase", ID, b"/%46iles/payload", &[b"payload"]),
+            (RequestURI, "lowercase", ID, b"/API%2FFiles/1", &[]),
+            // Not a match as sent, but one for a server that decodes the path first.
+            (RequestFilename, "none", ID, b"/files%2Fa%3Fb", &[b"a?b", b"a"]),
+            (RequestFilename, "lowercase", ID, b"/Files%2FAb", &[b"ab"]),
+            (RequestURI, "none", RAW, b"/files/a%2Fraw?q=1", &[b"a"]),
+            (RequestFilename, "none", "/100%/{id}", b"/100%25%2F1", &[b"1"]),
+            (RequestURI, "lowercase", "/a%2Fb/{id}", b"/A%2FB/7", &[b"7"]),
+            (RequestURI, "lowercase", "/%C3%A9/{id}", b"/%C3%89/a%2Fb", &[]),
+            (
+                RequestURI,
+                "lowercase",
+                "/%C3%89/{id}",
+                b"/%C3%89/A%2FB",
+                &[b"a/b", b"a"],
+            ),
+            (
+                RequestURI,
+                "lowercase",
+                "/p?q={id}",
+                b"/P?q=..%%2FEtc",
+                &[b"..%/etc", b"..%"],
+            ),
+            (
+                RequestURI,
+                "normalizePath",
+                ID,
+                b"http://example.com/files/payload",
+                &[b"payload"],
+            ),
+            (RequestURI, "normalizePath", ID, b"http://files/1", &[]),
+            // Changed by more than `t:lowercase`: matched as it is, not decoded again.
+            (
+                RequestFilename,
+                "normalizePath",
+                ID,
+                b"/x/../%66iles/payload%zz",
+                &[b"payload%zz"],
+            ),
+            (
+                RequestFilename,
+                "normalizePath",
+                ID,
+                b"http://example.com/files/payload?a=\x01",
+                &[b"payload"],
+            ),
+            (
+                RequestFilename,
+                "normalizePath",
+                ID,
+                b"/x/../files/a%3Fb",
+                &[b"a?b", b"a"],
+            ),
+            (RequestFilename, "normalizePath", ID, b"/files/x/../../etc", &[]),
+            (RequestURI, "normalizePath", "/a%2Fb/{id}", b"/x/../a%2Fb/7", &[b"7"]),
+            (RequestURI, "removeNulls", ID, b"\0http:/files/1", &[]),
+            (RequestURIRaw, "none", ID, b"http://h/files/a%2Fb", &[b"a/b"]),
+            (RequestURIRaw, "none", ID, b"evil:http://h/files/1", &[]),
+            (RequestLine, "none", ID, b"/files/1", &[]),
+        ];
+
+        check_segments(cases)
+    }
+
+    /// The reading of a server that decodes first is published beside the as-sent one.
+    #[test]
+    fn a_rule_reads_both_readings_of_an_encoded_separator() -> Result<(), Box<dyn Error>> {
+        const USERS: &str = "/users/{id}";
+        check_segments(&[
+            (
+                RequestFilename,
+                "none",
+                USERS,
+                b"/users/admin%2Fx",
+                &[b"admin/x", b"admin"],
+            ),
+            (RequestURI, "none", USERS, b"/users/admin%2Fx", &[b"admin/x", b"admin"]),
+            (
+                RequestURI,
+                "lowercase",
+                USERS,
+                b"/Users/Admin%2Fx",
+                &[b"admin/x", b"admin"],
+            ),
+            (
+                RequestFilename,
+                "none",
+                USERS,
+                b"/users/admin%3Fx",
+                &[b"admin?x", b"admin"],
+            ),
+            (RequestURI, "none", USERS, b"/users/admin%3Fx", &[b"admin?x", b"admin"]),
+            (RequestFilename, "none", USERS, b"/users/admin", &[b"admin"]),
+            // Changed by more than `t:lowercase`, with a `?` from `%3F`.
+            (
+                RequestFilename,
+                "normalizePath",
+                USERS,
+                b"/x/../users/admin%3Fx",
+                &[b"admin?x", b"admin"],
+            ),
+            (RequestURI, "none", USERS, b"/users%2F1%3Fevil?q=/x", &[b"1?evil", b"1"]),
+            (
+                RequestURI,
+                "lowercase",
+                USERS,
+                b"/Users%2F1%3FEvil?q=/x",
+                &[b"1?evil", b"1"],
+            ),
+            (RequestURI, "none", USERS, b"/users%2F1%3Fevil", &[b"1?evil", b"1"]),
+            (RequestURI, "none", USERS, b"/users%2F1%3Fevil?a=1", &[b"1?evil", b"1"]),
+            (
+                RequestURI,
+                "none",
+                "/users/{id}/profile",
+                b"/users%2F1%3Fevil/profile",
+                &[b"1?evil"],
+            ),
+        ])
+    }
+
+    #[test]
+    fn a_later_placeholder_gets_the_decoded_segment() -> Result<(), Box<dyn Error>> {
+        type Case<'a> = (&'a str, &'a [&'a str], &'a [&'a str]);
+        let cases: [Case<'_>; 2] = [
+            ("/a/1%2Fevil/2", &["1/evil", "1"], &["2", "evil"]),
+            ("/a/1%2F2%3Fevil/3", &["1/2?evil", "1"], &["3", "2?evil", "2"]),
+        ];
+        let mut parser = Parser::new();
+        parser.from_string(r#"SecRule REQUEST_URI "@restpath /a/{x}/{y}" "id:1,phase:1,pass""#)?;
+        let waf = parser.compile()?;
+        for (uri, x, y) in cases {
+            let mut tx = waf.new_transaction();
+            tx.process_uri(uri, "GET", "HTTP/1.1");
+            tx.process_request_headers();
+            let Some(VariableCollection::Map(map)) = tx.collection(ArgsPath) else {
+                return Err("no ARGS_PATH".into());
+            };
+            assert_eq!(map.get("x"), x, "{uri}");
+            assert_eq!(map.get("y"), y, "{uri}");
+        }
+        Ok(())
+    }
+
+    /// `!@restpath` publishes what `@restpath` does, and only decides differently.
+    #[test]
+    fn a_negated_rule_reads_a_question_mark_from_an_escape() -> Result<(), Box<dyn Error>> {
+        for (variable, transformation, uri) in [
+            ("REQUEST_FILENAME", "normalizePath", "/x/../users/1%3Fevil"),
+            ("REQUEST_URI", "none", "/users%2F1%3Fevil?a=1"),
+        ] {
+            let mut parser = Parser::new();
+            parser.from_string(&format!(
+                "SecRule {variable} \"!@restpath /users/{{id}}\" \"id:1,phase:1,pass,t:{transformation}\""
+            ))?;
+            let mut tx = parser.compile()?.new_transaction();
+            tx.process_uri(uri, "GET", "HTTP/1.1");
+            tx.process_request_headers();
+            let Some(VariableCollection::Map(map)) = tx.collection(ArgsPath) else {
+                return Err("no ARGS_PATH".into());
+            };
+            assert_eq!(map.get("id"), ["1?evil", "1"], "{variable} {uri}");
+        }
+        Ok(())
+    }
+
+    /// Whichever is read first, a harmless value does not hide the other from `ARGS_PATH` and `ARGS`.
+    #[test]
+    fn a_later_match_does_not_hide_an_earlier_value() -> Result<(), Box<dyn Error>> {
+        const BOTH: &str = r#"SecRule REQUEST_HEADERS:X-Path|REQUEST_URI "@restpath /p/{id}" "id:1,phase:1,pass""#;
+        const TWO: &str = r#"SecRule REQUEST_HEADERS:X-Path "@restpath /p/{id}" "id:1,phase:1,pass"
+SecRule REQUEST_URI "@restpath /p/{Id}" "id:2,phase:1,pass""#;
+        const HEADER: &str = r#"SecRule REQUEST_HEADERS:X-Path "@restpath /p/{id}" "id:1,phase:1,pass""#;
+        type Case<'a> = (&'a str, &'a str, &'a [&'a str], Option<&'a str>, &'a [&'a str]);
+        let cases: &[Case<'_>] = &[
+            (BOTH, "/p/ok", &["/p/evil"], None, &["evil", "ok"]),
+            (BOTH, "/p/evil", &["/p/ok"], None, &["ok", "evil"]),
+            (TWO, "/p/ok", &["/p/evil"], None, &["evil", "ok"]),
+            (HEADER, "/", &["/p/evil", "/p/ok"], None, &["evil", "ok"]),
+            (HEADER, "/", &["/p/ok"], Some("evil"), &["evil", "ok"]),
+            // An equal value is stored once, also under another case of the name.
+            (TWO, "/p/ok", &["/p/ok"], None, &["ok"]),
+        ];
+        for &(rules, uri, headers, host, want) in cases {
+            let mut parser = Parser::new();
+            parser.from_string(rules)?;
+            let mut tx = parser.compile()?.new_transaction();
+            if let Some(value) = host {
+                tx.add_path_argument("id", value);
+            }
+            tx.process_uri(uri, "GET", "HTTP/1.1");
+            for header in headers {
+                tx.add_request_header("X-Path", header);
+            }
+            tx.process_request_headers();
+            for collection in [ArgsPath, Args] {
+                let Some(VariableCollection::Map(map)) = tx.collection(collection) else {
+                    return Err("not a map".into());
+                };
+                assert_eq!(map.get("id"), want, "{collection:?} {rules} {uri} {headers:?}");
+            }
+        }
         Ok(())
     }
 

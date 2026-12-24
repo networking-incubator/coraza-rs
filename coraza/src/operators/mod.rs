@@ -256,7 +256,7 @@ impl Outputs {
         }
     }
 
-    /// Add a path argument extracted from the input.
+    /// Add a path argument extracted from the input; a value its name already holds is not added again.
     pub fn add_path_argument(&mut self, key: &str, value: impl AsRef<[u8]>) {
         self.path_arguments.push((key.to_owned(), value.as_ref().to_vec()));
     }
@@ -628,10 +628,11 @@ mod tests {
         assert!(operator.evaluate(&tx, b"/users/42/Alice?active=1", &mut out));
         tx.store_operator_outputs(&mut out);
 
-        assert_eq!(
-            tx.get_variable(RuleVariable::ArgsPath, Some("id")).as_deref(),
-            Some("42")
-        );
+        let path = match tx.collection(RuleVariable::ArgsPath) {
+            Some(VariableCollection::Map(map)) => map.get("id"),
+            _ => Vec::new(),
+        };
+        assert_eq!(path, ["same", "42"]);
         assert_eq!(
             tx.get_variable(RuleVariable::ArgsPath, Some("name")).as_deref(),
             Some("Alice")
@@ -647,7 +648,10 @@ mod tests {
         let args = tx.collection(RuleVariable::Args);
         assert!(matches!(&args, Some(VariableCollection::Map(_))), "ARGS is a map");
         if let Some(VariableCollection::Map(args)) = args {
-            assert_eq!(args.values("id").collect::<Vec<_>>(), [b"same".as_slice(), b"42"]);
+            assert_eq!(
+                args.values("id").collect::<Vec<_>>(),
+                [b"same".as_slice(), b"same", b"42"]
+            );
         }
     }
 

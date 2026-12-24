@@ -195,7 +195,7 @@
         "differences": [
           "Under t:lowercase, an encoded separator right after a % in a query, such as %%2F, is decoded in the captured value; Go keeps it encoded.",
           "REQUEST_URI and REQUEST_FILENAME match as sent or decoded, so /users%2F1 matches /users/{id}; !@restpath lets a request through only when both match. Go matches them as sent only.",
-          "A later match replaces the ARGS_PATH value of the same name, where Go adds each distinct value.",
+          "Untransformed or under t:lowercase, REQUEST_URI and REQUEST_FILENAME publish the captures of both readings, so /users/admin%2Fx gives admin/x and admin, where Go publishes the as-sent ones only.",
           "A placeholder name that starts with a digit, or is used twice, is a load error; Go accepts both."
         ]
       },

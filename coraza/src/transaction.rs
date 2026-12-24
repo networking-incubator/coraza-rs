@@ -279,7 +279,7 @@ pub struct TransactionInner {
     allow: AllowType,
     /// The unique transaction identifier.
     unique_id: Single,
-    /// The accumulated combined key and value size of GET and POST arguments.
+    /// The accumulated combined key and value size of GET, POST and path arguments.
     args_combined_size: usize,
     /// The combined size exposed to rule variables.
     args_combined_size_value: Single,
@@ -329,8 +329,6 @@ pub struct TransactionInner {
     multipart_invalid_quoting: Single,
     /// Path arguments supplied by the connector.
     args_path: Map,
-    /// Indices of path arguments in the combined `ARGS` map, in insertion order.
-    args_path_indices: Vec<(Vec<u8>, usize)>,
     /// Request headers supplied by the connector.
     request_headers: Map,
     /// Request cookies supplied by a connector that parsed them.
@@ -634,10 +632,6 @@ impl TransactionInner {
         if self.uploaded_paths.capacity() > 256 {
             self.uploaded_paths = Vec::new();
         }
-        self.args_path_indices.clear();
-        if self.args_path_indices.capacity() > 1024 {
-            self.args_path_indices = Vec::new();
-        }
         self.files_combined_size.set("0");
         self.multipart_strict_error.set("0");
         self.multipart_duplicate_part_header.set("0");
@@ -807,11 +801,6 @@ impl TransactionInner {
         ]
         .into_iter()
         .fold(0_usize, usize::saturating_add);
-        let path_key_bytes = self
-            .args_path_indices
-            .iter()
-            .map(|(key, _)| key.capacity())
-            .fold(0_usize, usize::saturating_add);
         let vector_bytes = self
             .matched_rules
             .capacity()
@@ -825,12 +814,6 @@ impl TransactionInner {
             )
             .saturating_add(self.audit_file_sizes.capacity().saturating_mul(size_of::<u64>()))
             .saturating_add(self.uploaded_paths.capacity().saturating_mul(size_of::<PathBuf>()))
-            .saturating_add(
-                self.args_path_indices
-                    .capacity()
-                    .saturating_mul(size_of::<(Vec<u8>, usize)>())
-                    .saturating_add(path_key_bytes),
-            )
             .saturating_add(
                 self.audit_log_parts
                     .capacity()
@@ -1068,7 +1051,6 @@ impl Transaction {
             multipart_duplicate_part_header: flag(RuleVariable::MultipartDuplicatePartHeader),
             multipart_invalid_quoting: flag(RuleVariable::MultipartInvalidQuoting),
             args_path: map(RuleVariable::ArgsPath),
-            args_path_indices: Vec::new(),
             request_headers: map(RuleVariable::RequestHeaders),
             request_cookies: map(RuleVariable::RequestCookies),
             response_headers: map(RuleVariable::ResponseHeaders),
@@ -1488,7 +1470,7 @@ impl Transaction {
             self.matched_vars.allocated_bytes(),
             self.matched_var.allocated_bytes(),
             self.matched_var_name.allocated_bytes(),
-            self.path_arguments_memory_bytes(),
+            self.args_path.allocated_bytes(),
             self.request_body.allocated_bytes(),
             self.response_body.allocated_bytes(),
             self.request_body_buffer.allocated_bytes(),
@@ -1499,19 +1481,6 @@ impl Transaction {
         ]
         .into_iter()
         .fold(0_usize, usize::saturating_add)
-    }
-
-    /// The path arguments, which the rules of a body phase can write: `ARGS_PATH`, and the list of the places of its
-    /// values in `ARGS` with the keys it keeps.
-    fn path_arguments_memory_bytes(&self) -> usize {
-        self.args_path_indices.iter().fold(
-            self.args_path.allocated_bytes().saturating_add(allocation_bytes(
-                self.args_path_indices
-                    .capacity()
-                    .saturating_mul(size_of::<(Vec<u8>, usize)>()),
-            )),
-            |total, (key, _)| total.saturating_add(allocation_bytes(key.capacity())),
-        )
     }
 
     /// What the body processors fill, in the units of [`Transaction::body_memory_bytes`]: the parsed collections, the
@@ -2687,10 +2656,9 @@ impl Transaction {
         let key = key.as_ref();
         let value = value.as_ref();
         if self.within_argument_limit(self.args_path.value_count()) {
-            let args_index = self.args.values(key).count();
             self.args_path.add_bytes(key, value);
             self.args.add_bytes(key, value);
-            self.args_path_indices.push((key.to_vec(), args_index));
+            self.update_args_combined_size(key, value);
         }
     }
 
@@ -2839,7 +2807,7 @@ impl Transaction {
         within
     }
 
-    /// Add one GET or POST argument's byte lengths to the combined size.
+    /// Add one argument's byte lengths to the combined size.
     fn update_args_combined_size(&mut self, key: &[u8], value: &[u8]) {
         self.args_combined_size = self
             .args_combined_size
@@ -3887,7 +3855,7 @@ Content-Disposition: form-data; name=\"text\"; filename=\"ok.txt\"\r\n\
         );
         assert_eq!(
             tx.get_variable(RuleVariable::ArgsCombinedSize, None).as_deref(),
-            Some("3")
+            Some("13")
         );
     }
 
@@ -7305,137 +7273,107 @@ payload\r\n\
     }
 
     #[test]
-    fn route_replacements_update_the_same_slot_in_both_collections() {
-        for second in [false, true] {
-            let mut tx = Transaction::new("args-path");
-            tx.add_get_argument("id", "query");
-            tx.add_path_argument("id", "first");
-            if second {
-                tx.add_path_argument("Id", "second");
-            }
-            let mut out = Outputs::default();
-            out.add_path_argument("Id", "42");
-            tx.store_operator_outputs(&mut out);
-            let mut expected = vec!["42"];
-            if second {
-                expected.push("second");
-            }
-            assert_eq!(tx.args_path.get("id"), expected);
-            expected.insert(0, "query");
-            assert_eq!(tx.args.get("id"), expected);
+    fn every_distinct_value_of_a_path_argument_is_kept() {
+        let mut tx = Transaction::new("args-path");
+        tx.add_get_argument("id", "query");
+        tx.add_path_argument("id", "first");
+        let mut out = Outputs::default();
+        // The second is equal to the first under the collection's case rule, the last is a repeat of the third.
+        for (key, value) in [("Id", "42"), ("Id", "first"), ("ID", "42")] {
+            out.add_path_argument(key, value);
         }
+        tx.store_operator_outputs(&mut out);
+        assert_eq!(tx.args_path.get("id"), ["first", "42"]);
+        assert_eq!(tx.args.get("id"), ["query", "first", "42"]);
     }
 
     #[test]
-    fn rewriting_a_path_argument_under_a_new_spelling_of_its_name_is_charged_for_the_spelling() {
+    fn combined_size_counts_each_stored_path_argument() {
+        let config = WafConfig {
+            argument_limit: 2,
+            ..WafConfig::default()
+        };
+        let mut tx = Transaction::with_config("args-path-size", Arc::new(config));
+        let size = |tx: &Transaction| tx.get_variable(RuleVariable::ArgsCombinedSize, None);
+        tx.add_path_argument("id", "42");
+        assert_eq!(size(&tx).as_deref(), Some("4"));
+        // A duplicate, a new value, and one past the limit.
+        let mut out = Outputs::default();
+        for value in ["42", "abc", "dropped"] {
+            out.add_path_argument("id", value);
+        }
+        tx.store_operator_outputs(&mut out);
+        assert_eq!(size(&tx).as_deref(), Some("9"));
+        assert!(tx.arguments_limit_reached());
+    }
+
+    #[test]
+    fn a_new_path_value_is_charged_for_what_it_allocates_and_not_written_when_it_does_not_fit() {
         let name = "x".repeat(10_000);
         let (lower, upper) = (format!("route{name}"), format!("Route{name}"));
-        let mut tx = Transaction::new("rule-budget-path-spelling");
+        let mut tx = Transaction::new("rule-budget-path");
         tx.add_path_argument(&lower, "aaaa");
-        tx.add_path_argument(&upper, "bbbb");
         tx.computed.rule_budget.arm(1_000_000, 0);
         let held = |tx: &Transaction| tx.args_path.allocated_bytes() + tx.args.allocated_bytes();
         let charged = |tx: &Transaction| 1_000_000 - tx.computed.rule_budget.remaining();
 
-        // The first value of the name is stored under the lowercase spelling, and the operator writes the other.
+        // A new value under a new spelling of the name allocates both.
         let before = held(&tx);
         let mut outputs = Outputs::default();
         outputs.add_path_argument(&upper, "cccc");
         tx.store_operator_outputs(&mut outputs);
         let grown = held(&tx) - before;
-        assert!(grown >= 10_000, "the rewrite allocates the new spelling: {grown}");
+        assert!(grown >= 10_000, "the value allocates the new spelling: {grown}");
         assert!(
             charged(&tx) >= grown,
-            "{} bytes charged for a rewrite that allocated {grown}",
+            "{} bytes charged for a value that allocated {grown}",
             charged(&tx)
         );
         assert!(!tx.rule_evaluation_stopped_by_memory_budget());
 
-        // The same spelling again allocates nothing, and is charged nothing.
+        // A value that is held is not written again, and is charged nothing.
         let charged_before = charged(&tx);
         let mut outputs = Outputs::default();
-        outputs.add_path_argument(&upper, "dddd");
+        outputs.add_path_argument(&lower, "cccc");
         tx.store_operator_outputs(&mut outputs);
         assert_eq!(charged(&tx), charged_before);
 
-        // A spelling the budget has no room for is not written.
-        let mut tx = Transaction::new("rule-budget-path-spelling-refused");
+        // A value the budget has no room for is not written.
+        let mut tx = Transaction::new("rule-budget-path-refused");
         tx.add_path_argument(&lower, "aaaa");
-        tx.add_path_argument(&upper, "bbbb");
         tx.computed.rule_budget.arm(1_000, 0);
         let mut outputs = Outputs::default();
         outputs.add_path_argument(&upper, "cccc");
         tx.store_operator_outputs(&mut outputs);
         assert!(tx.rule_evaluation_stopped_by_memory_budget());
-        assert_eq!(tx.args_path.first(&lower), Some(&b"aaaa"[..]));
-    }
-
-    #[test]
-    fn rewriting_a_path_argument_between_spellings_of_its_name_holds_one_of_them_and_is_charged_for_one() {
-        let name = "x".repeat(1_000);
-        let (lower, upper, shout) = (format!("route{name}"), format!("Route{name}"), format!("ROUTE{name}"));
-        let mut tx = Transaction::new("rule-budget-path-spellings");
-        for key in [&lower, &upper, &shout] {
-            tx.add_path_argument(key, "aaaa");
-        }
-        // 64 KiB holds a few dozen spellings of this name, and the loop writes hundreds.
-        tx.computed.rule_budget.arm(64 * 1024, 0);
-        let held = |tx: &Transaction| tx.args_path.allocated_bytes() + tx.args.allocated_bytes();
-        let charged = |tx: &Transaction| 64 * 1024 - tx.computed.rule_budget.remaining();
-        let start = held(&tx);
-        for round in 0..200 {
-            for key in [&upper, &shout, &lower, &shout, &upper, &lower] {
-                let mut outputs = Outputs::default();
-                outputs.add_path_argument(key, "cccc");
-                tx.store_operator_outputs(&mut outputs);
-                // A spelling that is replaced is given back, and one that is allocated is never given back before it
-                // is gone: the budget holds what the maps hold more than they did, to the byte.
-                assert_eq!(
-                    charged(&tx),
-                    held(&tx) - start,
-                    "round {round}, writing {:?}",
-                    key.get(..6)
-                );
-            }
-        }
-        assert!(!tx.rule_evaluation_stopped_by_memory_budget());
+        assert_eq!(tx.args_path.get(&lower), ["aaaa"]);
+        assert_eq!(tx.args.get(&lower), ["aaaa"]);
+        assert_eq!(tx.args_combined_size, lower.len() + 4);
     }
 
     #[test]
     fn a_path_argument_written_after_the_stop_does_not_set_the_argument_limit_flag() {
-        let config = WafConfig {
-            argument_limit: 1,
-            ..WafConfig::default()
-        };
-        let mut tx = Transaction::with_config("rule-budget-path-limit", Arc::new(config));
-        tx.add_path_argument("a", "1");
-        tx.computed.rule_budget.arm(100, 0);
-        // The first write does not fit and stops the evaluation; the second is a new argument at the limit, which
-        // nothing charges and which would set the flag.
-        let mut outputs = Outputs::default();
-        outputs.add_path_argument("a", "y".repeat(10_000));
-        outputs.add_path_argument("b", "1");
-        tx.store_operator_outputs(&mut outputs);
-        assert!(tx.rule_evaluation_stopped_by_memory_budget());
-        assert!(
-            !tx.arguments_limit_reached(),
-            "the flag is not set by a write after the stop"
-        );
-        assert_eq!(tx.get_variable(RuleVariable::ArgsPath, Some("a")).as_deref(), Some("1"));
-
-        // Without a stop the limit is reported as before.
-        let config = WafConfig {
-            argument_limit: 1,
-            ..WafConfig::default()
-        };
-        let mut tx = Transaction::with_config("rule-budget-path-limit-fits", Arc::new(config));
-        tx.add_path_argument("a", "1");
-        tx.computed.rule_budget.arm(1_000_000, 0);
-        let mut outputs = Outputs::default();
-        outputs.add_path_argument("b", "1");
-        tx.store_operator_outputs(&mut outputs);
-        assert!(!tx.rule_evaluation_stopped_by_memory_budget());
-        assert!(tx.arguments_limit_reached());
+        for stopped in [true, false] {
+            let config = WafConfig {
+                argument_limit: 1,
+                ..WafConfig::default()
+            };
+            let mut tx = Transaction::with_config("rule-budget-path-limit", Arc::new(config));
+            tx.add_path_argument("a", "1");
+            tx.computed.rule_budget.arm(1_000, 0);
+            if stopped {
+                assert!(!tx.computed.rule_budget.charge(10_000));
+            }
+            // A new argument at the limit, which nothing charges and which would set the flag.
+            let charged_before = tx.computed.rule_budget.remaining();
+            let mut outputs = Outputs::default();
+            outputs.add_path_argument("b", "1".repeat(10_000));
+            tx.store_operator_outputs(&mut outputs);
+            assert_eq!(tx.computed.rule_budget.remaining(), charged_before);
+            assert_eq!(tx.rule_evaluation_stopped_by_memory_budget(), stopped);
+            assert_eq!(tx.arguments_limit_reached(), !stopped);
+            assert_eq!(tx.get_variable(RuleVariable::ArgsPath, Some("b")), None);
+        }
     }
 
     #[test]
