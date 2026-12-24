@@ -537,6 +537,18 @@ not parity claims; no shared-corpus case IDs exist yet.
   Rust-only: Go Coraza accumulates all parts' headers in
   `MULTIPART_PART_HEADERS` without a whole-body budget.
 
+## Text after an action list
+
+The action list of a `SecRule` ends at its closing quote and only blanks may follow it,
+as in Go Coraza 3.9.0 and not in 3.8.1. Stricter than 3.9.0, this also holds for a
+`SecAction` list in double quotes: after a stray `\` Go loads the `SecAction` and loses
+the rule on the next line. With `SecIgnoreRuleCompilationErrors On`, Go looks for the
+`chain` of a refused `SecRule` only in its last quoted text; here all text from the
+opening quote of the list to the last quote counts, a joined rule included. So the links
+of `"id:1,chain,msg:'a "b" c'"` are dropped with it, where Go loads them as rules of
+their own. One exception: a `SecAction` link with a blank between its double and single quotes
+(`" 'chain'"`) is not seen to continue the chain, so the link after it loads on its own.
+
 ## Multipart text that is not a delimiter
 
 Boundary text that is no delimiter, and text before the first or after the closing

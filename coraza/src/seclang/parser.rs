@@ -1115,7 +1115,9 @@ fn directive_sec_rule(options: &mut DirectiveOptions<'_>) -> Result<(), String> 
 /// `SecAction` "ACTIONS"
 fn directive_sec_action(options: &mut DirectiveOptions<'_>) -> Result<(), String> {
     options.rules.record_compilation();
-    let rule = compile_sec_action_in(&options.opts, options.default_actions, options.action_compile_context);
+    // `opts` has lost its outer quotes, which tell where a quoted list ends
+    let (_, list) = options.raw.split_once(' ').unwrap_or_default();
+    let rule = compile_sec_action_in(list, options.default_actions, options.action_compile_context);
     add_rule(options, rule)
 }
 
@@ -3503,12 +3505,94 @@ UnknownDirective
                 "SecRule ARGS \"@contains x\" \"id:130,phase:1,pass,chain,msg:'open\"",
                 None,
             ),
+            (
+                "SecRule ARGS \"@missing x\" \"id:130,phase:1,pass,chain\"\nSecAction \" 'chain'\"",
+                loads,
+            ),
+            // A link is judged by its whole list, a rule quoted in a message included
+            (
+                "SecRule ARGS \"@missing x\" \"id:130,phase:1,pass,chain\"\n\
+                 SecAction \"t:none,msg:'see \"SecRule ARGS \"@rx b\"\" and,chain,more'\"",
+                loads,
+            ),
+            // Blanks before the list are not part of it, after a starter refused for its
+            // operator or for its list
+            (
+                "SecRule ARGS \"@missing x\" \"id:130,phase:1,pass,chain\"\nSecAction  \"t:none,chain\"",
+                None,
+            ),
+            (
+                "SecRule ARGS \"@rx zz\" \"id:130,phase:1,pass,chain,msg:'a \"b\" c'\"\nSecAction  \"t:none,chain\"",
+                None,
+            ),
+            // Only one pair of quotes around the options is removed, and a list loses one more
+            (
+                "SecRule ARGS \"@missing x\" \"id:130,phase:1,pass,chain\"\nSecAction \"\"\"t:none,chain\"\"\"",
+                loads,
+            ),
+            // Single quotes around the options stay, unlike in Go
+            ("SecRule 'ARGS id:1,phase:1,chain'", loads),
         ] {
             assert_eq!(
                 interruption_after(&ignoring_errors_then_denying_attack(malformed), "/?q=attack"),
                 expected,
                 "the rule after the malformed {malformed:?}"
             );
+        }
+    }
+
+    #[test]
+    fn a_rule_joined_to_an_action_list_is_an_error() {
+        let next = "SecRule ARGS \"@contains attack\" \"id:2,phase:1,deny\"";
+        for first in [
+            "SecRule ARGS \"@streq zz\" \"id:1,phase:1,pass,msg:'x y'\"",
+            "SecAction \"id:1,phase:1,pass,msg:'x y'\"",
+            "SecAction  \"id:1,phase:1,pass,msg:'x y'\"",
+        ] {
+            let error = Parser::new().from_string(&format!("{first} \\\n{next}")).unwrap_err();
+            assert!(error.message.contains("invalid actions"), "{first}: {error}");
+            assert_eq!(
+                interruption_after(&format!("SecRuleEngine On\n{first}\n{next}"), "/?q=attack").map(|(id, _)| id),
+                Some(2),
+                "{first}"
+            );
+        }
+    }
+
+    #[test]
+    fn ignore_errors_finds_the_chain_of_a_rule_with_text_after_its_actions() {
+        for (list, chain) in [
+            // `chain` counts on either side of an inner quote
+            (r#""id:1,phase:1,pass,chain,msg:'a "b" c'""#, true),
+            (r#""id:1,phase:1,pass,msg:'a "b" c',chain""#, true),
+            (r#""id:1,phase:1,pass,msg:'a "b" c'""#, false),
+            // The list of a rule quoted in a message says nothing about the chain
+            (r#""id:1,phase:1,pass,chain,msg:'use "SecRule ARGS "x" "y"'""#, true),
+            (r#""id:1,phase:1,pass,chain,msg:'a "SecAction "nolog"" c'""#, true),
+            (r#""id:1,phase:1,pass,msg:'a "SecAction "id:2,chain,pass"" c'""#, false),
+            (r#""id:1,phase:1,pass,msg:'a "SecRule ARGS "@rx b"" c',chain""#, true),
+            // A joined rule can be the same text, so its list counts as part of the first
+            (
+                r#""id:1,phase:1,pass,chain,msg:'x'" SecRule ARGS "@rx b" "t:none""#,
+                true,
+            ),
+            (r#""id:1,phase:1,pass,msg:'x'" SecRule ARGS "@rx b" "id:2,chain""#, true),
+        ] {
+            for refused in [
+                format!("SecRule ARGS \"@rx zz\" {list}"),
+                format!("SecRule \"ARGS \"@rx zz\" {list}\""),
+            ] {
+                // A link that loads on its own turns the engine off before the last rule
+                let link = "SecRule REQUEST_URI \"@rx /\" \"phase:1,ctl:ruleEngine=Off\"";
+                for (directives, denied) in [(format!("{refused}\n{link}"), chain), (refused, !chain)] {
+                    let mut parser = Parser::new();
+                    parser
+                        .from_string(&ignoring_errors_then_denying_attack(&directives))
+                        .unwrap();
+                    assert!(!parser.skipped().is_empty(), "{directives} is not refused");
+                    assert_eq!(interruption_of(parser, "/?q=attack").is_some(), denied, "{directives}");
+                }
+            }
         }
     }
 
