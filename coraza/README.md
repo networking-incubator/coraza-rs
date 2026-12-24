@@ -268,7 +268,9 @@ nine matches and a URI of at most 1 KiB. Part `K` lists every match with its own
 and JSONLegacy omits `logdata`. Every message of a rule carries this line, so
 with these limits each line has a bounded size and the entry grows linearly with
 the matches of one rule, where Go's entry is quadratic in them and, with a long
-URI, proportional to the URI length times the matches.
+URI, proportional to the URI length times the matches. The message before the
+fields has the escapes of a quoted field (`\"`, `\\`, `\n`, `\x01`), without the
+quotes around it.
 
 ### Engine events
 
