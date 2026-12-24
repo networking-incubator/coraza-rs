@@ -387,11 +387,14 @@ const VARIABLES: &[(RuleVariable, &str)] = &[
 ];
 
 impl RuleVariable {
-    /// Earliest transaction phase in which Go Coraza v3.8.1 can populate this variable.
+    /// Earliest transaction phase in which this variable is ready. It follows Go Coraza's table,
+    /// with differences.
     ///
-    /// `None` represents Go's `PhaseUnknown`; those variables may depend on rule state
-    /// or are only useful for logging. This mapping is used by multiphase inference and
-    /// variable skipping.
+    /// `None` represents Go's `PhaseUnknown`: the variable may depend on rule state, be filled
+    /// in any phase (`ARGS_PATH`, `ENV`, `GEO`), change between phases (`TIME*`,
+    /// `ARGS_COMBINED_SIZE`) or be only useful for logging. Under multiphase evaluation a rule
+    /// without a chain does not read such a variable before its own phase. This mapping is used by
+    /// multiphase inference and variable skipping.
     #[expect(
         clippy::too_many_lines,
         reason = "the exhaustive Go variable phase table stays in one match"
@@ -441,7 +444,6 @@ impl RuleVariable {
             | Self::ResponseArgs
             | Self::ResponseXML => Some(ResponseBody),
             Self::UniqueID
-            | Self::ArgsCombinedSize
             | Self::QueryString
             | Self::RemoteAddr
             | Self::RemoteHost
@@ -459,23 +461,11 @@ impl RuleVariable {
             | Self::RequestHeadersNames
             | Self::ArgsGet
             | Self::ArgsGetNames
-            | Self::ArgsPath
             | Self::RequestCookies
             | Self::RequestHeaders
-            | Self::Geo
             | Self::RequestCookiesNames
-            | Self::Env
             | Self::UrlencodedError
-            | Self::URIParseError
-            | Self::Time
-            | Self::TimeDay
-            | Self::TimeEpoch
-            | Self::TimeHour
-            | Self::TimeMin
-            | Self::TimeMon
-            | Self::TimeSec
-            | Self::TimeWday
-            | Self::TimeYear => Some(RequestHeaders),
+            | Self::URIParseError => Some(RequestHeaders),
             Self::Unknown
             | Self::MatchedVar
             | Self::MatchedVarName
@@ -509,7 +499,20 @@ impl RuleVariable {
             | Self::ResBodyErrorMsg
             | Self::ResBodyProcessorError
             | Self::ResBodyProcessorErrorMsg
-            | Self::ArgumentsLimitReached => None,
+            | Self::ArgumentsLimitReached
+            | Self::ArgsCombinedSize
+            | Self::ArgsPath
+            | Self::Geo
+            | Self::Env
+            | Self::Time
+            | Self::TimeDay
+            | Self::TimeEpoch
+            | Self::TimeHour
+            | Self::TimeMin
+            | Self::TimeMon
+            | Self::TimeSec
+            | Self::TimeWday
+            | Self::TimeYear => None,
         }
     }
 
@@ -549,7 +552,8 @@ impl RuleVariable {
     /// The variables this one compiles to under multiphase evaluation, or `&[]` when it is not split.
     ///
     /// Each family keeps its own: `ARGS` splits into the value maps and `ARGS_NAMES` into the
-    /// names views, so a negation of one never reaches the other.
+    /// names views, so a negation of one never reaches the other. A rule target also keeps a
+    /// part under its own name for the path arguments, and a count is not split.
     ///
     /// # Examples
     ///
@@ -855,7 +859,6 @@ mod tests {
                 Some(RequestHeaders),
                 &[
                     RuleVariable::UniqueID,
-                    RuleVariable::ArgsCombinedSize,
                     RuleVariable::QueryString,
                     RuleVariable::RemoteAddr,
                     RuleVariable::RemoteHost,
@@ -873,23 +876,11 @@ mod tests {
                     RuleVariable::RequestHeadersNames,
                     RuleVariable::ArgsGet,
                     RuleVariable::ArgsGetNames,
-                    RuleVariable::ArgsPath,
                     RuleVariable::RequestCookies,
                     RuleVariable::RequestHeaders,
-                    RuleVariable::Geo,
                     RuleVariable::RequestCookiesNames,
-                    RuleVariable::Env,
                     RuleVariable::UrlencodedError,
                     RuleVariable::URIParseError,
-                    RuleVariable::Time,
-                    RuleVariable::TimeDay,
-                    RuleVariable::TimeEpoch,
-                    RuleVariable::TimeHour,
-                    RuleVariable::TimeMin,
-                    RuleVariable::TimeMon,
-                    RuleVariable::TimeSec,
-                    RuleVariable::TimeWday,
-                    RuleVariable::TimeYear,
                 ],
             ),
             (
@@ -984,6 +975,19 @@ mod tests {
                     RuleVariable::ResBodyProcessorError,
                     RuleVariable::ResBodyProcessorErrorMsg,
                     RuleVariable::ArgumentsLimitReached,
+                    RuleVariable::ArgsCombinedSize,
+                    RuleVariable::ArgsPath,
+                    RuleVariable::Geo,
+                    RuleVariable::Env,
+                    RuleVariable::Time,
+                    RuleVariable::TimeDay,
+                    RuleVariable::TimeEpoch,
+                    RuleVariable::TimeHour,
+                    RuleVariable::TimeMin,
+                    RuleVariable::TimeMon,
+                    RuleVariable::TimeSec,
+                    RuleVariable::TimeWday,
+                    RuleVariable::TimeYear,
                 ],
             ),
         ];

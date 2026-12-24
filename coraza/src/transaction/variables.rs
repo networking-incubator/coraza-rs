@@ -376,19 +376,21 @@ impl Transaction {
 
     /// Select borrowed values and defer copying until a rule can match them.
     pub(crate) fn find_match_refs_for_rule<'a>(&'a self, spec: &'a VariableSpec, id: i32) -> Vec<MatchRef<'a>> {
-        if !self.removed_rule_targets.contains_key(&id) {
-            let collection = self.collection(spec.variable()).map(|collection| match collection {
-                VariableCollection::Single(single) => CollectionView::Single(single),
-                VariableCollection::Map(map) => CollectionView::Map(map),
-                VariableCollection::Names(variable, map) => CollectionView::Names(variable, map),
-            });
-            return spec.get_match_refs(collection, &self.computed.rule_budget);
+        // Most requests have no path arguments: nothing to select for that part of a split `ARGS`.
+        if spec.source() != spec.variable() && self.args_path.is_empty() {
+            return Vec::new();
         }
-        let collection = self.collection(spec.variable()).map(|collection| match collection {
+        let collection = self.collection(spec.source()).map(|collection| match collection {
             VariableCollection::Single(single) => CollectionView::Single(single),
+            VariableCollection::Map(map) if spec.variable() == RuleVariable::ArgsNames => {
+                CollectionView::Names(RuleVariable::ArgsNames, map)
+            },
             VariableCollection::Map(map) => CollectionView::Map(map),
             VariableCollection::Names(variable, map) => CollectionView::Names(variable, map),
         });
+        if !self.removed_rule_targets.contains_key(&id) {
+            return spec.get_match_refs(collection, &self.computed.rule_budget);
+        }
         spec.get_match_refs_filter(
             collection,
             |variable, key| self.is_rule_target_removed(id, variable, key),

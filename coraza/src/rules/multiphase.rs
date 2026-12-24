@@ -26,24 +26,57 @@ use ahash::RandomState;
 
 use crate::{
     collection::MatchData,
-    rules::Rule,
+    rules::{Rule, VariableSpec},
     transaction::{MatchedRule, Transaction},
     types::{RulePhase, RuleVariable},
 };
 
+/// Counts, path arguments, and what was read with the headers until it lost its inferred phase: a
+/// chain still starts there for them, and a rule without a chain reads the latter at most once.
+pub(crate) const fn starts_with_headers(variable: RuleVariable) -> bool {
+    use RuleVariable as V;
+    matches!(
+        variable,
+        V::Args
+            | V::ArgsNames
+            | V::ArgsPath
+            | V::ArgsCombinedSize
+            | V::Env
+            | V::Geo
+            | V::Time
+            | V::TimeDay
+            | V::TimeEpoch
+            | V::TimeHour
+            | V::TimeMin
+            | V::TimeMon
+            | V::TimeSec
+            | V::TimeWday
+            | V::TimeYear
+    )
+}
+
 /// Whether a top-level variable must be skipped during this phase.
-pub(crate) fn multiphase_skip_variable(rule: &Rule, variable: RuleVariable, phase: RulePhase) -> bool {
+pub(crate) fn multiphase_skip_variable(rule: &Rule, variable: &VariableSpec, phase: RulePhase) -> bool {
     let has_chain = rule.metadata().has_chain;
+    let rule_phase = rule.metadata().phase;
     if !has_chain || phase >= rule.chain_min_phase {
-        if let Some(minimum) = variable.min_phase() {
+        if let Some(minimum) = variable.multiphase_phase() {
             if has_chain {
                 if minimum < rule.chain_min_phase && phase != rule.chain_min_phase {
                     return true;
                 }
                 // Chained variables stay eligible in later phases so later links can match.
-            } else if minimum != phase {
+            } else if minimum != phase
+                // A count of the arguments is also taken in the rule's own phase: an earlier one has
+                // only what the headers brought, a later one has path arguments added since.
+                && !(phase == rule_phase && variable.counts_args())
+            {
                 return true;
             }
+        } else if !has_chain && rule_phase != RulePhase::Unknown {
+            // No inferred phase: not read before the rule's own. `TX` and the like are read in each
+            // later phase too; what `starts_with_headers` names is read once, as when it had a phase.
+            return phase < rule_phase || (phase > rule_phase && starts_with_headers(variable.variable()));
         }
     } else if has_chain && phase < rule.chain_min_phase {
         return true;
@@ -276,7 +309,7 @@ mod tests {
     use crate::{
         actions::RuleMetadata,
         collection::MatchData,
-        rules::{Rule, multiphase::is_multiphase_double_evaluation},
+        rules::{Rule, VariableSpec, multiphase::is_multiphase_double_evaluation},
         seclang::Parser,
         transaction::Transaction,
         types::{RulePhase, RuleVariable},
@@ -331,49 +364,49 @@ mod tests {
 
         assert!(multiphase_skip_variable(
             &rule,
-            RuleVariable::RequestURI,
+            &VariableSpec::new(RuleVariable::RequestURI),
             RulePhase::RequestHeaders
         ));
         assert!(!multiphase_skip_variable(
             &rule,
-            RuleVariable::RequestURI,
+            &VariableSpec::new(RuleVariable::RequestURI),
             RulePhase::RequestBody
         ));
         assert!(!multiphase_skip_variable(
             &rule,
-            RuleVariable::RequestBody,
+            &VariableSpec::new(RuleVariable::RequestBody),
             RulePhase::RequestBody
         ));
         assert!(!multiphase_skip_variable(
             &rule,
-            RuleVariable::RequestBody,
+            &VariableSpec::new(RuleVariable::RequestBody),
             RulePhase::ResponseHeaders
         ));
         assert!(multiphase_skip_variable(
             &rule,
-            RuleVariable::TX,
+            &VariableSpec::new(RuleVariable::TX),
             RulePhase::RequestHeaders
         ));
         assert!(!multiphase_skip_variable(
             &rule,
-            RuleVariable::TX,
+            &VariableSpec::new(RuleVariable::TX),
             RulePhase::RequestBody
         ));
 
         rule.metadata_mut().has_chain = false;
         assert!(!multiphase_skip_variable(
             &rule,
-            RuleVariable::RequestURI,
+            &VariableSpec::new(RuleVariable::RequestURI),
             RulePhase::RequestHeaders
         ));
         assert!(multiphase_skip_variable(
             &rule,
-            RuleVariable::RequestURI,
+            &VariableSpec::new(RuleVariable::RequestURI),
             RulePhase::RequestBody
         ));
         assert!(!multiphase_skip_variable(
             &rule,
-            RuleVariable::TX,
+            &VariableSpec::new(RuleVariable::TX),
             RulePhase::RequestBody
         ));
     }
@@ -766,19 +799,264 @@ mod tests {
         parser.config_mut().multiphase_evaluation = true;
         parser
             .from_string(
-                "SecRule REQUEST_URI \"@streq /\" \"id:1,phase:1,pass,setvar:tx.flag=yes\"\n\
-                 SecRule REQUEST_URI|TX:flag \"@streq yes\" \"id:2,phase:2,pass,setvar:tx.count=+1\"\n\
+                "SecRequestBodyAccess On\n\
+                 SecRule ARGS \"@streq yes\" \"id:2,phase:2,pass,setvar:tx.count=+1\"\n\
                  SecRule TX:count \"@eq 2\" \"id:3,phase:2,deny,status:403\"",
             )
             .expect("test rules are valid");
         let waf = parser.into_waf().expect("test WAF compiles");
         let mut tx = waf.new_transaction_with_id("top-level-multiphase-actions");
-        tx.process_uri("/", "GET", "HTTP/1.1");
+        tx.process_uri("/?a=yes", "POST", "HTTP/1.1");
+        tx.add_request_header("content-type", "application/x-www-form-urlencoded");
         tx.process_request_headers();
 
-        let interruption = tx.process_request_body(b"").expect("counter rule interrupts");
+        let interruption = tx.process_request_body(b"b=yes").expect("counter rule interrupts");
         assert_eq!(interruption.rule_id, 3);
         assert_eq!(tx.get_variable(RuleVariable::TX, Some("count")).as_deref(), Some("2"));
+    }
+
+    /// The id of the interrupting rule of one request with a query, a form body, an optional path
+    /// argument `user=attack` added by the integrator before the given phase, and response headers.
+    fn decision(rules: &str, multiphase: bool, uri: &str, body: &str, path_argument_before: u8) -> Option<i32> {
+        let mut parser = Parser::new();
+        parser.config_mut().multiphase_evaluation = multiphase;
+        parser
+            .from_string(&format!("SecRequestBodyAccess On\n{rules}"))
+            .expect("test rules are valid");
+        let waf = parser.into_waf().expect("test WAF compiles");
+        let mut tx = waf.new_transaction_with_id("multiphase-parity");
+        tx.process_uri(uri, "POST", "HTTP/1.1");
+        tx.add_request_header("content-type", "application/x-www-form-urlencoded");
+        if path_argument_before == 1 {
+            tx.add_path_argument("user", "attack");
+        }
+        tx.process_request_headers();
+        if path_argument_before == 2 {
+            tx.add_path_argument("user", "attack");
+        }
+        tx.process_request_body(body.as_bytes());
+        tx.add_response_header("x-path", "/u/attack");
+        tx.process_response_headers(200, "HTTP/1.1");
+        tx.interruption().map(|interruption| interruption.rule_id)
+    }
+
+    const DENY: Option<i32> = Some(1);
+    const PASS: Option<i32> = None;
+    fn rule(targets: &str, operator: &str, phase: u8) -> String {
+        format!("SecRule {targets} \"{operator}\" \"id:1,phase:{phase},deny\"")
+    }
+
+    fn attack(targets: &str, phase: u8) -> String {
+        rule(targets, "@contains attack", phase)
+    }
+
+    fn ctl(target: &str, rules: &str) -> String {
+        format!("SecAction \"id:3,phase:1,pass,ctl:ruleRemoveTargetById=1;{target}\"\n{rules}")
+    }
+
+    fn update(target: &str, rules: &str) -> String {
+        format!("{rules}\nSecRuleUpdateTargetById 1 \"{target}\"")
+    }
+
+    /// Name, rules, URI, body, path argument phase, and the decision with multiphase off and on.
+    type Case<'a> = (&'a str, String, &'a str, &'a str, u8, Option<i32>, Option<i32>);
+
+    fn assert_decisions(cases: &[Case<'_>]) {
+        for (name, rules, uri, body, path_argument_before, off, on) in cases {
+            for (multiphase, expected) in [(false, off), (true, on)] {
+                assert_eq!(
+                    decision(rules, multiphase, uri, body, *path_argument_before),
+                    *expected,
+                    "{name}, multiphase={multiphase}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn multiphase_path_arguments_and_exclusions_decide_as_without_it() {
+        let restpath = |phase: u8| format!("SecRule REQUEST_URI \"@restpath /u/{{user}}\" \"id:2,phase:{phase},pass\"");
+        // Behind a body argument, so that it runs in phase 2 with multiphase on too.
+        let late = "SecRule ARGS_POST:q \"@streq go\" \"id:2,phase:2,pass,chain\"\n\
+                    SecRule REQUEST_URI \"@restpath /u/{user}\"";
+
+        #[rustfmt::skip]
+        let cases = [
+            ("args, path argument", attack("ARGS", 2), "/", "", 1, DENY, DENY),
+            ("args, path argument, phase 1", attack("ARGS", 1), "/", "", 1, DENY, DENY),
+            ("args, path argument, phase 2 host", attack("ARGS", 2), "/", "", 2, DENY, DENY),
+            ("args, path argument, response phase", attack("ARGS", 3), "/", "", 1, DENY, DENY),
+            ("args, restpath in phase 1", format!("{}\n{}", restpath(1), attack("ARGS", 2)), "/u/attack", "", 0, DENY, DENY),
+            ("args, restpath in phase 2", format!("{late}\n{}", attack("ARGS", 2)), "/u/attack", "q=go", 0, DENY, DENY),
+            ("args_path, restpath in phase 2", format!("{late}\n{}", attack("ARGS_PATH:user", 2)), "/u/attack", "q=go", 0, DENY, DENY),
+            ("count of a path argument added after phase 2's read", format!("{}\n{late}", rule("&ARGS:user", "@eq 1", 3)), "/u/attack", "q=go", 0, DENY, DENY),
+            ("count of a path argument added in a response phase", format!("SecRule RESPONSE_HEADERS:x-path \"@restpath /u/{{user}}\" \"id:2,phase:3,pass\"\n{}", rule("&ARGS", "@gt 0", 3)), "/", "", 0, DENY, DENY),
+            ("args_path, phase 2 host", attack("ARGS_PATH", 2), "/", "", 2, DENY, DENY),
+            ("args_names, path name", rule("ARGS_NAMES", "@streq user", 2), "/", "", 1, DENY, DENY),
+            ("regex selector, path", attack("ARGS:/^us/|!ARGS:blocked", 2), "/", "", 1, DENY, DENY),
+            ("regex selector, query", attack("ARGS:/^q/|!ARGS:qx", 2), "/?q=attack", "", 0, DENY, DENY),
+            ("regex selector, body", attack("ARGS:/^q/|!ARGS:qx", 2), "/", "q=attack", 0, DENY, DENY),
+            ("regex selector and negation", attack("ARGS:/^q/|!ARGS:qx", 2), "/?qx=attack&z=attack", "qx=attack&z=attack", 0, PASS, PASS),
+            ("args selector, path argument", attack("ARGS:user", 2), "/", "", 1, DENY, DENY),
+            ("query argument", attack("ARGS", 2), "/?q=attack", "", 0, DENY, DENY),
+            ("body argument", attack("ARGS", 2), "/", "q=attack", 0, DENY, DENY),
+            ("!ARGS:user", attack("ARGS|!ARGS:user", 2), "/", "", 1, PASS, PASS),
+            ("!ARGS_NAMES:user", rule("ARGS_NAMES|!ARGS_NAMES:user", "@streq user", 2), "/", "", 1, PASS, PASS),
+            ("!ARGS_NAMES:user keeps the value", attack("ARGS|!ARGS_NAMES:user", 2), "/", "", 1, DENY, DENY),
+            ("!ARGS_PATH:user leaves ARGS alone", attack("ARGS|!ARGS_PATH:user", 2), "/", "", 1, DENY, DENY),
+            ("!ARGS:user leaves ARGS_PATH alone", attack("ARGS_PATH|ARGS|!ARGS:user", 2), "/", "", 1, DENY, DENY),
+            ("ctl ARGS:user", ctl("ARGS:user", &attack("ARGS", 2)), "/", "", 1, PASS, PASS),
+            ("ctl ARGS_NAMES:user", ctl("ARGS_NAMES:user", &rule("ARGS_NAMES", "@streq user", 2)), "/", "", 1, PASS, PASS),
+            ("ctl ARGS:user leaves ARGS_PATH alone", ctl("ARGS:user", &attack("ARGS|ARGS_PATH", 2)), "/", "", 1, DENY, DENY),
+            ("update target ARGS:user", update("!ARGS:user", &attack("ARGS", 2)), "/", "", 1, PASS, PASS),
+            ("update target ARGS_NAMES:user", update("!ARGS_NAMES:user", &rule("ARGS_NAMES", "@streq user", 2)), "/", "", 1, PASS, PASS),
+        ];
+        assert_decisions(&cases);
+    }
+
+    #[test]
+    fn multiphase_counts_and_late_variables() {
+        const MORE: &str = "d=4&e=5&f=6";
+        // Counts how often the targets of rule 4 match, and denies on a second time.
+        let once = |targets: &str| {
+            format!(
+                "SecAction \"id:5,phase:1,pass,setvar:tx.x=yes\"\n\
+                 SecRule {targets} \"@streq yes\" \"id:4,phase:2,pass,setvar:tx.score=+1\"\n\
+                 {}",
+                rule("TX:score", "@gt 1", 2)
+            )
+        };
+
+        let chain = |starter: &str, link: &str| {
+            format!(
+                "SecAction \"id:4,phase:1,pass,setenv:x=yes\"\n\
+                 SecAction \"id:5,phase:2,pass,setenv:x=no\"\n\
+                 SecRule {starter} \"id:1,phase:2,deny,chain\"\n\
+                 SecRule {link} \"t:none\""
+            )
+        };
+        #[rustfmt::skip]
+        let cases = [
+            ("count over query and body", rule("&ARGS", "@gt 4", 2), "/?a=1&b=2&c=3", MORE, 0, DENY, DENY),
+            ("count of names", rule("&ARGS_NAMES", "@gt 4", 2), "/?a=1&b=2&c=3", MORE, 0, DENY, DENY),
+            ("count of one key", rule("&ARGS:a", "@gt 1", 2), "/?a=1", "a=2", 0, DENY, DENY),
+            ("count with an updated target", update("!ARGS:a", &rule("&ARGS", "@eq 5", 2)), "/?a=1&b=2&c=3", MORE, 0, DENY, DENY),
+            ("count with a ctl removal", ctl("ARGS:a", &rule("&ARGS", "@gt 5", 2)), "/?a=1&b=2&c=3", MORE, 0, PASS, PASS),
+            ("count is not zero with a body argument", rule("&ARGS", "@eq 0", 2), "/", "a=1", 0, PASS, PASS),
+            ("count with a path argument", rule("&ARGS", "@eq 4", 2), "/?a=1&b=2&c=3", "", 1, DENY, DENY),
+            ("count in phase 1", rule("&ARGS", "@eq 3", 1), "/?a=1&b=2&c=3", MORE, 0, DENY, DENY),
+            ("count in phase 1, query only", rule("&ARGS", "@gt 2", 1), "/?a=1&b=2&c=3", "", 0, DENY, DENY),
+            ("count in a response phase", rule("&ARGS", "@gt 5", 3), "/?a=1&b=2&c=3", MORE, 0, DENY, DENY),
+            ("count in a response phase adds in both phases", format!(
+                "SecRule &ARGS \"@gt 0\" \"id:2,phase:3,pass,setvar:tx.score=+1\"\n{}", rule("TX:score", "@gt 1", 3)), "/?a=1", "", 0, PASS, DENY),
+            ("count in a chain link", 
+                "SecAction \"id:5,phase:1,pass,setvar:tx.max=4\"\n\
+                 SecRule &TX:max \"@eq 1\" \"id:1,phase:2,deny,chain\"\n\
+                 SecRule &ARGS \"@gt %{tx.max}\" \"t:none\"".to_owned(), "/?a=1&b=2&c=3", MORE, 0, DENY, DENY),
+            ("chain starter on a path argument", chain("ARGS \"@contains attack\"", "REQUEST_METHOD \"@streq POST\""), "/", "", 1, DENY, DENY),
+            ("chain link on a path argument", chain("REQUEST_METHOD \"@streq POST\"", "ARGS \"@contains attack\""), "/", "", 1, DENY, DENY),
+            // With multiphase on only: a rule also runs after or before its own phase.
+            ("phase 1 count, body arguments", rule("&ARGS", "@gt 2", 1), "/", "a=1&b=2&c=3", 0, PASS, DENY),
+            ("phase 1 count of names, body arguments", rule("&ARGS_NAMES", "@gt 2", 1), "/", "a=1&b=2&c=3", 0, PASS, DENY),
+            ("phase 1 count adds in both phases", format!(
+                "SecRule &ARGS \"@gt 0\" \"id:2,phase:1,pass,setvar:tx.score=+1\"\n{}", rule("TX:score", "@eq 2", 2)), "/?a=1", "", 0, PASS, DENY),
+            ("phase 1 rule, body argument", attack("ARGS", 1), "/", "q=attack", 0, PASS, DENY),
+            ("phase 1 rule, tx set in phase 2", format!(
+                "SecAction \"id:4,phase:2,pass,setvar:tx.f=yes\"\n{}", rule("TX:f|ARGS_POST", "@streq yes", 1)), "/", "", 0, PASS, DENY),
+            ("phase 1 rule, argument limit of the body", format!(
+                "SecArgumentsLimit 1\n{}", rule("ARGUMENTS_LIMIT_REACHED|ARGS_POST:none", "@streq 1", 1)), "/", "a=2&b=3", 0, PASS, DENY),
+            ("phase 1 rule, env set in phase 2", format!(
+                "SecAction \"id:4,phase:2,pass,setenv:x=yes\"\n{}", rule("ENV:x|ARGS_POST", "@streq yes", 1)), "/", "", 0, PASS, PASS),
+            ("chain link read with the headers", chain("REQUEST_METHOD \"@streq POST\"", "ENV:x|ARGS_POST \"@streq yes\""), "/", "", 0, PASS, DENY),
+            ("chain starter count read with the headers", chain("&ARGS \"@eq 1\"", "REQUEST_METHOD \"@streq POST\""), "/?a=1", "b=2", 0, PASS, DENY),
+            ("combined size with a body", rule("ARGS_COMBINED_SIZE", "@gt 256", 2), "/", &format!("a={}", "x".repeat(300)), 0, DENY, DENY),
+            ("env set in phase 2", format!(
+                "SecAction \"id:4,phase:2,pass,setenv:x=yes\"\n{}", rule("ENV:x", "@streq yes", 2)), "/", "", 0, DENY, DENY),
+            ("tx is read once", once("TX:x|ARGS_GET"), "/", "", 0, PASS, PASS),
+            ("env is read once", format!("SecAction \"id:6,phase:1,pass,setenv:x=yes\"\n{}", once("ENV:x|ARGS_GET")), "/", "", 0, PASS, PASS),
+        ];
+        assert_decisions(&cases);
+    }
+
+    #[test]
+    fn multiphase_reads_late_targets_in_their_phase_without_using_a_phase_1_skip() {
+        let targets = [
+            ("&ARGS", "@gt 0"),
+            ("ENV:x", "@streq yes"),
+            ("ARGS_PATH", "@streq attack"),
+            ("ARGS_COMBINED_SIZE", "@gt 0"),
+        ];
+        for (target, operator) in targets {
+            for phase in [1, 2, 3] {
+                let alone = format!(
+                    "SecAction \"id:4,phase:1,pass,setenv:x=yes\"\n{}",
+                    rule(target, operator, phase)
+                );
+                // A phase 2 rule that ran with the headers would use up the `skip` of a phase 1 rule.
+                let skipped = format!(
+                    "SecRule REQUEST_METHOD \"@streq POST\" \"id:2,phase:1,pass,skip:1\"\n\
+                     SecRule {target} \"{operator}\" \"id:5,phase:{phase},pass\"\n\
+                     SecAction \"id:3,phase:1,pass,ctl:ruleEngine=Off\"\n{}",
+                    rule("REQUEST_METHOD", "@streq POST", 1)
+                );
+                for rules in [alone, skipped] {
+                    let skips = rules.contains("skip:1");
+                    // A phase 1 rule is the one that `skip` drops.
+                    let expected = if skips && phase == 1 { PASS } else { DENY };
+                    assert_decisions(&[(target, rules, "/?a=1", "", 1, expected, expected)]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn multiphase_reads_path_arguments_before_the_other_sources() {
+        let added = "SecRule ARGS \"@restpath /u/{id}\" \"id:1,phase:1,pass,setvar:tx.hits=+1\"";
+        let last = "SecRule ARGS \"@rx .\" \"id:1,phase:1,pass,setvar:tx.last=%{MATCHED_VAR}\"";
+        for (rules, variable, multiphase, expected) in [
+            // The path argument a rule adds is not one of its own targets.
+            (added, "hits", false, "1"),
+            (added, "hits", true, "1"),
+            // Without multiphase `ARGS` is in the order of arrival, here the path argument last.
+            (last, "last", false, "path"),
+            (last, "last", true, "/u/%2Fu%2F42"),
+        ] {
+            let mut parser = Parser::new();
+            parser.config_mut().multiphase_evaluation = multiphase;
+            parser.from_string(rules).expect("test rules are valid");
+            let waf = parser.into_waf().expect("test WAF compiles");
+            let mut tx = waf.new_transaction_with_id("multiphase-order");
+            tx.process_uri("/?q=/u/%252Fu%252F42", "GET", "HTTP/1.1");
+            if variable == "last" {
+                tx.add_path_argument("user", "path");
+            }
+            tx.process_request_headers();
+            let value = tx.get_variable(RuleVariable::TX, Some(variable));
+            assert_eq!(value.as_deref(), Some(expected), "{variable}, multiphase={multiphase}");
+        }
+    }
+
+    #[test]
+    fn multiphase_takes_a_logging_count_after_an_interruption() {
+        for multiphase in [false, true] {
+            let mut parser = Parser::new();
+            parser.config_mut().multiphase_evaluation = multiphase;
+            parser
+                .from_string(
+                    "SecRule &ARGS \"@gt 0\" \"id:1,phase:5,pass,log\"\n\
+                     SecRule REQUEST_METHOD \"@streq GET\" \"id:2,phase:1,deny\"",
+                )
+                .expect("test rules are valid");
+            let waf = parser.into_waf().expect("test WAF compiles");
+            let mut tx = waf.new_transaction_with_id("multiphase-logging-count");
+            tx.process_uri("/?a=1", "GET", "HTTP/1.1");
+            tx.process_request_headers();
+            assert!(tx.process_logging().is_ok());
+            assert!(
+                tx.matched_rules().iter().any(|matched| matched.rule.id == 1),
+                "multiphase={multiphase}"
+            );
+        }
     }
 
     #[test]
