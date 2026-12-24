@@ -186,6 +186,13 @@ returns the last failure with its `io::ErrorKind`, and `Waf::activate` returns
 the dial error itself with its kind: a writer that cannot be opened is not a
 configuration error. `Parser::into_waf` is an alias for `Parser::compile`.
 
+Besides what the formats write, an `AuditLog` says what the engine decided:
+`outcome` is `passed`, `would_block` or `blocked`, `decision` names the rule or
+engine stop behind it, with its action, status and phase, and `engine_mode` is
+the rule engine mode of that decision, or the current mode when there is none.
+Rules of the logging phase never change `outcome` or `decision`. No built-in
+format writes these fields yet.
+
 The supported formats are `Native`, `JSON`, `JSONLegacy`, and `OCSF`. The
 supported writers are serial files or standard output/error, concurrent
 files, syslog, and HTTP(S) endpoints. The formatted audit timestamps, the

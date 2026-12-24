@@ -51,8 +51,8 @@ pub use variables::VariableCollection;
 pub use crate::{actions::RuleMetadata, audit_log::MatchedRule};
 use crate::{
     audit_log::{
-        AuditFile, AuditLog, AuditLogCallback, AuditLogger, AuditMessage, AuditMessageData, AuditProducer,
-        AuditRequest, AuditResponse, AuditTransaction, ErrorLog, Failure, mime_type_of,
+        AuditDecision, AuditFile, AuditLog, AuditLogCallback, AuditLogger, AuditMessage, AuditMessageData,
+        AuditOutcome, AuditProducer, AuditRequest, AuditResponse, AuditTransaction, ErrorLog, Failure, mime_type_of,
     },
     body_processors::{
         BodyProcessor as CustomBodyProcessor, BodyProcessorFactory,
@@ -169,6 +169,24 @@ pub struct Interruption {
     pub data: String,
 }
 
+/// What asks for an interruption.
+#[derive(Clone, Copy)]
+enum Cause<'a> {
+    /// A disruptive action, by name.
+    Action(&'a str),
+    /// A `deny` of the engine itself, by its fixed name.
+    Engine(&'static str),
+}
+
+/// What is kept about an [`Interruption`] for the audit entry.
+#[derive(Debug, Clone, Copy, Default)]
+struct Origin {
+    /// The last phase started when it was raised.
+    phase: Option<RulePhase>,
+    /// The engine's name for a stop of its own.
+    reason: Option<&'static str>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 /// Scope selected by an `allow` action.
 enum AllowType {
@@ -262,11 +280,13 @@ pub struct TransactionInner {
     finalization_errors: Vec<Failure>,
     /// A disruptive action applied while the engine is on.
     interruption: Option<Interruption>,
-    /// Whether `interruption` was raised in the logging phase, after the response was released, so it was
-    /// never enforced and the audit log does not report it.
-    interruption_after_release: bool,
+    /// Where `interruption` was raised. In the logging phase it came after the response was released, so it
+    /// was never enforced and the audit log does not report it.
+    interruption_origin: Origin,
     /// The first disruptive action that would apply in detection-only mode.
     would_be_interruption: Option<Interruption>,
+    /// Where `would_be_interruption` was raised.
+    would_be_origin: Origin,
     /// Number of following same-phase rules to skip.
     skip: i32,
     /// Rule IDs excluded for this transaction by `ctl`.
@@ -576,8 +596,9 @@ impl TransactionInner {
             self.finalization_errors = Vec::new();
         }
         self.interruption = None;
-        self.interruption_after_release = false;
+        self.interruption_origin = Origin::default();
         self.would_be_interruption = None;
+        self.would_be_origin = Origin::default();
         self.skip = 0;
         self.removed_rule_ids.clear();
         self.removed_rule_id_ranges.clear();
@@ -1025,8 +1046,9 @@ impl Transaction {
             finalized: false,
             finalization_errors: Vec::new(),
             interruption: None,
-            interruption_after_release: false,
+            interruption_origin: Origin::default(),
             would_be_interruption: None,
+            would_be_origin: Origin::default(),
             skip: 0,
             removed_rule_ids: BTreeSet::new(),
             removed_rule_id_ranges: Vec::new(),
@@ -1372,7 +1394,7 @@ impl Transaction {
         } else if recorded {
             self.engine_events_omitted = self.engine_events_omitted.saturating_add(1);
         }
-        self.interrupt(interruption_rule_id, "deny", status, message);
+        self.interrupt_for(interruption_rule_id, Cause::Engine(state), status, message);
         if retained && let (Some(error_log), Some(event)) = (self.error_log.as_ref(), self.engine_events.last()) {
             error_log.write(event);
         }
@@ -2145,6 +2167,32 @@ impl Transaction {
         } else {
             highest_severity
         };
+        // A logging-phase interruption came after the response was released and was never enforced.
+        let before_logging = |origin: Origin| origin.phase != Some(RulePhase::Logging);
+        let enforced = self
+            .interruption
+            .as_ref()
+            .filter(|_| before_logging(self.interruption_origin));
+        let would_be = self
+            .would_be_interruption
+            .as_ref()
+            .filter(|_| before_logging(self.would_be_origin));
+        // A block wins over a "would block", whichever came first.
+        let decided = match (enforced, would_be) {
+            (Some(stop), _) => Some((
+                AuditOutcome::Blocked,
+                RuleEngineStatus::On,
+                stop,
+                self.interruption_origin,
+            )),
+            (None, Some(stop)) => Some((
+                AuditOutcome::WouldBlock,
+                RuleEngineStatus::DetectionOnly,
+                stop,
+                self.would_be_origin,
+            )),
+            (None, None) => None,
+        };
         let mut transaction = AuditTransaction {
             timestamp: format!(
                 "{:04}/{:02}/{:02} {:02}:{:02}:{:02}",
@@ -2175,13 +2223,8 @@ impl Transaction {
                 ..AuditRequest::default()
             },
             highest_severity,
-            // A logging-phase interruption came after the response was released and was never enforced.
-            is_interrupted: self.interruption.is_some() && !self.interruption_after_release,
-            interruption_rule_id: self
-                .interruption
-                .as_ref()
-                .filter(|_| !self.interruption_after_release)
-                .map(|interruption| interruption.rule_id),
+            is_interrupted: enforced.is_some(),
+            interruption_rule_id: enforced.map(|interruption| interruption.rule_id),
             ..AuditTransaction::default()
         };
 
@@ -2308,6 +2351,15 @@ impl Transaction {
             parts: self.audit_log_parts.clone(),
             transaction,
             messages,
+            engine_mode: decided.map_or(self.rule_engine, |(_, mode, ..)| mode),
+            outcome: decided.map_or_else(AuditOutcome::default, |(outcome, ..)| outcome),
+            decision: decided.map(|(_, _, stop, origin)| AuditDecision {
+                rule_id: stop.rule_id,
+                action: stop.action.clone(),
+                status: stop.status,
+                phase: origin.phase,
+                reason: origin.reason,
+            }),
         }
     }
 
@@ -2381,6 +2433,15 @@ impl Transaction {
     ///
     /// Custom actions can use this to signal their disruptive effect.
     pub fn interrupt(&mut self, rule_id: i32, action: &str, status: i32, data: &str) {
+        self.interrupt_for(rule_id, Cause::Action(action), status, data);
+    }
+
+    /// [`Transaction::interrupt`], for an action or for a stop of the engine itself.
+    fn interrupt_for(&mut self, rule_id: i32, cause: Cause<'_>, status: i32, data: &str) {
+        let (action, reason) = match cause {
+            Cause::Action(action) => (action, None),
+            Cause::Engine(state) => ("deny", Some(state)),
+        };
         self.debug_log(DebugLevel::Warn, "Transaction interruption requested", || {
             [DebugField::RuleId(rule_id), DebugField::Text(action)]
         });
@@ -2394,6 +2455,10 @@ impl Transaction {
             status: u16::try_from(status).unwrap_or(0),
             data: data.to_owned(),
         };
+        let origin = Origin {
+            phase: self.last_phase,
+            reason,
+        };
         match self.rule_engine {
             // The first interruption is the one enforced, and a later one must not make the audit entry
             // name a rule that was not enforced (Go Coraza overwrites it here). A first interruption in the
@@ -2401,12 +2466,15 @@ impl Transaction {
             // audit log does not report it as enforced.
             RuleEngineStatus::On => {
                 if self.interruption.is_none() {
-                    self.interruption_after_release = self.last_phase == Some(RulePhase::Logging);
+                    self.interruption_origin = origin;
                     self.interruption = Some(interruption());
                 }
             },
             RuleEngineStatus::DetectionOnly => {
-                self.would_be_interruption.get_or_insert_with(interruption);
+                if self.would_be_interruption.is_none() {
+                    self.would_be_origin = origin;
+                    self.would_be_interruption = Some(interruption());
+                }
             },
             RuleEngineStatus::Off => {},
         }
@@ -3089,7 +3157,12 @@ mod tests {
         out.insert("@resp_copy", format!("{:?}", tx.response_body_copy()));
         out.insert("@req_stats", format!("{:?}", tx.request_body_stats()));
         out.insert("@resp_stats", format!("{:?}", tx.response_body_stats()));
-        out.insert("@audit_parts", format!("{:?}", tx.audit_log().parts));
+        let entry = tx.audit_log();
+        out.insert("@audit_parts", format!("{:?}", entry.parts));
+        out.insert(
+            "@audit_decision",
+            format!("{:?}", (entry.engine_mode, entry.outcome, entry.decision)),
+        );
         out
     }
 
@@ -6756,6 +6829,186 @@ v\r\n\
                 .iter()
                 .any(|matched| matched.rule_id() == 802 && !matched.disruptive)
         );
+    }
+
+    /// A decision's rule, action, status, phase and reason.
+    type Stop = Option<(i32, &'static str, u16, Option<RulePhase>, Option<&'static str>)>;
+
+    /// `engine_mode`, `outcome` and `decision`.
+    type Decided = (RuleEngineStatus, crate::AuditOutcome, Stop);
+
+    /// The connector calls of a case, before the logging phase.
+    type Host = fn(&mut Transaction);
+
+    fn request_headers(tx: &mut Transaction) {
+        tx.process_request_headers();
+    }
+
+    const DENY: &str = r#"SecRule ARGS "@contains attack" "id:1,phase:1,deny""#;
+    const DENIED: Stop = Some((1, "deny", 403, Some(RulePhase::RequestHeaders), None));
+
+    fn decision_config(rule_engine: RuleEngineStatus) -> WafConfig {
+        WafConfig {
+            rule_engine,
+            audit_engine: AuditEngineStatus::On,
+            request_body_access: true,
+            request_body_limit: 4,
+            request_body_limit_action: BodyLimitAction::Reject,
+            ..WafConfig::default()
+        }
+    }
+
+    fn check_decision(name: &str, config: WafConfig, rules: &str, host: Host, expected: Decided) {
+        let mut parser = crate::seclang::Parser::new();
+        *parser.config_mut() = config;
+        parser.from_string(rules).unwrap();
+        let waf = parser.into_waf().unwrap();
+        let mut tx = waf.new_transaction_with_id("decision");
+        tx.add_get_argument("q", "attack");
+        host(&mut tx);
+        tx.process_logging().unwrap();
+        let entry = tx.audit_log();
+        let decision = entry.decision.as_ref().map(|decision| {
+            (
+                decision.rule_id,
+                decision.action.as_str(),
+                decision.status,
+                decision.phase,
+                decision.reason,
+            )
+        });
+        assert_eq!((entry.engine_mode, entry.outcome, decision), expected, "{name}");
+    }
+
+    #[test]
+    fn the_audit_entry_says_what_the_rules_decided() {
+        use RuleEngineStatus::{DetectionOnly, Off, On};
+        use RulePhase::RequestHeaders;
+
+        use crate::AuditOutcome::{Blocked, Passed, WouldBlock};
+
+        assert_eq!(
+            [Passed, WouldBlock, Blocked].map(|outcome| outcome.to_string()),
+            ["passed", "would_block", "blocked"]
+        );
+
+        // A would-block does not stop the phase, so later rules can turn the engine on and block.
+        let then_on = &format!(
+            "{DENY}\nSecAction \"id:3,phase:1,pass,ctl:ruleEngine=On\"\n\
+             SecRule ARGS \"@contains attack\" \"id:2,phase:1,deny,status:500\""
+        );
+        // A block stops the phase, so the later would-block comes from the host.
+        let then_detect: Host = |tx| {
+            tx.process_request_headers();
+            tx.apply_ctl("ruleEngine=DetectionOnly");
+            tx.interrupt(2, "drop", 500, "");
+        };
+        let late = r#"SecRule ARGS "@contains attack" "id:5,phase:5,deny,status:500""#;
+        let both = &format!("{DENY}\n{late}");
+        let quiet = r#"SecRule ARGS "@contains attack" "id:1,phase:1,deny,nolog,noauditlog""#;
+        let redirect = r#"SecRule ARGS "@contains attack" "id:1,phase:1,redirect:/x""#;
+        let drop_rule = r#"SecRule ARGS "@contains attack" "id:1,phase:1,drop""#;
+        let headers = request_headers;
+        let stop = |action, status| Some((1, action, status, Some(RequestHeaders), None));
+        let second = Some((2, "deny", 500, Some(RequestHeaders), None));
+
+        let cases: [(&str, RuleEngineStatus, &str, Host, Decided); 14] = [
+            ("no match", On, "", headers, (On, Passed, None)),
+            ("deny", On, DENY, headers, (On, Blocked, DENIED)),
+            (
+                "deny, detection",
+                DetectionOnly,
+                DENY,
+                headers,
+                (DetectionOnly, WouldBlock, DENIED),
+            ),
+            ("engine off", Off, DENY, headers, (Off, Passed, None)),
+            ("redirect", On, redirect, headers, (On, Blocked, stop("redirect", 302))),
+            ("drop", On, drop_rule, headers, (On, Blocked, stop("drop", 403))),
+            ("noauditlog", On, quiet, headers, (On, Blocked, DENIED)),
+            (
+                "block after would-block",
+                DetectionOnly,
+                then_on,
+                headers,
+                (On, Blocked, second),
+            ),
+            ("would-block after block", On, DENY, then_detect, (On, Blocked, DENIED)),
+            ("phase 5", On, late, headers, (On, Passed, None)),
+            (
+                "phase 5, detection",
+                DetectionOnly,
+                late,
+                headers,
+                (DetectionOnly, Passed, None),
+            ),
+            ("phase 5 after block", On, both, headers, (On, Blocked, DENIED)),
+            (
+                "phase 5 after would-block",
+                DetectionOnly,
+                both,
+                headers,
+                (DetectionOnly, WouldBlock, DENIED),
+            ),
+            ("rules never ran", On, DENY, |_| {}, (On, Passed, None)),
+        ];
+        for (name, engine, rules, host, expected) in cases {
+            check_decision(name, decision_config(engine), rules, host, expected);
+        }
+    }
+
+    #[test]
+    fn the_audit_entry_says_when_and_why_the_engine_stopped() {
+        use RuleEngineStatus::{DetectionOnly, On};
+        use RulePhase::{RequestBody, RequestHeaders};
+
+        use crate::AuditOutcome::{Blocked, WouldBlock};
+
+        let body: Host = |tx| {
+            tx.process_request_headers();
+            tx.process_request_body(b"too long");
+        };
+        let inside_a_rule: Host = |tx| {
+            tx.process_request_headers();
+            tx.engine_stop(7, "OperatorNotInspected", 500, "");
+        };
+        let before_phases: Host = |tx| tx.interrupt(0, "deny", 403, "");
+        let over = Some((0, "deny", 413, Some(RequestBody), Some("RequestBodyLimit")));
+        let refused = Some((7, "deny", 500, Some(RequestHeaders), Some("OperatorNotInspected")));
+        let early = Some((0, "deny", 403, None, None));
+
+        let cases: [(&str, RuleEngineStatus, Host, Decided); 4] = [
+            ("body limit", On, body, (On, Blocked, over)),
+            (
+                "body limit, detection",
+                DetectionOnly,
+                body,
+                (DetectionOnly, WouldBlock, over),
+            ),
+            (
+                "engine stop that names a rule",
+                On,
+                inside_a_rule,
+                (On, Blocked, refused),
+            ),
+            (
+                "host interrupt before any phase",
+                On,
+                before_phases,
+                (On, Blocked, early),
+            ),
+        ];
+        for (name, engine, host, expected) in cases {
+            check_decision(name, decision_config(engine), "", host, expected);
+        }
+
+        // The rule is written for phase 2 and runs in phase 1.
+        let multiphase = WafConfig {
+            multiphase_evaluation: true,
+            ..decision_config(On)
+        };
+        let rule = r#"SecRule ARGS_GET "@contains attack" "id:1,phase:2,deny""#;
+        check_decision("multiphase", multiphase, rule, request_headers, (On, Blocked, DENIED));
     }
 
     #[test]
