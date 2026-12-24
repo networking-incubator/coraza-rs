@@ -62,12 +62,12 @@ impl ParsedAction {
 /// Parse the comma-separated actions of a `SecRule`, in order, as name/value pairs.
 ///
 /// Whether each name is a known action is checked when the rule is compiled. Text after the closing quote of a value,
-/// where a comma may be missing, adds one warning to `warnings`.
+/// or the name of a known action after a blank in an unquoted one, adds one warning to `warnings`: a comma may be
+/// missing.
 ///
 /// # Errors
 ///
-/// If a quote never closes, or closes with text after it in a value where an action name follows a comma, so that it
-/// may be the quote that opens a later value: the actions in between would be lost in the value.
+/// If a quote never closes, or may hide a later action: see [`ActionList::unclosed`].
 pub(crate) fn parse_actions(
     input: &str,
     context: ActionCompileContext<'_>,
@@ -79,13 +79,14 @@ pub(crate) fn parse_actions(
     let list = ActionList::split(input, context);
     if let Some(action) = list.unclosed.and_then(|index| list.actions.get(index)) {
         return Err(CompileError::new(format!(
-            "unclosed or misplaced quote in the value of action '{}'",
+            "unclosed or misplaced quote in the value of action '{}', or a missing comma after it",
             action.key
         )));
     }
-    if list.text_after_quote {
+    if let Some(action) = list.comma_missing.and_then(|index| list.actions.get(index)) {
         warnings.push(format!(
-            "text after the closing quote of an action value, a comma may be missing: {input}"
+            "a comma may be missing in or after the value of action '{}': {input}",
+            action.key
         ));
     }
     Ok(list.actions)
@@ -105,10 +106,13 @@ pub(super) fn declares_chain(input: &str, context: ActionCompileContext<'_>) -> 
 struct ActionList {
     /// The actions, in order
     actions: Vec<ParsedAction>,
-    /// Index of the first action whose value misses its closing quote
+    /// Index of the first action whose quoted value never closes, or has text after its closing quote and may hide a
+    /// later action: that text holds an action name and is not split off, or in the value one is the first word after
+    /// a comma, or the last word before a final colon unless a blank and an action that is split off follow the quote
     unclosed: Option<usize>,
-    /// The closing quote of a value is followed by something other than a comma or blanks
-    text_after_quote: bool,
+    /// Index of the first action whose value has text after its closing quote or, unquoted, holds an action name after
+    /// a blank
+    comma_missing: Option<usize>,
 }
 
 impl ActionList {
@@ -137,7 +141,12 @@ impl ActionList {
     /// Length of the value that `text` starts with, noting what is wrong with it.
     fn value_len(&mut self, text: &str, context: ActionCompileContext<'_>) -> usize {
         let Some(quoted) = text.trim_start().strip_prefix('\'') else {
-            return text.find(',').unwrap_or(text.len());
+            let value = text.split(',').next().unwrap_or_default();
+            let after_blank = value.trim_start().split_once(char::is_whitespace);
+            if after_blank.is_some_and(|(_, words)| names_action(words, context)) {
+                self.comma_missing.get_or_insert(self.actions.len());
+            }
+            return value.len();
         };
         let mut escaped = false;
         let Some((content, after)) = quoted.split_once(|c| {
@@ -153,22 +162,43 @@ impl ActionList {
             let name = text.split([',', ':']).next().unwrap_or_default().trim();
             !name.is_empty() && context.is_action(name)
         };
+        // What follows the closing quote is part of the value, unless it is an action of its own
+        let tail = if starts_with_action(after) {
+            ""
+        } else {
+            after.split(',').next().unwrap_or_default()
+        };
         if !matches!(after.trim_start().chars().next(), None | Some(',')) {
-            self.text_after_quote = true;
+            self.comma_missing.get_or_insert(self.actions.len());
             // `msg:'C:\',deny,tag:'x'`: the closing quote is the one that opens the value of `tag`.
             // Only the first word counts: `deny` is lost in `msg:'C:\',deny tag:'x'` too.
             let first_word = |part: &str| starts_with_action(part.split_whitespace().next().unwrap_or_default());
-            if content.split(',').skip(1).any(first_word) {
+            // The quote opens a value in `msg:'C:\' deny tag:'x'` too, but no comma shows it. In `msg:'Bad id:' deny`
+            // it does not: a blank and an action follow.
+            let last_word = content
+                .split_whitespace()
+                .rfind(|word| *word != ":")
+                .unwrap_or_default();
+            let opens_value = content.trim_end().ends_with(':')
+                && names_action(last_word, context)
+                && !(tail.is_empty() && after.starts_with(char::is_whitespace));
+            if opens_value || names_action(tail, context) || content.split(',').skip(1).any(first_word) {
                 self.unclosed.get_or_insert(self.actions.len());
             }
         }
-        let quoted_len = text.len() - after.len();
-        if starts_with_action(after) {
-            quoted_len
-        } else {
-            quoted_len + after.find(',').unwrap_or(after.len())
-        }
+        text.len() - after.len() + tail.len()
     }
+}
+
+/// Whether `text` holds the name of a known action as a word of its own. A `_`, `-` or `.` inside a word does not end
+/// it: `log-in` and `%{rule.id}` name no action.
+fn names_action(text: &str, context: ActionCompileContext<'_>) -> bool {
+    text.split_inclusive(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '-' | '.'))
+        .any(|word| {
+            let name = word.trim_matches(|c: char| !c.is_alphanumeric());
+            // The `t` of `don't` is no action
+            !name.is_empty() && context.is_action(name) && (!name.eq_ignore_ascii_case("t") || word.ends_with(':'))
+        })
 }
 
 /// Length of the key `list` starts with: up to a comma, or a colon with no backslash before it, at byte `from` or
@@ -225,6 +255,15 @@ mod tests {
                     "tag:'x:y,z',setvar:tx.a=b:c",
                     &[("tag", "x:y,z"), ("setvar", "tx.a=b:c")],
                 ),
+                // Unquoted text without the name of an action after a blank
+                ("msg: log ,deny", &[("msg", "log"), ("deny", "")]),
+                ("tag:block list,deny", &[("tag", "block list"), ("deny", "")]),
+                ("tag:a log-in,deny", &[("tag", "a log-in"), ("deny", "")]),
+                ("msg:I don't know,deny", &[("msg", "I don't know"), ("deny", "")]),
+                (
+                    "logdata:rule %{rule.id},deny",
+                    &[("logdata", "rule %{rule.id}"), ("deny", "")],
+                ),
                 // As in Go Coraza, the first character never separates, nor does an escaped colon in a key
                 (",deny", &[(",deny", "")]),
                 ("a\\:b,deny", &[("a\\:b", ""), ("deny", "")]),
@@ -254,9 +293,25 @@ mod tests {
     }
 
     #[test]
-    fn text_after_a_closing_quote_warns() {
+    fn a_comma_that_may_be_missing_warns() {
         assert_actions(
             &[
+                ("tag:foo deny", &[("tag", "foo deny")]),
+                ("rev:2 Deny", &[("rev", "2 Deny")]),
+                ("logdata:%{MATCHED_VAR} deny", &[("logdata", "%{MATCHED_VAR} deny")]),
+                (
+                    "setvar:tx.a=1  status:403,log",
+                    &[("setvar", "tx.a=1  status:403"), ("log", "")],
+                ),
+                ("tag:foo t:none", &[("tag", "foo t:none")]),
+                ("tag:foo ;deny", &[("tag", "foo ;deny")]),
+                ("msg:Please log in,deny", &[("msg", "Please log in"), ("deny", "")]),
+                ("msg:'don't panic',deny", &[("msg", "don't panic"), ("deny", "")]),
+                ("msg:'Bad id:' deny", &[("msg", "Bad id:"), ("deny", "")]),
+                (
+                    "msg:'Bad id :' tag:'x',deny",
+                    &[("msg", "Bad id :"), ("tag", "x"), ("deny", "")],
+                ),
                 ("msg:'it's bad',deny", &[("msg", "it's bad"), ("deny", "")]),
                 ("msg:'no, it's bad',deny", &[("msg", "no, it's bad"), ("deny", "")]),
                 ("msg:'a' deny", &[("msg", "a"), ("deny", "")]),
@@ -270,10 +325,18 @@ mod tests {
             ],
             true,
         );
+
+        // Once, for the first of two values
+        let mut warnings = Vec::new();
+        parse_actions("msg:'a' tag:b deny", ActionCompileContext::default(), &mut warnings).unwrap();
+        assert_eq!(
+            warnings,
+            ["a comma may be missing in or after the value of action 'msg': msg:'a' tag:b deny"]
+        );
     }
 
     #[test]
-    fn an_unclosed_quote_is_an_error_naming_its_action() {
+    fn a_quoted_value_that_may_hide_an_action_is_an_error_naming_its_action() {
         for (input, action) in [
             ("deny,msg:'open", "msg"),
             ("id:1,msg:'a,b,deny", "msg"),
@@ -287,11 +350,26 @@ mod tests {
             ("msg:'C:\\',deny,logdata:'tag: x'", "msg"),
             ("msg:'C:\\',deny tag:'x'", "msg"),
             ("msg:'a b,status:403,deny,tag:O'Reilly", "msg"),
+            ("msg:'C:\\' deny tag:'x'", "msg"),
+            ("msg:'C:\\' deny tag: ' x',log", "msg"),
+            ("msg:'C:\\' deny tag :'x'", "msg"),
+            ("msg:'C:\\' deny tag : 'x'", "msg"),
+            // The hidden value starts with the name of an action
+            ("msg:'C:\\' deny msg:'tag:foo'", "msg"),
+            ("msg:'C:\\' deny tag:'log,tag:hi'", "msg"),
+            // After the closing quote, but not split off
+            ("msg:'a' log deny", "msg"),
+            ("msg:'a';deny", "msg"),
+            ("msg:'a'.Deny,log", "msg"),
+            ("msg:'a' x deny:1", "msg"),
+            ("msg:'a' x t:none,deny", "msg"),
+            ("msg:'don't allow' deny", "msg"),
+            ("msg:'a' tag:'b' log deny", "tag"),
         ] {
             let error = parse_actions(input, ActionCompileContext::default(), &mut Vec::new()).unwrap_err();
             assert_eq!(
                 error.message,
-                format!("unclosed or misplaced quote in the value of action '{action}'"),
+                format!("unclosed or misplaced quote in the value of action '{action}', or a missing comma after it"),
                 "{input}"
             );
         }

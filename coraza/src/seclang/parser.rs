@@ -584,9 +584,9 @@ impl Parser {
     ///
     /// A warning says a directive loaded but has no effect: `initcol` and `expirevar`
     /// (persistent collections are unsupported), or `block` with no applicable
-    /// `SecDefaultAction`; that text follows the closing quote of an action value,
-    /// where a comma may be missing; or that the argument of `@streq`, `@within`, `@contains`,
-    /// `@strmatch`, `@beginsWith` or `@endsWith` ends in a blank, which is compared too.
+    /// `SecDefaultAction`; that a comma may be missing in or after an action value; or that
+    /// the argument of `@streq`, `@within`, `@contains`, `@strmatch`, `@beginsWith` or
+    /// `@endsWith` ends in a blank, which is compared too.
     pub fn warnings(&self) -> &[String] {
         &self.warnings
     }
@@ -3258,6 +3258,7 @@ UnknownDirective
             ("setvar:tx.d=O'Reilly,", 0),
             ("setvar:'tx.d=it's',", 1),
             ("setvar:'tx.d=a' ", 1),
+            ("setvar:tx.d=a status:401,", 1),
         ] {
             for directives in [
                 format!("SecRule ARGS \"@contains attack\" \"id:1,phase:1,{value}deny\""),
@@ -3276,12 +3277,16 @@ UnknownDirective
     }
 
     #[test]
-    fn a_quote_left_open_is_a_load_error_in_every_action_list() {
+    fn a_quoted_value_that_may_hide_an_action_is_a_load_error_in_every_action_list() {
         for directive in [
             "SecRule ARGS \"@contains x\" \"id:2,phase:1,deny,msg:'open\"",
             "SecAction \"id:2,phase:1,setvar:'tx.a=1' deny,msg:'open\"",
             "SecDefaultAction \"phase:1,deny,setvar:'tx.a=1\"",
             "SecRuleUpdateActionById 1 \"deny,msg:'open\"",
+            "SecRule ARGS \"@contains x\" \"id:2,phase:1,msg:'a' log deny\"",
+            "SecAction \"id:2,phase:1,msg:'a';deny\"",
+            "SecDefaultAction \"phase:1,setvar:'tx.a=1' log deny\"",
+            "SecRuleUpdateActionById 1 \"msg:'C:\\' deny tag:'x'\"",
         ] {
             let mut parser = Parser::new();
             parser.from_string("SecAction \"id:1,phase:1,pass\"").unwrap();
