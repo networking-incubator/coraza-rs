@@ -25,7 +25,9 @@ differs, and nothing more: `ARGS_POST`, `FILES_SIZES` and the uploads hold every
 together; `MULTIPART_PART_HEADERS` are `raw`'s with the header named again;
 `FILES_COMBINED_SIZE` is `raw`'s; the other collections, the error and the strict
 error are Go's, the strict error also where `raw` has it (a repeated encoding header)
-or a part header line is folded (`FOLDED` in the test).
+or a part header line is folded (`FOLDED` in the test). A file named only by `filename*`
+is a field too, with the strict error (`FIELD_TOO`; "Ambiguous multipart
+Content-Disposition" in the ledger).
 Where `go.stopped`, this engine publishes more than Go (a part as far as it was decoded,
 and the parts after it), and the replay asks for Go's rows and `raw`'s only.
 

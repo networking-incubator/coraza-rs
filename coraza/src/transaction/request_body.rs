@@ -431,6 +431,11 @@ impl Transaction {
                 .checked_add(counted)
                 .ok_or_else(|| "multipart size overflow".to_owned())?;
 
+            // Before the file, as a file that is not written ends the turn of its part.
+            if part.is_field() {
+                self.publish_multipart_field(&part, &mut repeated_fields);
+            }
+
             // Go promotes `altFilename` when the primary filename is empty and treats a
             // part with no non-empty filename as a field, which is what an empty file
             // input sends (`internal/bodyprocessors/multipart.go:106-115`, v3.8.1).
@@ -467,12 +472,6 @@ impl Transaction {
                     self.files_tmp_names.add("", path.to_string_lossy().as_bytes());
                     self.uploaded_paths.push(path);
                 }
-            } else if self.within_argument_limit(self.args_post.value_count().saturating_sub(repeated_fields)) {
-                self.insert_post_argument(&part.name, first);
-                if let Some(second) = second {
-                    self.insert_post_argument(&part.name, second);
-                    repeated_fields = repeated_fields.saturating_add(1);
-                }
             }
         }
 
@@ -481,6 +480,19 @@ impl Transaction {
             Some(failure) => Err(failure.message),
             None if self.request_body_stopped_by_memory_budget() => Err(MULTIPART_MEMORY_BUDGET_ERROR.to_owned()),
             None => Ok(()),
+        }
+    }
+
+    /// Publishes the values of `part` as one argument, unless `SecArgumentsLimit` is reached. A second value adds to
+    /// `repeated_fields`, which the limit does not count.
+    fn publish_multipart_field(&mut self, part: &multipart::Part<'_>, repeated_fields: &mut usize) {
+        if self.within_argument_limit(self.args_post.value_count().saturating_sub(*repeated_fields)) {
+            let (first, second) = published_values(part);
+            self.insert_post_argument(&part.name, first);
+            if let Some(second) = second {
+                self.insert_post_argument(&part.name, second);
+                *repeated_fields = repeated_fields.saturating_add(1);
+            }
         }
     }
 
@@ -584,13 +596,14 @@ impl Transaction {
                     [encoding.language.len()],
                 ));
         }
+        // The test the field is published under: one past the argument limit is dropped, and costs nothing.
+        if part.is_field() && self.args_post.value_count().saturating_sub(repeated_fields) < self.config.argument_limit
+        {
+            let lens = [first.len(), second.map_or(0, <[u8]>::len)];
+            let lens = lens.get(..1 + usize::from(second.is_some())).unwrap_or_default();
+            cost = cost.plus(self.post_argument_growth(name, lens));
+        }
         let Some(file) = filename.or(alt_filename) else {
-            // The test the field is published under: one past the argument limit is dropped, and costs nothing.
-            if self.args_post.value_count().saturating_sub(repeated_fields) < self.config.argument_limit {
-                let lens = [first.len(), second.map_or(0, <[u8]>::len)];
-                let lens = lens.get(..1 + usize::from(second.is_some())).unwrap_or_default();
-                cost = cost.plus(self.post_argument_growth(name, lens));
-            }
             return cost;
         };
         let filenames = filename.into_iter().chain(alt_filename).map(<[u8]>::len);
@@ -3276,7 +3289,7 @@ file content\n\
     }
 
     #[test]
-    fn an_empty_filename_is_a_field_and_a_non_empty_filename_star_promotes_the_part() {
+    fn an_empty_filename_is_a_field_and_a_non_empty_filename_star_makes_the_part_a_file_too() {
         // What a browser sends for an empty file input: Go promotes `altFilename`, and a
         // part whose effective filename is still empty is a field
         // (`internal/bodyprocessors/multipart.go:106-115`, v3.8.1).
@@ -3294,14 +3307,15 @@ DATA\r\n\
         assert_eq!(tx.reqbody_error.get(), "0");
         assert_eq!(tx.multipart_strict_error.get(), "0");
 
-        // A non-empty `filename*` is the effective filename, so the part is a file.
+        // A non-empty `filename*` is the effective filename, so the part is a file, and still a field to PHP.
         let body = b"--b\r\n\
 Content-Disposition: form-data; name=\"f\"; filename=\"\"; filename*=utf-8''shell.php\r\n\
 \r\n\
 DATA\r\n\
 --b--\r\n";
         let tx = process(body);
-        assert_eq!(tx.args_post.value_count(), 0);
+        assert_eq!(tx.args_post.first(b"f"), Some(&b"DATA"[..]));
+        assert_eq!(tx.multipart_strict_error.get(), "1");
         assert_eq!(tx.files.first(""), Some(&b"shell.php"[..]));
         assert_eq!(tx.files_names.first(""), Some(&b"f"[..]));
         assert_eq!(tx.multipart_filename.first(b"f"), Some(&b"shell.php"[..]));
@@ -3319,6 +3333,83 @@ DATA\r\n\
         assert_eq!(tx.files.value_count(), 0);
         assert_eq!(tx.multipart_filename.value_count(), 0);
         assert_eq!(tx.multipart_filename_charset.first(b"f"), Some(&b"utf-8"[..]));
+    }
+
+    #[test]
+    fn a_file_that_other_parsers_read_as_a_field_is_published_as_both() {
+        let both = [
+            ("filename*=utf-8''x.txt", &["x.txt"][..]),
+            ("filename*=iso-8859-1''x.txt", &["x.txt"]),
+            ("filename*=''x.txt", &["x.txt"]),
+            ("filename*=utf-8''x.txt; filename=\"\"", &["x.txt"]),
+            ("filename=\"a.txt\"; filename*=utf-8''", &["a.txt"]),
+            ("filename=\"a.txt\"; filename*=iso-8859-1''", &["a.txt"]),
+            ("filename=\"a.txt\"; filename*=\"\"", &["a.txt"]),
+            (
+                "filename=\"a.txt\"; filename*=utf-16''%FF%FE",
+                &["\u{fffd}\u{fffd}", "a.txt"],
+            ),
+            ("filename*0=x.txt", &["x.txt"]),
+            ("filename=\"a.txt\"; filename*0=\"\"", &["a.txt"]),
+            ("filename=\"a.txt\"; filename*1=\"\"", &["a.txt"]),
+        ];
+        let file_only = [
+            ("filename=\"a.txt\"", &["a.txt"][..]),
+            ("filename=\"a.txt\"; filename*=UTF-8''x.txt", &["x.txt", "a.txt"]),
+            ("filename*=iso-8859-1'en'x.txt; filename=\"a.txt\"", &["x.txt", "a.txt"]),
+        ];
+        let rows = both.map(|row| (row, "1")).into_iter();
+        for ((params, names), flag) in rows.chain(file_only.map(|row| (row, "0"))) {
+            let part = |data| format!("--b\r\nContent-Disposition: form-data; name=\"q\"; {params}\r\n\r\n{data}\r\n");
+            let body = format!("{}{}{CLOSE}", part("one"), part("two"));
+            // Whole, then cut inside the last value; a file past the limit is not written, which must not end its turn.
+            for (cut, files) in [(0, 20), (CLOSE.len() + 3, 20), (0, 0)] {
+                let limit = body.len() - cut;
+                let tx = process_with_rules(
+                    body.as_bytes(),
+                    &format!(
+                        "SecRequestBodyAccess On\nSecRequestBodyLimit {limit}\n\
+                         SecRequestBodyLimitAction ProcessPartial\nSecUploadFileLimit {files}"
+                    ),
+                );
+                let what = format!("{params}, {cut} bytes cut, {files} files");
+                let last = if cut == 0 { "two" } else { "tw" };
+                let fields = if flag == "1" { vec!["one", last] } else { vec![] };
+                let published = |map: &crate::collection::Map, key| {
+                    let values = map.values(key).map(|value| String::from_utf8_lossy(value).into_owned());
+                    values.collect::<Vec<_>>()
+                };
+                assert_eq!(published(&tx.args_post, "q"), fields, "{what}");
+                assert_eq!(published(&tx.args, "q"), fields, "{what}");
+                assert_eq!(published(&tx.files, ""), names.repeat(2), "{what}");
+                assert_eq!(published(&tx.multipart_filename, "q"), names.repeat(2), "{what}");
+                assert_eq!(published(&tx.files_names, ""), ["q", "q"], "{what}");
+                assert_eq!(tx.uploaded_paths.len(), files.min(2), "{what}");
+                assert_eq!(tx.files_combined_size.get(), (3 + last.len()).to_string(), "{what}");
+                let strict = if files == 0 { "1" } else { flag };
+                assert_eq!(tx.multipart_strict_error.get(), strict, "{what}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_file_that_is_a_field_too_counts_as_one_argument_and_is_refused_as_an_upload() {
+        let part = |data| {
+            format!("--b\r\nContent-Disposition: form-data; name=\"q\"; filename*=utf-8''x\r\n{QP}\r\n\r\n{data}\r\n")
+        };
+        let body = format!("{}{}{}{CLOSE}", part("a=3D1"), part("b=3D2"), part("c=3D3"));
+        let rules = "SecRequestBodyAccess On\nSecArgumentsLimit 2";
+        let tx = process_with_rules(body.as_bytes(), rules);
+        let both = [decoded_and_sent(b"a=1", b"a=3D1"), decoded_and_sent(b"b=2", b"b=3D2")].concat();
+        assert_eq!(values(&tx.args_post, "q"), both);
+        assert_eq!(tx.arguments_limit_reached.get(), "1");
+        assert_eq!(tx.files.value_count(), 3, "the argument limit does not drop the file");
+
+        let mut tx = multipart_tx(rules, "b", |config| config.reject_multipart_file_uploads = true);
+        assert_eq!(
+            tx.process_request_body(body.as_bytes()).map(|stop| stop.status),
+            Some(413)
+        );
     }
 
     #[test]
@@ -3359,9 +3450,17 @@ DATA\r\n\
             ("form-data; name= \"q\"", field("q"), "0"),
             ("form-data; name=q; x='; filename=a.txt; y='", file("a.txt"), "1"),
             ("form-data; name=\"q\";filename=\"a.txt\"", file("a.txt"), "0"),
-            // A `filename*` that decodes to nothing, here or in its charset.
-            ("form-data; name=q; filename=x; filename*=utf-8''", file("x"), "0"),
-            ("form-data; name=q; filename=x; filename*=hz''~%0A", file("~\n"), "0"),
+            // A `filename*` that decodes to nothing, here or in its charset, is a field too.
+            (
+                "form-data; name=q; filename=x; filename*=utf-8''",
+                (Some("q"), Some("x")),
+                "0",
+            ),
+            (
+                "form-data; name=q; filename=x; filename*=hz''~%0A",
+                (Some("q"), Some("~\n")),
+                "0",
+            ),
         ] {
             let tx = process(format!("--b\r\nContent-Disposition: {disposition}\r\n\r\nDATA\r\n--b--\r\n").as_bytes());
             assert_eq!(tx.reqbody_error.get(), "0", "{disposition}");

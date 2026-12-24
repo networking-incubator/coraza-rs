@@ -814,6 +814,17 @@ fn admitted_cases() -> Vec<Case> {
                 b"\r\n--b--\r\n",
             ),
         ),
+        case(
+            "multipart, a quoted-printable upload that is a field too, written",
+            "multipart",
+            "",
+            repeated(
+                b"--b\r\nContent-Disposition: form-data; name=\"u\"; filename*=utf-8''a\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n",
+                b"=41=42=43=44=45=46=47=48=49=50=51=52=53=54=55=56=57=58=59=60\r\n",
+                256 * 1024,
+                b"\r\n--b--\r\n",
+            ),
+        ),
         // The media type and the parser's markers are held while the parts are read.
         Case {
             content_type: format!(

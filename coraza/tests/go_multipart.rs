@@ -24,10 +24,10 @@
 //! - `MULTIPART_PART_HEADERS` are the part headers as sent, which is `raw`'s: Go removes the encoding header of a part
 //!   it decodes, this engine keeps it;
 //! - `ARGS_POST`, `FILES_SIZES` and the temporary uploads hold every row of `go` and every row of `raw`, and nothing
-//!   else, in no more rows than the two have together;
+//!   else, in no more rows than the two have together, `ARGS_POST` with the file of a case in `FIELD_TOO` as a field;
 //! - `FILES_COMBINED_SIZE` is `raw`'s (the part sizes as sent: the larger of the two);
 //! - the strict error is Go's, or the one `raw` has (a repeated encoding header is flagged here and not in Go), or set
-//!   for a case in `FOLDED`, and the error is Go's;
+//!   for a case in `FOLDED` or `FIELD_TOO`, and the error is Go's;
 //!
 //! with one allowance: where Go's processor stops at a part (it returns a quoted-printable error, or reads no further
 //! part after a part that ended inside its body), this engine publishes that part as far as it was decoded and reads
@@ -71,6 +71,15 @@ const VALUE_COLLECTIONS: [(&str, RuleVariable); 2] = [
 
 /// Cases with a folded part header line, a strict error here and in Go Coraza 3.9.0 but not in the fixture's version.
 const FOLDED: [&str; 3] = ["qp-header-folded-17", "random-8853", "random-6285"];
+
+/// Cases Go reads to the end whose one file has a `filename*` alone: a field too here, with the strict error.
+const FIELD_TOO: [&str; 5] = [
+    "qp-with-filename-star-23",
+    "random-1240",
+    "random-2103",
+    "random-1090",
+    "random-5748",
+];
 
 /// A key and a value, as hex.
 type Row = (String, String);
@@ -185,7 +194,7 @@ fn check_flags(name: &str, tx: &Transaction, case: &Value, go_stopped: bool) {
         // before it looks for repeated headers, which this engine does not.
         assert_eq!(
             strict,
-            flag(go, "strict") || flag(raw, "strict") || FOLDED.contains(&name),
+            flag(go, "strict") || flag(raw, "strict") || FOLDED.contains(&name) || FIELD_TOO.contains(&name),
             "{name}: strict error"
         );
     }
@@ -279,13 +288,30 @@ fn check_collections(name: &str, tx: &Transaction, case: &Value, go_stopped: boo
         "{name}: part_headers lack a header Go publishes"
     );
 
+    let files = |value: &Value| -> Vec<Row> {
+        value
+            .get("tmp_files")
+            .and_then(Value::as_array)
+            .unwrap()
+            .iter()
+            .map(|content| (String::new(), content.as_str().unwrap().to_owned()))
+            .collect()
+    };
+    let values = |value: &Value, collection: &str| {
+        let mut rows = expected(value, collection);
+        if collection == "args_post" && FIELD_TOO.contains(&name) {
+            let names = expected(value, "files_names").into_iter().map(|(_, field)| field);
+            rows.extend(names.zip(files(value)).map(|(field, (_, content))| (field, content)));
+        }
+        rows
+    };
     for (collection, variable) in VALUE_COLLECTIONS {
         // A part Go stopped at publishes more here than either does, as far as it was decoded.
         check_both_values(
             &format!("{name}: {collection}"),
             &rows(tx, variable),
-            &expected(go, collection),
-            &expected(raw, collection),
+            &values(go, collection),
+            &values(raw, collection),
             !go_stopped,
         );
     }
@@ -300,15 +326,6 @@ fn check_collections(name: &str, tx: &Transaction, case: &Value, go_stopped: boo
             .collect();
         uploads.sort();
         uploads
-    };
-    let files = |value: &Value| -> Vec<Row> {
-        value
-            .get("tmp_files")
-            .and_then(Value::as_array)
-            .unwrap()
-            .iter()
-            .map(|content| (String::new(), content.as_str().unwrap().to_owned()))
-            .collect()
     };
     check_both_values(
         &format!("{name}: uploads"),

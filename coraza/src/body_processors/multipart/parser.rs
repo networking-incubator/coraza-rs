@@ -158,6 +158,10 @@ pub(crate) struct Part<'a> {
     /// The charset and language of the `filename*` parameter
     pub(crate) filename_encoding: Option<FilenameEncoding>,
 
+    /// Whether a parser that ignores `filename*`, or reads it differently, may find no filename: a file here is then
+    /// published as a field too
+    pub(crate) also_field: bool,
+
     /// Whether its Content-Disposition is malformed, or written so that other parsers read another name or filename
     pub(crate) malformed_disposition: bool,
 
@@ -203,6 +207,11 @@ impl<'a> Part<'a> {
     /// The filename and the `filename*` the part publishes, each unless it is empty.
     pub(crate) fn published_filenames(&self) -> [Option<&[u8]>; 2] {
         [self.filename.as_deref(), self.alt_filename.as_deref()].map(|name| name.filter(|name| !name.is_empty()))
+    }
+
+    /// Whether the part is published as a field: it names no file, or other parsers may not see the name.
+    pub(crate) fn is_field(&self) -> bool {
+        self.also_field || self.published_filenames().iter().all(Option::is_none)
     }
 
     /// Bytes the part holds until it is dropped: its node in the list the parser returns (the part and two links),
@@ -822,6 +831,7 @@ fn parse_part<'a>(
         filename: disposition.filename,
         alt_filename: disposition.alt_filename,
         filename_encoding: disposition.filename_encoding,
+        also_field: disposition.also_field,
         malformed_disposition: disposition.malformed_extended_filename || ambiguity.spelling,
         headers,
         repeats_header,
@@ -1030,8 +1040,11 @@ struct ContentDisposition {
     alt_filename: Option<Vec<u8>>,
     /// The charset and language of `filename*`
     filename_encoding: Option<FilenameEncoding>,
-    /// Whether `filename*` isn't `charset'language'value`, names a charset outside [`FILENAME_CHARSETS`], holds an
-    /// invalid escape or decodes to nothing
+    /// Whether another parser may find no filename, or an empty one, and so read a field
+    also_field: bool,
+    /// Whether the header is present and does not parse, continues `filename` (`filename*0`), or has a `filename*`
+    /// that isn't `charset'language'value`, names a charset outside [`FILENAME_CHARSETS`], holds an invalid escape,
+    /// decodes to nothing or stands without a non-empty plain `filename`
     malformed_extended_filename: bool,
     /// Whether a parameter appears more than once; the last one counts
     repeats_param: bool,
@@ -1076,6 +1089,7 @@ fn extract_content_disposition(headers: &Headers) -> ContentDisposition {
             filename: None,
             alt_filename: None,
             filename_encoding: None,
+            also_field: false,
             malformed_extended_filename: !disposition.is_empty(),
             repeats_param: !disposition.is_empty() && has_duplicate_param,
             quoted_extended_filename: false,
@@ -1098,16 +1112,22 @@ fn extract_content_disposition(headers: &Headers) -> ContentDisposition {
     // (`internal/bodyprocessors/multipart.go:findParam`, `unquoteIfQuoted`, v3.8.1).
     let raw_plain = raw_param(disposition, b"filename").map(coraza_unquote);
     let continuation = has_filename_continuation(&params);
+    // PHP, python-multipart and formidable 1 ignore `filename*` and its continuations. Those that join a
+    // continuation do not agree on its segments: Django reads an empty filename from `filename=a; filename*1=""`.
+    let also_field = continuation || plain.as_ref().is_none_or(Vec::is_empty);
     let mut content_disposition = ContentDisposition {
         name,
         filename: plain.clone(),
         alt_filename: None,
         filename_encoding: None,
+        also_field,
         malformed_extended_filename: continuation,
         repeats_param: false,
         quoted_extended_filename,
     };
     if let Some(extended) = raw_param(disposition, b"filename*").map(coraza_unquote) {
+        // Django reads an empty filename from `filename*=""`.
+        content_disposition.also_field |= extended.is_empty();
         let segments: Vec<&[u8]> = extended.splitn(3, |&byte| byte == b'\'').collect();
         match segments.as_slice() {
             [charset, language, value] => {
@@ -1116,11 +1136,11 @@ fn extract_content_disposition(headers: &Headers) -> ContentDisposition {
                     raw_plain.filter(|raw| !raw.is_empty() && raw.as_slice() != decoded.as_slice());
                 // Parsers disagree on an empty one: beside a `filename`, Django reads a field and this engine a file.
                 // Bytes that are not empty here can be in another charset: `utf-16''%FF%FE` is only a byte order mark.
-                content_disposition.malformed_extended_filename |= invalid_escape
-                    || decoded.is_empty()
+                content_disposition.also_field |= decoded.is_empty()
                     || !FILENAME_CHARSETS
                         .iter()
                         .any(|known| charset.eq_ignore_ascii_case(known));
+                content_disposition.malformed_extended_filename |= invalid_escape || content_disposition.also_field;
                 content_disposition.filename = Some(decoded);
                 content_disposition.filename_encoding = Some(FilenameEncoding {
                     charset: (*charset).to_vec(),
@@ -1735,7 +1755,7 @@ file content\r\n\
         let (_, filename, alt, malformed) = rfc2231_fields("form-data; name=f; filename*=utf-8''%FF.txt");
         assert_eq!(filename.as_deref(), Some(&b"\xff.txt"[..]));
         assert_eq!(alt, None);
-        assert!(!malformed);
+        assert!(malformed, "PHP reads a field without a plain filename");
 
         // Whatever the charset, the escapes are decoded to bytes, as Coraza's own
         // originFileName does; a charset outside the list is flagged.
@@ -1751,7 +1771,7 @@ file content\r\n\
             ("latin1", true),
         ] {
             let (_, filename, _, malformed) =
-                rfc2231_fields(&format!("form-data; name=f; filename*={charset}''%FF.txt"));
+                rfc2231_fields(&format!("form-data; name=f; filename=a; filename*={charset}''%FF.txt"));
             assert_eq!(filename.as_deref(), Some(&b"\xff.txt"[..]), "{charset}");
             assert_eq!(malformed, flagged, "{charset}");
         }
@@ -1840,8 +1860,8 @@ DATA\r\n\
                 format!("form-data; name=\"f\"; filename{space}=\"x.php\""),
                 format!("form-data; name=\"f\"; filename={space}x.php{space}"),
                 format!("form-data; name=\"f\"; filename=\"x.php\"{space}"),
-                format!("form-data; name=\"f\";{space}filename*=utf-8''x.php"),
-                format!("form-data; name=\"f\"; filename*={space}utf-8''x.php{space}"),
+                format!("form-data; name=\"f\"; filename=a;{space}filename*=utf-8''x.php"),
+                format!("form-data; name=\"f\"; filename=a; filename*={space}utf-8''x.php{space}"),
             ] {
                 let disposition = disposition_of(value.as_bytes());
                 assert_eq!(disposition.name.as_slice(), b"f", "{value:?}");

@@ -583,20 +583,37 @@ quote; this engine sets only the strict error.
 
 A `Content-Disposition` in a form checked here, which other parsers read differently, sets
 `MULTIPART_STRICT_ERROR`, and for its quoting `MULTIPART_INVALID_QUOTING`; the part is
-published as before. A backslash inside a quoted `filename` sets neither, as in 3.9.0:
-Werkzeug 3.1.9 reads `shell.p\hp` as `shell.php`, which 3.9.0 publishes too and this engine
-does not. The checks on how the header is written, and on a `filename*` that decodes
-to nothing, are those of Go Coraza v3.9.0 (`originFileName`), which is newer than the version
-the fixtures pin. Go also flags, and this engine does not, a part that names a file only
-through a `filename*` that is not empty, and `filename*` bytes its `us-ascii` or `iso-8859-1`
-label does not allow. A `filename*` charset other than `utf-8`, `us-ascii` or `iso-8859-1` is
-a strict error here; Go leaves it to rule 200007 of its recommended configuration. This engine
+published as before, some files also as a field (below). A backslash inside a quoted
+`filename` sets neither, as in 3.9.0: Werkzeug 3.1.9 reads `shell.p\hp` as `shell.php`,
+which 3.9.0 publishes too and this engine does not. The checks on how the header is
+written, and on a `filename*` that decodes to nothing, are those of Go Coraza v3.9.0
+(`originFileName`), which is newer than the version the fixtures pin. Go also flags, and
+this engine does not, `filename*` bytes its `us-ascii` or `iso-8859-1` label does not
+allow. A `filename*` charset other than `utf-8`, `us-ascii` or `iso-8859-1` is a strict
+error here; Go leaves it to rule 200007 of its recommended configuration. This engine
 flags more:
 
 - a type not written exactly `form-data` (`Form-Data`, a blank before the `;`);
 - white space around any value, not only after the `=` of `name`;
 - loose separators next to a `filename*` alone, not only next to a `filename`;
 - a single quote, brace or asterisk in any unquoted value, `filename*` keeping its two quotes.
+
+A part is published both as a file and as a field, with the strict error, when it has a
+`filename*` or a continuation of it (`filename*0`) and another parser may find no filename
+(GHSA-q5vr-wvcf-w8cg, GHSA-gvqj-wf68-gqjj):
+
+- no plain `filename`, or an empty one, beside it: PHP, python-multipart and formidable 1
+  read a field. 3.9.0 publishes only the field; this engine keeps the file, so that rules on
+  `FILES` and a host that refuses uploads still see it.
+- a `filename*` that is empty, decodes to nothing or has a charset not listed above, whose
+  bytes may stand for nothing, beside a plain `filename`: Django reads a field, and so does
+  Go's `net/http` for an empty `utf-8` or `us-ascii` one, the only case where 3.9.0 publishes
+  the field.
+- any continuation, as parsers join its segments differently. 3.9.0 publishes the field only
+  where Go resolves it to nothing or there is no plain `filename`.
+
+If no filename can be read at all, as in `filename*=x.txt`, only the field is published.
+The field counts against `SecArgumentsLimit` and the body memory budget as any other does.
 
 ## Multipart header blocks
 
