@@ -118,6 +118,17 @@ enum State {
     AfterAttributeValueQuoted,
 }
 
+/// How the tokenizer reads `<%`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Percent {
+    /// As a comment up to `%>`; none met yet.
+    Comment,
+    /// As a comment; the first one met has its `%` here.
+    CommentAt(usize),
+    /// As text, as in the HTML standard.
+    Text,
+}
+
 /// `byte_set` without the implicit NUL member.
 const fn html_byte_set(bytes: &[u8]) -> [bool; 256] {
     let mut set = byte_set(bytes);
@@ -199,6 +210,7 @@ pub struct Tokenizer<'a> {
     is_close: bool,
     /// Treat NUL as whitespace in attribute names and unquoted values.
     nul_as_space: bool,
+    percent: Percent,
     state: State,
 }
 
@@ -217,6 +229,7 @@ impl<'a> Tokenizer<'a> {
             pos: 0,
             is_close: false,
             nul_as_space: false,
+            percent: Percent::Comment,
             state,
         }
     }
@@ -234,6 +247,7 @@ impl<'a> Tokenizer<'a> {
             pos,
             is_close: false,
             nul_as_space: false,
+            percent: Percent::Comment,
             state: State::Data,
         }
     }
@@ -243,6 +257,18 @@ impl<'a> Tokenizer<'a> {
         let mut tokenizer = Self::new_data_at(s, pos);
         tokenizer.nul_as_space = true;
         tokenizer
+    }
+
+    /// If a `<%` was read as a comment, a tokenizer that starts there and reads every `<%` as text. The
+    /// tokens before it are the same; `is_close` is not kept, which only adds hits (`</p ><% <script>`).
+    pub(crate) fn reread_percent_as_text(&self) -> Option<Self> {
+        let Percent::CommentAt(pos) = self.percent else {
+            return None;
+        };
+        let mut tokenizer = Self::new_data_at(self.s, pos);
+        tokenizer.nul_as_space = self.nul_as_space;
+        tokenizer.percent = Percent::Text;
+        Some(tokenizer)
     }
 
     fn token(&self, kind: TokenKind, start: usize, len: usize) -> Token<'a> {
@@ -321,7 +347,10 @@ impl<'a> Tokenizer<'a> {
             },
             // Not in the spec: the alternative comment format of IE <= 9
             // and Safari < 4.0.3.
-            b'%' => {
+            b'%' if self.percent != Percent::Text => {
+                if self.percent == Percent::Comment {
+                    self.percent = Percent::CommentAt(self.pos);
+                }
                 self.pos += 1;
                 self.state_bogus_comment2()
             },

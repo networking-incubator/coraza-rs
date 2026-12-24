@@ -42,7 +42,9 @@ Local fingerprint additions and XSS rows live in
 `data/sqli_keywords_local.txt` and `data/xss_tables_local.txt`. Unlike
 upstream, `sqli()` flags short numeric boolean expressions such as `1 or id`
 and `1 or 2`, so numeric fields that legitimately carry such values need a
-rule exclusion. Optional
+rule exclusion. When a starting context of `xss()` finds nothing but read a
+`<%` as upstream's comment, that context is scanned once more with `<%` as
+text, as current browsers read it. Optional
 dialect identifiers live in `data/sqli_keywords_strict.txt` and are included
 only when the `strict-sql-lookup` Cargo feature is enabled. Those identifiers
 can improve function-call detection but can reclassify UNION column names, so

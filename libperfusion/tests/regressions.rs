@@ -53,6 +53,45 @@ fn xss_ignores_nuls_inside_go_normalized_names_values_and_comments() {
 }
 
 #[test]
+fn xss_percent_comment_does_not_hide_markup() {
+    for (input, expected) in [
+        (b"<% <script>alert(1)</script> %>".as_slice(), true),
+        (b"<% <script>alert(1)</script>", true),
+        (b"<%<script src=//x>", true),
+        (b"<%\t<script>", true),
+        (b"<% <scr\0ipt>", true),
+        (b"<% <base href=//x>", true),
+        (b"<% <object data=//x>", true),
+        (b"<% <% <script>", true),
+        (b"<% <script> %><% x %>", true),
+        (b"<a b=\"'><% <script>alert(1)</script>", true),
+        (b"<a b='\"><% <script>alert(1)</script>", true),
+        (b"<a b=\"`><% <script>alert(1)</script>", true),
+        (b"<a b=\"x><% <script>alert(1)</script>", true),
+        // Only the comment reading flags the backtick.
+        (b"<%`", true),
+        (b"<% ` %>", true),
+        (b"<% just text %>", false),
+        (b"<% <b>text</b> %>", false),
+        (b"50<%60 a", false),
+        (b"a <% b %> c", false),
+    ] {
+        assert_eq!(libperfusion::xss(input), expected, "{:?}", input.escape_ascii());
+    }
+}
+
+#[test]
+fn xss_percent_comment_run_needs_no_stack() {
+    for before in ["", "<a b=\"'>"] {
+        let input = [before.as_bytes(), &b"<%".repeat(32 * 1024)].concat();
+        let scan = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || libperfusion::xss(&input));
+        assert!(!scan.unwrap().join().unwrap());
+    }
+}
+
+#[test]
 fn xss_uses_exact_normalized_attribute_names() {
     let overlong_svg = [b"<svg".as_slice(), &[b'x'; 64], b">"].concat();
     for input in [
