@@ -481,8 +481,11 @@ pub(crate) fn is_xss(input: &[u8], context: Context, data_start: Option<usize>) 
     input.contains(&0) && is_xss_raw(input, context, data_start, true)
 }
 
+/// Check one context, also reading `<%` as text if it was read as a comment.
+///
+/// Old Internet Explorer hid what follows `<%`; browsers that follow the HTML
+/// standard run it.
 fn is_xss_raw(input: &[u8], context: Context, data_start: Option<usize>, nul_as_space: bool) -> bool {
-    let mut attr = None;
     let mut tokenizer = match context {
         Context::Data => {
             // Plain text before the first tag cannot affect Data-context detection.
@@ -504,7 +507,15 @@ fn is_xss_raw(input: &[u8], context: Context, data_start: Option<usize>, nul_as_
         _ if nul_as_space => Tokenizer::new_nul_as_space(input, context),
         _ => Tokenizer::new(input, context),
     };
-    for token in &mut tokenizer {
+    has_xss_token(&mut tokenizer)
+        || tokenizer
+            .reread_percent_as_text()
+            .is_some_and(|mut tokenizer| has_xss_token(&mut tokenizer))
+}
+
+fn has_xss_token(tokenizer: &mut Tokenizer<'_>) -> bool {
+    let mut attr = None;
+    for token in tokenizer {
         let text = token.text;
         if token.kind != TokenKind::AttrValue {
             attr = None;
@@ -664,7 +675,20 @@ mod tests {
 
     #[test]
     fn context_pruning_preserves_priority_and_results() {
-        const ALPHABET: &[u8] = b"<> '\"`= on\0";
+        const PARTS: &[&[u8]] = &[
+            b"<",
+            b">",
+            b" ",
+            b"'",
+            b"\"",
+            b"`",
+            b"=",
+            b"o",
+            b"n",
+            b"\0",
+            b"<%",
+            b"<script>",
+        ];
 
         let attack = b"\"onclick=x'onerror=y";
         assert!(!is_xss(attack, Context::Data, None));
@@ -687,17 +711,16 @@ mod tests {
         assert_eq!(detect_with_context(b"prefix <script>"), Some(Context::Data));
 
         for len in 0..=4 {
-            let cases = ALPHABET.len().pow(u32::try_from(len).unwrap_or_default());
+            let cases = PARTS.len().pow(u32::try_from(len).unwrap_or_default());
             for mut encoded in 0..cases {
-                let mut storage = [0; 4];
-                let input = &mut storage[..len];
-                for byte in input.iter_mut() {
-                    *byte = ALPHABET[encoded % ALPHABET.len()];
-                    encoded /= ALPHABET.len();
+                let mut input = Vec::new();
+                for _ in 0..len {
+                    input.extend_from_slice(PARTS[encoded % PARTS.len()]);
+                    encoded /= PARTS.len();
                 }
                 assert_eq!(
-                    detect_with_context(input),
-                    unpruned_detect_with_context(input),
+                    detect_with_context(&input),
+                    unpruned_detect_with_context(&input),
                     "input {:?}",
                     input.escape_ascii()
                 );
@@ -723,6 +746,25 @@ mod tests {
         let input = b"<script\x00foo>";
         assert!(!is_xss_raw(input, Context::Data, None, false));
         assert!(is_xss(input, Context::Data, None));
+    }
+
+    #[test]
+    fn a_percent_comment_is_read_again_as_text_in_every_context() {
+        for (context, before) in [
+            (Context::Data, ""),
+            (Context::ValueNoQuote, "x>"),
+            (Context::ValueSingleQuote, "'>"),
+            (Context::ValueDoubleQuote, "\">"),
+            (Context::ValueBackQuote, "`>"),
+        ] {
+            // Only the reading that takes NUL as a space sees the last tag name.
+            for tag in ["<script>", "<% <script> %>", "<scr\0ipt>", "<script\0x>"] {
+                let hidden = format!("{before}<% {tag}");
+                assert!(is_xss(hidden.as_bytes(), context, None), "{context:?} {hidden:?}");
+            }
+            let clean = format!("{before}<% <b> %><% x\0y");
+            assert!(!is_xss(clean.as_bytes(), context, None), "{context:?} {clean:?}");
+        }
     }
 
     #[test]
