@@ -20,7 +20,9 @@
 //! twice, decoded as Go publishes it and as it was sent, which is the part `raw` holds, so a rule sees what a backend
 //! that decodes it acts on and what one that does not decode it acts on. A case passes when:
 //!
-//! - the collections decoding cannot change (`FILES`, `FILES_NAMES`, `MULTIPART_NAME`, `MULTIPART_FILENAME`) are Go's;
+//! - the collections decoding cannot change (`FILES`, `FILES_NAMES`, `MULTIPART_NAME`, `MULTIPART_FILENAME`) are Go's,
+//!   the `FILES*` ones under the field name as in Go Coraza 3.9.0, where the fixture's version uses an empty key, and
+//!   for `FILES_SIZES` the file name and one size for all files of that name;
 //! - `MULTIPART_PART_HEADERS` are the part headers as sent, which is `raw`'s: Go removes the encoding header of a part
 //!   it decodes, this engine keeps it;
 //! - `ARGS_POST`, `FILES_SIZES` and the temporary uploads hold every row of `go` and every row of `raw`, and nothing
@@ -40,7 +42,7 @@
     reason = "the fixture is trusted and a failed case is the test output"
 )]
 
-use std::{fmt::Write as _, path::Path};
+use std::{collections::BTreeSet, fmt::Write as _, path::Path};
 
 use coraza::{
     seclang::Parser,
@@ -267,16 +269,48 @@ fn check_both_values(label: &str, got: &[Row], go: &[Row], raw: &[Row], bounded:
     }
 }
 
+/// `rows` without their keys, sorted.
+fn values_of(rows: Vec<Row>) -> Vec<Row> {
+    let mut rows: Vec<Row> = rows.into_iter().map(|(_, value)| (String::new(), value)).collect();
+    rows.sort();
+    rows
+}
+
+/// Checks the keys of the `FILES*` collections, which are the names of the fields the files came in.
+fn check_file_keys(name: &str, tx: &Transaction) {
+    let names = rows(tx, RuleVariable::FilesNames);
+    assert!(
+        names.iter().all(|(key, value)| key == value),
+        "{name}: files_names keys"
+    );
+    assert_eq!(
+        rows(tx, RuleVariable::Files),
+        rows(tx, RuleVariable::MultipartFilename),
+        "{name}: files keys"
+    );
+    for variable in [RuleVariable::FilesSizes, RuleVariable::FilesTmpNames] {
+        let keys = |rows: Vec<Row>| rows.into_iter().map(|(key, _)| key).collect::<BTreeSet<_>>();
+        assert_eq!(
+            keys(rows(tx, variable)),
+            keys(names.clone()),
+            "{name}: {} keys",
+            variable.name()
+        );
+    }
+}
+
 /// Compares the collections and the contents of the temporary uploads.
 fn check_collections(name: &str, tx: &Transaction, case: &Value, go_stopped: bool) {
     let (go, raw) = (case.get("go").unwrap(), case.get("raw").unwrap());
     let same = |got: &[Row], want: &[Row]| if go_stopped { holds_all(got, want) } else { got == want };
     for (collection, variable) in PLAIN_COLLECTIONS {
-        assert!(
-            same(&rows(tx, variable), &expected(go, collection)),
-            "{name}: {collection}"
-        );
+        let (mut got, mut want) = (rows(tx, variable), expected(go, collection));
+        if collection.starts_with("files") {
+            (got, want) = (values_of(got), values_of(want));
+        }
+        assert!(same(&got, &want), "{name}: {collection}");
     }
+    check_file_keys(name, tx);
 
     // The headers as sent, which is what the processor publishes for the body with no part decoded.
     let headers = rows(tx, RuleVariable::MultipartPartHeaders);
@@ -303,13 +337,27 @@ fn check_collections(name: &str, tx: &Transaction, case: &Value, go_stopped: boo
             let names = expected(value, "files_names").into_iter().map(|(_, field)| field);
             rows.extend(names.zip(files(value)).map(|(field, (_, content))| (field, content)));
         }
+        if collection == "files_sizes" {
+            let uploads = files(value);
+            // With one name for each file, the size of every upload, which the fixture's version keeps one of when
+            // two share a name.
+            if uploads.len() == expected(value, "files").len() {
+                let size = |(_, content): Row| (String::new(), hex((content.len() / 2).to_string().as_bytes()));
+                rows = uploads.into_iter().map(size).collect();
+            }
+            rows = values_of(rows);
+        }
         rows
     };
     for (collection, variable) in VALUE_COLLECTIONS {
         // A part Go stopped at publishes more here than either does, as far as it was decoded.
         check_both_values(
             &format!("{name}: {collection}"),
-            &rows(tx, variable),
+            &if collection == "files_sizes" {
+                values_of(rows(tx, variable))
+            } else {
+                rows(tx, variable)
+            },
             &values(go, collection),
             &values(raw, collection),
             !go_stopped,

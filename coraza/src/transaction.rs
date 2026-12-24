@@ -301,15 +301,16 @@ pub struct TransactionInner {
     response_args: Map,
     /// Response XML collection, not populated by the supported response processors.
     response_xml: Map,
-    /// Uploaded file names and temporary paths.
+    /// Uploaded file names indexed by form field name.
     files: Map,
     /// Form field names associated with uploaded files.
     files_names: Map,
-    /// Uploaded file sizes indexed by file name.
+    /// Uploaded file sizes indexed by form field name.
     files_sizes: Map,
-    /// Decoded byte count for each uploaded filename in order. The size map keeps only the latest by name.
-    audit_file_sizes: Vec<u64>,
-    /// Temporary paths exposed through `FILES_TMPNAMES`.
+    /// Decoded byte count of each value of `files`, in body order, after the position of its field in that map. The
+    /// size map also holds the sizes as sent of decoded parts.
+    audit_file_sizes: Vec<(usize, u64)>,
+    /// Temporary paths exposed through `FILES_TMPNAMES`, indexed by form field name.
     files_tmp_names: Map,
     /// Native paths for uploads, retained so cleanup also works with non-UTF-8 paths.
     uploaded_paths: Vec<PathBuf>,
@@ -816,7 +817,11 @@ impl TransactionInner {
                     .capacity()
                     .saturating_mul(size_of::<RangeInclusive<i32>>()),
             )
-            .saturating_add(self.audit_file_sizes.capacity().saturating_mul(size_of::<u64>()))
+            .saturating_add(
+                self.audit_file_sizes
+                    .capacity()
+                    .saturating_mul(size_of::<(usize, u64)>()),
+            )
             .saturating_add(self.uploaded_paths.capacity().saturating_mul(size_of::<PathBuf>()))
             .saturating_add(
                 self.audit_log_parts
@@ -1519,7 +1524,11 @@ impl Transaction {
             .chain(errors.into_iter().map(Single::allocated_bytes))
             .chain([
                 self.uploaded_paths_bytes(),
-                allocation_bytes(self.audit_file_sizes.capacity().saturating_mul(size_of::<u64>())),
+                allocation_bytes(
+                    self.audit_file_sizes
+                        .capacity()
+                        .saturating_mul(size_of::<(usize, u64)>()),
+                ),
             ])
             .fold(0_usize, usize::saturating_add)
     }
@@ -2183,6 +2192,9 @@ impl Transaction {
             transaction.request.body = text_of(body).into_owned();
         }
         if has(AuditLogPart::UploadedFiles) {
+            // `FILES` is read field by field: the stable sort puts the sizes, which are in body order, in step with it.
+            let mut sizes = self.audit_file_sizes.clone();
+            sizes.sort_by_key(|&(field, _)| field);
             transaction.request.files = Some(
                 self.files
                     .iter()
@@ -2190,10 +2202,9 @@ impl Transaction {
                     .map(|(index, (_, filename))| {
                         let name = text_of(filename).into_owned();
                         AuditFile {
-                            size: self
-                                .audit_file_sizes
+                            size: sizes
                                 .get(index)
-                                .and_then(|&size| i64::try_from(size).ok())
+                                .and_then(|&(_, size)| i64::try_from(size).ok())
                                 .unwrap_or(0),
                             mime: mime_type_of(&name).to_owned(),
                             name,
@@ -3640,11 +3651,11 @@ payload\r\n\
             Some("Message")
         );
         assert_eq!(
-            tx.get_variable(RuleVariable::FilesSizes, Some("legacy.txt")).as_deref(),
+            tx.get_variable(RuleVariable::FilesSizes, Some("message")).as_deref(),
             Some("7")
         );
         assert_eq!(
-            tx.get_variable(RuleVariable::FilesSizes, Some("LEGACY.TXT")).as_deref(),
+            tx.get_variable(RuleVariable::FilesSizes, Some("MESSAGE")).as_deref(),
             Some("7")
         );
     }
@@ -4292,22 +4303,14 @@ payload\r\n\
             Some("hello")
         );
         assert_eq!(
-            tx.get_variable(RuleVariable::Files, Some("")).as_deref(),
+            tx.get_variable(RuleVariable::Files, Some("upload")).as_deref(),
             Some("payload.txt")
         );
         assert_eq!(
-            tx.get_variable(RuleVariable::FilesNames, Some("")).as_deref(),
+            tx.get_variable(RuleVariable::FilesNames, Some("upload")).as_deref(),
             Some("upload")
         );
-        assert_eq!(
-            tx.get_variable(RuleVariable::FilesSizes, Some("payload.txt"))
-                .as_deref(),
-            Some("7")
-        );
-        assert_eq!(
-            tx.get_variable(RuleVariable::FilesSizes, Some("legacy.txt")).as_deref(),
-            Some("7")
-        );
+        assert_eq!(tx.files_sizes.get("upload"), ["7", "7"], "one for each filename");
         assert_eq!(
             tx.get_variable(RuleVariable::MultipartFilenameCharset, Some("upload"))
                 .as_deref(),
@@ -4348,7 +4351,7 @@ payload\r\n\
             Some("0")
         );
 
-        let path = tx.get_variable(RuleVariable::FilesTmpNames, Some("")).unwrap();
+        let path = tx.get_variable(RuleVariable::FilesTmpNames, Some("upload")).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"payload");
         assert!(std::path::Path::new(&path).exists());
         drop(tx);
@@ -4506,7 +4509,7 @@ payload\r\n\
 --boundary--";
         assert_eq!(tx.process_request_body(body), None);
 
-        let path = tx.get_variable(RuleVariable::FilesTmpNames, Some("")).unwrap();
+        let path = tx.get_variable(RuleVariable::FilesTmpNames, Some("upload")).unwrap();
         drop(tx);
         assert!(std::path::Path::new(&path).exists());
         std::fs::remove_file(path).unwrap();
@@ -6963,7 +6966,7 @@ Content-Disposition: form-data; name=\"upload\"; filename=\"file.txt\"\r\n\
 payload\r\n\
 --boundary--";
         assert_eq!(tx.process_request_body(body), None);
-        let path = tx.get_variable(RuleVariable::FilesTmpNames, Some("")).unwrap();
+        let path = tx.get_variable(RuleVariable::FilesTmpNames, Some("upload")).unwrap();
         assert!(std::path::Path::new(&path).exists());
 
         let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
@@ -7715,7 +7718,7 @@ Content-Disposition: form-data; name=\"upload\"; filename=\"file.txt\"\r\n\
 content\r\n\
 --boundary--";
             assert_eq!(tx.process_request_body(body), None, "{actions}");
-            let path = tx.get_variable(RuleVariable::FilesTmpNames, Some("")).unwrap();
+            let path = tx.get_variable(RuleVariable::FilesTmpNames, Some("upload")).unwrap();
 
             tx.finish().unwrap();
             assert_eq!(std::path::Path::new(&path).exists(), kept, "{actions}");

@@ -28,6 +28,10 @@ error are Go's, the strict error also where `raw` has it (a repeated encoding he
 or a part header line is folded (`FOLDED` in the test). A file named only by `filename*`
 is a field too, with the strict error (`FIELD_TOO`; "Ambiguous multipart
 Content-Disposition" in the ledger).
+That version files `FILES`, `FILES_NAMES` and the uploads under an empty key and
+`FILES_SIZES` under the file name, where a later file of the same name replaces the size.
+This engine files them under the field name with a size for every file, as Go Coraza
+3.9.0 does, so the replay compares their values and checks the keys on their own.
 Where `go.stopped`, this engine publishes more than Go (a part as far as it was decoded,
 and the parts after it), and the replay asks for Go's rows and `raw`'s only.
 

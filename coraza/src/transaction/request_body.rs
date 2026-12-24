@@ -389,13 +389,8 @@ impl Transaction {
             let written = !over_limit && !reject_uploads;
             // Everything the part adds is charged before any of it is, so a part that does not fit adds nothing.
             if memory.is_limited() {
-                // Lookups fold one name at a time (metadata maps always), so the largest copy is charged once.
-                let lookup = part
-                    .published_filenames()
-                    .into_iter()
-                    .flatten()
-                    .map(fold_scratch_bytes)
-                    .fold(fold_scratch_bytes(&part.name), usize::max);
+                // Every collection files the part under its name, which one lookup at a time folds.
+                let lookup = fold_scratch_bytes(&part.name);
                 if !self.charge_dropping_last(&mut memory, &mut parts, lookup) {
                     break;
                 }
@@ -443,16 +438,8 @@ impl Transaction {
                 if over_limit {
                     self.multipart_strict_error.set("1");
                 }
-                self.files.add("", filename);
-                self.audit_file_sizes.push(size);
-                let second_size = second.map(<[u8]>::len);
-                set_file_sizes(&mut self.files_sizes, filename, size, second_size);
-                if let Some(alt_filename) = alt_filename.filter(|&alt| alt != filename) {
-                    self.files.add("", alt_filename);
-                    self.audit_file_sizes.push(size);
-                    set_file_sizes(&mut self.files_sizes, alt_filename, size, second_size);
-                }
-                self.files_names.add("", &part.name);
+                let filenames = std::iter::once(filename).chain(alt_filename.filter(|&alt| alt != filename));
+                self.publish_file(&part.name, filenames, size, second.map(<[u8]>::len));
                 file_count += 1;
                 if !written {
                     continue;
@@ -469,7 +456,8 @@ impl Transaction {
                         self.multipart_strict_error.set("1");
                         self.files_combined_size.set(total_size.to_string());
                     })?;
-                    self.files_tmp_names.add("", path.to_string_lossy().as_bytes());
+                    self.files_tmp_names
+                        .add_bytes(&part.name, path.to_string_lossy().as_bytes());
                     self.uploaded_paths.push(path);
                 }
             }
@@ -494,6 +482,30 @@ impl Transaction {
                 *repeated_fields = repeated_fields.saturating_add(1);
             }
         }
+    }
+
+    /// Publishes an uploaded file under the name of its form field, as Go's `addFileEntry` does. Every one of its
+    /// `filenames` gets the `size` and, for a part decoded from quoted-printable, the `second` size.
+    fn publish_file<'n>(
+        &mut self,
+        field: &[u8],
+        filenames: impl Iterator<Item = &'n [u8]>,
+        size: u64,
+        second: Option<usize>,
+    ) {
+        let lookup = self.files.lookup_key(field);
+        for filename in filenames {
+            self.files.add_filed(field, &lookup, filename);
+            self.files_sizes.add_filed(field, &lookup, size.to_string().as_bytes());
+            if let Some(second) = second {
+                self.files_sizes
+                    .add_filed(field, &lookup, second.to_string().as_bytes());
+            }
+            let held = self.files.iter_key_exact_indexed(&lookup).next();
+            let position = held.map_or(0, |value| value.entry_index);
+            self.audit_file_sizes.push((position, size));
+        }
+        self.files_names.add_filed(field, &lookup, field);
     }
 
     /// Sets the duplicate-header, quoting and strict errors that `part` carries.
@@ -612,51 +624,44 @@ impl Transaction {
             cost = cost.plus(budget::list_growth(
                 (self.audit_file_sizes.len(), self.audit_file_sizes.capacity()),
                 added,
-                size_of::<u64>(),
+                size_of::<(usize, u64)>(),
                 vec_grown_capacity,
             ));
         }
+        // The copies of the file, decoded and as sent when they differ: each has a size under each filename.
+        let copies = 1 + usize::from(second.is_some());
+        let sizes = files.into_iter().flatten().count() * copies;
         cost = cost
             .plus(budget::values_growth(&self.multipart_filename, name, filenames))
             .plus(budget::values_growth(
                 &self.files,
-                b"",
+                name,
                 files.into_iter().flatten().map(<[u8]>::len),
             ))
-            .plus(budget::first_values_growth(
+            .plus(budget::values_growth(
                 &self.files_sizes,
-                files.into_iter().flatten(),
-                SIZE_TEXT_BYTES,
+                name,
+                std::iter::repeat_n(SIZE_TEXT_BYTES, sizes),
             ))
-            .plus(budget::values_growth(&self.files_names, b"", [name.len()]))
+            .plus(budget::values_growth(&self.files_names, name, [name.len()]))
             .plus(SIZE_TEXT);
-        // The size of a second value is added after the first is set; two values from a key that is not held yet
-        // cost more than the second does, which is the safe side.
-        for file in files.into_iter().flatten().filter(|_| second.is_some()) {
-            cost = cost.plus(budget::values_growth(
-                &self.files_sizes,
-                file,
-                [SIZE_TEXT_BYTES, SIZE_TEXT_BYTES],
-            ));
-        }
         let path = upload_path_bytes();
         if path > 0 {
             // Each file is kept in `FILES_TMPNAMES` and for cleanup; writing holds 3 more (tempfile 3.27 doubles its
             // buffer), one file at a time.
             let uploads = (self.uploaded_paths.len(), self.uploaded_paths.capacity());
             let writing = allocation_bytes(path).saturating_mul(3);
-            let written = 1 + usize::from(second.is_some());
             cost = cost
                 .plus(budget::values_growth(
                     &self.files_tmp_names,
-                    b"",
-                    std::iter::repeat_n(path, written),
+                    name,
+                    std::iter::repeat_n(path, copies),
                 ))
                 .plus(Growth {
-                    grown: allocation_bytes(path).saturating_mul(written).saturating_add(writing),
+                    grown: allocation_bytes(path).saturating_mul(copies).saturating_add(writing),
                     freed: writing,
                 });
-            for added in 0..written {
+            for added in 0..copies {
                 cost = cost.plus(budget::list_growth(
                     uploads,
                     added,
@@ -699,19 +704,6 @@ const MEMORY_BUDGET_ERROR: &str = "parsed arguments exceed the body memory budge
 
 /// The error reported when the parts of a multipart body would take it past the memory budget the host set.
 const MULTIPART_MEMORY_BUDGET_ERROR: &str = "published parts exceed the body memory budget";
-
-/// Sets the sizes of an upload under `name`. A later part with the same filename replaces them, as in Go, so a second
-/// size an earlier decoded part left is dropped: the values of a name always come from one part.
-fn set_file_sizes(sizes: &mut Map, name: &[u8], size: u64, second: Option<usize>) {
-    sizes.set_index(name, 0, size.to_string());
-    match second {
-        Some(second) => sizes.set_index(name, 1, second.to_string()),
-        // Only an earlier decoded part leaves a second size, and then some name holds two values: no lookup, so no
-        // lowercase copy of a name with uppercase letters, for a body that decodes nothing.
-        None if sizes.value_count() > sizes.len() => sizes.truncate_values(name, 1),
-        None => {},
-    }
-}
 
 /// What `part` publishes: its body as Go publishes it and, for a part decoded from quoted-printable, what was sent
 /// after it. A rule that reads the part sees both, so a backend that decodes the body, as Go's does, and one that
@@ -963,12 +955,9 @@ fn add_body_processor_file(tx: &mut Transaction, upload_dir: &Path, file: &BodyP
         .add_bytes(&file.name, multipart::header_line("Content-Type", &file.content_type));
     // Past the limit `FILES`, `FILES_SIZES` and `FILES_NAMES` still record the upload,
     // as the built-in multipart processor does: only the temporary file write stops.
-    tx.files.add_bytes(b"", &file.filename);
+    tx.publish_file(&file.name, std::iter::once(file.filename.as_slice()), size, None);
     tx.multipart_name.add_bytes(&file.name, &file.name);
     tx.multipart_filename.add_bytes(&file.name, &file.filename);
-    set_file_sizes(&mut tx.files_sizes, &file.filename, size, None);
-    tx.audit_file_sizes.push(size);
-    tx.files_names.add_bytes(b"", &file.name);
     tx.files_combined_size.set(total_size.to_string());
 
     if tx.files_names.value_count() > tx.config.upload_file_limit {
@@ -976,7 +965,8 @@ fn add_body_processor_file(tx: &mut Transaction, upload_dir: &Path, file: &BodyP
         return Ok(());
     }
     let path = save_to_temp(upload_dir, &file.bytes)?;
-    tx.files_tmp_names.add_bytes(b"", path.to_string_lossy().as_bytes());
+    tx.files_tmp_names
+        .add_bytes(&file.name, path.to_string_lossy().as_bytes());
     tx.uploaded_paths.push(path);
     Ok(())
 }
@@ -2554,17 +2544,17 @@ mod multipart_tests {
 
         // The decoded upload is first, as in Go, and the file as sent is a second upload with its own path and size.
         assert_eq!(
-            values(&tx.files_sizes, "a.txt"),
+            values(&tx.files_sizes, "u"),
             [b"23".to_vec(), b"29".to_vec()],
             "decoded size, then sent size"
         );
         assert_eq!(tx.files_combined_size.get(), "29");
-        assert_eq!(tx.files.values("").collect::<Vec<_>>(), [&b"a.txt"[..]]);
-        assert_eq!(tx.files_names.values("").collect::<Vec<_>>(), [&b"u"[..]]);
+        assert_eq!(tx.files.iter().collect::<Vec<_>>(), [("u", &b"a.txt"[..])]);
+        assert_eq!(tx.files_names.iter().collect::<Vec<_>>(), [("u", &b"u"[..])]);
         let paths: Vec<_> = tx
             .files_tmp_names
-            .values("")
-            .map(|path| String::from_utf8(path.to_vec()).unwrap())
+            .iter()
+            .map(|(_, path)| String::from_utf8(path.to_vec()).unwrap())
             .collect();
         let [decoded, as_sent] = <[String; 2]>::try_from(paths).unwrap();
         assert_eq!(std::fs::read(decoded).unwrap(), b"<?php echo 1; ?>\r\nline2");
@@ -2590,8 +2580,8 @@ mod multipart_tests {
             &part_body(r#"name="u"; filename="a.txt""#, &[QP], b"plain text, nothing to decode"),
             &rules,
         );
-        assert_eq!(tx.files_tmp_names.values("").count(), 1);
-        assert_eq!(values(&tx.files_sizes, "a.txt"), [b"29".to_vec()]);
+        assert_eq!(tx.files_tmp_names.value_count(), 1);
+        assert_eq!(values(&tx.files_sizes, "u"), [b"29".to_vec()]);
     }
 
     #[test]
@@ -2780,25 +2770,120 @@ mod multipart_tests {
         tx.process_request_body(&body);
         assert_eq!(tx.multipart_strict_error.get(), "1");
         assert_eq!(tx.files_combined_size.get(), "9");
-        assert_eq!(tx.files_sizes.get("report.txt"), ["4"]);
+        assert_eq!(tx.files_sizes.get("f"), ["4"]);
         assert!(tx.uploaded_paths.is_empty());
     }
 
     #[test]
-    fn a_later_upload_with_the_same_filename_replaces_both_sizes() {
-        // The decoded upload leaves two sizes; the plain one after it, with the same filename and alternate name,
-        // must not keep the earlier part's second size beside its own.
-        let disposition = r#"name="u"; filename="d.txt"; filename*=UTF-8''r%2Ephp"#;
-        let mut body = part_body(disposition, &[QP], b"=41");
-        body.truncate(body.len() - CLOSE.len());
-        body.extend_from_slice(&part_body(disposition, &[], b"BBBB"));
+    fn every_upload_is_filed_under_its_field_with_sizes_of_its_own() {
+        // The fields interleave, one of them in two cases, and every plain filename is the same.
+        let upload = |params: &str, headers: &[&str], data: &str| {
+            let part = part_body(&format!("{params}; filename=d.txt"), headers, data.as_bytes());
+            part.strip_suffix(CLOSE.as_bytes()).unwrap().to_vec()
+        };
+        let body = [
+            upload("name=Up", &[], "a big first file"),
+            upload("name=b; filename*=UTF-8''r%2Ephp", &[QP], "=41"),
+            upload("name=uP", &[], "xy"),
+            upload("name=b", &[], "BBBB"),
+            CLOSE.into(),
+        ]
+        .concat();
         let tx = process_with_rules(&body, "SecRequestBodyAccess On\nSecAuditLogParts AJZ");
-        let files = tx.audit_log().transaction.request.files.unwrap();
-        assert_eq!(files.iter().map(|file| file.size).collect::<Vec<_>>(), [1, 1, 4, 4]);
 
-        for name in ["r.php", "d.txt"] {
-            assert_eq!(values(&tx.files_sizes, name), [b"4".to_vec()], "{name}");
+        // A map is read key by key, so a field's files come together, where its first one was.
+        let rows = |map: &crate::collection::Map| {
+            map.iter()
+                .map(|(key, value)| format!("{key}={}", String::from_utf8_lossy(value)))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            rows(&tx.files),
+            ["Up=d.txt", "uP=d.txt", "b=r.php", "b=d.txt", "b=d.txt"]
+        );
+        assert_eq!(rows(&tx.files_names), ["Up=Up", "uP=uP", "b=b", "b=b"]);
+        assert_eq!(
+            rows(&tx.files_sizes),
+            ["Up=16", "uP=2", "b=1", "b=3", "b=1", "b=3", "b=4"]
+        );
+        let uploads: Vec<_> = tx
+            .files_tmp_names
+            .iter()
+            .map(|(key, path)| {
+                let content = std::fs::read(String::from_utf8_lossy(path).as_ref()).unwrap();
+                (key, String::from_utf8(content).unwrap())
+            })
+            .collect();
+        let want = [
+            ("Up", "a big first file"),
+            ("uP", "xy"),
+            ("b", "A"),
+            ("b", "=41"),
+            ("b", "BBBB"),
+        ];
+        assert_eq!(uploads, want.map(|(key, content)| (key, content.to_owned())));
+
+        // Part J has one size for each filename: its own, decoded.
+        let files = tx.audit_log().transaction.request.files.unwrap();
+        let files: Vec<_> = files.iter().map(|file| (file.name.as_str(), file.size)).collect();
+        assert_eq!(
+            files,
+            [("d.txt", 16), ("d.txt", 2), ("r.php", 1), ("d.txt", 1), ("d.txt", 4)]
+        );
+    }
+
+    #[test]
+    fn a_selector_with_a_key_reads_the_files_of_that_field() {
+        let part = |name: &str, file: &str, data: &str| {
+            format!("--b\r\nContent-Disposition: form-data; name=\"{name}\"; filename=\"{file}\"\r\n\r\n{data}\r\n")
+        };
+        let body = format!(
+            "{}{}{}{CLOSE}",
+            part("Upload", "x.php", "a big first file"),
+            part("other", "x.php", "b"),
+            part("", "none.txt", "c")
+        );
+        // Each rule and the names of the variables it matches.
+        let upload = |variable: &str| vec![format!("{variable}:Upload")];
+        for (rule, matched) in [
+            (r"FILES:upload \.php$", upload("FILES")),
+            ("FILES_NAMES:UPLOAD ^Upload$", upload("FILES_NAMES")),
+            ("FILES_SIZES:upload ^16$", upload("FILES_SIZES")),
+            ("FILES_TMPNAMES:upload crzmp", upload("FILES_TMPNAMES")),
+            ("FILES:/^up/ php", upload("FILES")),
+            ("FILES_SIZES @gt 10", upload("FILES_SIZES")),
+            ("FILES|!FILES:other php", upload("FILES")),
+            ("&FILES:upload @eq 1", vec!["FILES:upload".into()]),
+            ("&FILES @eq 3", vec!["FILES".into()]),
+            ("FILES none", vec!["FILES".into()]),
+            ("FILES_SIZES:x.php .", vec![]),
+        ] {
+            let (variable, operator) = rule.split_once(' ').unwrap();
+            let rules = format!("SecRequestBodyAccess On\nSecRule {variable} \"{operator}\" \"id:1,phase:2,pass\"");
+            let tx = process_with_rules(body.as_bytes(), &rules);
+            let names: Vec<_> = tx
+                .matched_rules()
+                .iter()
+                .flat_map(|rule| &rule.matches)
+                .map(|item| {
+                    let name = item.variable.name();
+                    if item.key.is_empty() {
+                        name.to_owned()
+                    } else {
+                        format!("{name}:{}", item.key)
+                    }
+                })
+                .collect();
+            assert_eq!(names, matched, "{rule}");
         }
+
+        let tx = process_with_rules(
+            body.as_bytes(),
+            "SecRequestBodyAccess On\n\
+             SecAction \"id:1,phase:1,pass,nolog,ctl:ruleRemoveTargetById=2;FILES:upload\"\n\
+             SecRule FILES \"php\" \"id:2,phase:2,pass,setvar:'tx.names=%{tx.names} %{MATCHED_VAR_NAME}'\"",
+        );
+        assert_eq!(tx.tx.get("names"), [" FILES:other"]);
     }
 
     #[test]
@@ -2814,15 +2899,20 @@ mod multipart_tests {
             &rules,
         );
 
-        assert_eq!(tx.files.values("").collect::<Vec<_>>(), [&b"r.php"[..], &b"d.txt"[..]]);
-        for name in ["r.php", "d.txt"] {
-            assert_eq!(values(&tx.files_sizes, name), [b"3".to_vec(), b"5".to_vec()], "{name}");
-        }
+        assert_eq!(
+            tx.files.iter().collect::<Vec<_>>(),
+            [("u", &b"r.php"[..]), ("u", &b"d.txt"[..])]
+        );
+        assert_eq!(
+            tx.files_sizes.get("u"),
+            ["3", "5", "3", "5"],
+            "both sizes for each filename"
+        );
         assert_eq!(tx.files_combined_size.get(), "5");
         let paths: Vec<_> = tx
             .files_tmp_names
-            .values("")
-            .map(|path| String::from_utf8(path.to_vec()).unwrap())
+            .iter()
+            .map(|(_, path)| String::from_utf8(path.to_vec()).unwrap())
             .collect();
         let [decoded, as_sent] = <[String; 2]>::try_from(paths).unwrap();
         assert_eq!(std::fs::read(decoded).unwrap(), b"x=y");
@@ -2922,8 +3012,8 @@ mod multipart_tests {
 
         assert_eq!(tx.reqbody_error.get(), "0");
         assert_eq!(tx.multipart_strict_error.get(), "1");
-        assert_eq!(tx.files.first(""), Some(&b"shell.php"[..]));
-        assert_eq!(tx.files_names.first(""), Some(&b"u"[..]));
+        assert_eq!(tx.files.first("u"), Some(&b"shell.php"[..]));
+        assert_eq!(tx.files_names.first("u"), Some(&b"u"[..]));
         assert_eq!(tx.multipart_filename.first(b"u"), Some(&b"shell.php"[..]));
         assert_eq!(tx.args_post.first(b"u"), None);
         assert_eq!(tx.interruption().map(|interruption| interruption.status), Some(403));
@@ -2987,8 +3077,8 @@ PAYLOAD\r\n\
              SecRule FILES \"@streq shell.php\" \"id:1,phase:2,deny,status:403\"",
         );
 
-        assert_eq!(tx.files.first(""), Some(&b"shell.php"[..]));
-        assert_eq!(tx.files_names.first(""), Some(&b"up"[..]));
+        assert_eq!(tx.files.first("up"), Some(&b"shell.php"[..]));
+        assert_eq!(tx.files_names.first("up"), Some(&b"up"[..]));
         assert_eq!(tx.multipart_filename.first(b"up"), Some(&b"shell.php"[..]));
         assert_eq!(tx.interruption().map(|interruption| interruption.status), Some(403));
     }
@@ -3102,11 +3192,11 @@ post-attack\r\n\
             tx.would_be_interruption().map(|interruption| interruption.status),
             Some(413)
         );
-        assert_eq!(tx.files.first(""), Some(&b"x.txt"[..]));
-        assert_eq!(tx.files_names.first(""), Some(&b"upload"[..]));
+        assert_eq!(tx.files.first("upload"), Some(&b"x.txt"[..]));
+        assert_eq!(tx.files_names.first("upload"), Some(&b"upload"[..]));
         assert_eq!(
-            tx.files.values("").collect::<Vec<_>>(),
-            [&b"x.txt"[..], &b"y.txt"[..]],
+            tx.files.iter().collect::<Vec<_>>(),
+            [("upload", &b"x.txt"[..]), ("second-upload", &b"y.txt"[..])],
             "past the file limit FILES still records every upload"
         );
         assert_eq!(tx.files_sizes.value_count(), 2);
@@ -3141,8 +3231,8 @@ Content-Disposition: form-data; name=\"real\"; filename=\"shell.php\"\r\n\
 
         assert_eq!(tx.process_request_body(body), None);
         assert_eq!(
-            tx.files.values("").collect::<Vec<_>>(),
-            [&b"decoy.txt"[..], &b"shell.php"[..]]
+            tx.files.iter().collect::<Vec<_>>(),
+            [("decoy", &b"decoy.txt"[..]), ("real", &b"shell.php"[..])]
         );
         assert_eq!(
             tx.files_sizes.value_count(),
@@ -3150,8 +3240,8 @@ Content-Disposition: form-data; name=\"real\"; filename=\"shell.php\"\r\n\
             "the decoy must not hide the real upload's size"
         );
         assert_eq!(
-            tx.files_names.values("").collect::<Vec<_>>(),
-            [&b"decoy"[..], &b"real"[..]]
+            tx.files_names.iter().collect::<Vec<_>>(),
+            [("decoy", &b"decoy"[..]), ("real", &b"real"[..])]
         );
         assert_eq!(
             tx.files_tmp_names.value_count(),
@@ -3195,9 +3285,9 @@ ATTACK\r\n\r\nTAIL\r\n\
 
         assert_eq!(tx.args_post.first(b"field"), Some(&b"ATTACK\r\n\r\nTAIL"[..]));
         assert_eq!(tx.reqbody_error.get(), "0");
-        assert_eq!(tx.files_names.first(""), Some(&b"upload"[..]));
+        assert_eq!(tx.files_names.first("upload"), Some(&b"upload"[..]));
         let path = tx
-            .get_variable(crate::types::RuleVariable::FilesTmpNames, Some(""))
+            .get_variable(crate::types::RuleVariable::FilesTmpNames, Some("upload"))
             .unwrap();
         assert_eq!(std::fs::read(path).unwrap(), b"ATTACK\r\n\r\nTAIL");
     }
@@ -3232,11 +3322,11 @@ DATA\r\n\
 --b--\r\n";
         let tx = process(body);
 
-        let files: Vec<&[u8]> = tx.files.values("").collect();
-        assert_eq!(files, [b"a.txt".as_slice(), b"C:devx.txt"]);
+        let files: Vec<_> = tx.files.iter().collect();
+        assert_eq!(files, [("f", b"a.txt".as_slice()), ("f", b"C:devx.txt")]);
         let filenames: Vec<&[u8]> = tx.multipart_filename.values(b"f").collect();
         assert_eq!(filenames, [b"a.txt".as_slice(), b"C:devx.txt"]);
-        assert_eq!(tx.files_names.first(""), Some(&b"f"[..]));
+        assert_eq!(tx.files_names.first("f"), Some(&b"f"[..]));
     }
 
     #[test]
@@ -3316,8 +3406,8 @@ DATA\r\n\
         let tx = process(body);
         assert_eq!(tx.args_post.first(b"f"), Some(&b"DATA"[..]));
         assert_eq!(tx.multipart_strict_error.get(), "1");
-        assert_eq!(tx.files.first(""), Some(&b"shell.php"[..]));
-        assert_eq!(tx.files_names.first(""), Some(&b"f"[..]));
+        assert_eq!(tx.files.first("f"), Some(&b"shell.php"[..]));
+        assert_eq!(tx.files_names.first("f"), Some(&b"f"[..]));
         assert_eq!(tx.multipart_filename.first(b"f"), Some(&b"shell.php"[..]));
         assert_eq!(tx.multipart_filename_charset.first(b"f"), Some(&b"utf-8"[..]));
 
@@ -3381,9 +3471,11 @@ DATA\r\n\
                 };
                 assert_eq!(published(&tx.args_post, "q"), fields, "{what}");
                 assert_eq!(published(&tx.args, "q"), fields, "{what}");
-                assert_eq!(published(&tx.files, ""), names.repeat(2), "{what}");
+                assert_eq!(published(&tx.files, "q"), names.repeat(2), "{what}");
                 assert_eq!(published(&tx.multipart_filename, "q"), names.repeat(2), "{what}");
-                assert_eq!(published(&tx.files_names, ""), ["q", "q"], "{what}");
+                assert_eq!(published(&tx.files_names, "q"), ["q", "q"], "{what}");
+                let all = (tx.files.value_count(), tx.files_names.value_count());
+                assert_eq!(all, (names.len() * 2, 2), "{what}");
                 assert_eq!(tx.uploaded_paths.len(), files.min(2), "{what}");
                 assert_eq!(tx.files_combined_size.get(), (3 + last.len()).to_string(), "{what}");
                 let strict = if files == 0 { "1" } else { flag };
@@ -3464,7 +3556,8 @@ DATA\r\n\
         ] {
             let tx = process(format!("--b\r\nContent-Disposition: {disposition}\r\n\r\nDATA\r\n--b--\r\n").as_bytes());
             assert_eq!(tx.reqbody_error.get(), "0", "{disposition}");
-            assert_eq!(tx.files.first(""), file.map(str::as_bytes), "{disposition}");
+            let first = file.map(|file| ("q", file.as_bytes()));
+            assert_eq!(tx.files.iter().next(), first, "{disposition}");
             if let Some(name) = field {
                 assert_eq!(tx.args_post.first(name.as_bytes()), Some(&b"DATA"[..]), "{disposition}");
             }
@@ -3571,8 +3664,8 @@ AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
         assert_eq!(tx.inbound_data_error.get(), "1");
         assert_eq!(tx.reqbody_error.get(), "0");
         assert_eq!(tx.multipart_strict_error.get(), "0");
-        assert_eq!(tx.files.first(""), Some(&b"x.txt"[..]));
-        assert_eq!(tx.files_names.first(""), Some(&b"f"[..]));
+        assert_eq!(tx.files.first("f"), Some(&b"x.txt"[..]));
+        assert_eq!(tx.files_names.first("f"), Some(&b"f"[..]));
 
         let field_body = b"--a\n\
 Content-Disposition: form-data; name=\"t\"\n\
@@ -3630,7 +3723,7 @@ file\r\n\
         assert_eq!(tx.args_post.first(b"longname"), Some(&b"one"[..]));
         assert_eq!(tx.args_post.first(b"extended"), Some(&b"two"[..]));
         assert_eq!(tx.args_post.first(b"plain"), None);
-        assert_eq!(tx.files.first(""), Some(&b"\xff.txt"[..]));
+        assert_eq!(tx.files.first("upload"), Some(&b"\xff.txt"[..]));
         assert_eq!(tx.multipart_filename.first(b"upload"), Some(&b"\xff.txt"[..]));
         assert_eq!(tx.multipart_filename_charset.first(b"upload"), Some(&b"utf-8"[..]));
     }
@@ -3649,8 +3742,10 @@ two\r\n\
         let tx = process(body);
 
         assert_eq!(tx.files_names.value_count(), 2);
-        assert_eq!(tx.files_names.first(""), Some(&b"\xff"[..]));
-        assert_eq!(tx.files_names.values("").nth(1), Some(&b"\xfe"[..]));
+        assert_eq!(tx.files_names.first(b"\xff"), Some(&b"\xff"[..]));
+        assert_eq!(tx.files_names.first(b"\xfe"), Some(&b"\xfe"[..]));
+        assert_eq!(tx.files.first(b"\xff"), Some(&b"a.txt"[..]));
+        assert_eq!(tx.files.first(b"\xfe"), Some(&b"b.txt"[..]));
         assert_eq!(tx.multipart_name.first(b"\xff"), Some(&b"\xff"[..]));
         assert_eq!(tx.multipart_name.first(b"\xfe"), Some(&b"\xfe"[..]));
         assert_eq!(tx.multipart_filename.first(b"\xff"), Some(&b"a.txt"[..]));
@@ -4373,6 +4468,20 @@ mod custom_file_metadata_tests {
             .map(|_| (b"upload".to_vec(), b"same.txt".to_vec(), b"text/plain".to_vec()))
             .collect();
 
+        // One entry per collection again, but every value keeps a spelling of its own, raw and as text.
+        let spellings: Vec<_> = [b"NA", b"Na"]
+            .into_iter()
+            .cycle()
+            .take(20)
+            .map(|start| {
+                (
+                    [start.as_slice(), &[0xFF; 4096]].concat(),
+                    b"same.txt".to_vec(),
+                    b"text/plain".to_vec(),
+                )
+            })
+            .collect();
+
         for (label, files, upload_file_limit) in [
             ("long ASCII names", long_ascii, 100),
             ("invalid UTF-8 names", invalid_utf8, 100),
@@ -4380,6 +4489,7 @@ mod custom_file_metadata_tests {
             ("many files", many_files.clone(), 1_000),
             ("many files past the upload limit", many_files, 2),
             ("repeated names", repeated, 1_000),
+            ("a long invalid name in alternating case", spellings, 1_000),
         ] {
             let (charged, measured) = charged_and_measured(&files, upload_file_limit);
             assert!(
@@ -4517,7 +4627,7 @@ mod custom_file_metadata_tests {
         super::process_custom_body_in(&mut tx, b"", BodyDirection::Request, false, &probe, Some(&directory));
 
         let (_, charged) = probe.0.lock().unwrap().take().unwrap();
-        let stored_len = tx.files_tmp_names.first(b"").unwrap().len();
+        let stored_len = tx.files_tmp_names.first(b"f").unwrap().len();
         assert_eq!(
             stored_len,
             tx.uploaded_paths.first().unwrap().to_string_lossy().len(),

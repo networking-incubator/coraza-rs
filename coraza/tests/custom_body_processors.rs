@@ -590,11 +590,11 @@ fn custom_files_use_engine_temp_paths_and_xml_keeps_its_path() {
     let mut tx = request_transaction(&waf, b"custom body", b"application/x-custom");
 
     assert_eq!(
-        tx.get_variable(RuleVariable::Files, Some("")).as_deref(),
+        tx.get_variable(RuleVariable::Files, Some("upload")).as_deref(),
         Some("payload.txt")
     );
     assert_eq!(
-        tx.get_variable(RuleVariable::FilesNames, Some("")).as_deref(),
+        tx.get_variable(RuleVariable::FilesNames, Some("upload")).as_deref(),
         Some("upload")
     );
     assert_eq!(
@@ -607,8 +607,7 @@ fn custom_files_use_engine_temp_paths_and_xml_keeps_its_path() {
         Some("payload.txt")
     );
     assert_eq!(
-        tx.get_variable(RuleVariable::FilesSizes, Some("payload.txt"))
-            .as_deref(),
+        tx.get_variable(RuleVariable::FilesSizes, Some("upload")).as_deref(),
         Some("10")
     );
     assert_eq!(
@@ -625,7 +624,7 @@ fn custom_files_use_engine_temp_paths_and_xml_keeps_its_path() {
         Some("xml value")
     );
 
-    let path = tx.get_variable(RuleVariable::FilesTmpNames, Some("")).unwrap();
+    let path = tx.get_variable(RuleVariable::FilesTmpNames, Some("upload")).unwrap();
     assert_eq!(fs::read(&*path).unwrap(), b"file bytes");
     tx.finish().unwrap();
     assert!(!std::path::Path::new(&*path).exists());
@@ -672,22 +671,35 @@ fn custom_files_obey_the_transaction_upload_file_limit() {
         let mut tx = request_transaction(&parser.compile().unwrap(), b"body", b"application/x-custom");
 
         assert_eq!(
-            read_map(&tx, RuleVariable::Files, |files| files.get("")),
-            ["first.txt", "second.txt"],
+            read_map(&tx, RuleVariable::Files, |files| [
+                files.get("first"),
+                files.get("second")
+            ]),
+            [["first.txt"], ["second.txt"]],
             "multiphase_evaluation {multiphase}"
         );
         assert_eq!(
-            read_map(&tx, RuleVariable::FilesNames, |names| names.get("")),
-            ["first", "second"],
+            read_map(&tx, RuleVariable::FilesNames, |names| [
+                names.get("first"),
+                names.get("second")
+            ]),
+            [["first"], ["second"]],
             "multiphase_evaluation {multiphase}"
         );
+        for variable in [RuleVariable::Files, RuleVariable::FilesNames] {
+            assert_eq!(
+                read_map(&tx, variable, Map::value_count),
+                2,
+                "multiphase_evaluation {multiphase}"
+            );
+        }
         assert_eq!(
-            tx.get_variable(RuleVariable::FilesSizes, Some("first.txt")).as_deref(),
+            tx.get_variable(RuleVariable::FilesSizes, Some("first")).as_deref(),
             Some("5"),
             "multiphase_evaluation {multiphase}"
         );
         assert_eq!(
-            tx.get_variable(RuleVariable::FilesSizes, Some("second.txt")).as_deref(),
+            tx.get_variable(RuleVariable::FilesSizes, Some("second")).as_deref(),
             Some("6"),
             "multiphase_evaluation {multiphase}"
         );
@@ -696,7 +708,7 @@ fn custom_files_obey_the_transaction_upload_file_limit() {
             Some("matched"),
             "a rule on FILES matches the file past the limit, multiphase_evaluation {multiphase}"
         );
-        let path = tx.get_variable(RuleVariable::FilesTmpNames, Some("")).unwrap();
+        let path = tx.get_variable(RuleVariable::FilesTmpNames, Some("first")).unwrap();
         assert_eq!(
             fs::read(&*path).unwrap(),
             b"first",
@@ -757,11 +769,11 @@ payload\r\n\
     );
 
     assert_eq!(
-        tx.get_variable(RuleVariable::Files, Some("")).as_deref(),
+        tx.get_variable(RuleVariable::Files, Some("upload")).as_deref(),
         Some("payload.txt")
     );
     assert_eq!(
-        tx.get_variable(RuleVariable::FilesSizes, Some("legacy.txt")).as_deref(),
+        tx.get_variable(RuleVariable::FilesSizes, Some("upload")).as_deref(),
         Some("7")
     );
     tx.add_response_header("Content-Type", "text/plain");
@@ -769,8 +781,7 @@ payload\r\n\
     tx.process_response_body(b"response");
 
     assert_eq!(
-        tx.get_variable(RuleVariable::FilesSizes, Some("response.txt"))
-            .as_deref(),
+        tx.get_variable(RuleVariable::FilesSizes, Some("response")).as_deref(),
         Some("13")
     );
     assert_eq!(
@@ -926,13 +937,12 @@ fn custom_response_processor_populates_outputs_and_matches_request_error_semanti
         Some("xml value")
     );
     assert_eq!(
-        tx.get_variable(RuleVariable::Files, Some("")).as_deref(),
+        tx.get_variable(RuleVariable::Files, Some("upload")).as_deref(),
         Some("request.txt")
     );
     // Past the limit the response file is still recorded; only its temp-file write stops.
     assert_eq!(
-        tx.get_variable(RuleVariable::FilesSizes, Some("response.txt"))
-            .as_deref(),
+        tx.get_variable(RuleVariable::FilesSizes, Some("response")).as_deref(),
         Some("13")
     );
     assert_eq!(
@@ -1054,7 +1064,7 @@ fn file_output_is_rejected_without_a_wasi_storage_sink() {
         .unwrap();
     let tx = request_transaction(&parser.compile().unwrap(), b"body", b"application/x-custom");
 
-    assert_eq!(tx.get_variable(RuleVariable::Files, Some("")), None);
+    assert!(read_map(&tx, RuleVariable::Files, Map::is_empty));
     assert_eq!(tx.get_variable(RuleVariable::ReqbodyError, None).as_deref(), Some("1"));
     assert!(
         tx.get_variable(RuleVariable::ReqbodyErrorMsg, None)
@@ -1241,12 +1251,11 @@ fn an_upload_that_fits_the_body_limit_keeps_its_metadata_and_the_next_argument()
 
     assert!(!errored(&tx, RuleVariable::ReqbodyError));
     assert_eq!(
-        tx.get_variable(RuleVariable::Files, Some("")).as_deref(),
+        tx.get_variable(RuleVariable::Files, Some("upload")).as_deref(),
         Some("payload.txt")
     );
     assert_eq!(
-        tx.get_variable(RuleVariable::FilesSizes, Some("payload.txt"))
-            .as_deref(),
+        tx.get_variable(RuleVariable::FilesSizes, Some("upload")).as_deref(),
         Some("800")
     );
     assert_eq!(
@@ -1263,8 +1272,7 @@ fn an_upload_that_fits_the_body_limit_keeps_its_metadata_and_the_next_argument()
     let tx = run_response(upload_then_argument(&CONTENT), RESPONSE_FILES_RULE);
     assert!(!errored(&tx, RuleVariable::ResBodyError));
     assert_eq!(
-        tx.get_variable(RuleVariable::FilesSizes, Some("payload.txt"))
-            .as_deref(),
+        tx.get_variable(RuleVariable::FilesSizes, Some("upload")).as_deref(),
         Some("800")
     );
     assert_eq!(
@@ -1293,8 +1301,7 @@ fn file_content_may_use_the_whole_body_limit_and_not_one_byte_more() {
         let tx = run(only_file, "");
         assert!(!errored(&tx, error), "request={request}");
         assert_eq!(
-            tx.get_variable(RuleVariable::FilesSizes, Some("payload.txt"))
-                .as_deref(),
+            tx.get_variable(RuleVariable::FilesSizes, Some("upload")).as_deref(),
             Some("1024"),
             "content of exactly the body limit is kept"
         );
@@ -1306,7 +1313,7 @@ fn file_content_may_use_the_whole_body_limit_and_not_one_byte_more() {
             Some("EMIT: custom body processor output exceeded byte limit")
         );
         assert_eq!(
-            tx.get_variable(RuleVariable::FilesSizes, Some("payload.txt")),
+            tx.get_variable(RuleVariable::FilesSizes, Some("upload")),
             None,
             "content over the body limit is refused before it is copied"
         );
@@ -1348,7 +1355,7 @@ fn file_metadata_exhaustion_is_bounded_keeps_the_prefix_and_reports_its_own_erro
             tx.get_variable(message, None).as_deref(),
             Some("EMIT: custom body processor file metadata exceeded byte limit")
         );
-        let kept = read_map(&tx, RuleVariable::Files, |files| files.get("").len());
+        let kept = read_map(&tx, RuleVariable::Files, Map::value_count);
         assert!(kept >= 1, "the files before the budget ran out are kept");
         assert!(kept < 40, "metadata for 10,000 files was bounded, kept {kept}");
         assert_eq!(tx.get_variable(RuleVariable::ArgsPost, Some("after")), None);
@@ -1463,24 +1470,26 @@ fn custom_response_files_count_a_quoted_printable_part_as_one_upload() {
 
 #[cfg(not(target_os = "wasi"))]
 #[test]
-fn multipart_twins_share_one_slot_and_a_later_custom_file_replaces_both_sizes() {
+fn multipart_twins_share_one_slot_and_a_later_custom_file_keeps_its_own_size() {
     let dir = tempfile::tempdir().unwrap();
     let mut parser = Parser::new();
-    parser.config_mut().upload_file_limit = 2;
+    parser.config_mut().upload_file_limit = 3;
     parser.config_mut().upload_dir = dir.path().display().to_string();
     parser.register_body_processor("report", Arc::new(|| Box::new(Emit(file_and_xml()))));
-    parser.from_string("SecRequestBodyAccess On\nSecResponseBodyAccess On\nSecResponseBodyMimeType text/plain\nSecAuditLogParts AJZ\nSecAction \"id:1,phase:3,ctl:responseBodyProcessor=report,pass\"\nSecRule &FILES_SIZES:payload.txt \"@eq 2\" \"id:2,phase:4,pass\"").unwrap();
+    parser.from_string("SecRequestBodyAccess On\nSecResponseBodyAccess On\nSecResponseBodyMimeType text/plain\nSecAuditLogParts AJZ\nSecAction \"id:1,phase:3,ctl:responseBodyProcessor=report,pass\"\nSecRule &FILES_SIZES:upload \"@eq 3\" \"id:2,phase:4,pass\"").unwrap();
     let mut tx = parser.compile().unwrap().new_transaction();
     tx.add_request_header("Content-Type", "multipart/form-data; boundary=b");
     tx.process_request_headers();
-    tx.process_request_body(b"--b\r\nContent-Disposition: form-data; name=\"upload\"; filename=\"payload.txt\"\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nh=65llo\r\n--b--\r\n");
+    tx.process_request_body(b"--b\r\nContent-Disposition: form-data; name=\"upload\"; filename=\"payload.txt\"\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nh=65llo\r\n--b\r\nContent-Disposition: form-data; name=\"other\"; filename=\"o.txt\"\r\n\r\nother\r\n--b--\r\n");
     tx.add_response_header("Content-Type", "text/plain");
     tx.process_response_headers(200, "HTTP/1.1");
     tx.process_response_body(b"ok");
-    assert!(!tx.matched_rules().iter().any(|m| m.rule.id() == 2));
-    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
+    assert!(tx.matched_rules().iter().any(|m| m.rule.id() == 2));
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 4);
     let files = tx.audit_log().transaction.request.files.unwrap();
-    assert_eq!(files.iter().map(|f| f.size).collect::<Vec<_>>(), [5, 10]);
+    // Read field by field, so the custom file of `upload` comes before the earlier file of `other`.
+    let sizes: Vec<_> = files.iter().map(|f| (f.name.as_str(), f.size)).collect();
+    assert_eq!(sizes, [("payload.txt", 5), ("payload.txt", 10), ("o.txt", 5)]);
     assert!(files.iter().all(|f| f.mime == "text/plain; charset=utf-8"));
     tx.finish().unwrap();
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
