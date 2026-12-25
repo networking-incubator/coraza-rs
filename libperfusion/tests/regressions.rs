@@ -92,6 +92,29 @@ fn xss_percent_comment_run_needs_no_stack() {
 }
 
 #[test]
+fn xss_end_tag_does_not_hide_the_next_tag() {
+    for (input, expected) in [
+        (b"></><script>alert(1)</script>".as_slice(), true),
+        (b"></a ><script>alert(1)</script>", true),
+        (b"></a/><script>alert(1)</script>", true),
+        (b"\"></a b=\"c\"><script>alert(1)</script>", true),
+        (b"<b></><script>alert(1)</script>", true),
+        (b"<b></b ><script>alert(1)</script>", true),
+        (b"<p>hi</p ><script>alert(1)</script>", true),
+        (b"<b></b >text<!-- c --><script>", true),
+        (b"<b><% </b ><script>", true),
+        (b"<b></b ><i>x</i>", false),
+        (b"</p ><p>", false),
+        (b"a </> b", false),
+        // A name with `>` right after it is not checked in an end tag.
+        (b"<b></b ></script>", false),
+        (b"></></script>", false),
+    ] {
+        assert_eq!(libperfusion::xss(input), expected, "{}", input.escape_ascii());
+    }
+}
+
+#[test]
 fn xss_uses_exact_normalized_attribute_names() {
     let overlong_svg = [b"<svg".as_slice(), &[b'x'; 64], b">"].concat();
     for input in [

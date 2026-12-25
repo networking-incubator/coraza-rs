@@ -8,7 +8,8 @@
 //! with the browser quirks upstream cares about (NULs in tag names,
 //! backtick-quoted attribute values, `<% %>` comments).
 //!
-//! Kept state-for-state with upstream's `libinjection_html5.c`.
+//! Kept state-for-state with upstream's `libinjection_html5.c`, except that
+//! end-tag mode lasts for one tag.
 
 #![cfg_attr(
     not(test),
@@ -30,8 +31,7 @@ pub enum TokenKind {
     TagNameClose,
     /// The `/>` ending a self-closing tag.
     TagNameSelfClose,
-    /// A name followed immediately by `>` while the tokenizer is in end-tag mode.
-    /// Whitespace in `</p >` leaves that mode active, so `</p ><b>` yields this token for `b`.
+    /// The name of an end tag, when `>` follows it immediately.
     TagClose,
     /// An attribute name.
     AttrName,
@@ -75,7 +75,8 @@ pub struct Token<'a> {
 ///     [
 ///         (TagNameOpen, b"p".as_slice()),
 ///         (TagNameClose, b">"),
-///         (TagClose, b"b"),
+///         (TagNameOpen, b"b"),
+///         (TagNameClose, b">"),
 ///     ]
 /// );
 /// assert_eq!(
@@ -260,7 +261,7 @@ impl<'a> Tokenizer<'a> {
     }
 
     /// If a `<%` was read as a comment, a tokenizer that starts there and reads every `<%` as text. The
-    /// tokens before it are the same; `is_close` is not kept, which only adds hits (`</p ><% <script>`).
+    /// tokens before it are the same.
     pub(crate) fn reread_percent_as_text(&self) -> Option<Self> {
         let Percent::CommentAt(pos) = self.percent else {
             return None;
@@ -330,6 +331,9 @@ impl<'a> Tokenizer<'a> {
 
     /// 12.2.4.8
     fn state_tag_open(&mut self) -> Option<Token<'a>> {
+        // End-tag mode lasts for one tag, and not every end of a tag clears it.
+        // The clearings elsewhere are now redundant: without them, long runs of plain tags cost more cycles.
+        self.is_close = false;
         let &ch = self.s.get(self.pos)?;
         match ch {
             b'!' => {

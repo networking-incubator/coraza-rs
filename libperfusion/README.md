@@ -44,7 +44,9 @@ upstream, `sqli()` flags short numeric boolean expressions such as `1 or id`
 and `1 or 2`, so numeric fields that legitimately carry such values need a
 rule exclusion. When a starting context of `xss()` finds nothing but read a
 `<%` as upstream's comment, that context is scanned once more with `<%` as
-text, as current browsers read it. Optional
+text, as current browsers read it. An end tag such as `</p >` or `</>` ends at
+its own `>`; upstream then also reads the next tag as an end tag and can leave
+its name unchecked. Optional
 dialect identifiers live in `data/sqli_keywords_strict.txt` and are included
 only when the `strict-sql-lookup` Cargo feature is enabled. Those identifiers
 can improve function-call detection but can reclassify UNION column names, so
