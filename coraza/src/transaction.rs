@@ -51,8 +51,9 @@ pub use variables::VariableCollection;
 pub use crate::{actions::RuleMetadata, audit_log::MatchedRule};
 use crate::{
     audit_log::{
-        AuditDecision, AuditFile, AuditLog, AuditLogCallback, AuditLogger, AuditMessage, AuditMessageData,
-        AuditOutcome, AuditProducer, AuditRequest, AuditResponse, AuditTransaction, ErrorLog, Failure, mime_type_of,
+        AuditDecision, AuditFile, AuditLog, AuditLogCallback, AuditLogger, AuditMatch, AuditMatchValue, AuditMessage,
+        AuditMessageData, AuditOutcome, AuditProducer, AuditRequest, AuditResponse, AuditTransaction, ErrorLog,
+        Failure, mime_type_of,
     },
     body_processors::{
         BodyProcessor as CustomBodyProcessor, BodyProcessorFactory,
@@ -1303,11 +1304,13 @@ impl Transaction {
     pub(crate) fn record_match(
         &mut self,
         rule: RuleMetadata,
+        phase: RulePhase,
         matches: Vec<MatchData>,
         disruptive_action: Option<&'static str>,
     ) {
         let matched = MatchedRule {
             rule,
+            phase,
             matches,
             disruptive_action,
             // An action counts as enforced only if it can take effect: `interrupt` keeps the first interruption
@@ -1355,6 +1358,7 @@ impl Transaction {
             state.clone_into(&mut matched.message);
         }
         MatchedRule {
+            phase: rule.phase,
             rule,
             matches: vec![matched],
             disruptive_action: Some("deny"),
@@ -2347,6 +2351,28 @@ impl Transaction {
             Vec::new()
         };
 
+        let matches = self
+            .matched_rules
+            .iter()
+            .filter(|matched| matched.rule.audit_log)
+            .map(|matched| AuditMatch {
+                id: matched.rule.id,
+                severity: matched.rule.severity,
+                tags: matched.rule.tags.clone(),
+                phase: matched.phase,
+                file: matched.rule.file.clone(),
+                line: matched.rule.line,
+                values: matched
+                    .matches
+                    .iter()
+                    .map(|value| AuditMatchValue {
+                        message: value.message.clone(),
+                        log_data: value.data.clone(),
+                    })
+                    .collect(),
+            })
+            .collect();
+
         AuditLog {
             parts: self.audit_log_parts.clone(),
             transaction,
@@ -2360,6 +2386,7 @@ impl Transaction {
                 phase: origin.phase,
                 reason: origin.reason,
             }),
+            matches,
         }
     }
 
@@ -3163,6 +3190,7 @@ mod tests {
             "@audit_decision",
             format!("{:?}", (entry.engine_mode, entry.outcome, entry.decision)),
         );
+        out.insert("@audit_matches", format!("{:?}", entry.matches));
         out
     }
 
@@ -3349,6 +3377,7 @@ mod tests {
         assert_eq!(calls.lock().unwrap().len(), 16, "omitted stops reach no callback");
         let audit = tx.audit_log();
         assert_eq!(audit.messages.len(), 17);
+        assert!(audit.matches.is_empty(), "an engine stop is not a rule match");
         let omitted: Vec<_> = audit
             .messages
             .iter()
@@ -6912,7 +6941,10 @@ v\r\n\
         let stop = |action, status| Some((1, action, status, Some(RequestHeaders), None));
         let second = Some((2, "deny", 500, Some(RequestHeaders), None));
 
-        let cases: [(&str, RuleEngineStatus, &str, Host, Decided); 14] = [
+        let late_on =
+            &format!("{DENY}\nSecRule ARGS \"@contains attack\" \"id:5,phase:5,deny,status:500,ctl:ruleEngine=On\"");
+
+        let cases: [(&str, RuleEngineStatus, &str, Host, Decided); 15] = [
             ("no match", On, "", headers, (On, Passed, None)),
             ("deny", On, DENY, headers, (On, Blocked, DENIED)),
             (
@@ -6950,10 +6982,102 @@ v\r\n\
                 headers,
                 (DetectionOnly, WouldBlock, DENIED),
             ),
+            (
+                "phase 5 turns the engine on after would-block",
+                DetectionOnly,
+                late_on,
+                headers,
+                (DetectionOnly, WouldBlock, DENIED),
+            ),
             ("rules never ran", On, DENY, |_| {}, (On, Passed, None)),
         ];
         for (name, engine, rules, host, expected) in cases {
             check_decision(name, decision_config(engine), rules, host, expected);
+        }
+    }
+
+    /// An audit match's rule, severity, tags, phase and `(message, log_data)` values.
+    type Record<'a> = (
+        i32,
+        Option<crate::types::RuleSeverity>,
+        Vec<&'a str>,
+        RulePhase,
+        Vec<(&'a str, &'a str)>,
+    );
+
+    fn records(entry: &crate::AuditLog) -> Vec<Record<'_>> {
+        entry
+            .matches
+            .iter()
+            .map(|matched| {
+                (
+                    matched.id,
+                    matched.severity,
+                    matched.tags.iter().map(String::as_str).collect(),
+                    matched.phase,
+                    matched
+                        .values
+                        .iter()
+                        .map(|value| (value.message.as_str(), value.log_data.as_str()))
+                        .collect(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_audit_entry_has_one_record_per_rule_match() {
+        use RulePhase::{RequestBody, RequestHeaders};
+
+        use crate::types::RuleSeverity;
+
+        let rules = r#"SecRule ARGS_GET "@contains attack" "id:1,phase:1,pass,log,msg:'m',logdata:'%{MATCHED_VAR}',severity:2,tag:'t'"
+SecRule ARGS_GET:a "@contains attack" "id:2,phase:2,pass,chain,msg:'chain'"
+    SecRule ARGS_GET:b "@contains attack" ""
+SecRule ARGS_GET "@contains attack" "id:3,phase:1,pass,nolog"
+SecRule ARGS_GET "@contains attack" "id:4,phase:1,pass,log,noauditlog"
+SecRule ARGS_GET|ARGS_POST "@contains attack" "id:6,phase:2,pass,log"
+SecRule ARGS_GET:a "@contains attack" "id:7,phase:1,pass,nolog,auditlog"
+"#;
+        let critical = Some(RuleSeverity::Critical);
+        for (multiphase, quiet) in [(false, "nolog"), (true, "log,noauditlog")] {
+            let mut parser = crate::seclang::Parser::new();
+            parser.config_mut().multiphase_evaluation = multiphase;
+            // Neither `H` nor `K`, so there are no `messages`.
+            parser.config_mut().audit_log_parts = vec![AuditLogPart::Header];
+            let rules = format!("{rules}SecRule ARGS_POST:p \"@contains attack\" \"id:5,phase:2,deny,{quiet}\"");
+            parser.from_string(&rules).unwrap();
+            let waf = parser.into_waf().unwrap();
+            let mut tx = waf.new_transaction_with_id("records");
+            tx.add_get_argument("a", "attack1");
+            tx.add_get_argument("b", "attack2");
+            tx.add_post_argument("p", "attack3");
+            tx.process_request_headers();
+            tx.process_request_body(b"");
+            let entry = tx.audit_log();
+
+            assert!(entry.messages.is_empty());
+            assert_eq!(entry.decision.as_ref().map(|decision| decision.rule_id), Some(5));
+            let values = vec![("m", "attack1"), ("m", "attack2")];
+            let one = (1, critical, vec!["t"], RequestHeaders, values);
+            let chain = |phase| (2, None, vec![], phase, vec![("chain", ""), ("", "")]);
+            let quiet_log = (7, None, vec![], RequestHeaders, vec![("", "")]);
+            let both = |phase, count| (6, None, vec![], phase, vec![("", ""); count]);
+            // With multiphase, rule 6 matches in phase 1 and again, on the new value, in phase 2.
+            let expected = if multiphase {
+                vec![
+                    one,
+                    chain(RequestHeaders),
+                    both(RequestHeaders, 2),
+                    quiet_log,
+                    both(RequestBody, 1),
+                ]
+            } else {
+                vec![one, quiet_log, chain(RequestBody), both(RequestBody, 3)]
+            };
+            assert_eq!(records(&entry), expected, "multiphase {multiphase}");
+            let first = entry.matches.first().unwrap();
+            assert_eq!((first.file.as_str(), first.line), ("_inline_", 1));
         }
     }
 
@@ -7788,6 +7912,7 @@ payload\r\n\
         tx.computed.rule_budget.arm(100_000, 0);
         tx.record_match(
             rule(1),
+            RulePhase::RequestHeaders,
             vec![MatchData::new(RuleVariable::Args, "k", b"v".to_vec())],
             None,
         );
@@ -7798,7 +7923,7 @@ payload\r\n\
         );
         assert_eq!(tx.matched_rules().len(), 1);
         tx.computed.rule_budget.arm(10, 0);
-        tx.record_match(rule(2), Vec::new(), None);
+        tx.record_match(rule(2), RulePhase::RequestHeaders, Vec::new(), None);
         assert_eq!(tx.matched_rules().len(), 1, "a record that does not fit is not made");
         assert!(tx.rule_evaluation_stopped_by_memory_budget());
     }

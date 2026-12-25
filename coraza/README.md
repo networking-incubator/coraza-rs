@@ -190,8 +190,10 @@ Besides what the formats write, an `AuditLog` says what the engine decided:
 `outcome` is `passed`, `would_block` or `blocked`, `decision` names the rule or
 engine stop behind it, with its action, status and phase, and `engine_mode` is
 the rule engine mode of that decision, or the current mode when there is none.
-Rules of the logging phase never change `outcome` or `decision`. No built-in
-format writes these fields yet.
+Rules of the logging phase never change `outcome` or `decision`. `matches` has
+one record per match of a rule with `auditlog`, whatever the parts: the rule's
+id, severity, tags, file, line and the phase it ran in, with the `msg` and
+`logdata` of each matched value. No built-in format writes these fields yet.
 
 The supported formats are `Native`, `JSON`, `JSONLegacy`, and `OCSF`. The
 supported writers are serial files or standard output/error, concurrent

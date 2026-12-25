@@ -88,6 +88,38 @@ pub struct AuditLog {
     /// The stop behind `outcome`, unless that is [`AuditOutcome::Passed`]. It is given even when
     /// the deciding rule has `nolog` or `noauditlog`.
     pub decision: Option<AuditDecision>,
+    /// One record per match of a rule with `auditlog`, in match order, whatever `parts` says.
+    /// A stop of the engine itself is not a match of a rule; see `decision`.
+    pub matches: Vec<AuditMatch>,
+}
+
+/// One match of a rule, with its chain, in an [`AuditLog`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditMatch {
+    /// The rule's id
+    pub id: i32,
+    /// The rule's severity, if set
+    pub severity: Option<crate::types::RuleSeverity>,
+    /// The rule's tags
+    pub tags: Vec<String>,
+    /// The phase in which the rule ran, which with multiphase evaluation can be earlier than the
+    /// one written in the rule
+    pub phase: RulePhase,
+    /// The rule's file
+    pub file: String,
+    /// The rule's line
+    pub line: usize,
+    /// One per matched value, also when its texts are empty
+    pub values: Vec<AuditMatchValue>,
+}
+
+/// What a rule says about one value it matched. The value itself is not kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditMatchValue {
+    /// The rule's `msg`, as expanded for this value
+    pub message: String,
+    /// The rule's `logdata`, as expanded for this value
+    pub log_data: String,
 }
 
 /// What the engine decided about a transaction. The logging phase never changes it.
@@ -367,6 +399,9 @@ pub struct MatchedRule {
     pub rule: RuleMetadata,
     /// Values matched by the rule and its chain.
     pub matches: Vec<MatchData>,
+    /// The phase in which the rule ran, which with multiphase evaluation can be earlier than
+    /// the one written in the rule.
+    pub phase: RulePhase,
     /// The selected disruptive action, if any.
     pub disruptive_action: Option<&'static str>,
     /// Whether the disruptive action took effect.
@@ -940,8 +975,9 @@ impl AuditLog {
             messages,
             engine_mode: self.engine_mode,
             outcome: self.outcome,
-            // No format reads it. The one that does must copy it within `budget`.
+            // No format reads these. The one that does must copy them within `budget`.
             decision: None,
+            matches: Vec::new(),
         }
     }
 
@@ -4554,6 +4590,7 @@ pub(crate) mod tests {
         super::MatchedRule {
             rule,
             matches,
+            phase: RulePhase::RequestHeaders,
             disruptive_action: None,
             disruptive: false,
             client_ip: "192.0.2.1".to_owned(),

@@ -37,8 +37,8 @@ pub mod utils;
 pub mod waf;
 
 pub use audit_log::{
-    AuditDecision, AuditFile, AuditLog, AuditMessage, AuditMessageData, AuditOutcome, AuditProducer, AuditRequest,
-    AuditResponse, AuditTransaction,
+    AuditDecision, AuditFile, AuditLog, AuditMatch, AuditMatchValue, AuditMessage, AuditMessageData, AuditOutcome,
+    AuditProducer, AuditRequest, AuditResponse, AuditTransaction,
 };
 pub use body_processors::{
     BodyDirection, BodyProcessor, BodyProcessorFactory, BodyProcessorOptions, BodyProcessorOutput,
