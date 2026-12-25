@@ -1487,6 +1487,20 @@ fn a_file_is_charged_what_its_collections_allocate_for_it() {
         // The budget has less to spare at this count than an undercharged list of sizes for the audit log takes.
         files("files of distinct fields", 400, &|i| format!("A{i}"), two_filenames),
         files("fields of 1 KiB", 50, &|i| format!("{long:.1024}{i}"), two_filenames),
+        // With three names each, some growths of the audit log's list of sizes fall on the third.
+        files(
+            "files of three names",
+            440,
+            &|i| format!("a{i}"),
+            r#""a\b"; filename*=utf-8''y"#,
+        ),
+        // Backslashes give each filename a second reading, long enough here that leaving out any one of them shows.
+        files(
+            "files of four long names",
+            14,
+            &|i| format!("a{i}"),
+            &format!(r#""{0}"; filename*="utf-8''{0}x""#, r"\ab".repeat(2000)),
+        ),
         files(
             "a field name of 4 KiB in alternating case",
             50,
