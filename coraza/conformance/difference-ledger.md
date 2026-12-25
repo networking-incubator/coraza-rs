@@ -169,6 +169,17 @@ adding them requires a shared-corpus fixture first.
   multiphase only, as in Go. CRS's
   `SecRuleUpdateTargetById 930120 "!ARGS_NAMES:/^json\.profile[.\w\-]*$/"` keeps
   the value of `json.profile` inspected.
+- Multiphase late values differ from Go Coraza v3.8.1. `ARGS` and `ARGS_NAMES`
+  also read path arguments, under their own names, so `!ARGS_PATH:x` does not
+  exclude them. `&ARGS` and `&ARGS_NAMES` are one count, taken with the body
+  and, by a rule of another phase, also in that phase, so its actions can run
+  twice.
+  `ARGS_PATH`, `ARGS_COMBINED_SIZE`, `ENV`, `GEO` and `TIME*` have no inferred
+  phase, and a rule without a chain reads one only in its own phase. Changed: it
+  also no longer reads `TX` or another variable without an inferred phase before
+  its own phase; it still reads those in each later phase it runs in. A rule of
+  a later phase on `ARGS_PATH`, `ARGS_COMBINED_SIZE`, `ENV`, `GEO` or `TIME*`
+  no longer acts with the headers.
 - `!@rx` compiles without the multi-line flag, so `^` and `$` anchor the whole
   value and one matching line does not satisfy a negated allow-list. Go prepends
   `(?sm)` to every text pattern unless built with `coraza.rule.no_regex_multiline`

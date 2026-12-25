@@ -46,6 +46,7 @@ mod rules {
         key: Option<VariableKey>,
         count: bool,
         exceptions: Vec<VariableKey>,
+        path_args: bool,
     }
 
     impl VariableSpec {
@@ -55,6 +56,7 @@ mod rules {
                 key: None,
                 count: false,
                 exceptions: Vec::new(),
+                path_args: false,
             }
         }
 
@@ -86,17 +88,22 @@ mod rules {
             self.variable
         }
 
-        pub(crate) fn split_args(self) -> Result<[Self; 2], Self> {
+        pub(crate) fn split_args(self) -> Result<[Self; 3], Self> {
             let variables = match self.variable {
                 RuleVariable::Args => [RuleVariable::ArgsGet, RuleVariable::ArgsPost],
                 RuleVariable::ArgsNames => [RuleVariable::ArgsGetNames, RuleVariable::ArgsPostNames],
                 _ => return Err(self),
             };
+            if self.count || self.path_args {
+                return Err(self);
+            }
+            let mut path = self.clone();
+            path.path_args = true;
             let mut get = self.clone();
             get.variable = variables[0];
             let mut post = self;
             post.variable = variables[1];
-            Ok([get, post])
+            Ok([path, get, post])
         }
 
         pub(crate) fn fingerprint(&self) -> usize {
@@ -106,6 +113,7 @@ mod rules {
                 .saturating_add(selected_key_len)
                 .saturating_add(exception_len)
                 .saturating_add(usize::from(self.count))
+                .saturating_add(usize::from(self.path_args))
         }
     }
 

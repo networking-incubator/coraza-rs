@@ -29,7 +29,9 @@ use crate::{
     operators::{OperatorOutcome, Outputs},
     rules::{
         CmdLineReading, RuleOperator, TransformationValue, VariableSpec,
-        multiphase::{CollectiveMatches, is_multiphase_double_evaluation, multiphase_skip_variable},
+        multiphase::{
+            CollectiveMatches, is_multiphase_double_evaluation, multiphase_skip_variable, starts_with_headers,
+        },
     },
     transaction::Transaction,
     transformations::TransformationError,
@@ -188,6 +190,10 @@ impl Rule {
                 Some(phase) => self.inferred_phases |= 1_u8 << phase.as_int(),
                 None => self.has_phase_unknown_variable = true,
             }
+            // A rule without a chain has nothing to read there: running it would use up a `skip`.
+            if self.metadata.has_chain && starts_with_headers(variable.variable()) {
+                self.inferred_phases |= 1_u8 << RulePhase::RequestHeaders.as_int();
+            }
         }
 
         let mut chain_min_phase = RulePhase::Unknown;
@@ -196,7 +202,10 @@ impl Rule {
             if let Some(minimum) = link
                 .variables
                 .iter()
-                .filter_map(|variable| variable.variable().min_phase())
+                .filter_map(|spec| match spec.variable() {
+                    variable if starts_with_headers(variable) => Some(RulePhase::RequestHeaders),
+                    variable => variable.min_phase(),
+                })
                 .min()
             {
                 chain_min_phase = chain_min_phase.max(minimum);
@@ -475,7 +484,7 @@ impl Rule {
 
         let mut matched_values = Vec::new();
         for variable in &self.variables {
-            if tx.multiphase_evaluation() && top_level && multiphase_skip_variable(self, variable.variable(), phase) {
+            if tx.multiphase_evaluation() && top_level && multiphase_skip_variable(self, variable, phase) {
                 continue;
             }
             tx.debug_log(DebugLevel::Debug, "Selecting rule variable", || {

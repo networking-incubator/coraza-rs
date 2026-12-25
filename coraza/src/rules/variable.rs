@@ -28,7 +28,7 @@ use crate::collection::MatchData;
 use crate::{
     body_processors::budget::{RuleBudget, push_growth},
     collection::{IndexedValue, Map, MatchLocation, MatchRef, Single},
-    types::RuleVariable,
+    types::{RulePhase, RuleVariable},
     utils::lowercase_like_go,
 };
 
@@ -113,6 +113,9 @@ pub(crate) struct VariableSpec {
     count: bool,
     /// Keys excluded from the selected values.
     exceptions: Vec<VariableException>,
+    /// The path argument part of a split `ARGS` or `ARGS_NAMES`: it reads `ARGS_PATH` under the
+    /// combined name, so exclusions of the combined variable reach it and those of `ARGS_PATH` do not.
+    path_args: bool,
 }
 
 impl VariableSpec {
@@ -124,6 +127,7 @@ impl VariableSpec {
             count_key: String::new(),
             count: false,
             exceptions: Vec::new(),
+            path_args: false,
         }
     }
 
@@ -135,6 +139,7 @@ impl VariableSpec {
             key: Some(VariableKey::String(key)),
             count: false,
             exceptions: Vec::new(),
+            path_args: false,
         }
     }
 
@@ -150,6 +155,7 @@ impl VariableSpec {
             count_key,
             count: false,
             exceptions: Vec::new(),
+            path_args: false,
         }
     }
 
@@ -215,7 +221,7 @@ impl VariableSpec {
         budget: &RuleBudget,
     ) -> Vec<MatchRef<'a>> {
         let Some(collection) = collection.filter(|view| {
-            view.variable() == self.variable
+            [self.variable, self.source()].contains(&view.variable())
                 || (self.variable == RuleVariable::XML && view.variable() == RuleVariable::RequestXML)
         }) else {
             return Vec::new();
@@ -340,17 +346,56 @@ impl VariableSpec {
             count_key: self.count_key.clone(),
             count: self.count,
             exceptions: self.exceptions.clone(),
+            path_args: self.path_args,
         }
     }
 
-    /// Split the combined argument collections while retaining their selector state.
-    pub(crate) fn split_args(self) -> Result<[Self; 2], Self> {
-        let variables = match self.variable {
+    /// Split the combined argument collections into their sources while retaining their selector
+    /// state. A count stays whole: one count per source would compare each with the rule's limit.
+    pub(crate) fn split_args(self) -> Result<[Self; 3], Self> {
+        let [get, post] = match self.variable {
             RuleVariable::Args => [RuleVariable::ArgsGet, RuleVariable::ArgsPost],
             RuleVariable::ArgsNames => [RuleVariable::ArgsGetNames, RuleVariable::ArgsPostNames],
             _ => return Err(self),
         };
-        Ok([self.with_variable(variables[0]), self.with_variable(variables[1])])
+        if self.count || self.path_args {
+            return Err(self);
+        }
+        let (get, post) = (self.with_variable(get), self.with_variable(post));
+        // The path part comes first: in the same phase, a rule that adds path arguments as it reads
+        // the others does not read them back, and its last match is one of the query or the body.
+        Ok([
+            Self {
+                path_args: true,
+                ..self
+            },
+            get,
+            post,
+        ])
+    }
+
+    /// The variable whose collection this specification reads.
+    pub(crate) fn source(&self) -> RuleVariable {
+        if self.path_args {
+            RuleVariable::ArgsPath
+        } else {
+            self.variable
+        }
+    }
+
+    /// Whether this is a count of the combined argument collections, which is not split.
+    pub(crate) fn counts_args(&self) -> bool {
+        self.count && matches!(self.variable, RuleVariable::Args | RuleVariable::ArgsNames)
+    }
+
+    /// The phase this target is ready in under multiphase evaluation, or `None` when no phase can
+    /// be inferred.
+    pub(crate) fn multiphase_phase(&self) -> Option<RulePhase> {
+        if self.path_args {
+            None
+        } else {
+            self.variable.min_phase()
+        }
     }
 
     /// Visit the map entries selected by this specification, with keys as stored.
@@ -773,7 +818,11 @@ mod tests {
     fn args_split_preserves_selectors_counts_and_exceptions() {
         let mut literal = VariableSpec::new_string(RuleVariable::Args, "user".to_owned());
         literal.add_exception_string("blocked");
-        let [get, post] = literal.split_args().expect("ARGS splits");
+        let [path, get, post] = literal.split_args().expect("ARGS splits");
+        assert_eq!(path.source(), RuleVariable::ArgsPath);
+        assert!(matches!(&path.key, Some(super::VariableKey::String(key)) if key == "user"));
+        assert_eq!(path.exceptions, get.exceptions);
+        assert!(!path.exceptions.is_empty());
         assert_eq!(get.variable(), RuleVariable::ArgsGet);
         assert_eq!(post.variable(), RuleVariable::ArgsPost);
         assert_eq!(
@@ -786,12 +835,14 @@ mod tests {
         assert_eq!(get.exceptions, post.exceptions);
 
         let mut regex = VariableSpec::new_regex(RuleVariable::ArgsNames, key_regex("^user"), "/^user/".to_owned());
-        regex.set_count(true);
         regex.add_exception_regex(key_regex("blocked"));
-        let [get_names, post_names] = regex.split_args().expect("ARGS_NAMES splits");
+        let mut count = regex.clone();
+        count.set_count(true);
+        assert!(count.split_args().is_err(), "a count stays whole");
+        let [path_names, get_names, post_names] = regex.split_args().expect("ARGS_NAMES splits");
+        assert!(path_names.split_args().is_err(), "a second split changes nothing");
         assert_eq!(get_names.variable(), RuleVariable::ArgsGetNames);
         assert_eq!(post_names.variable(), RuleVariable::ArgsPostNames);
-        assert!(get_names.count);
         assert_eq!(get_names.count_key, "/^user/");
         assert_eq!(get_names.exceptions, post_names.exceptions);
         assert!(matches!(get_names.key, Some(super::VariableKey::Regex(_))));

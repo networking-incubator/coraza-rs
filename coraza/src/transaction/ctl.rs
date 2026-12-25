@@ -211,11 +211,11 @@ impl Transaction {
             Some(_) => return,
             None => VariableException::new_string(key),
         };
-        let split = variable.multiphase_split();
-        let target_variables = if self.multiphase_evaluation() && !split.is_empty() {
-            split
+        // The variable itself stays a target: counts and the path arguments are read under its name.
+        let split = if self.multiphase_evaluation() {
+            variable.multiphase_split()
         } else {
-            std::slice::from_ref(&variable)
+            &[]
         };
         let ids = match command {
             "ruleRemoveTargetById" => parse_id_range(selector)
@@ -243,7 +243,7 @@ impl Transaction {
         };
         for id in ids {
             let targets = self.removed_rule_targets.entry(id).or_default();
-            for target_variable in target_variables.iter().copied() {
+            for target_variable in std::iter::once(variable).chain(split.iter().copied()) {
                 let target = (target_variable, exception.clone());
                 if !targets.contains(&target) {
                     targets.push(target);

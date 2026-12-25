@@ -683,21 +683,20 @@ mod tests {
     }
 
     #[test]
-    fn multiphase_variable_list_splits_count_regex_and_negation() {
+    fn multiphase_variable_list_keeps_a_count_whole() {
         let list = VariableList::parse("&ARGS:/^user/|!ARGS:blocked", false).expect("test variable list is valid");
         let mut variables = Vec::new();
         list.apply_to(&mut variables, true);
 
-        assert_eq!(variables.len(), 2);
-        for (spec, variable) in variables.iter().zip([RuleVariable::ArgsGet, RuleVariable::ArgsPost]) {
-            assert_eq!(spec.variable(), variable);
-            let mut map = Map::new_case_sensitive(variable);
-            map.add("user1", b"one");
-            map.add("blocked", b"two");
-            let matches = spec.get_matches(Some(CollectionView::Map(&map)));
-            assert_eq!(matches.first().map(|matched| matched.value.as_slice()), Some(&b"1"[..]));
-            assert_eq!(matches.first().map(|matched| &*matched.key), Some("/^user/"));
-        }
+        assert_eq!(variables.len(), 1);
+        let spec = variables.first().expect("the count is present");
+        assert_eq!(spec.variable(), RuleVariable::Args);
+        let mut map = Map::new_case_sensitive(RuleVariable::Args);
+        map.add("user1", b"one");
+        map.add("blocked", b"two");
+        let matches = spec.get_matches(Some(CollectionView::Map(&map)));
+        assert_eq!(matches.first().map(|matched| matched.value.as_slice()), Some(&b"1"[..]));
+        assert_eq!(matches.first().map(|matched| &*matched.key), Some("/^user/"));
     }
 
     #[test]
