@@ -568,7 +568,7 @@ mod tests {
     }
 
     #[test]
-    fn names_selectors_are_exact_lookups() {
+    fn names_selectors_follow_the_case_rules_of_their_collection() {
         let names = |input: &str, variable: RuleVariable, map: &Map| -> Vec<String> {
             parse_variables(input)
                 .expect("test variable expression is valid")
@@ -579,12 +579,9 @@ mod tests {
                 .collect()
         };
 
-        // `?Id=secret`: the folded map stores the lookup key `id`, and Go's names view is
-        // an exact `data[key]` lookup that never folds the selector
-        // (`internal/collections/named.go:129-131`).
         let mut folded = Map::new(RuleVariable::ArgsGet);
         folded.add("Id", b"secret");
-        assert!(names("ARGS_GET_NAMES:Id", RuleVariable::ArgsGetNames, &folded).is_empty());
+        assert_eq!(names("ARGS_GET_NAMES:Id", RuleVariable::ArgsGetNames, &folded), ["Id"]);
         // The names view exposes the stored spelling, as Go's `d.key` does.
         assert_eq!(names("ARGS_GET_NAMES:id", RuleVariable::ArgsGetNames, &folded), ["Id"]);
 
@@ -594,8 +591,6 @@ mod tests {
         assert_eq!(names("ARGS_GET_NAMES:Id", RuleVariable::ArgsGetNames, &exact), ["Id"]);
         assert!(names("ARGS_GET_NAMES:id", RuleVariable::ArgsGetNames, &exact).is_empty());
 
-        // Non-argument selectors are lowered before the exact lookup, so both writings
-        // reach the folded header key, as Go's `KeyStr` does.
         let mut headers = Map::new(RuleVariable::RequestHeaders);
         headers.add("X-Foo", b"bar");
         assert_eq!(
@@ -727,6 +722,214 @@ mod tests {
             tx.process_request_body(body);
         }
         tx.interruption().map(|interruption| interruption.rule_id)
+    }
+
+    /// The matches of rule 1 for a request with `query` and `body`, each as `NAME:key=value`.
+    fn matched(rules: &str, case_sensitive: bool, query: &str, content_type: &str, body: &str) -> Vec<String> {
+        let mut parser = crate::seclang::Parser::new();
+        parser.config_mut().case_sensitive_args_keys = case_sensitive;
+        parser
+            .from_string(&format!("SecRequestBodyAccess On\n{rules}"))
+            .expect("test rules compile");
+        let mut tx = parser.into_waf().expect("test WAF compiles").new_transaction();
+        tx.process_uri(format!("/?{query}"), "POST", "HTTP/1.1");
+        tx.add_request_header("Host", "h");
+        tx.add_request_header("Content-Type", content_type);
+        tx.process_request_headers();
+        tx.process_request_body(body.as_bytes());
+        tx.matched_rules()
+            .iter()
+            .filter(|rule| rule.rule.id() == 1)
+            .flat_map(|rule| &rule.matches)
+            .map(|item| {
+                let value = String::from_utf8_lossy(&item.value);
+                format!("{}:{}={value}", item.variable.name(), item.key)
+            })
+            .collect()
+    }
+
+    const FORM: &str = "application/x-www-form-urlencoded";
+
+    #[test]
+    fn a_selector_with_a_key_finds_the_argument_php_files_under_it() {
+        // The target, whether argument names are case-sensitive, the query, and what Go Coraza 3.9.0 matches, except
+        // where a comment says otherwise.
+        for (target, sensitive, query, want) in [
+            ("ARGS:user_id", false, "user.id=1", &["ARGS:user_id=1"][..]),
+            ("ARGS_GET:user_id", false, "user%20id=1", &["ARGS_GET:user_id=1"]),
+            ("ARGS:user_id", false, "%20user_id=1", &["ARGS:user_id=1"]),
+            ("ARGS:user_id", false, "user%5bid=1", &["ARGS:user_id=1"]),
+            ("ARGS:user_id", false, "user_id%00x=1", &["ARGS:user_id=1"]),
+            ("ARGS:a[b.c]", false, "a[b.c]=1&a[b.c=2", &["ARGS:a[b.c]=1"]),
+            ("ARGS:a_b_c", false, "a[b.c]=1&a[b.c=2", &["ARGS:a_b_c=2"]),
+            ("ARGS:_id]", false, "[id]=1", &[]),
+            // The arguments sent under the name come first, then the others in the order they were sent in.
+            (
+                "ARGS:user_id",
+                false,
+                "user.id=1&user_id=2&x=3&user%20id=4&user_id=5&user.id=6",
+                &[
+                    "ARGS:user_id=2",
+                    "ARGS:user_id=5",
+                    "ARGS:user_id=1",
+                    "ARGS:user_id=4",
+                    "ARGS:user_id=6",
+                ],
+            ),
+            ("ARGS:user.id", false, "user_id=1&user.id=2", &["ARGS:user.id=2"]),
+            ("ARGS:user_id", false, "User.Id=1", &["ARGS:User_Id=1"]),
+            ("ARGS:User_Id", false, "user.id=1", &["ARGS:user_id=1"]),
+            ("ARGS:User_Id", true, "User.Id=1&user.id=2", &["ARGS:User_Id=1"]),
+            ("ARGS:/^user_id$/", false, "USER.ID=1", &["ARGS:USER_ID=1"]),
+            ("ARGS:/^user_id$/", true, "USER.ID=1&user.id=2", &["ARGS:user_id=2"]),
+            ("ARGS:/^a_\\xff$/", false, "a.%ff=1", &["ARGS:a_\u{fffd}=1"]),
+            // A regex that matches both names finds the value once; Go finds it under each.
+            (
+                "ARGS:/^user/",
+                false,
+                "user.id=1&user_id=2",
+                &["ARGS:user.id=1", "ARGS:user_id=2"],
+            ),
+            // Also when only some of the names sent for one PHP name match.
+            (
+                "ARGS:/^user[._]/",
+                false,
+                "user.id=1&user%20id=2&user.id=3",
+                &["ARGS:user.id=1", "ARGS:user.id=3", "ARGS:user_id=2"],
+            ),
+            ("ARGS", false, "user.id=1", &["ARGS:user.id=1"]),
+            // The names collections list both names.
+            (
+                "ARGS_NAMES",
+                false,
+                "user.id=1",
+                &["ARGS_NAMES:user.id=user.id", "ARGS_NAMES:user_id=user_id"],
+            ),
+            (
+                "ARGS_NAMES:user_id",
+                false,
+                "user.id=1",
+                &["ARGS_NAMES:user_id=user_id"],
+            ),
+            (
+                "ARGS_NAMES:/^user/",
+                false,
+                "user.id=1",
+                &["ARGS_NAMES:user.id=user.id", "ARGS_NAMES:user_id=user_id"],
+            ),
+            (
+                "ARGS_GET_NAMES:/_id$/",
+                false,
+                "User.Id=1",
+                &["ARGS_GET_NAMES:User_Id=User_Id"],
+            ),
+            ("ARGS_NAMES:Id", false, "Id=1", &["ARGS_NAMES:Id=Id"]),
+            ("ARGS_NAMES:Id", true, "Id=1&id=2", &["ARGS_NAMES:Id=Id"]),
+            // A value counts once; Go counts it under each name that matches.
+            ("&ARGS", false, "user.id=1", &["ARGS:=1"]),
+            ("&ARGS:user_id", false, "user.id=1&user_id=2", &["ARGS:user_id=2"]),
+            ("&ARGS:/^user/", false, "user.id=1&user_id=2", &["ARGS:/^user/=2"]),
+            ("&ARGS_NAMES", false, "user.id=1&user_id=2", &["ARGS_NAMES:=2"]),
+            ("&ARGS_NAMES:/^user/", false, "user.id=1", &["ARGS_NAMES:/^user/=1"]),
+            // An exclusion covers the name a value is found by.
+            ("ARGS|!ARGS:user_id", false, "user.id=1&user_id=2", &["ARGS:user.id=1"]),
+            ("ARGS|!ARGS:/_id$/", false, "user.id=1", &["ARGS:user.id=1"]),
+            ("ARGS:user_id|!ARGS:user.id", false, "user.id=1", &["ARGS:user_id=1"]),
+            ("ARGS:user_id|!ARGS:user_id", false, "user.id=1", &[]),
+            // Go goes on to find it as `user_id`.
+            ("ARGS:/^user/|!ARGS:user.id", false, "user.id=1", &[]),
+            (
+                "ARGS_NAMES|!ARGS_NAMES:user_id",
+                false,
+                "user.id=1",
+                &["ARGS_NAMES:user.id=user.id"],
+            ),
+        ] {
+            let rule = format!("SecRule {target} \"@unconditionalMatch\" \"id:1,phase:2,pass\"");
+            assert_eq!(
+                matched(&rule, sensitive, query, FORM, ""),
+                want,
+                "{target} with {query}"
+            );
+            // The same pairs in a form, whose collections are named for it.
+            let post = |text: &str| text.replace("ARGS_GET", "ARGS_POST");
+            let want: Vec<_> = want.iter().map(|item| post(item)).collect();
+            assert_eq!(
+                matched(&post(&rule), sensitive, "", FORM, query),
+                want,
+                "{target} with a form {query}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_way_to_exclude_a_php_name_leaves_the_same_values() {
+        for (target, excluded, want) in [
+            ("ARGS", "user_id", &["ARGS:user.id=1"][..]),
+            ("ARGS:/^user/", "user.id", &[]),
+            ("ARGS:user_id", "user.id", &["ARGS:user_id=1"]),
+            ("ARGS:user_id", "user_id", &[]),
+        ] {
+            let rule = format!("SecRule {target} \"@unconditionalMatch\" \"id:1,phase:2,pass,tag:'t',msg:'m'\"\n");
+            let ctl = |ctl: &str| {
+                format!("SecAction \"id:2,phase:1,pass,nolog,ctl:ruleRemoveTarget{ctl};ARGS:{excluded}\"\n{rule}")
+            };
+            for rules in [
+                format!("{rule}SecRuleUpdateTargetById 1 \"!ARGS:{excluded}\""),
+                format!("{rule}SecRuleUpdateTargetByTag t \"!ARGS:{excluded}\""),
+                ctl("ById=1"),
+                ctl("ByTag=t"),
+                ctl("ByMsg=m"),
+            ] {
+                assert_eq!(matched(&rules, false, "user.id=1", FORM, ""), want, "{rules}");
+            }
+        }
+    }
+
+    #[test]
+    fn fields_and_files_of_a_multipart_body_have_a_php_name_and_json_members_do_not() {
+        let multipart = "--b\r\nContent-Disposition: form-data; name=\"up.f\"; filename=\"a.txt\"\r\n\r\nhey\r\n\
+                         --b\r\nContent-Disposition: form-data; name=\"fi.eld\"\r\n\r\nv\r\n--b--\r\n";
+        let (parts, json) = ("multipart/form-data; boundary=b", "application/json");
+        for (target, content_type, body, want) in [
+            ("ARGS_POST:fi_eld", parts, multipart, &["ARGS_POST:fi_eld=v"][..]),
+            ("ARGS:fi_eld", parts, multipart, &["ARGS:fi_eld=v"]),
+            ("FILES:up_f", parts, multipart, &["FILES:up_f=a.txt"]),
+            ("FILES_SIZES:/^up_f$/", parts, multipart, &["FILES_SIZES:up_f=3"]),
+            // Its values are the sent names, as in Go.
+            ("FILES_NAMES:up_f", parts, multipart, &["FILES_NAMES:up_f=up.f"]),
+            ("&FILES_TMPNAMES:up_f", parts, multipart, &["FILES_TMPNAMES:up_f=1"]),
+            ("&FILES", parts, multipart, &["FILES:=1"]),
+            ("FILES|!FILES:up_f", parts, multipart, &["FILES:up.f=a.txt"]),
+            ("MULTIPART_NAME:up_f", parts, multipart, &[]),
+            ("ARGS:json.a.b", json, "{\"a.b\":1}", &["ARGS:json.a.b=1"]),
+            ("ARGS:json_a_b", json, "{\"a.b\":1}", &[]),
+        ] {
+            let rules = format!(
+                "SecRule REQUEST_HEADERS:Content-Type \"@contains json\" \
+                 \"id:2,phase:1,pass,nolog,ctl:requestBodyProcessor=JSON\"\n\
+                 SecRule {target} \"@unconditionalMatch\" \"id:1,phase:2,pass\""
+            );
+            assert_eq!(matched(&rules, false, "", content_type, body), want, "{target}");
+        }
+    }
+
+    #[test]
+    fn a_path_argument_has_no_php_name() {
+        for multiphase in [false, true] {
+            let mut parser = crate::seclang::Parser::new();
+            parser.config_mut().multiphase_evaluation = multiphase;
+            parser
+                .from_string(
+                    "SecRule ARGS:user_id|ARGS:/_id$/|ARGS_NAMES:user_id \"@unconditionalMatch\" \"id:1,phase:2,pass\"",
+                )
+                .expect("test rules compile");
+            let mut tx = parser.into_waf().expect("test WAF compiles").new_transaction();
+            tx.add_path_argument("user.id", "1");
+            tx.process_request_headers();
+            tx.process_request_body(b"");
+            assert!(tx.matched_rules().is_empty(), "multiphase={multiphase}");
+        }
     }
 
     /// The rule that interrupts the request headers phase of a transaction holding the GET `args` and `headers`.

@@ -45,6 +45,23 @@ must state which side was observed.
 | `request-xml-root-selector` | `f707b8592127823f559f353e1bed7900ec284294e55b9a1e56d47d6eececcad5` | matches every XML entry, attributes included (empty regex) | matches all text segments stored under `/*`, exactly as XML:/* | Observed on both sides for the fixture `<a id="1">x</a>`: Go's regex path drops the trailing byte of a selector with no closing slash, so `REQUEST_XML:/*` parses as the empty regex and selects both XML entries (`//@*` and `/*`); this engine parses it as the XPath `/*` and selects only the text segments stored under that literal key. Every XML/JSON selector Go's regex path leaves empty collapses the same way, such as `/*`, `/x` and `//`. |
 | `xml-lowercase-selector` | `f707b8592127823f559f353e1bed7900ec284294e55b9a1e56d47d6eececcad5` | matches every XML entry, attributes included (empty regex) | matches all text segments stored under `/*`, exactly as XML:/* | Observed on both sides for the fixture `<a id="1">x</a>` with `xml:/*` and `request_xml:/*`: Go matched `REQUEST_XML://@*` (`1`) and `REQUEST_XML:/*` (`x`), because its rule parser enters the path branch only for the exact spellings `XML` and `JSON` (`internal/seclang/rule_parser.go:124`) and sends every other spelling down its regex path, where a selector with no closing slash loses its last byte and `/*` becomes the empty regex; this engine folds the name case before the same guard (the `eq_ignore_ascii_case` checks in `written_variable`, `coraza/src/seclang/variable_parser.rs`), so only the text segments stored under `/*` match. The folded guard also admits lower-case `json:` selectors, which Go's exact check does not. |
 
+## PHP names of arguments
+
+A query, form or multipart argument or a file is also found under the name PHP gives it, as in
+Go Coraza 3.9.0 (GHSA-wfgm-rqhm-7g2r), with these exceptions. In each, `user.id=v` is sent,
+which PHP reads as `user_id`:
+
+- A value is found once by a selector: `ARGS:/^user/` gives `ARGS:user.id`. 3.9.0 gives
+  `ARGS:user_id` too, with the same value.
+- A value counts once: `&ARGS_NAMES` and `&ARGS:/^user/` are 1. 3.9.0 gives 2.
+- An exclusion of the sent name removes a value that a regex selects by that name:
+  `ARGS:/^user/|!ARGS:user.id` inspects nothing. 3.9.0 still inspects `ARGS:user_id`.
+  `ctl:ruleRemoveTargetBy*` and `SecRuleUpdateTargetBy*` do the same.
+  `ARGS:user_id|!ARGS:user.id` inspects the value, as in 3.9.0.
+- A regex gives the values it finds only by their PHP name last, name by name in the order the
+  names first came. In 3.9.0 the order of those names changes from run to run.
+- A custom body processor's arguments and files have a PHP name too.
+
 ## Rule files that end inside a directive
 
 A file, an included file or a configuration string that ends while a directive is still

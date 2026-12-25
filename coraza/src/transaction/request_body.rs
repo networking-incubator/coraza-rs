@@ -44,6 +44,7 @@ use crate::{
     },
     transformations::url_decode,
     types::{BodyLimitAction, RulePhase},
+    utils::strings::PhpName,
 };
 
 #[expect(
@@ -196,35 +197,10 @@ impl Transaction {
                     if !self.within_argument_limit(count) {
                         break;
                     }
-                    // The decoded pair, no longer than the raw one, is charged before it is decoded.
-                    let scratch = raw_key
-                        .len()
-                        .saturating_add(raw_value.len())
-                        .saturating_add(2 * ALLOCATION_OVERHEAD_BYTES);
-                    if !memory.charge(scratch) {
+                    if !self.insert_urlencoded_pair(&mut memory, raw_key, raw_value) {
                         self.report_body_error(true, "URLENCODED", MEMORY_BUDGET_ERROR.to_owned(), true);
                         break;
                     }
-                    let (key, value) = decode_pair(raw_key, raw_value);
-                    let mut transient = scratch;
-                    if memory.is_limited() {
-                        let destinations = [&self.args_post, &self.args];
-                        // The lowercase copy a lookup makes of a name with a capital is charged before it is made.
-                        let fold = budget::lookup_scratch_bytes(&destinations, &key);
-                        if !memory.charge(fold) {
-                            self.report_body_error(true, "URLENCODED", MEMORY_BUDGET_ERROR.to_owned(), true);
-                            break;
-                        }
-                        let growth = self.post_argument_growth(&key, &[value.len()]);
-                        if !memory.charge(growth.grown) {
-                            self.report_body_error(true, "URLENCODED", MEMORY_BUDGET_ERROR.to_owned(), true);
-                            break;
-                        }
-                        transient = transient.saturating_add(fold).saturating_add(growth.freed);
-                    }
-                    self.insert_post_argument(&key, &value);
-                    // The decoded pair, the copy, what a growth replaced and the text are gone once the pair is in.
-                    memory.refund(transient);
                     count = count.saturating_add(1);
                 }
             },
@@ -285,6 +261,41 @@ impl Transaction {
                 }
             },
         }
+    }
+
+    /// Decodes a raw pair of a URL-encoded body and inserts it, or returns `false` when `memory` has no room for it.
+    fn insert_urlencoded_pair(&mut self, memory: &mut MemoryBudget, raw_key: &[u8], raw_value: &[u8]) -> bool {
+        // The decoded pair, no longer than the raw one, is charged before it is decoded.
+        let mut transient = raw_key
+            .len()
+            .saturating_add(raw_value.len())
+            .saturating_add(2 * ALLOCATION_OVERHEAD_BYTES);
+        if !memory.charge(transient) {
+            return false;
+        }
+        let (key, value) = decode_pair(raw_key, raw_value);
+        let php_name = PhpName::of(&key);
+        if memory.is_limited() {
+            // So are the lowercase copy a lookup makes of a name with a capital, and the PHP name with its own.
+            let fold = budget::lookup_scratch_bytes(&[&self.args_post, &self.args], &key);
+            let copies = budget::name_copies_bytes(php_name, fold);
+            if !memory.charge(copies) {
+                return false;
+            }
+            transient = transient.saturating_add(copies);
+        }
+        let php_name = php_name.map(PhpName::to_vec);
+        if memory.is_limited() {
+            let growth = self.post_argument_growth(&key, php_name.as_deref(), &[value.len()]);
+            if !memory.charge(growth.grown) {
+                return false;
+            }
+            transient = transient.saturating_add(growth.freed);
+        }
+        self.insert_post_argument(&key, php_name.as_deref(), &value);
+        // The decoded pair, the copies, what a growth replaced and the text are gone once the pair is in.
+        memory.refund(transient);
+        true
     }
 
     /// Report a request or response body processor that failed or stopped early through `REQBODY_ERROR` or
@@ -386,13 +397,20 @@ impl Transaction {
             let over_limit = file_count >= self.config.upload_file_limit;
             let written = !over_limit && !reject_uploads;
             // Everything the part adds is charged before any of it is, so a part that does not fit adds nothing.
+            let php_name = PhpName::of(&part.name);
             if memory.is_limited() {
-                // Every collection files the part under its name, which one lookup at a time folds.
-                let lookup = fold_scratch_bytes(&part.name);
-                if !self.charge_dropping_last(&mut memory, &mut parts, lookup) {
+                // Every collection files the part under its name, which one lookup at a time folds, and some under its
+                // PHP name.
+                let fold = fold_scratch_bytes(&part.name);
+                release_previous = budget::name_copies_bytes(php_name, fold);
+                if !self.charge_dropping_last(&mut memory, &mut parts, release_previous) {
                     break;
                 }
-                let cost = self.multipart_publish_cost(&part, repeated_fields, || {
+            }
+            let php_name = php_name.map(PhpName::to_vec);
+            let php_name = php_name.as_deref();
+            if memory.is_limited() {
+                let cost = self.multipart_publish_cost(&part, php_name, repeated_fields, || {
                     if written {
                         *upload_path_bytes.get_or_insert_with(|| upload_path_bytes_of(&self.config.upload_dir))
                     } else {
@@ -402,7 +420,9 @@ impl Transaction {
                 if !self.charge_dropping_last(&mut memory, &mut parts, cost.grown) {
                     break;
                 }
-                release_previous = part.owned_bytes().saturating_add(lookup).saturating_add(cost.freed);
+                release_previous = release_previous
+                    .saturating_add(part.owned_bytes())
+                    .saturating_add(cost.freed);
             }
             self.flag_part(&part);
             self.publish_part_metadata(&part);
@@ -426,7 +446,7 @@ impl Transaction {
 
             // Before the file, as a file that is not written ends the turn of its part.
             if part.is_field() {
-                self.publish_multipart_field(&part, &mut repeated_fields);
+                self.publish_multipart_field(&part, php_name, &mut repeated_fields);
             }
 
             // Go promotes `altFilename` when the primary filename is empty and treats a
@@ -436,7 +456,7 @@ impl Transaction {
                 if over_limit {
                     self.multipart_strict_error.set("1");
                 }
-                self.publish_file(&part.name, filenames, size, second.map(<[u8]>::len));
+                self.publish_file(&part.name, php_name, filenames, (size, second.map(<[u8]>::len)));
                 file_count += 1;
                 if !written {
                     continue;
@@ -454,7 +474,7 @@ impl Transaction {
                         self.files_combined_size.set(total_size.to_string());
                     })?;
                     self.files_tmp_names
-                        .add_bytes(&part.name, path.to_string_lossy().as_bytes());
+                        .add_named(&part.name, php_name, path.to_string_lossy().as_bytes());
                     self.uploaded_paths.push(path);
                 }
             }
@@ -470,39 +490,49 @@ impl Transaction {
 
     /// Publishes the values of `part` as one argument, unless `SecArgumentsLimit` is reached. A second value adds to
     /// `repeated_fields`, which the limit does not count.
-    fn publish_multipart_field(&mut self, part: &multipart::Part<'_>, repeated_fields: &mut usize) {
+    fn publish_multipart_field(
+        &mut self,
+        part: &multipart::Part<'_>,
+        php_name: Option<&[u8]>,
+        repeated_fields: &mut usize,
+    ) {
         if self.within_argument_limit(self.args_post.value_count().saturating_sub(*repeated_fields)) {
             let (first, second) = published_values(part);
-            self.insert_post_argument(&part.name, first);
+            self.insert_post_argument(&part.name, php_name, first);
             if let Some(second) = second {
-                self.insert_post_argument(&part.name, second);
+                self.insert_post_argument(&part.name, php_name, second);
                 *repeated_fields = repeated_fields.saturating_add(1);
             }
         }
     }
 
-    /// Publishes an uploaded file under the name of its form field, as Go's `addFileEntry` does. Every one of its
-    /// `filenames` gets the `size` and, for a part decoded from quoted-printable, the `second` size.
+    /// Publishes an uploaded file under the name of its form field and its `php_name`, as Go's `addFileEntry` does.
+    /// Every one of its `filenames` gets the `size` and, for a part decoded from quoted-printable, the `second` size.
     fn publish_file<'n>(
         &mut self,
         field: &[u8],
+        php_name: Option<&[u8]>,
         filenames: impl Iterator<Item = &'n [u8]>,
-        size: u64,
-        second: Option<usize>,
+        (size, second): (u64, Option<usize>),
     ) {
         let lookup = self.files.lookup_key(field);
+        let add = |map: &mut Map, value: &[u8]| {
+            map.add_filed(field, &lookup, value);
+            if let Some(name) = php_name {
+                map.add_php_name(&lookup, name);
+            }
+        };
         for filename in filenames {
-            self.files.add_filed(field, &lookup, filename);
-            self.files_sizes.add_filed(field, &lookup, size.to_string().as_bytes());
+            add(&mut self.files, filename);
+            add(&mut self.files_sizes, size.to_string().as_bytes());
             if let Some(second) = second {
-                self.files_sizes
-                    .add_filed(field, &lookup, second.to_string().as_bytes());
+                add(&mut self.files_sizes, second.to_string().as_bytes());
             }
             let held = self.files.iter_key_exact_indexed(&lookup).next();
             let position = held.map_or(0, |value| value.entry_index);
             self.audit_file_sizes.push((position, size));
         }
-        self.files_names.add_filed(field, &lookup, field);
+        add(&mut self.files_names, field);
     }
 
     /// Sets the duplicate-header, quoting and strict errors that `part` carries.
@@ -564,13 +594,18 @@ impl Transaction {
         }
     }
 
-    /// What `insert_post_argument` allocates for values of the lengths `value_lens` under `key`, added in turn: their
-    /// entries in `ARGS_POST` and `ARGS`, and the text `ARGS_COMBINED_SIZE` is then set from.
-    fn post_argument_growth(&self, key: &[u8], value_lens: &[usize]) -> Growth {
+    /// What `insert_post_argument` allocates for values of the lengths `value_lens` under `key` and `php_name`, added
+    /// in turn: their entries in `ARGS_POST` and `ARGS`, and the text `ARGS_COMBINED_SIZE` is then set from.
+    fn post_argument_growth(&self, key: &[u8], php_name: Option<&[u8]>, value_lens: &[usize]) -> Growth {
         [&self.args_post, &self.args]
             .into_iter()
             .fold(Growth::default(), |sum, map| {
-                sum.plus(budget::values_growth(map, key, value_lens.iter().copied()))
+                sum.plus(budget::named_values_growth(
+                    map,
+                    key,
+                    php_name,
+                    value_lens.iter().copied(),
+                ))
             })
             .plus(SIZE_TEXT)
     }
@@ -580,6 +615,7 @@ impl Transaction {
     fn multipart_publish_cost(
         &self,
         part: &multipart::Part<'_>,
+        php_name: Option<&[u8]>,
         repeated_fields: usize,
         upload_path_bytes: impl FnOnce() -> usize,
     ) -> Growth {
@@ -610,7 +646,7 @@ impl Transaction {
         {
             let lens = [first.len(), second.map_or(0, <[u8]>::len)];
             let lens = lens.get(..1 + usize::from(second.is_some())).unwrap_or_default();
-            cost = cost.plus(self.post_argument_growth(name, lens));
+            cost = cost.plus(self.post_argument_growth(name, php_name, lens));
         }
         let names = filenames.clone().count();
         if names == 0 {
@@ -628,13 +664,19 @@ impl Transaction {
         let copies = 1 + usize::from(second.is_some());
         cost = cost
             .plus(budget::values_growth(&self.multipart_filename, name, filenames.clone()))
-            .plus(budget::values_growth(&self.files, name, filenames))
-            .plus(budget::values_growth(
+            .plus(budget::named_values_growth(&self.files, name, php_name, filenames))
+            .plus(budget::named_values_growth(
                 &self.files_sizes,
                 name,
+                php_name,
                 std::iter::repeat_n(SIZE_TEXT_BYTES, names * copies),
             ))
-            .plus(budget::values_growth(&self.files_names, name, [name.len()]))
+            .plus(budget::named_values_growth(
+                &self.files_names,
+                name,
+                php_name,
+                [name.len()],
+            ))
             .plus(SIZE_TEXT);
         let path = upload_path_bytes();
         if path > 0 {
@@ -643,9 +685,10 @@ impl Transaction {
             let uploads = (self.uploaded_paths.len(), self.uploaded_paths.capacity());
             let writing = allocation_bytes(path).saturating_mul(3);
             cost = cost
-                .plus(budget::values_growth(
+                .plus(budget::named_values_growth(
                     &self.files_tmp_names,
                     name,
+                    php_name,
                     std::iter::repeat_n(path, copies),
                 ))
                 .plus(Growth {
@@ -946,7 +989,10 @@ fn add_body_processor_file(tx: &mut Transaction, upload_dir: &Path, file: &BodyP
         .add_bytes(&file.name, multipart::header_line("Content-Type", &file.content_type));
     // Past the limit `FILES`, `FILES_SIZES` and `FILES_NAMES` still record the upload,
     // as the built-in multipart processor does: only the temporary file write stops.
-    tx.publish_file(&file.name, std::iter::once(file.filename.as_slice()), size, None);
+    let php_name = PhpName::of(&file.name).map(PhpName::to_vec);
+    let php_name = php_name.as_deref();
+    let filenames = std::iter::once(file.filename.as_slice());
+    tx.publish_file(&file.name, php_name, filenames, (size, None));
     tx.multipart_name.add_bytes(&file.name, &file.name);
     tx.multipart_filename.add_bytes(&file.name, &file.filename);
     tx.files_combined_size.set(total_size.to_string());
@@ -957,7 +1003,7 @@ fn add_body_processor_file(tx: &mut Transaction, upload_dir: &Path, file: &BodyP
     }
     let path = save_to_temp(upload_dir, &file.bytes)?;
     tx.files_tmp_names
-        .add_bytes(&file.name, path.to_string_lossy().as_bytes());
+        .add_named(&file.name, php_name, path.to_string_lossy().as_bytes());
     tx.uploaded_paths.push(path);
     Ok(())
 }
@@ -4513,6 +4559,13 @@ mod custom_file_metadata_tests {
             })
             .collect();
 
+        // Names PHP changes, which `FILES`, `FILES_NAMES`, `FILES_SIZES` and `FILES_TMPNAMES` file twice.
+        let named = |names: Vec<Vec<u8>>| -> Vec<CustomFile> {
+            names.into_iter().map(|name| (name, Vec::new(), Vec::new())).collect()
+        };
+        let dotted = named((0..500).map(|index| format!("A.{index}").into_bytes()).collect());
+        let two_cases = [b"a.\xff".to_vec(), b"A.\xff".to_vec()];
+
         for (label, files, upload_file_limit) in [
             ("long ASCII names", long_ascii, 100),
             ("invalid UTF-8 names", invalid_utf8, 100),
@@ -4521,6 +4574,24 @@ mod custom_file_metadata_tests {
             ("many files past the upload limit", many_files, 2),
             ("repeated names", repeated, 1_000),
             ("a long invalid name in alternating case", spellings, 1_000),
+            (
+                "a PHP name after others",
+                named(["a", "b", "."].map(Vec::from).to_vec()),
+                100,
+            ),
+            ("a long PHP name with capitals", named(vec![b"A.".repeat(2048)]), 100),
+            (
+                "a long invalid PHP name with a capital",
+                named(vec![b"A.\xff".repeat(2048)]),
+                100,
+            ),
+            ("many PHP names", dotted.clone(), 1_000),
+            ("many PHP names past the upload limit", dotted, 2),
+            (
+                "a repeated PHP name in two cases",
+                named(two_cases.into_iter().cycle().take(500).collect()),
+                1_000,
+            ),
         ] {
             let (charged, measured) = charged_and_measured(&files, upload_file_limit);
             assert!(
@@ -4572,13 +4643,45 @@ mod custom_file_metadata_tests {
         );
     }
 
+    /// Stages arguments under `names` in an output that charges for `copies` collections of each, and publishes them.
+    /// Returns the output with the bytes the collections retain.
+    fn staged_arguments(copies: usize, names: impl Iterator<Item = Vec<u8>>) -> (BodyProcessorOutput, usize) {
+        let mut output = BodyProcessorOutput::new(300_000, 0, 1 << 20, true).with_argument_copies(copies);
+        for name in names {
+            output.add_argument(&name, b"");
+        }
+        let mut tx = roomy_transaction(300_000);
+        for (name, value) in &output.arguments {
+            if copies == 2 {
+                tx.add_post_argument(name, value);
+            } else {
+                tx.response_args.add_bytes(name, value);
+            }
+        }
+        let retained = if copies == 2 {
+            tx.args_post.allocated_bytes() + tx.args.allocated_bytes()
+        } else {
+            tx.response_args.allocated_bytes()
+        };
+        (output, retained)
+    }
+
+    /// What is sent, the collections an argument goes into, and the name of each argument.
+    type Flood = (&'static str, usize, fn(u32) -> Vec<u8>);
+
     #[test]
     fn a_raised_argument_limit_does_not_let_tiny_arguments_retain_more_than_the_allowance() {
-        for (copies, label) in [(2, "request"), (1, "response")] {
-            let mut output = BodyProcessorOutput::new(300_000, 0, 1 << 20, true).with_argument_copies(copies);
-            for index in 0..300_000_u32 {
-                output.add_argument(&index.to_le_bytes(), b"");
-            }
+        let cases: [Flood; 5] = [
+            ("request", 2, |index| index.to_le_bytes().to_vec()),
+            ("response", 1, |index| index.to_le_bytes().to_vec()),
+            ("request, PHP names", 2, |index| format!("A.{index}").into_bytes()),
+            ("request, invalid PHP names", 2, |index| {
+                [&b"A."[..], &[0xFF; 32], &index.to_le_bytes()].concat()
+            }),
+            ("request, a repeated PHP name", 2, |_| b"a.a".to_vec()),
+        ];
+        for (label, copies, name) in cases {
+            let (output, retained) = staged_arguments(copies, (0..300_000).map(name));
             assert!(output.byte_limit_reached, "{label}");
             assert_eq!(
                 output.limit_error, "custom body processor collection copies exceeded byte limit",
@@ -4588,20 +4691,6 @@ mod custom_file_metadata_tests {
                 !output.argument_limit_reached,
                 "{label}: the budget, not the count, stopped it"
             );
-
-            let mut tx = roomy_transaction(300_000);
-            for (name, value) in &output.arguments {
-                if copies == 2 {
-                    tx.add_post_argument(name, value);
-                } else {
-                    tx.response_args.add_bytes(name, value);
-                }
-            }
-            let retained = if copies == 2 {
-                tx.args_post.allocated_bytes() + tx.args.allocated_bytes()
-            } else {
-                tx.response_args.allocated_bytes()
-            };
             assert!(
                 retained <= output.metadata_charged() && output.metadata_charged() <= output.metadata_allowance(),
                 "{label}: {retained} bytes retained, {} charged, {} allowed",
@@ -4615,6 +4704,27 @@ mod custom_file_metadata_tests {
             assert!(
                 output.arguments.len() > 1000,
                 "{label}: ordinary argument counts still fit"
+            );
+        }
+    }
+
+    #[test]
+    fn the_charge_of_a_few_php_names_covers_what_the_collections_retain() {
+        for (label, names) in [
+            ("one after others", ["a", "b", "."].map(Vec::from).to_vec()),
+            (
+                "one more than a table holds first",
+                [".", ".a", ".b", ".c", ".d"].map(Vec::from).to_vec(),
+            ),
+            ("a long one with capitals", vec![b"A.".repeat(2048)]),
+            ("a long invalid one with capitals", vec![b"A.\xff".repeat(2048)]),
+        ] {
+            let (output, retained) = staged_arguments(2, names.into_iter());
+            assert!(!output.byte_limit_reached, "{label}");
+            assert!(
+                retained <= output.metadata_charged(),
+                "{label}: {retained} bytes retained, {} charged",
+                output.metadata_charged()
             );
         }
     }

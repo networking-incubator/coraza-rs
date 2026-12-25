@@ -536,8 +536,19 @@ Coraza.
   selectors, exclusions such as `!ARGS:/^userId$/`, `SecRuleUpdateTargetBy*` and
   `ctl:ruleRemoveTargetBy*`. Under `case_sensitive_args_keys` the argument
   variables match it as written. A byte escape such as `\xff` matches that byte.
-- `*_NAMES` literal selectors are exact lookups: `ARGS_GET_NAMES:Id` does not
-  find a stored `id` in the default folded map. `ARGS_PATH` literals are
+- A selector with a key, and `ARGS_NAMES`, `ARGS_GET_NAMES` and
+  `ARGS_POST_NAMES` without one, also see a query, form or multipart
+  argument or a file under the name PHP gives it, as in Go Coraza 3.9.0:
+  `ARGS:user_id` finds `user.id=1`, `user id=1` and `user[id=1`, and `ARGS_NAMES`
+  lists `user.id` and `user_id`. PHP turns spaces, dots and an unclosed `[` into
+  `_`, drops leading spaces and ends a name at a NUL. This is not a second
+  argument: `&ARGS`, `SecArgumentsLimit`, `ARGS_COMBINED_SIZE`, `%{ARGS.user_id}`,
+  `ARGS` without a key and the audit log use the sent name only.
+  With a key a count does see it: `&ARGS:user_id` is 1 for `user.id=1`, as in Go.
+  `ARGS|!ARGS:user_id` still inspects `user.id`. JSON members, cookies and
+  `ARGS_PATH` have no PHP name.
+- A literal `*_NAMES` selector ignores case as the other selectors do:
+  `ARGS_GET_NAMES:Id` finds `Id` and `id`. `ARGS_PATH` literals are
   lowered like Go, so `ARGS_PATH:UserId` becomes `userid` and, under
   `case_sensitive_args_keys`, does not select a stored `UserId`.
 - Count-mode `MATCHED_VAR_NAME` reports Go's compile-time key, qualified by the

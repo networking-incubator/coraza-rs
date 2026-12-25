@@ -406,16 +406,17 @@ impl Transaction {
                 entry_index,
                 value_index,
                 names,
+                php_name,
             } => {
                 let map = match self.collection(source)? {
                     VariableCollection::Map(map) | VariableCollection::Names(_, map) => map,
                     VariableCollection::Single(_) => return None,
                 };
-                let (key, value) = map.value_at(entry_index, value_index, names)?;
+                let selected = map.value_at(entry_index, value_index, php_name)?;
                 Some(MatchRef {
                     variable,
-                    key,
-                    value: Cow::Borrowed(value),
+                    key: selected.key_text,
+                    value: Cow::Borrowed(if names { selected.key } else { selected.value }),
                     location: Some(location),
                 })
             },

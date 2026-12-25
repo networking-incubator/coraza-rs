@@ -37,9 +37,9 @@ pub use map::Map;
 pub(crate) use map::keys_scanned;
 pub(crate) use map::{
     ALLOCATION_OVERHEAD_BYTES, ARC_COUNTS_BYTES, FIRST_INSERT_OVERHEAD_BYTES, Growth, INSERT_OVERHEAD_BYTES,
-    IndexedValue, KEY_COPIES_PER_INSERT, KEY_RETAINED_BYTES_PER_BYTE, VALUE_ENTRY_BYTES, allocation_bytes,
-    fold_scratch_bytes, grown_list_capacity, index_capacity_for, index_growth, index_table_bytes, key_bytes,
-    map_capacity_bytes, vec_grown_capacity,
+    IndexedValue, KEY_COPIES_PER_INSERT, KEY_RETAINED_BYTES_PER_BYTE, PHP_NAMED_BYTES, VALUE_ENTRY_BYTES,
+    allocation_bytes, fold_scratch_bytes, grown_list_capacity, index_capacity_for, index_growth, index_table_bytes,
+    key_bytes, map_capacity_bytes, vec_grown_capacity,
 };
 pub use single::Single;
 
@@ -89,12 +89,27 @@ pub(crate) enum MatchLocation {
         value_index: usize,
         /// Whether this selector returns the key bytes rather than the stored value.
         names: bool,
+        /// Whether the value was selected by its PHP name, see [`IndexedValue::php_name`].
+        php_name: bool,
     },
     /// A single-value collection.
     Single {
         /// The transaction collection that owns the value.
         variable: RuleVariable,
     },
+}
+
+impl MatchLocation {
+    /// Where the value `selected` of `map` is found again, its key instead of it if `names`.
+    pub(crate) fn of(selected: &IndexedValue<'_>, map: &Map, names: bool) -> Self {
+        Self::Map {
+            source: map.variable(),
+            entry_index: selected.entry_index,
+            value_index: selected.value_index,
+            names,
+            php_name: selected.php_name,
+        }
+    }
 }
 
 /// A selected match that borrows collection values until an operator reports a result.

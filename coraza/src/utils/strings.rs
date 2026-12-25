@@ -63,6 +63,51 @@ pub(crate) fn trim_space_tab(bytes: &[u8]) -> &[u8] {
     rest.get(..end).unwrap_or_default()
 }
 
+/// The name PHP files a parameter under when it is not the name that was sent, as Go Coraza 3.9.0's `PHPName`.
+#[derive(Clone, Copy)]
+pub(crate) struct PhpName<'a> {
+    /// The part that gets a `_` for each space, dot and `[`.
+    replaced: &'a [u8],
+    /// The array index after it, which stays as sent.
+    index: &'a [u8],
+}
+
+impl<'a> PhpName<'a> {
+    /// The PHP name of the decoded `name`, or `None` when PHP keeps it as it is or drops the parameter.
+    pub(crate) fn of(name: &'a [u8]) -> Option<Self> {
+        let is_replaced = |byte: &u8| matches!(*byte, b' ' | b'.' | b'[');
+        // Most names hold none of these bytes, and are read once.
+        if !name.iter().any(|byte| *byte == 0 || is_replaced(byte)) {
+            return None;
+        }
+        let read = name.split(|byte| *byte == 0).next().unwrap_or_default();
+        let read = read.get(read.iter().position(|byte| *byte != b' ')?..)?;
+        let (replaced, index) = match read.iter().position(|byte| *byte == b'[') {
+            Some(0) => return None,
+            Some(open) => read.split_at_checked(open).filter(|(_, index)| index.contains(&b']')),
+            None => None,
+        }
+        .unwrap_or((read, &[]));
+        (read.len() != name.len() || replaced.iter().any(is_replaced)).then_some(Self { replaced, index })
+    }
+
+    /// The length of the name.
+    pub(crate) fn len(self) -> usize {
+        self.replaced.len().saturating_add(self.index.len())
+    }
+
+    /// The bytes of the name.
+    pub(crate) fn to_vec(self) -> Vec<u8> {
+        let mut name = Vec::with_capacity(self.len());
+        name.extend(self.replaced.iter().map(|byte| match byte {
+            b' ' | b'.' | b'[' => b'_',
+            other => *other,
+        }));
+        name.extend_from_slice(self.index);
+        name
+    }
+}
+
 /// Decode the first UTF-8 character of `value`, if it starts with a valid one.
 fn decode_first(value: &[u8]) -> Option<(char, usize)> {
     if let Some(&byte) = value.first()
@@ -220,7 +265,7 @@ pub(crate) fn push_go_quoted(quoted: &mut String, character: char) {
 
 #[cfg(test)]
 mod tests {
-    use super::x2c;
+    use super::{PhpName, x2c};
 
     #[test]
     fn x2c_decodes_ascii_hex_pairs() {
@@ -234,6 +279,40 @@ mod tests {
     fn x2c_rejects_wrong_length_and_non_hex_bytes() {
         for input in [&b""[..], b"1", b"123", b"G1", b"\xff0"] {
             assert_eq!(x2c(input), None);
+        }
+    }
+
+    #[test]
+    fn a_php_name_is_the_one_go_coraza_gives() {
+        for (sent, php) in [
+            // Kept as sent, or dropped by PHP.
+            (&b"user_id"[..], None),
+            (b"", None),
+            (b"user[id]", None),
+            (b"a[b.c]", None),
+            (b"a]", None),
+            (b"\xff", None),
+            (b"[id]", None),
+            (b" [id]", None),
+            (b"[", None),
+            (b"  ", None),
+            (b"\0x", None),
+            (b" \0x", None),
+            (b"user.id", Some(&b"user_id"[..])),
+            (b"user id", Some(b"user_id")),
+            (b"  user.id", Some(b"user_id")),
+            (b" user_id", Some(b"user_id")),
+            (b".", Some(b"_")),
+            (b"user[id", Some(b"user_id")),
+            (b"a[b.c", Some(b"a_b_c")),
+            (b"a]b[c", Some(b"a]b_c")),
+            (b"a.b[c.d]", Some(b"a_b[c.d]")),
+            (b"a.b[c.d]e.f", Some(b"a_b[c.d]e.f")),
+            (b"id\0x", Some(b"id")),
+            (b"a[b\0]", Some(b"a_b")),
+            (b"a.\xff[", Some(b"a_\xff_")),
+        ] {
+            assert_eq!(PhpName::of(sent).map(PhpName::to_vec).as_deref(), php, "{sent:?}");
         }
     }
 }
