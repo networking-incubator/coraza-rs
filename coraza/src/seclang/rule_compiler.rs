@@ -33,7 +33,7 @@ use winnow::{
 
 use crate::{
     actions::{ActionCompileContext, ActionType, RuleMetadata, compile_action},
-    operators::OperatorContext,
+    operators::{IpMatch, OperatorContext},
     rules::Rule,
     seclang::{
         CompileError,
@@ -42,7 +42,8 @@ use crate::{
         parse_actions,
         variable_parser::parse_variables_in_mode,
     },
-    types::RulePhase,
+    transaction::server_name_of,
+    types::{RulePhase, RuleVariable},
 };
 
 /// Fallible result returned while compiling a rule.
@@ -95,13 +96,70 @@ pub(crate) fn compile_sec_rule_in(
     let parsed_actions = parse_actions(actions, action_context, &mut rule.metadata_mut().warnings)
         .map_err(|error| CompileError::new(format!("failed to parse actions '{actions}': {error}")))?;
 
+    let reads_server_name = variable_specs
+        .iter()
+        .any(|spec| spec.gives_values_of(RuleVariable::ServerName));
     for var_spec in variable_specs {
         rule = rule.add_variable(var_spec);
     }
 
     rule = rule.with_operator(rule_operator);
 
-    add_actions(rule, &parsed_actions, defaults, action_context)
+    let mut rule = add_actions(rule, &parsed_actions, defaults, action_context)?;
+    // Any other transformation can give the value the form of the argument.
+    if reads_server_name
+        && rule
+            .metadata()
+            .transformations
+            .iter_names()
+            .all(|name| name.eq_ignore_ascii_case("lowercase"))
+    {
+        rule.metadata_mut().warnings.extend(server_name_warning(&operator));
+    }
+    Ok(rule)
+}
+
+/// A warning if `operator` compares `SERVER_NAME` with a host in a form that it does not hold.
+///
+/// `@rx` is left out: whether a pattern can match is not worth deciding.
+fn server_name_warning(operator: &str) -> Option<String> {
+    let (function, argument) = operator.trim_start().split_once(' ')?;
+    let (function, argument) = (function.trim_end(), argument.trim_start());
+    if argument.contains("%{") {
+        return None;
+    }
+
+    let lost = |text: &str| (server_name_of(text) != text).then_some(argument);
+    let name = function.strip_prefix('!').unwrap_or(function);
+    let part = match name.to_ascii_lowercase().as_str() {
+        "@streq" | "@endswith" => lost(argument),
+        // The next label can follow a dot.
+        "@beginswith" => lost(argument.trim_end_matches('.')),
+        // A part of an IPv6 address can have one colon too, but only hex digits and `[` before it.
+        "@contains" | "@strmatch" => {
+            let port = argument.split_once(':').is_some_and(|(host, port)| {
+                !port.contains(':') && host.contains(|c: char| !c.is_ascii_hexdigit() && c != '[')
+            });
+            (port || argument.contains(|c: char| c.is_ascii_uppercase())).then_some(argument)
+        },
+        // The host is searched in the argument, so a port after it does no harm.
+        "@within" => argument
+            .split(|c: char| !c.is_alphanumeric() && !".-_:[]%".contains(c))
+            .find(|word| {
+                let held = server_name_of(word);
+                !word.starts_with(&held) && !argument.contains(&held)
+            }),
+        "@ipmatch" => argument
+            .split(',')
+            .map(str::trim)
+            .find(|entry| IpMatch::new(entry).has_ipv6()),
+        _ => None,
+    }?;
+    Some(format!(
+        "SERVER_NAME holds the host of a Host header in lower case, without port or trailing dot, and an IPv6 address \
+         in brackets, which @ipMatch does not read; this part of the {function} argument does not match the host it \
+         names: {part:?}"
+    ))
 }
 
 /// [`compile_sec_action_in`] with the built-in default actions, as in a configuration
@@ -535,6 +593,72 @@ mod tests {
             message("ARGS \"@rx\" id:1"),
             "invalid actions for rule with operator: \"ARGS \\\"@rx\\\" id:1\""
         );
+    }
+
+    /// Whether loading `rule` warns about `SERVER_NAME`, and whether the rule then matches a request to `host`.
+    fn warns_and_matches(rule: &str, host: &str) -> (bool, bool) {
+        let (variables, operator) = rule.split_once(' ').unwrap();
+        let (operator, transformation) = operator.split_once(" t:").unwrap_or((operator, "none"));
+        let mut parser = crate::seclang::Parser::new();
+        parser
+            .from_string(&format!(
+                "SecRuleEngine On\nSecRule {variables} \"{operator}\" \"id:1,phase:1,deny,t:{transformation}\""
+            ))
+            .unwrap();
+        let warns = parser.warnings().iter().any(|warning| warning.contains("SERVER_NAME"));
+        let mut tx = parser.compile().unwrap().new_transaction();
+        tx.set_server_name(host);
+        (warns, tx.process_request_headers().is_some())
+    }
+
+    #[test]
+    fn an_argument_that_server_name_never_holds_warns() {
+        // Each host is the one that the argument names, so a warning is right only if the rule misses it.
+        for (rule, host) in [
+            ("SERVER_NAME @streq ADMIN.example", "ADMIN.example"),
+            ("SERVER_NAME @streq admin.example:80", "admin.example:80"),
+            ("SERVER_NAME @streq admin.example.", "admin.example."),
+            ("SERVER_NAME @streq ::1", "[::1]:80"),
+            ("SERVER_NAME @beginsWith admin.example:80", "admin.example:80"),
+            ("SERVER_NAME @endsWith .example.", "admin.example."),
+            ("SERVER_NAME @contains Admin", "Admin.example"),
+            ("SERVER_NAME @contains localhost:80", "localhost:80"),
+            ("SERVER_NAME @strmatch Admin", "Admin.example"),
+            ("SERVER_NAME @within b.example ADMIN.example", "ADMIN.example"),
+            ("SERVER_NAME @within a.example:80;::1", "[::1]"),
+            ("SERVER_NAME @ipMatch 192.0.2.1, fd00::/8", "[fd00::1]"),
+            ("SERVER_NAME @streq\t ADMIN.example", "ADMIN.example"),
+            ("ARGS|SERVER_NAME @streq ADMIN.example", "ADMIN.example"),
+            ("SERVER_NAME @streq ADMIN.example t:lowercase", "ADMIN.example"),
+        ] {
+            assert_eq!(warns_and_matches(rule, host), (true, false), "{rule}");
+        }
+        let negated = warns_and_matches("SERVER_NAME !@streq ADMIN.example", "ADMIN.example");
+        assert_eq!(negated, (true, true), "a negated rule matches the host it exempts");
+    }
+
+    #[test]
+    fn an_argument_that_server_name_can_hold_does_not_warn() {
+        for (rule, host) in [
+            ("SERVER_NAME @streq admin.example", "ADMIN.example.:80"),
+            ("SERVER_NAME @streq %{SERVER_NAME}", "admin.example"),
+            ("SERVER_NAME @beginsWith admin.", "admin.example"),
+            ("SERVER_NAME @contains .b.", "a.b.example"),
+            ("SERVER_NAME @contains ::1", "[::1]"),
+            ("SERVER_NAME @contains [fe80:", "[fe80::1]"),
+            ("SERVER_NAME @contains a.example:1:2", "a.example:1:2"),
+            ("SERVER_NAME @contains :192.0", "[::ffff:192.0.2.1]"),
+            ("SERVER_NAME @within a.example:80 b.example", "a.example:80"),
+            ("SERVER_NAME @within A.example;a.example", "A.example"),
+            ("SERVER_NAME @ipMatch ::ffff:192.0.2.1", "192.0.2.1"),
+            ("SERVER_NAME @pm ADMIN.example", "admin.example"),
+            ("SERVER_NAME @streq ADMIN.EXAMPLE t:uppercase", "admin.example"),
+            ("&SERVER_NAME @within A1", "admin.example"),
+            ("REMOTE_ADDR @within A1", "admin.example"),
+            ("REMOTE_ADDR|SERVER_NAME|!SERVER_NAME @within A1", "admin.example"),
+        ] {
+            assert_eq!(warns_and_matches(rule, host), (false, true), "{rule}");
+        }
     }
 
     #[test]

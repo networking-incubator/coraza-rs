@@ -338,6 +338,11 @@ impl VariableSpec {
         }
     }
 
+    /// Whether this gives the operator the values of `variable`: not their count, and with no exclusion.
+    pub(crate) fn gives_values_of(&self, variable: RuleVariable) -> bool {
+        self.variable == variable && !self.count && self.exceptions.is_empty()
+    }
+
     /// The variable identifier selected by this specification.
     pub(crate) fn variable(&self) -> RuleVariable {
         self.variable

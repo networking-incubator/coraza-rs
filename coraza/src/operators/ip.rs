@@ -100,6 +100,11 @@ impl IpMatch {
 
         IpMatch { subnets }
     }
+
+    /// Whether an entry matches IPv6 addresses. An IPv4-mapped one matches IPv4 addresses.
+    pub(crate) fn has_ipv6(&self) -> bool {
+        self.subnets.iter().any(|subnet| matches!(subnet, IpNet::V6(_)))
+    }
 }
 
 impl Operator for IpMatch {

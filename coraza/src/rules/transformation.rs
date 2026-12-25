@@ -274,6 +274,11 @@ impl TransformationChain {
         self.transformations.is_empty()
     }
 
+    /// The names of the transformations, in application order.
+    pub(crate) fn iter_names(&self) -> impl Iterator<Item = &str> {
+        self.transformations.iter().map(|t| t.name.as_str())
+    }
+
     /// Get the names of all transformations in the chain.
     #[cfg(test)]
     pub fn names(&self) -> Vec<&str> {
