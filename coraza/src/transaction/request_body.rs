@@ -3523,13 +3523,14 @@ DATA\r\n\
         // Go's `Part.FormName` returns the name only for a `form-data` disposition
         // (`mime/multipart/multipart.go:76-86`). `originFileName` does not check the
         // media type, so the filename still reaches `FILES` under the empty name.
+        // Other parsers may ignore such a type, so the part is a field as well.
         let body = b"--b\r\n\
 Content-Disposition: attachment; name=\"f\"; filename=\"x.txt\"\r\n\
 \r\n\
 DATA\r\n\
 --b--\r\n";
         let tx = process(body);
-        assert_eq!(tx.args_post.value_count(), 0);
+        assert_eq!(tx.args_post.first(b""), Some(&b"DATA"[..]));
         assert_eq!(tx.files.first(""), Some(&b"x.txt"[..]));
         assert_eq!(tx.files_names.first(""), Some(&b""[..]));
         assert_eq!(tx.multipart_name.first(b""), Some(&b""[..]));
@@ -3549,34 +3550,50 @@ DATA\r\n\
 
     #[test]
     fn an_ambiguous_disposition_is_a_strict_error_and_its_part_is_still_published() {
-        // Each with the field name `ARGS_POST` holds the data under, or the filename `FILES` holds.
+        const REPEATED: &str = "\r\nContent-Disposition: form-data; name=q";
+        // Each with the field name `ARGS_POST` holds the data under, and the filename `FILES` holds.
         let (field, file) = (|name| (Some(name), None), |name| (None, Some(name)));
-        for (disposition, (field, file), quoting) in [
-            (r#"form-data; name="i\d""#, field(r"i\d"), "1"),
-            ("form-data; name= \"q\"", field("q"), "0"),
-            ("form-data; name=q; x='; filename=a.txt; y='", file("a.txt"), "1"),
-            ("form-data; name=\"q\";filename=\"a.txt\"", file("a.txt"), "0"),
+        let both = |file| (Some("q"), Some(file));
+        for (params, (field, file), quoting) in [
+            (r#"name="i\d""#, field(r"i\d"), "1"),
+            ("name= \"q\"", field("q"), "0"),
+            // Each of these is a field to a parser that misses the filename.
+            ("name=q; x='; filename=a.txt; y='", both("a.txt"), "1"),
+            ("name=\"q\";filename=\"a.txt\"", both("a.txt"), "0"),
+            ("name=q; filename =\"a.txt\"", both("a.txt"), "0"),
+            ("name=q; filename= \"a.txt\"", both("a.txt"), "0"),
+            ("name=q; \u{a0}filename=\"a.txt\"", both("a.txt"), "0"),
+            ("name=q; filename={a}", both("{a}"), "1"),
+            ("name=q; filename='a.txt'", both("'a.txt'"), "1"),
+            (r#"name=q; x="\\"; filename="a.txt""#, both("a.txt"), "1"),
+            (r#"name="\\"; filename=a"#, (Some(r"\"), Some("a")), "1"),
+            (r#"name="\"; y="; filename=a"#, (Some(r#""; y="#), Some("a")), "1"),
+            ("name=it's; filename=a", (Some("it's"), Some("a")), "1"),
+            ("name=q; filename=a.txt; filename*=x", both("a.txt"), "0"),
+            // Django reads the last header, Werkzeug and Go's `net/http` the first.
+            (&format!("name=q; filename=a{REPEATED}"), both("a"), "0"),
+            (&format!("name=q{REPEATED}; filename=a"), field("q"), "0"),
+            // Another repeated header hides no filename.
+            ("name=q; filename=a\r\nX: 1\r\nX: 1", file("a"), "0"),
+            // Clients send these, which leave a filename.
+            ("name=q; filename=it's; filename*=utf-8''it%27s", file("it's"), "1"),
+            (r#"name="q"; filename="end\\""#, file(r"end\"), "1"),
+            (r#"name="a\\b"; filename="a.txt""#, file("a.txt"), "1"),
+            ("name=q; filename=\"=?x?B?YQ==?=\"", file("=?x?B?YQ==?="), "0"),
+            ("name=q; filename=a; filename*=\"utf-8''b\"", file("b"), "1"),
             // A `filename*` that decodes to nothing, here or in its charset, is a field too.
-            (
-                "form-data; name=q; filename=x; filename*=utf-8''",
-                (Some("q"), Some("x")),
-                "0",
-            ),
-            (
-                "form-data; name=q; filename=x; filename*=hz''~%0A",
-                (Some("q"), Some("~\n")),
-                "0",
-            ),
+            ("name=q; filename=x; filename*=utf-8''", both("x"), "0"),
+            ("name=q; filename=x; filename*=hz''~%0A", both("~\n"), "0"),
         ] {
-            let tx = process(format!("--b\r\nContent-Disposition: {disposition}\r\n\r\nDATA\r\n--b--\r\n").as_bytes());
-            assert_eq!(tx.reqbody_error.get(), "0", "{disposition}");
-            let first = file.map(|file| ("q", file.as_bytes()));
-            assert_eq!(tx.files.iter().next(), first, "{disposition}");
-            if let Some(name) = field {
-                assert_eq!(tx.args_post.first(name.as_bytes()), Some(&b"DATA"[..]), "{disposition}");
-            }
-            assert_eq!(tx.multipart_strict_error.get(), "1", "{disposition}");
-            assert_eq!(tx.multipart_invalid_quoting.get(), quoting, "{disposition}");
+            let tx =
+                process(format!("--b\r\nContent-Disposition: form-data; {params}\r\n\r\nDATA\r\n--b--\r\n").as_bytes());
+            assert_eq!(tx.reqbody_error.get(), "0", "{params}");
+            let first = tx.files.iter().next().map(|(_, name)| name);
+            assert_eq!(first, file.map(str::as_bytes), "{params}");
+            let first = field.map(|name| (name, &b"DATA"[..]));
+            assert!(tx.args_post.iter().eq(first), "{params}");
+            assert_eq!(tx.multipart_strict_error.get(), "1", "{params}");
+            assert_eq!(tx.multipart_invalid_quoting.get(), quoting, "{params}");
         }
     }
 
