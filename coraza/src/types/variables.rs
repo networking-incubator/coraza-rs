@@ -629,14 +629,11 @@ impl RuleVariable {
         )
     }
 
-    /// Whether this variable's key selectors keep their written case.
+    /// Whether this variable's literal key selectors keep their written case.
     ///
-    /// Go lower-cases both the selector text and its regex source for every variable
-    /// outside `caseSensitiveVariable` (`internal/corazawaf/rule.go:548-570`), then
-    /// compiles the pattern without the case-insensitive flag. `ARGS_PATH` is absent
-    /// from Go's list even though its map is case-sensitive under
-    /// `coraza.rule.case_sensitive_args_keys`, so its literal selectors are lowered
-    /// against a map that keeps stored keys as written.
+    /// The others are lowered when the rule loads. `ARGS_PATH` is one of them although its
+    /// map can be case-sensitive, so `ARGS_PATH:UserId` then does not find a stored
+    /// `UserId`. A regex key does not depend on this: its text is never changed.
     pub const fn has_case_sensitive_selectors(self) -> bool {
         matches!(
             self,

@@ -21,6 +21,7 @@
 //! Rule helpers used by the Coraza engine.
 
 mod group;
+mod key_regex;
 mod multiphase;
 mod operator;
 mod rule;
@@ -28,8 +29,9 @@ mod transformation;
 mod variable;
 
 pub(crate) use group::{RuleGroup, RuleObserver};
+pub(crate) use key_regex::{KeyRegex, KeyTexts};
 pub(crate) use operator::RuleOperator;
 pub(crate) use rule::Rule;
 pub use transformation::TransformationChain;
 pub(crate) use transformation::{CmdLineReading, TransformationValue};
-pub(crate) use variable::{CollectionView, VariableException, VariableKey, VariableSpec, lowercase_like_go};
+pub(crate) use variable::{CollectionView, VariableException, VariableKey, VariableSpec};

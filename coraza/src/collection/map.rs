@@ -32,7 +32,6 @@
 use std::{borrow::Cow, hash::Hash, mem::size_of, sync::Arc};
 
 use indexmap::IndexMap;
-use regex::Regex;
 
 use crate::{transformations::text_of, types::RuleVariable};
 
@@ -624,16 +623,16 @@ impl Map {
         Some((value.key_text, if names { value.key } else { value.value }))
     }
 
-    /// Keys and values whose (lookup) key matches `regex`, with stable map-entry/value positions, see
-    /// [`Map::iter_bytes_indexed`].
-    ///
-    /// The regex runs on the lossy text view described on [`Map::iter`]; matches are still reported once per stored
-    /// byte key.
-    pub(crate) fn iter_regex_bytes_indexed<'a>(&'a self, regex: &'a Regex) -> impl Iterator<Item = IndexedValue<'a>> {
+    /// Keys and values whose (lookup) key `matches` accepts, as bytes and as text, with stable map-entry/value
+    /// positions, see [`Map::iter_bytes_indexed`].
+    pub(crate) fn iter_matching_indexed<'a>(
+        &'a self,
+        matches: impl Fn(&[u8], &str) -> bool + 'a,
+    ) -> impl Iterator<Item = IndexedValue<'a>> {
         self.data
             .iter()
             .enumerate()
-            .filter(move |(_, (lookup_key, _))| regex.is_match(lookup_key.text()))
+            .filter(move |(_, (lookup_key, _))| matches(lookup_key.as_bytes(), lookup_key.text()))
             .flat_map(|(entry_index, (map_key, values))| {
                 values
                     .iter()
@@ -1186,6 +1185,8 @@ pub(crate) fn keys_scanned() -> usize {
 #[cfg(test)]
 #[expect(clippy::unwrap_used, reason = "map tests use fixed fixtures")]
 mod tests {
+    use regex::bytes::Regex;
+
     use super::{index_buckets_bytes, index_entries_bytes, index_table_bytes, lower_bytes, lower_bytes_by_character};
 
     #[test]
@@ -1275,9 +1276,9 @@ mod tests {
 
             let regex = Regex::new(pattern).unwrap();
             assert_eq!(
-                map.iter_regex_bytes_indexed(&regex).count(),
+                map.iter_matching_indexed(|key, _| regex.is_match(key)).count(),
                 2,
-                "{label}: iter_regex_bytes_indexed"
+                "{label}: iter_matching_indexed"
             );
 
             map.add(second, "value3");
@@ -1572,7 +1573,7 @@ mod tests {
         assert_eq!(indexed, spellings, "the text of a key is the stored spelling, borrowed");
         let regex = Regex::new("^user-agent$").unwrap();
         let matched: Vec<&str> = map
-            .iter_regex_bytes_indexed(&regex)
+            .iter_matching_indexed(|key, _| regex.is_match(key))
             .map(|value| value.key_text)
             .collect();
         assert_eq!(

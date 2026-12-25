@@ -20,10 +20,24 @@ mod rules {
     use coraza::types::RuleVariable;
     use regex::Regex;
 
+    /// The crate's `KeyRegex` is `pub(crate)`, so the shim compiles the pattern as written.
+    #[derive(Clone)]
+    pub(crate) struct KeyRegex(Regex);
+
+    impl KeyRegex {
+        pub(crate) fn new(
+            _variable: RuleVariable,
+            pattern: &str,
+            _case_sensitive_args_keys: bool,
+        ) -> Result<Self, regex::Error> {
+            Regex::new(pattern).map(Self)
+        }
+    }
+
     #[derive(Clone)]
     pub(crate) enum VariableKey {
         String(String),
-        Regex(Regex),
+        Regex(KeyRegex),
     }
 
     #[derive(Clone)]
@@ -50,7 +64,7 @@ mod rules {
             spec
         }
 
-        pub(crate) fn new_regex(variable: RuleVariable, regex: Regex, _count_key: String) -> Self {
+        pub(crate) fn new_regex(variable: RuleVariable, regex: KeyRegex, _count_key: String) -> Self {
             let mut spec = Self::new(variable);
             spec.key = Some(VariableKey::Regex(regex));
             spec
@@ -64,7 +78,7 @@ mod rules {
             self.exceptions.push(VariableKey::String(key.to_owned()));
         }
 
-        pub(crate) fn add_exception_regex(&mut self, regex: Regex) {
+        pub(crate) fn add_exception_regex(&mut self, regex: KeyRegex) {
             self.exceptions.push(VariableKey::Regex(regex));
         }
 
@@ -98,7 +112,7 @@ mod rules {
     fn key_len(key: &VariableKey) -> usize {
         match key {
             VariableKey::String(key) => key.len(),
-            VariableKey::Regex(regex) => regex.as_str().len(),
+            VariableKey::Regex(regex) => regex.0.as_str().len(),
         }
     }
 }
@@ -138,7 +152,7 @@ mod variable_parser;
 fuzz_target!(|data: &[u8]| {
     let input = String::from_utf8_lossy(data);
     let outcome = |multiphase| {
-        variable_parser::parse_variables_in_mode(&input, multiphase)
+        variable_parser::parse_variables_in_mode(&input, false, multiphase)
             .map(|specs| {
                 specs
                     .iter()

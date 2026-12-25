@@ -3799,30 +3799,27 @@ Content-Disposition: form-data; name=\"text\"; filename=\"ok.txt\"\r\n\
     }
 
     #[test]
-    fn args_regex_key_selector_keeps_written_case_in_default_mode() {
-        let waf = build_waf("SecRule ARGS:/^userId$/ \"@contains attack\" \"id:176,phase:1,deny,status:403\"");
-
-        // Go compiles the argument pattern as written and matches it against the folded
-        // key, so a mixed-case pattern never matches: even `userId` is stored as `userid`.
-        for supplied in ["USERID", "UserId", "userId", "userid"] {
-            let mut tx = waf.new_transaction_with_id("args-regex-default-miss");
-            tx.add_get_argument(supplied, b"an attack");
-            assert_eq!(tx.process_request_headers(), None, "{supplied}");
-        }
-
-        // A lower-cased pattern does select every spelling, because the map folds the key.
-        let waf = build_waf("SecRule ARGS:/^userid$/ \"@contains attack\" \"id:178,phase:1,deny,status:403\"");
-        for supplied in ["USERID", "UserId"] {
-            let mut tx = waf.new_transaction_with_id("args-regex-default-hit");
-            tx.add_get_argument(supplied, b"an attack");
-            assert_eq!(tx.process_request_headers().map(|item| item.rule_id), Some(178));
-            assert_eq!(
-                tx.matched_rules()
-                    .first()
-                    .and_then(|matched| matched.matches.first())
-                    .map(|item| &*item.key),
-                Some(supplied)
-            );
+    fn args_regex_key_selector_ignores_case_in_default_mode() {
+        for pattern in ["userId", "userid"] {
+            let waf = build_waf(&format!(
+                "SecRule ARGS:/^{pattern}$/ \"@contains attack\" \"id:176,phase:1,deny,status:403\""
+            ));
+            for supplied in ["USERID", "UserId", "userId", "userid"] {
+                let mut tx = waf.new_transaction_with_id("args-regex-default");
+                tx.add_get_argument(supplied, b"an attack");
+                assert_eq!(
+                    tx.process_request_headers().map(|item| item.rule_id),
+                    Some(176),
+                    "{pattern} against {supplied}"
+                );
+                assert_eq!(
+                    tx.matched_rules()
+                        .first()
+                        .and_then(|matched| matched.matches.first())
+                        .map(|item| &*item.key),
+                    Some(supplied)
+                );
+            }
         }
     }
 

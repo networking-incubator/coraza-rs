@@ -132,6 +132,11 @@ impl<'a> RegexText<'a> {
         &self.text
     }
 
+    /// The decoded text to match, without a copy.
+    pub(crate) fn into_text(self) -> std::borrow::Cow<'a, str> {
+        self.text
+    }
+
     /// The original byte range of the text byte range `start..end`.
     pub(crate) fn original_range(&self, start: usize, end: usize) -> std::ops::Range<usize> {
         self.original_offset(start)..self.original_offset(end)

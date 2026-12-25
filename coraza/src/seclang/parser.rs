@@ -1110,7 +1110,7 @@ fn directive_sec_rule(options: &mut DirectiveOptions<'_>) -> Result<(), String> 
         &context,
         options.default_actions,
         options.action_compile_context,
-        options.waf_config.multiphase_evaluation,
+        options.waf_config,
     );
     add_rule(options, rule)
 }
@@ -1279,7 +1279,7 @@ fn directive_sec_rule_update_target_by_id(options: &mut DirectiveOptions<'_>) ->
         .record_case_sensitive_args_keys(case_sensitive_args_keys)?;
     let multiphase_evaluation = options.waf_config.multiphase_evaluation;
     options.rules.record_multiphase_evaluation(multiphase_evaluation)?;
-    let variables = VariableList::parse(variables).map_err(|e| e.message)?;
+    let variables = VariableList::parse(variables, case_sensitive_args_keys).map_err(|e| e.message)?;
 
     for spec in ids.split_whitespace() {
         let range = parse_id_range(spec)?;
@@ -1305,7 +1305,7 @@ fn directive_sec_rule_update_target_by_tag(options: &mut DirectiveOptions<'_>) -
         .record_case_sensitive_args_keys(case_sensitive_args_keys)?;
     let multiphase_evaluation = options.waf_config.multiphase_evaluation;
     options.rules.record_multiphase_evaluation(multiphase_evaluation)?;
-    let variables = VariableList::parse(variables).map_err(|e| e.message)?;
+    let variables = VariableList::parse(variables, case_sensitive_args_keys).map_err(|e| e.message)?;
 
     options.rules.update_by_tag(tag, |rule_variables| {
         variables.apply_to(rule_variables, multiphase_evaluation);

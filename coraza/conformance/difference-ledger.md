@@ -492,6 +492,24 @@ adding them requires a shared-corpus fixture first.
   taken from the budget the rules have left. Without a budget, the crate's
   default, nothing differs.
 
+## Regex keys
+
+A `/regex/` key of a selector, an exclusion or a `ctl` target is compiled and matched as in
+Go Coraza 3.9.0 (GHSA-m45q-9cg6-r8j8), with these exceptions:
+
+- A key excluded from a count is not counted: `&ARGS|!ARGS:/^id$/` is 1 for `?id=1&a=2`.
+  3.9.0 ignores the exclusion and gives 2. A literal exclusion does the same.
+- In a character class, `--` is Rust's set difference, as in `@rx`: `[\w--]` is `\w` with
+  the letters above ASCII and without `-`. Go reads a literal `-`.
+- A name that is not UTF-8 is stored with its letters above ASCII in lower case too. 3.9.0
+  lowers only its ASCII letters. So a selector can miss a name that 3.9.0 selects: the bytes
+  `C3 89 FF` (U+00C9 and a bad byte) are stored as `C3 A9 FF`, which
+  `ARGS:/^\xc3\x89\xff$/` and `ARGS:/^[^\x{e9}\x{100}]+$/` do not select. The reverse also
+  happens: `ARGS:/\xc3\xa9/` selects them only here. Exclusions match as in 3.9.0.
+- A pattern that Rust's syntax or its compiled size limit refuses is a load error, such as
+  `\Qa.b\E`, `\141`, `a{` or 200,000 capital letters. Go loads these. Go refuses
+  `a++`, `\u00ff` and `(?x)ab`, which load here.
+
 ## Quotes in action lists
 
 Action lists split as in Go Coraza 3.9.0 (GHSA-92h4-p5g8-m828) and not as in 3.8.1: an

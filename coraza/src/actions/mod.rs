@@ -31,7 +31,7 @@ use crate::{
     body_processors::BodyProcessorFactory,
     collection::allocation_bytes,
     operators::{Macro, MacroError},
-    rules::TransformationChain,
+    rules::{KeyRegex, TransformationChain},
     transaction::{AllowScope, Transaction},
     transformations::{self, CustomTransformation},
     types::{RulePhase, RuleSeverity},
@@ -800,7 +800,7 @@ fn valid_rule_target(target: &str) -> bool {
     let Some(pattern) = key.strip_prefix('/').and_then(|key| key.strip_suffix('/')) else {
         return true;
     };
-    !pattern.is_empty() && regex::Regex::new(pattern).is_ok()
+    !pattern.is_empty() && KeyRegex::new(variable, pattern, false).is_ok()
 }
 
 /// Parses an inclusive rule id range.
@@ -970,6 +970,8 @@ mod tests {
             "ruleRemoveTargetByTag=attack;NOT_A_COLLECTION:x",
             "ruleRemoveTargetByTag=attack;REQUEST_URI:key",
             "ruleRemoveTargetByTag=attack;ARGS:/[/",
+            // A bare `Regex` accepts this one, a regex key does not.
+            r"ruleRemoveTargetByTag=attack;ARGS:/\b{start}/",
         ] {
             assert!(
                 compile_action("ctl", argument, &mut metadata, context).is_err(),

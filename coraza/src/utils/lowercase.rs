@@ -20,6 +20,8 @@
 
 //! Key folding shared by the collections, the rule targets, and `ctl`.
 
+use std::borrow::Cow;
+
 /// Lower-case `value` the way Go's `strings.ToLower` does.
 ///
 /// Rust's `str::to_lowercase` applies the full mapping, so U+0130 becomes `i` + U+0307;
@@ -40,6 +42,22 @@ pub(crate) fn lowercase_like_go(value: &str) -> String {
 /// lowercase full mapping expands, so taking the first works for every input.
 pub(crate) fn lowercase_char(character: char) -> char {
     character.to_lowercase().next().unwrap_or(character)
+}
+
+/// Lower-case a collection key the way Go Coraza 3.9.0 does: only its ASCII letters if it is not UTF-8.
+///
+/// Borrowed when it holds nothing to lower-case, as most keys do.
+pub(crate) fn lowercase_key(key: &[u8]) -> Cow<'_, [u8]> {
+    if !key.iter().any(|b| b.is_ascii_uppercase() || !b.is_ascii()) {
+        return Cow::Borrowed(key);
+    }
+    if key.is_ascii() {
+        return Cow::Owned(key.to_ascii_lowercase());
+    }
+    Cow::Owned(match std::str::from_utf8(key) {
+        Ok(text) => lowercase_like_go(text).into_bytes(),
+        Err(_) => key.to_ascii_lowercase(),
+    })
 }
 
 /// Append `text` to `out`, lower-cased the way Go's `strings.ToLower` does.
