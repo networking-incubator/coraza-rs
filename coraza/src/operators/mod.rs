@@ -343,6 +343,25 @@ pub enum OperatorEnum {
 }
 
 impl OperatorEnum {
+    /// The parsed argument of an operator that expands macros. Custom operators get the text as written.
+    pub(crate) fn macro_param(&self) -> Option<&Macro> {
+        match self {
+            Self::Pm(operator) => Some(&operator.macro_param),
+            Self::StrMatch(operator) => Some(&operator.macro_param),
+            Self::Within(operator) => Some(&operator.macro_param),
+            Self::Eq(operator) => Some(&operator.macro_param),
+            Self::Lt(operator) => Some(&operator.macro_param),
+            Self::Le(operator) => Some(&operator.macro_param),
+            Self::Gt(operator) => Some(&operator.macro_param),
+            Self::Ge(operator) => Some(&operator.macro_param),
+            Self::StrEq(operator) => Some(&operator.macro_param),
+            Self::Contains(operator) => Some(&operator.macro_param),
+            Self::BeginsWith(operator) => Some(&operator.macro_param),
+            Self::EndsWith(operator) => Some(&operator.macro_param),
+            _ => None,
+        }
+    }
+
     /// Create an operator by its case-insensitive SecLang name, without `@`.
     ///
     /// # Errors

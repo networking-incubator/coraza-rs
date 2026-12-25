@@ -480,7 +480,7 @@ pub(crate) fn rx_for_negated_rule(pattern: &str) -> Result<Rx, Box<dyn std::erro
 #[derive(Debug, Clone)]
 pub struct Pm {
     /// Phrases with transaction variable references parsed.
-    macro_param: Macro,
+    pub(super) macro_param: Macro,
     /// Matcher compiled once when the parameter has no variable references.
     cached_matcher: Option<AhoCorasick>,
     /// Dynamic parameters are compiled when first seen on a transaction.
@@ -787,7 +787,7 @@ pub(crate) fn pm_from_dataset(name: &str, datasets: &Datasets) -> Result<PmFromD
 #[derive(Debug, Clone)]
 pub struct Within {
     /// Haystack with transaction variable references parsed.
-    macro_param: Macro,
+    pub(super) macro_param: Macro,
 }
 
 impl Operator for Within {
@@ -811,7 +811,7 @@ pub fn within(haystack: &str) -> Result<Within, MacroError> {
 #[derive(Debug, Clone)]
 pub struct StrMatch {
     /// Needle with transaction variable references parsed.
-    macro_param: Macro,
+    pub(super) macro_param: Macro,
 }
 
 impl Operator for StrMatch {

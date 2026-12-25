@@ -65,11 +65,16 @@ pub(crate) fn multiphase_skip_variable(rule: &Rule, variable: &VariableSpec, pha
     if !has_chain || phase >= rule.chain_min_phase {
         if let Some(minimum) = variable.multiphase_phase() {
             if has_chain {
-                if minimum < rule.chain_min_phase && phase != rule.chain_min_phase {
+                // Where macros raised `chain_min_phase`, a link target can fill after it: read the starter in
+                // the later phases too, as Go does.
+                if minimum < rule.chain_min_phase
+                    && phase != rule.chain_min_phase
+                    && rule.macro_phase == RulePhase::Unknown
+                {
                     return true;
                 }
                 // Chained variables stay eligible in later phases so later links can match.
-            } else if minimum != phase
+            } else if (if minimum < rule.macro_phase { rule_phase } else { minimum }) != phase
                 // A count of the arguments is also taken in the rule's own phase: an earlier one has
                 // only what the headers brought, a later one has path arguments added since.
                 && !(phase == rule_phase && variable.counts_args())
@@ -993,6 +998,221 @@ mod tests {
                 "SecAction \"id:4,phase:2,pass,setenv:x=yes\"\n{}", rule("ENV:x", "@streq yes", 2)), "/", "", 0, DENY, DENY),
             ("tx is read once", once("TX:x|ARGS_GET"), "/", "", 0, PASS, PASS),
             ("env is read once", format!("SecAction \"id:6,phase:1,pass,setenv:x=yes\"\n{}", once("ENV:x|ARGS_GET")), "/", "", 0, PASS, PASS),
+        ];
+        assert_decisions(&cases);
+    }
+
+    #[test]
+    fn multiphase_waits_for_the_variables_in_macros() {
+        const METHOD: &str = "REQUEST_METHOD \"@streq POST\"";
+        // A chain of rule 1, with `operator` on the link at `position` of three.
+        fn chain(position: usize, operator: &str) -> String {
+            let mut operators = ["@streq POST"; 3];
+            if let Some(slot) = operators.get_mut(position) {
+                *slot = operator;
+            }
+            let [starter, middle, last] = operators;
+            format!(
+                "SecRule REQUEST_METHOD \"{starter}\" \"id:1,phase:2,deny,chain\"\n\
+                 SecRule REQUEST_METHOD \"{middle}\" \"chain\"\n\
+                 SecRule REQUEST_METHOD \"{last}\""
+            )
+        }
+        let method = |operator: &str, phase| rule("REQUEST_METHOD", operator, phase);
+        let set = |target: &str, action: &str| format!("SecRule {target} \"id:2,phase:2,pass,{action}\"");
+        let read = |actions: &str, variable: &str| format!("{actions}\n{}", rule(variable, "@streq attack", 2));
+        let user = "setvar:tx.u=%{ARGS_POST.u}";
+        let tx_chain = format!(
+            "SecRule ARGS_POST:u \"@streq attack\" \"id:2,phase:2,pass,chain\"\n\
+             SecRule {METHOD} \"setvar:tx.m=POST\""
+        );
+        // A phase 1 rule that sees what rule 2 set only if rule 2 ran with the headers.
+        let early = |operator: &str, action: &str| {
+            format!(
+                "SecRule REQUEST_METHOD \"{operator}\" \"id:2,phase:2,pass,{action}\"\n{}",
+                rule("TX:early", "@eq 1", 1)
+            )
+        };
+        // A phase 2 rule run with the headers would use up the `skip` of rule 2 and turn the engine off.
+        let skip = format!(
+            "SecRule {METHOD} \"id:2,phase:1,pass,skip:1\"\n\
+             SecRule REQUEST_METHOD \"@streq %{{ARGS_POST.m}}\" \"id:5,phase:2,pass\"\n\
+             SecAction \"id:3,phase:1,pass,ctl:ruleEngine=Off\"\n{}",
+            rule("REQUEST_METHOD", "@streq POST", 1)
+        );
+        // Rule 1 must not run, in `DetectionOnly`, before the `ctl` of rule 2.
+        let ctl = |rule_2: &str| {
+            format!(
+                "SecRuleEngine DetectionOnly\nSecAction \"id:4,phase:1,pass,setvar:tx.m=POST,setenv:m=POST\"\n{rule_2}\n{}",
+                method("@streq POST", 2)
+            )
+        };
+        let ctl_rule =
+            |operator: &str| format!("SecRule REQUEST_METHOD \"{operator}\" \"id:2,phase:2,pass,ctl:ruleEngine=On\"");
+        let ctl_chain = format!(
+            "SecRule REQUEST_METHOD \"@streq %{{tx.m}}\" \"id:2,phase:2,pass,chain\"\n\
+             SecRule {METHOD} \"ctl:ruleEngine=On\""
+        );
+
+        let negated_ctl = "SecRule ARGS_GET \"!@streq %{ARGS_POST.b}\" \"id:2,phase:2,pass,ctl:ruleEngine=On\"";
+
+        #[rustfmt::skip]
+        let cases = [
+            ("operator, body", method("@streq %{ARGS_POST.m}", 2), "/", "m=POST", 0, DENY, DENY),
+            ("negated operator, body", method("!@streq %{ARGS_POST.m}", 2), "/", "m=POST", 0, PASS, PASS),
+            ("negated operator, response", rule("REQUEST_URI", "!@streq %{RESPONSE_HEADERS.x-path}", 3), "/u/attack", "", 0, PASS, PASS),
+            ("negated pm, body", method("!@pm %{ARGS_POST.m}", 2), "/", "m=GET", 0, DENY, DENY),
+            ("within, body", method("@within %{ARGS_POST.m}", 2), "/", "m=POST", 0, DENY, DENY),
+            ("updated target", update("REQUEST_METHOD", &rule("ARGS_POST:none", "@streq %{ARGS_POST.m}", 2)), "/", "m=POST", 0, DENY, DENY),
+            ("setvar, body", read(&set(METHOD, user), "TX:u"), "/", "u=attack", 0, DENY, DENY),
+            ("setvar key, body", read(&set(METHOD, "setvar:tx.%{ARGS_POST.u}=attack"), "TX:k"), "/", "u=k", 0, DENY, DENY),
+            ("setenv, body", read(&set(METHOD, "setenv:u=%{ARGS_POST.u}"), "ENV:u"), "/", "u=attack", 0, DENY, DENY),
+            ("chain setvar, body", read(&format!("SecRule {METHOD} \"id:2,phase:2,pass,chain\"\nSecRule {METHOD} \"{user}\""), "TX:u"), "/", "u=attack", 0, DENY, DENY),
+            ("starter", chain(0, "!@streq %{ARGS_POST.m}"), "/", "m=POST", 0, PASS, PASS),
+            ("middle link", chain(1, "!@streq %{ARGS_POST.m}"), "/", "m=POST", 0, PASS, PASS),
+            ("last link", chain(2, "!@streq %{ARGS_POST.m}"), "/", "m=POST", 0, PASS, PASS),
+            ("last link matches", chain(2, "@streq %{ARGS_POST.m}"), "/", "m=POST", 0, DENY, DENY),
+            ("tx set in phase 2", format!("SecAction \"id:4,phase:2,pass,setvar:tx.m=POST\"\n{}", method("@streq %{tx.m}", 2)), "/", "", 0, DENY, DENY),
+            ("tx set by a chain", format!("{tx_chain}\n{}", method("@streq %{tx.m}", 2)), "/", "u=attack", 0, DENY, DENY),
+            ("skip of phase 1", skip, "/", "m=POST", 0, DENY, DENY),
+            // With multiphase on only: what still runs early, or past its phase.
+            ("tx in setvar runs early", early("@streq POST", "setvar:tx.early=1%{tx.none}"), "/", "", 0, PASS, DENY),
+            ("macro ready with its target runs early", early("@streq %{REQUEST_METHOD}", "setvar:tx.early=1"), "/", "", 0, PASS, DENY),
+            ("msg and logdata macros run early", early("@streq POST", "setvar:tx.early=1,msg:'%{ARGS_POST.m}',logdata:'%{ARGS_POST.m}'"), "/", "", 0, PASS, DENY),
+            ("phase 1 rule, body macro", method("!@streq %{ARGS_POST.m}", 1), "/", "m=POST", 0, DENY, DENY),
+            ("phase 1 rule, body target and macro", rule("ARGS_POST:a", "@streq %{ARGS_POST.b}", 1), "/", "a=x&b=x", 0, PASS, DENY),
+            ("ctl behind a negated body macro", ctl(negated_ctl), "/?q=attack", "", 0, DENY, DENY),
+            ("ctl behind a body macro", ctl(&ctl_rule("@streq %{ARGS_POST.m}")), "/", "m=POST", 0, DENY, PASS),
+            ("ctl behind a tx macro", ctl(&ctl_rule("@streq %{tx.m}")), "/", "", 0, DENY, DENY),
+            ("ctl behind an env macro", ctl(&ctl_rule("@streq %{ENV.m}")), "/", "", 0, DENY, DENY),
+            ("ctl on a chain link, tx macro", ctl(&ctl_chain), "/", "", 0, DENY, DENY),
+        ];
+        assert_decisions(&cases);
+    }
+
+    #[test]
+    fn multiphase_reads_the_starter_of_a_held_chain_in_later_phases() {
+        // The starter waits for the body, and the link target is filled in phase 3.
+        let chain = |link: &str, actions: &str| {
+            format!(
+                "SecRule REQUEST_METHOD \"@streq POST\" \"id:1,phase:3,{actions},chain\"\n\
+                 SecRule {link} \"@streq %{{ARGS_POST.p}}\" \"t:none\""
+            )
+        };
+        let flag = format!(
+            "SecAction \"id:4,phase:3,pass,setvar:tx.flag=secret\"\n{}",
+            chain("TX:flag", "deny")
+        );
+        // The same values match with the body and again with the response headers.
+        let once = format!(
+            "SecRule REQUEST_METHOD \"@streq %{{ARGS_POST.m}}\" \"id:2,phase:3,pass,chain\"\n\
+             SecRule REQUEST_URI \"@beginsWith /\" \"setvar:tx.s=+1\"\n{}",
+            rule("TX:s", "@gt 1", 3)
+        );
+
+        let count = "SecAction \"id:4,phase:3,pass,setvar:tx.flag=secret\"\n\
+                     SecRule &REQUEST_HEADERS \"@gt 0\" \"id:1,phase:3,deny,chain\"\n\
+                     SecRule TX:flag \"@streq %{ARGS_POST.p}\" \"t:none\""
+            .to_owned();
+        // The last link counts its own matches, so reading the starter in another phase would count twice.
+        let again = |value: &str| {
+            format!(
+                "SecAction \"id:10,phase:1,pass,setvar:tx.s=0\"\n\
+                 SecRule REQUEST_METHOD \"@streq POST\" \"id:2,phase:3,pass,chain\"\n\
+                 SecRule ARGS_POST:a|TX:s \"@ge 0\" \"setvar:tx.s=+1,setvar:tx.m={value}\"\n{}",
+                rule("TX:s", "@gt 1", 3)
+            )
+        };
+
+        #[rustfmt::skip]
+        let cases = [
+            ("count starter", count, "/", "p=secret", 0, DENY, DENY),
+            ("a macro ready with the link is not a reason to read again", again("%{REQUEST_METHOD}"), "/", "m=POST", 0, PASS, PASS),
+            ("a body macro ready with the link is not either", again("%{ARGS_POST.m}"), "/", "m=POST", 0, PASS, PASS),
+            ("response header link", chain("REQUEST_HEADERS:x-a|RESPONSE_HEADERS:x-path", "deny"), "/", "p=/u/attack", 0, DENY, DENY),
+            ("tx link set in phase 3", flag, "/", "p=secret", 0, DENY, DENY),
+            ("a chain repeated in a later phase scores once", once, "/", "m=POST", 0, PASS, PASS),
+        ];
+        assert_decisions(&cases);
+    }
+
+    #[test]
+    fn multiphase_waits_for_the_names_a_held_rule_writes() {
+        const METHOD: &str = "REQUEST_METHOD \"@streq POST\"";
+        // A held chain writes `tx.<name>`; a `setvar` or `setenv` that expands it must not run before.
+        let held = |name: &str, action: &str, read: &str| {
+            format!(
+                "SecRule REQUEST_URI \"@beginsWith /\" \"id:90,phase:2,pass,chain,setvar:tx.{name}=attack\"\n\
+                 SecRule {METHOD} \"t:none\"\n\
+                 SecRule ARGS_GET \"!@streq zz\" \"id:2,phase:2,pass,{action}\"\n{}",
+                rule(read, "@contains attack", 2)
+            )
+        };
+        let second_hop = held("x", "setvar:tx.y=%{tx.x}", "TX:r").replace(
+            "SecRule TX:r",
+            "SecRule ARGS_GET \"!@streq zz\" \"id:3,phase:2,pass,setvar:tx.r=%{tx.y}\"\nSecRule TX:r",
+        );
+        let late_writer = format!(
+            "SecRule REQUEST_METHOD \"!@streq %{{ARGS_POST.m}}\" \"id:2,phase:3,pass,setvar:tx.x=attack\"\n\
+             SecRule {METHOD} \"id:3,phase:3,pass,setvar:tx.r=%{{tx.x}}\"\n{}",
+            rule("TX:r", "@streq attack", 3)
+        );
+        let early = format!(
+            "SecRule REQUEST_METHOD \"@streq POST\" \"id:2,phase:2,pass,setvar:tx.early=1%{{tx.b}}\"\n{}",
+            rule("TX:early", "@eq 1", 1)
+        );
+        let other_name = format!(
+            "SecRule REQUEST_URI \"@beginsWith /\" \"id:90,phase:2,pass,chain,setvar:tx.a_%{{REQUEST_METHOD}}=1\"\n\
+             SecRule {METHOD}\n{early}"
+        );
+        #[rustfmt::skip]
+        let cases = [
+            ("setvar of a held tx name", held("x", "setvar:tx.r=%{tx.x}", "TX:r"), "/?q=attack", "", 0, DENY, DENY),
+            ("setenv of a held tx name", held("x", "setenv:r=%{tx.x}", "ENV:r"), "/?q=attack", "", 0, DENY, DENY),
+            ("held name read in a written name", held("x", "setvar:tx.r_%{tx.x}=attack", "TX:r_attack"), "/?q=attack", "", 0, DENY, DENY),
+            ("held name is a macro", held("%{REQUEST_METHOD}", "setvar:tx.r=%{tx.post}", "TX:r"), "/?q=attack", "", 0, DENY, DENY),
+            ("held name starts with a macro", held("a_%{REQUEST_METHOD}", "setvar:tx.r=%{tx.a_post}", "TX:r"), "/?q=attack", "", 0, DENY, DENY),
+            ("another name keeps the early run", other_name, "/", "", 0, PASS, DENY),
+            ("name of a later-phase rule held by a body macro", late_writer, "/", "m=GET", 0, DENY, DENY),
+            ("name held through a second rule", second_hop, "/?q=attack", "", 0, DENY, DENY),
+        ];
+        assert_decisions(&cases);
+    }
+
+    #[test]
+    fn multiphase_keeps_the_order_of_the_writes_to_a_held_name() {
+        // Rule 2 is held by its body macro, rule 3 writes the same name with the headers.
+        let writes = |first: &str, second: &str, read: &str, phase: u8| {
+            format!(
+                "SecRule REQUEST_METHOD \"!@streq %{{ARGS_POST.m}}\" \"id:2,phase:2,pass,setvar:tx.score{first}\"\n\
+                 SecRule REQUEST_METHOD \"@streq POST\" \"id:3,phase:2,pass,setvar:tx.score{second}\"\n{}",
+                rule("TX:score", read, phase)
+            )
+        };
+
+        let deleted = format!(
+            "SecAction \"id:4,phase:1,pass,setvar:tx.score=5\"\n{}",
+            writes("=0", "=+1", "@eq 1", 2).replace("setvar:tx.score=0", "setvar:!tx.score")
+        );
+
+        let macro_name = writes("_post=7", "_%{REQUEST_METHOD}=+1", "@ge 8", 2).replace("TX:score ", "TX:score_post ");
+        // A removal with a value is still a removal, by the held rule or by the later one.
+        let removed = deleted.replace("setvar:!tx.score", "setvar:!tx.score=+0");
+        let removes = writes("=+1", "=0", "@eq 0", 2)
+            .replace("setvar:tx.score=0", "setvar:!tx.score=+0")
+            .replace("TX:score ", "&TX:score ");
+
+        #[rustfmt::skip]
+        let cases = [
+            ("add to a set name", writes("=7", "=+1", "@ge 8", 2), "/", "m=GET", 0, DENY, DENY),
+            ("subtract from a set name", writes("=7", "=-1", "@eq 6", 2), "/", "m=GET", 0, DENY, DENY),
+            ("add to a deleted name", deleted, "/", "m=GET", 0, DENY, DENY),
+            ("a macro name can meet a held name", macro_name, "/", "m=GET", 0, DENY, DENY),
+            ("add to a name removed with a value", removed, "/", "m=GET", 0, DENY, DENY),
+            ("remove with a value a name added to", removes, "/", "m=GET", 0, DENY, DENY),
+            ("set a name added to", writes("=+1", "=7", "@eq 7", 2), "/", "m=GET", 0, DENY, DENY),
+            // With multiphase on only: two additions commute, so the second still runs early.
+            ("add to a name added to", writes("=+1", "=+1", "@ge 1", 1), "/", "m=GET", 0, PASS, DENY),
         ];
         assert_decisions(&cases);
     }

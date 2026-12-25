@@ -22,7 +22,11 @@
 
 use std::{borrow::Cow, fmt};
 
-use crate::{collection::allocation_bytes, transaction::Transaction, types::RuleVariable};
+use crate::{
+    collection::allocation_bytes,
+    transaction::Transaction,
+    types::{RulePhase, RuleVariable},
+};
 
 /// A parsed parameter that can read values from a transaction at evaluation time.
 #[derive(Debug, Clone)]
@@ -149,6 +153,32 @@ impl Macro {
                 .unwrap_or(Cow::Borrowed(""));
         }
         self.expand_cow(tx)
+    }
+
+    /// The latest phase a variable read by this parameter is ready in, for multiphase evaluation. `Unknown` when
+    /// nothing has to be waited for; `Logging`, which a rule caps at its own phase, for a variable with no phase.
+    pub(crate) fn ready_phase(&self, operator_argument: bool) -> RulePhase {
+        use RuleVariable as V;
+        self.tokens
+            .iter()
+            .filter_map(|token| match token.variable? {
+                // Set by the matches, not by a phase, so there is none to wait for.
+                V::Rule | V::MatchedVar | V::MatchedVarName | V::MatchedVars | V::MatchedVarsNames => None,
+                // CRS relies on rules that read `TX` in their actions running early.
+                V::TX if !operator_argument => None,
+                V::ArgsCombinedSize => Some(RulePhase::RequestBody),
+                variable => Some(variable.min_phase().unwrap_or(RulePhase::Logging)),
+            })
+            .max()
+            .unwrap_or(RulePhase::Unknown)
+    }
+
+    /// The lower-cased `TX` keys this parameter reads.
+    pub(crate) fn tx_keys(&self) -> impl Iterator<Item = &str> {
+        self.tokens
+            .iter()
+            .filter(|token| token.variable == Some(RuleVariable::TX))
+            .filter_map(|token| token.key.as_deref())
     }
 
     /// Return the unexpanded parameter.

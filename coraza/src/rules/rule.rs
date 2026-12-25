@@ -20,13 +20,13 @@
 
 //! Compiled SecLang rule data.
 
-use std::mem::size_of;
+use std::{collections::HashMap, mem::size_of};
 
 use crate::{
     actions::{ActionImplementation, ActionType, CompiledAction, RuleMetadata},
     collection::{MATCH_SLOT_BYTES, MatchData, MatchLocation, allocation_bytes, match_key_bytes},
     debug_log::{DebugEvent, DebugField, DebugLevel},
-    operators::{OperatorOutcome, Outputs},
+    operators::{Macro, OperatorOutcome, Outputs},
     rules::{
         CmdLineReading, RuleOperator, TransformationValue, VariableSpec,
         multiphase::{
@@ -53,12 +53,25 @@ pub(crate) struct Rule {
     pub(crate) inferred_phases: u8,
     /// Earliest phase at which a complete chain can be evaluated.
     pub(crate) chain_min_phase: RulePhase,
+    /// The phase that the macros of the rule and its chain wait for, never past the rule's own. Set for multiphase;
+    /// in a chain, left `Unknown` unless it raised `chain_min_phase` above what the targets gave.
+    pub(crate) macro_phase: RulePhase,
     /// Whether this rule's own variables include a phase-unknown variable.
     pub(crate) has_phase_unknown_variable: bool,
     /// Whether this rule explicitly declares a disruptive action, excluding inherited defaults.
     pub(crate) explicit_disruptive: bool,
     /// Following rules in a chain.
     pub(crate) chain: Vec<Rule>,
+}
+
+/// The lower-cased `TX` names that held rules write, and the literal starts of those that hold a macro, each
+/// with whether one of them sets it outright rather than adds to it.
+pub(crate) type HeldNames = (HashMap<String, bool>, Vec<(String, bool)>);
+
+/// Whether a `setvar` value adds to or subtracts from the current one, as `apply_setvar` reads it. A value that
+/// starts with a macro may do so too, and counts as setting the name outright.
+fn adds(value: &str) -> bool {
+    value.starts_with(['+', '-'])
 }
 
 /// The most bytes of an expanded `msg` or `logdata` kept for one match.
@@ -114,6 +127,7 @@ impl Rule {
             actions: Vec::new(),
             inferred_phases: 0,
             chain_min_phase: RulePhase::Unknown,
+            macro_phase: RulePhase::Unknown,
             has_phase_unknown_variable: false,
             explicit_disruptive: false,
             chain: Vec::new(),
@@ -182,23 +196,65 @@ impl Rule {
 
     /// Calculate per-rule inferred phases and return whether this rule has an
     /// unknown-phase variable.
-    pub(crate) fn finalize_multiphase(&mut self) -> bool {
-        self.inferred_phases = 1_u8 << self.metadata.phase.as_int();
-        self.has_phase_unknown_variable = false;
-        for variable in &self.variables {
-            match variable.variable().min_phase() {
-                Some(phase) => self.inferred_phases |= 1_u8 << phase.as_int(),
-                None => self.has_phase_unknown_variable = true,
-            }
-            // A rule without a chain has nothing to read there: running it would use up a `skip`.
-            if self.metadata.has_chain && starts_with_headers(variable.variable()) {
-                self.inferred_phases |= 1_u8 << RulePhase::RequestHeaders.as_int();
-            }
-        }
-
+    pub(crate) fn finalize_multiphase(&mut self, held: &mut HeldNames) -> bool {
+        let rules = std::iter::once(&*self).chain(&self.chain);
+        // Later header rules need a `ctl` early, so its rule waits for no macro.
+        let has_ctl = rules
+            .clone()
+            .any(|rule| rule.actions.iter().any(CompiledAction::is_ctl));
+        // A held rule has not written its names yet when a later rule would expand them early.
+        let (names, starts) = held;
+        let held_as = |key: &str| {
+            let matching = starts.iter().filter(|(start, _)| key.starts_with(start.as_str()));
+            names
+                .get(key)
+                .copied()
+                .into_iter()
+                .chain(matching.map(|(_, sets)| *sets))
+                .max()
+        };
+        let reads_held = !has_ctl
+            && !(names.is_empty() && starts.is_empty())
+            && self
+                .assignments()
+                .flat_map(|(name, value)| [name.unwrap_or_default(), value])
+                .any(|text| Macro::new(text).is_ok_and(|parsed| parsed.tx_keys().any(|key| held_as(key).is_some())));
+        // A written name with a macro can be any name with its literal start.
+        let written_as = |name: &str| match name.split_once("%{") {
+            None => held_as(name),
+            Some((start, _)) => {
+                let named = names.iter().filter(|(held, _)| held.starts_with(start));
+                let prefixed = starts
+                    .iter()
+                    .filter(|(held, _)| held.starts_with(start) || start.starts_with(held));
+                named
+                    .map(|(_, sets)| *sets)
+                    .chain(prefixed.map(|(_, sets)| *sets))
+                    .max()
+            },
+        };
+        // Writes to a held name keep their order, but for two additions, which commute.
+        let writes_held = !has_ctl
+            && self.assignments().any(|(name, value)| {
+                name.and_then(|name| written_as(&name.to_ascii_lowercase()))
+                    .is_some_and(|sets| sets || !adds(value))
+            });
+        let waits_for = if reads_held || writes_held {
+            RulePhase::Logging
+        } else {
+            RulePhase::Unknown
+        };
+        self.macro_phase = if has_ctl {
+            RulePhase::Unknown
+        } else {
+            rules
+                .map(Self::macros_ready_phase)
+                .fold(waits_for, Ord::max)
+                .min(self.metadata.phase)
+        };
         let mut chain_min_phase = RulePhase::Unknown;
         for link in &mut self.chain {
-            link.finalize_multiphase();
+            link.finalize_targets();
             if let Some(minimum) = link
                 .variables
                 .iter()
@@ -214,8 +270,67 @@ impl Rule {
         if self.metadata.has_chain && self.chain_runs_once() {
             chain_min_phase = self.metadata.phase;
         }
-        self.chain_min_phase = chain_min_phase;
+        self.chain_min_phase = chain_min_phase.max(self.macro_phase);
+        // A rule the macros delay past the headers, or that runs once, has not written when later rules run early.
+        // What a rule of phase 1 writes is there for every rule after it.
+        if self.macro_phase > RulePhase::RequestHeaders
+            || (self.metadata.phase > RulePhase::RequestHeaders && self.metadata.has_chain && self.chain_runs_once())
+        {
+            let (names, starts) = held;
+            for (name, value) in self.assignments() {
+                let Some(name) = name.map(str::to_ascii_lowercase) else {
+                    continue;
+                };
+                // A name with a macro stands for every name with its literal start.
+                match name.split_once("%{") {
+                    Some((start, _)) => starts.push((start.to_owned(), !adds(value))),
+                    None => *names.entry(name).or_default() |= !adds(value),
+                }
+            }
+            starts.sort_unstable();
+            starts.dedup();
+        }
+        if self.metadata.has_chain && self.macro_phase <= chain_min_phase {
+            self.macro_phase = RulePhase::Unknown;
+        }
+        self.finalize_targets();
         self.has_phase_unknown_variable
+    }
+
+    /// Infer phases from the targets, of the rule or of one of its links.
+    fn finalize_targets(&mut self) {
+        self.inferred_phases = 1_u8 << self.metadata.phase.as_int();
+        self.has_phase_unknown_variable = false;
+        for variable in &self.variables {
+            match variable.variable().min_phase() {
+                // Without a chain, such a target is read in the rule's own phase only.
+                Some(phase) if !self.metadata.has_chain && phase < self.macro_phase => {},
+                Some(phase) => self.inferred_phases |= 1_u8 << phase.as_int(),
+                None => self.has_phase_unknown_variable = true,
+            }
+            // A rule without a chain has nothing to read there: running it would use up a `skip`.
+            if self.metadata.has_chain && starts_with_headers(variable.variable()) {
+                self.inferred_phases |= 1_u8 << RulePhase::RequestHeaders.as_int();
+            }
+        }
+    }
+
+    /// The `TX` name written, if any, and the text expanded by each `setvar` and `setenv` of the rule and its chain.
+    fn assignments(&self) -> impl Iterator<Item = (Option<&str>, &str)> {
+        std::iter::once(self)
+            .chain(&self.chain)
+            .flat_map(|rule| &rule.actions)
+            .filter_map(CompiledAction::assignment)
+    }
+
+    /// [`Macro::ready_phase`] of this rule's operator and actions.
+    fn macros_ready_phase(&self) -> RulePhase {
+        let operator = self.operator.as_ref().and_then(RuleOperator::macro_param);
+        self.actions
+            .iter()
+            .map(|action| action.macro_phase)
+            .chain(operator.map(|parameter| parameter.ready_phase(true)))
+            .fold(RulePhase::Unknown, Ord::max)
     }
 
     /// Whether evaluating the chain in more than one phase could change what it does: a link but
@@ -230,12 +345,9 @@ impl Rule {
                 .iter()
                 .any(|link| link.operator.is_none() && link.variables.is_empty())
             || all_but_last.any(|rule| {
-                rule.actions.iter().any(|action| {
-                    // A `ctl` that selects a custom body processor is still a `ctl`; a host action
-                    // registered under that name is not.
-                    action.action_type() == ActionType::Nondisruptive
-                        && (action.name != "ctl" || matches!(action.implementation, ActionImplementation::Custom(_)))
-                })
+                rule.actions
+                    .iter()
+                    .any(|action| action.action_type() == ActionType::Nondisruptive && !action.is_ctl())
             })
     }
 
@@ -869,7 +981,7 @@ impl Rule {
     /// audit log's part `K` and `matched_rules()` report, and every match keeps its own. The matched value
     /// (`MatchData::value`) is not cut: the multiphase duplicate check compares it by equality.
     fn describe_match(&self, tx: &Transaction) -> (String, String) {
-        let expand = |value: &Option<crate::operators::Macro>| {
+        let expand = |value: &Option<Macro>| {
             value
                 .as_ref()
                 .map(|value| value.expand_capped(tx, MAX_MATCH_TEXT_BYTES).into_owned())
