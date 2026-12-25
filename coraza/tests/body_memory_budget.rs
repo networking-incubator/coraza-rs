@@ -661,6 +661,9 @@ fn a_multipart_body_the_parser_stopped_in_cannot_carry_an_unchecked_upload_past_
 
     // The published prefix holds the upload: refused.
     assert_eq!(status(&fields_then(2, upload), None), (Some(413), false, false, false));
+    // So is one whose `filename*` is empty, as the plain `filename` still names a file.
+    let empty_extended = upload.replace("\"x.txt\"", "\"x.txt\"; filename*=utf-8''");
+    assert_eq!(status(&empty_extended, None), (Some(413), false, false, false));
     // No upload anywhere and nothing stopped the parser: passes.
     assert_eq!(status(&fields_then(2, "--b--\r\n"), None), (None, false, false, false));
 

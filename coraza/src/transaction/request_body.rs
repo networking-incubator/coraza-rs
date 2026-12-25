@@ -316,9 +316,7 @@ impl Transaction {
         may_miss_parts: bool,
     ) -> Option<bool> {
         let published_upload = self.config.reject_multipart_file_uploads
-            && parts
-                .iter()
-                .any(|part| part.published_filenames().iter().any(Option::is_some));
+            && parts.iter().any(|part| part.published_filenames().next().is_some());
         if published_upload {
             self.multipart_strict_error.set("1");
             self.inbound_data_error.set("1");
@@ -410,7 +408,7 @@ impl Transaction {
             self.publish_part_metadata(&part);
             // Go publishes only non-empty filenames, while a `filename*` that decoded to nothing still contributes
             // its charset and language (`internal/bodyprocessors/multipart.go:88-105`, v3.8.1).
-            let [filename, alt_filename] = part.published_filenames();
+            let filenames = part.published_filenames();
 
             // A part decoded from quoted-printable is published twice, as Go publishes it and as it was sent.
             let (first, second) = published_values(&part);
@@ -434,11 +432,10 @@ impl Transaction {
             // Go promotes `altFilename` when the primary filename is empty and treats a
             // part with no non-empty filename as a field, which is what an empty file
             // input sends (`internal/bodyprocessors/multipart.go:106-115`, v3.8.1).
-            if let Some(filename) = filename.or(alt_filename) {
+            if filenames.clone().next().is_some() {
                 if over_limit {
                     self.multipart_strict_error.set("1");
                 }
-                let filenames = std::iter::once(filename).chain(alt_filename.filter(|&alt| alt != filename));
                 self.publish_file(&part.name, filenames, size, second.map(<[u8]>::len));
                 file_count += 1;
                 if !written {
@@ -557,7 +554,7 @@ impl Transaction {
             .map(|(name, value)| multipart::header_line(name, value));
         self.multipart_part_headers.add_all(&part.name, lines);
         self.multipart_name.add_bytes(&part.name, &part.name);
-        for filename in part.published_filenames().into_iter().flatten() {
+        for filename in part.published_filenames() {
             self.multipart_filename.add_bytes(&part.name, filename);
         }
         if let Some(encoding) = &part.filename_encoding {
@@ -588,7 +585,7 @@ impl Transaction {
     ) -> Growth {
         let name = part.name.as_slice();
         let (first, second) = published_values(part);
-        let [filename, alt_filename] = part.published_filenames();
+        let filenames = part.published_filenames().map(<[u8]>::len);
         let headers = part
             .headers
             .iter()
@@ -615,12 +612,11 @@ impl Transaction {
             let lens = lens.get(..1 + usize::from(second.is_some())).unwrap_or_default();
             cost = cost.plus(self.post_argument_growth(name, lens));
         }
-        let Some(file) = filename.or(alt_filename) else {
+        let names = filenames.clone().count();
+        if names == 0 {
             return cost;
-        };
-        let filenames = filename.into_iter().chain(alt_filename).map(<[u8]>::len);
-        let files = [Some(file), alt_filename.filter(|&alt| alt != file)];
-        for (added, _) in files.into_iter().flatten().enumerate() {
+        }
+        for added in 0..names {
             cost = cost.plus(budget::list_growth(
                 (self.audit_file_sizes.len(), self.audit_file_sizes.capacity()),
                 added,
@@ -630,18 +626,13 @@ impl Transaction {
         }
         // The copies of the file, decoded and as sent when they differ: each has a size under each filename.
         let copies = 1 + usize::from(second.is_some());
-        let sizes = files.into_iter().flatten().count() * copies;
         cost = cost
-            .plus(budget::values_growth(&self.multipart_filename, name, filenames))
-            .plus(budget::values_growth(
-                &self.files,
-                name,
-                files.into_iter().flatten().map(<[u8]>::len),
-            ))
+            .plus(budget::values_growth(&self.multipart_filename, name, filenames.clone()))
+            .plus(budget::values_growth(&self.files, name, filenames))
             .plus(budget::values_growth(
                 &self.files_sizes,
                 name,
-                std::iter::repeat_n(SIZE_TEXT_BYTES, sizes),
+                std::iter::repeat_n(SIZE_TEXT_BYTES, names * copies),
             ))
             .plus(budget::values_growth(&self.files_names, name, [name.len()]))
             .plus(SIZE_TEXT);
@@ -3311,10 +3302,9 @@ ATTACK\r\n\r\nTAIL\r\n\
     }
 
     #[test]
-    fn a_backslashed_plain_filename_reaches_files_after_coraza_unquoting() {
-        // Go Coraza's `unquoteIfQuoted` drops every backslash in the plain `filename`
-        // reading, so the alternate filename in `FILES` is `C:devx.txt`
-        // (`internal/bodyprocessors/multipart.go`, v3.8.1).
+    fn a_backslashed_plain_filename_reaches_files_with_and_without_its_backslashes() {
+        // Go Coraza publishes the plain `filename` with its backslashes and without them
+        // (`internal/bodyprocessors/multipart.go`, v3.9.0).
         let body = b"--b\r\n\
 Content-Disposition: form-data; name=\"f\"; filename=\"C:\\dev\\x.txt\"; filename*=utf-8''a.txt\r\n\
 \r\n\
@@ -3323,9 +3313,16 @@ DATA\r\n\
         let tx = process(body);
 
         let files: Vec<_> = tx.files.iter().collect();
-        assert_eq!(files, [("f", b"a.txt".as_slice()), ("f", b"C:devx.txt")]);
+        assert_eq!(
+            files,
+            [
+                ("f", b"a.txt".as_slice()),
+                ("f", b"C:\\dev\\x.txt"),
+                ("f", b"C:devx.txt")
+            ]
+        );
         let filenames: Vec<&[u8]> = tx.multipart_filename.values(b"f").collect();
-        assert_eq!(filenames, [b"a.txt".as_slice(), b"C:devx.txt"]);
+        assert_eq!(filenames, [b"a.txt".as_slice(), b"C:\\dev\\x.txt", b"C:devx.txt"]);
         assert_eq!(tx.files_names.first("f"), Some(&b"f"[..]));
     }
 
@@ -3442,11 +3439,27 @@ DATA\r\n\
             ("filename*0=x.txt", &["x.txt"]),
             ("filename=\"a.txt\"; filename*0=\"\"", &["a.txt"]),
             ("filename=\"a.txt\"; filename*1=\"\"", &["a.txt"]),
+            // A backslash is published both ways, and Go keeps those of a quoted `filename*`.
+            (r#"filename="x.p\hp"; filename*0=y.txt"#, &[r"x.p\hp", "y.txt", "x.php"]),
+            (r#"filename*="utf-8''x.p\hp""#, &["x.php", r"x.p\hp"]),
+            (
+                r#"filename="a\b"; filename*="utf-8''c\d"; filename*0=e"#,
+                &["cd", r"a\b", "ab", r"c\d"],
+            ),
         ];
         let file_only = [
             ("filename=\"a.txt\"", &["a.txt"][..]),
             ("filename=\"a.txt\"; filename*=UTF-8''x.txt", &["x.txt", "a.txt"]),
             ("filename*=iso-8859-1'en'x.txt; filename=\"a.txt\"", &["x.txt", "a.txt"]),
+            (r#"filename="shell.p\hp""#, &[r"shell.p\hp", "shell.php"]),
+            (r#"filename="C:\dev\a.txt""#, &[r"C:\dev\a.txt", "C:deva.txt"]),
+            // Go drops the backslash before a special character too, so the readings may be one.
+            (r#"filename="a\"b\\c.txt""#, &[r#"a"b\c.txt"#]),
+            (
+                r#"filename="C:\(1)\a\;b"; filename*=UTF-8''x.txt"#,
+                &["x.txt", r"C:\(1)\a\;b", "C:(1)a;b"],
+            ),
+            (r#"filename="x.p\hp"; filename*=UTF-8''x.php"#, &["x.php", r"x.p\hp"]),
         ];
         let rows = both.map(|row| (row, "1")).into_iter();
         for ((params, names), flag) in rows.chain(file_only.map(|row| (row, "0"))) {
@@ -3476,6 +3489,7 @@ DATA\r\n\
                 assert_eq!(published(&tx.files_names, "q"), ["q", "q"], "{what}");
                 let all = (tx.files.value_count(), tx.files_names.value_count());
                 assert_eq!(all, (names.len() * 2, 2), "{what}");
+                assert_eq!(tx.files_sizes.value_count(), names.len() * 2, "{what}");
                 assert_eq!(tx.uploaded_paths.len(), files.min(2), "{what}");
                 assert_eq!(tx.files_combined_size.get(), (3 + last.len()).to_string(), "{what}");
                 let strict = if files == 0 { "1" } else { flag };

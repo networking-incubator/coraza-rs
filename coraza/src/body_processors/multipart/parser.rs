@@ -155,6 +155,9 @@ pub(crate) struct Part<'a> {
     /// The `filename` parameter, when `filename*` gave a different name
     pub(crate) alt_filename: Option<Vec<u8>>,
 
+    /// The other readings of a quoted `filename` and `filename*` that hold a backslash; each may repeat a name
+    pub(crate) backslash_filenames: [Option<Vec<u8>>; 2],
+
     /// The charset and language of the `filename*` parameter
     pub(crate) filename_encoding: Option<FilenameEncoding>,
 
@@ -204,20 +207,28 @@ impl<'a> Part<'a> {
         self.decoded.as_ref().map(|_| self.data)
     }
 
-    /// The filename and the `filename*` the part publishes, each unless it is empty.
-    pub(crate) fn published_filenames(&self) -> [Option<&[u8]>; 2] {
-        [self.filename.as_deref(), self.alt_filename.as_deref()].map(|name| name.filter(|name| !name.is_empty()))
+    /// The names the part publishes: each reading of its filename that is not empty, once.
+    pub(crate) fn published_filenames(&self) -> impl Iterator<Item = &[u8]> + Clone {
+        let [plain, extended] = &self.backslash_filenames;
+        let names =
+            [&self.filename, &self.alt_filename, plain, extended].map(|name| name.as_deref().unwrap_or_default());
+        names
+            .into_iter()
+            .enumerate()
+            .filter(move |&(index, name)| !name.is_empty() && !names.iter().take(index).any(|&earlier| earlier == name))
+            .map(|(_, name)| name)
     }
 
     /// Whether the part is published as a field: it names no file, or other parsers may not see the name.
     pub(crate) fn is_field(&self) -> bool {
-        self.also_field || self.published_filenames().iter().all(Option::is_none)
+        self.also_field || self.published_filenames().next().is_none()
     }
 
     /// Bytes the part holds until it is dropped: its node in the list the parser returns (the part and two links),
     /// and its own buffers beyond the body it borrows: its names, and its list of headers with each one's name and
     /// value, all by the capacity the buffers keep, which a decoded name can leave well above its length.
     pub(crate) fn owned_bytes(&self) -> usize {
+        let [plain, extended] = &self.backslash_filenames;
         let optional = |bytes: &Option<Vec<u8>>| bytes.as_ref().map_or(0, |bytes| allocation_bytes(bytes.capacity()));
         let encoding = self.filename_encoding.as_ref().map_or(0, |encoding| {
             allocation_bytes(encoding.charset.capacity()).saturating_add(allocation_bytes(encoding.language.capacity()))
@@ -234,6 +245,8 @@ impl<'a> Part<'a> {
             .saturating_add(allocation_bytes(self.name.capacity()))
             .saturating_add(optional(&self.filename))
             .saturating_add(optional(&self.alt_filename))
+            .saturating_add(optional(plain))
+            .saturating_add(optional(extended))
             .saturating_add(encoding)
             .saturating_add(allocation_bytes(size_of::<Self>() + 2 * size_of::<usize>()))
     }
@@ -830,6 +843,7 @@ fn parse_part<'a>(
         name: disposition.name,
         filename: disposition.filename,
         alt_filename: disposition.alt_filename,
+        backslash_filenames: disposition.backslash_filenames,
         filename_encoding: disposition.filename_encoding,
         also_field: disposition.also_field,
         malformed_disposition: disposition.malformed_extended_filename || ambiguity.spelling,
@@ -1018,6 +1032,8 @@ struct ContentDisposition {
     filename: Option<Vec<u8>>,
     /// `filename`, when `filename*` gave a different one
     alt_filename: Option<Vec<u8>>,
+    /// `filename` without its backslashes, and `filename*` with them, where they hold any
+    backslash_filenames: [Option<Vec<u8>>; 2],
     /// The charset and language of `filename*`
     filename_encoding: Option<FilenameEncoding>,
     /// Whether another parser may find no filename, or an empty one, and so read a field
@@ -1068,6 +1084,7 @@ fn extract_content_disposition(headers: &Headers) -> ContentDisposition {
             name: Vec::new(),
             filename: None,
             alt_filename: None,
+            backslash_filenames: [None, None],
             filename_encoding: None,
             also_field: false,
             malformed_extended_filename: !disposition.is_empty(),
@@ -1084,13 +1101,20 @@ fn extract_content_disposition(headers: &Headers) -> ContentDisposition {
 
     // As Go Coraza reads RFC 5987's `filename*=charset'language'value`
     let plain = param(b"filename");
-    // Go Coraza reads the plain `filename` a second time straight from the header with
-    // `findParam`, and `unquoteIfQuoted` then drops every backslash rather than only the
-    // ones before a `tspecial`, which is not what the stdlib quoted-string unquoter does.
-    // The `filename*` and continuation branches below use that reading, so
-    // `filename="C:\dev\x.txt"` reaches `FILES` as `C:devx.txt` when a `filename*` wins
-    // (`internal/bodyprocessors/multipart.go:findParam`, `unquoteIfQuoted`, v3.8.1).
-    let raw_plain = raw_param(disposition, b"filename").map(coraza_unquote);
+    // Go Coraza reads the plain `filename` a second time straight from the header with `findParam`, for the
+    // `filename*` and continuation branches below, where `mime.ParseMediaType` may have replaced it.
+    let raw_plain = raw_param(disposition, b"filename");
+    let raw_extended = raw_param(disposition, b"filename*");
+    // Werkzeug stores `shell.p\hp` as `shell.php`. A backslash is no error: clients send Windows paths.
+    let unescaped_plain = raw_plain
+        .filter(|raw| raw.contains(&b'\\'))
+        .and_then(|raw| unquote(raw, |_| true));
+    // `filename` below is `filename*` without its backslashes, which Go Coraza keeps.
+    let kept_extended = raw_extended.filter(|raw| raw.contains(&b'\\')).and_then(|raw| {
+        let extended = coraza_unquote(raw);
+        let value = extended.splitn(3, |&byte| byte == b'\'').nth(2)?;
+        Some(percent_decode_lenient(value).0)
+    });
     let continuation = has_filename_continuation(&params);
     // PHP, python-multipart and formidable 1 ignore `filename*` and its continuations. Those that join a
     // continuation do not agree on its segments: Django reads an empty filename from `filename=a; filename*1=""`.
@@ -1099,21 +1123,24 @@ fn extract_content_disposition(headers: &Headers) -> ContentDisposition {
         name,
         filename: plain.clone(),
         alt_filename: None,
+        backslash_filenames: [unescaped_plain, kept_extended],
         filename_encoding: None,
         also_field,
         malformed_extended_filename: continuation,
         repeats_param: false,
         quoted_extended_filename,
     };
-    if let Some(extended) = raw_param(disposition, b"filename*").map(coraza_unquote) {
+    if let Some(raw) = raw_extended {
+        let extended = unquote(raw, |_| true).unwrap_or_else(|| raw.to_vec());
         // Django reads an empty filename from `filename*=""`.
         content_disposition.also_field |= extended.is_empty();
         let segments: Vec<&[u8]> = extended.splitn(3, |&byte| byte == b'\'').collect();
         match segments.as_slice() {
             [charset, language, value] => {
                 let (decoded, invalid_escape) = percent_decode_lenient(value);
-                content_disposition.alt_filename =
-                    raw_plain.filter(|raw| !raw.is_empty() && raw.as_slice() != decoded.as_slice());
+                content_disposition.alt_filename = raw_plain
+                    .map(coraza_unquote)
+                    .filter(|raw| !raw.is_empty() && raw.as_slice() != decoded.as_slice());
                 // Parsers disagree on an empty one: beside a `filename`, Django reads a field and this engine a file.
                 // Bytes that are not empty here can be in another charset: `utf-16''%FF%FE` is only a byte order mark.
                 content_disposition.also_field |= decoded.is_empty()
@@ -1135,7 +1162,7 @@ fn extract_content_disposition(headers: &Headers) -> ContentDisposition {
         // plain `filename` as the primary reading and exposes ParseMediaType's
         // continuation-resolved value as `altFilename` when it differs.
         if let Some(raw) = raw_plain {
-            content_disposition.filename = Some(raw);
+            content_disposition.filename = Some(coraza_unquote(raw));
         }
         if let Some(resolved) = parsed.param(b"filename")
             && !resolved.is_empty()
@@ -1243,25 +1270,10 @@ fn raw_param<'a>(header: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
     })
 }
 
-/// Go Coraza's `unquoteIfQuoted`: strip a surrounding quoted string and drop every
-/// backslash, unlike the stdlib unquoter that keeps one before a `tspecial`. A value
-/// that is not a quoted string is returned as sent.
+/// Go Coraza's `unquoteIfQuoted`: the content of a quoted string without the backslash before a `"` or a `\`.
+/// A value that is not a quoted string is returned as sent.
 fn coraza_unquote(value: &[u8]) -> Vec<u8> {
-    let Some(inner) = value.strip_prefix(b"\"").and_then(|inner| inner.strip_suffix(b"\"")) else {
-        return value.to_vec();
-    };
-    let mut unquoted = Vec::with_capacity(inner.len());
-    let mut index = 0;
-    while let Some(&byte) = inner.get(index) {
-        if byte == b'\\' && index.saturating_add(1) < inner.len() {
-            index = index.saturating_add(1);
-        }
-        if let Some(&byte) = inner.get(index) {
-            unquoted.push(byte);
-        }
-        index = index.saturating_add(1);
-    }
-    unquoted
+    unquote(value, |byte| matches!(byte, b'"' | b'\\')).unwrap_or_else(|| value.to_vec())
 }
 
 /// Whether a parameter continues `filename` under RFC 2231 (`filename*0`,
@@ -1302,7 +1314,7 @@ fn parse_header_params(header: &[u8]) -> Vec<HeaderParam> {
         if let Some(equals) = part.iter().position(|&byte| byte == b'=') {
             let name = to_lower(trim_space(part.get(..equals).unwrap_or_default()));
             let value = trim_space(part.get(equals.saturating_add(1)..).unwrap_or_default());
-            let unquoted = unquote(value);
+            let unquoted = unquote(value, is_mime_special);
             params.push(HeaderParam {
                 name,
                 quoted: unquoted.is_some(),
@@ -1333,17 +1345,20 @@ fn split_header_params(header: &[u8]) -> impl Iterator<Item = &[u8]> {
     })
 }
 
-/// The content of `value` if it is a quoted string, with a backslash before one of
-/// RFC 2045's special characters removed; other backslashes are kept, as Go's `mime`
-/// package keeps them for the paths MSIE sends unescaped (`"C:\dev\x.txt"`).
-fn unquote(value: &[u8]) -> Option<Vec<u8>> {
-    const SPECIALS: &[u8] = b"()<>@,;:\\\"/[]?=";
+/// Whether Go's `mime` package drops the backslash before `byte`, one of RFC 2045's special characters. It keeps
+/// the others for the paths MSIE sends unescaped (`"C:\dev\x.txt"`).
+fn is_mime_special(byte: u8) -> bool {
+    b"()<>@,;:\\\"/[]?=".contains(&byte)
+}
+
+/// The content of `value` if it is a quoted string, without each backslash that escapes a byte `escapable` accepts.
+fn unquote(value: &[u8], escapable: impl Fn(u8) -> bool) -> Option<Vec<u8>> {
     let inner = value.strip_prefix(b"\"")?.strip_suffix(b"\"")?;
     let mut unquoted = Vec::with_capacity(inner.len());
     let mut i = 0;
     while let Some(&byte) = inner.get(i) {
         match inner.get(i.saturating_add(1)) {
-            Some(&next) if byte == b'\\' && SPECIALS.contains(&next) => {
+            Some(&next) if byte == b'\\' && escapable(next) => {
                 unquoted.push(next);
                 i += 1;
             },
@@ -1722,12 +1737,13 @@ file content\r\n\
     }
 
     #[test]
-    fn a_quoted_extended_filename_uses_coraza_unquoting() {
-        // Go Coraza resolves `filename*` with `findParam` and `unquoteIfQuoted`, which
-        // drops every backslash, so a quoted value resolves as if unquoted.
-        let (_, filename, alt, _) = rfc2231_fields(r#"form-data; name=f; filename*="utf-8''x.p\hp""#);
-        assert_eq!(filename.as_deref(), Some(&b"x.php"[..]));
-        assert_eq!(alt, None);
+    fn a_quoted_extended_filename_is_read_without_and_with_its_backslashes() {
+        // This engine reads a quoted `filename*` without its backslashes. Go Coraza 3.9.0 keeps them, and that
+        // reading is in `backslash_filenames`.
+        let disposition = disposition_of(br#"form-data; name=f; filename*="utf-8''x.p\hp""#);
+        assert_eq!(disposition.filename.as_deref(), Some(&b"x.php"[..]));
+        assert_eq!(disposition.alt_filename, None);
+        assert_eq!(disposition.backslash_filenames, [None, Some(br"x.p\hp".to_vec())]);
     }
 
     #[test]
@@ -1768,9 +1784,8 @@ file content\r\n\
 
     #[test]
     fn a_plain_filename_fallback_uses_coraza_unquoting() {
-        // Go Coraza reads the plain `filename` with `findParam` and `unquoteIfQuoted`,
-        // which drops every backslash, so `C:\dev\x.txt` becomes `C:devx.txt`
-        // (`internal/bodyprocessors/multipart.go`, v3.8.1); the stdlib reading keeps them.
+        // Go Coraza reads the plain `filename` with `findParam` and `unquoteIfQuoted`, which drops only the backslash
+        // before a `"` or a `\` (`internal/bodyprocessors/multipart.go`, v3.9.0), and then without any backslash.
         let body = b"--b\r\n\
 Content-Disposition: form-data; name=\"f\"; filename=\"C:\\dev\\x.txt\"; filename*=utf-8''a.txt\r\n\
 \r\n\
@@ -1779,7 +1794,8 @@ DATA\r\n\
         let parts = MultipartParser::new("b", body).parse_ok().unwrap();
         let part = parts.first().unwrap();
         assert_eq!(part.filename.as_deref(), Some(&b"a.txt"[..]));
-        assert_eq!(part.alt_filename.as_deref(), Some(&b"C:devx.txt"[..]));
+        assert_eq!(part.alt_filename.as_deref(), Some(&b"C:\\dev\\x.txt"[..]));
+        assert_eq!(part.backslash_filenames, [Some(b"C:devx.txt".to_vec()), None]);
 
         // The continuation reading keeps the raw plain filename as its primary reading,
         // with ParseMediaType's resolved value as the alternate one.
@@ -1790,7 +1806,8 @@ DATA\r\n\
 --b--\r\n";
         let parts = MultipartParser::new("b", body).parse_ok().unwrap();
         let part = parts.first().unwrap();
-        assert_eq!(part.filename.as_deref(), Some(&b"C:devx.txt"[..]));
+        assert_eq!(part.filename.as_deref(), Some(&b"C:\\dev\\x.txt"[..]));
+        assert_eq!(part.backslash_filenames, [Some(b"C:devx.txt".to_vec()), None]);
         assert_eq!(part.alt_filename.as_deref(), Some(&b"long.txt"[..]));
     }
 

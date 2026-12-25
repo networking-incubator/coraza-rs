@@ -616,7 +616,8 @@ A `Content-Disposition` in a form checked here, which other parsers read differe
 `MULTIPART_STRICT_ERROR`, and for its quoting `MULTIPART_INVALID_QUOTING`; the part is
 published as before, some files also as a field (below). A backslash inside a quoted
 `filename` sets neither, as in 3.9.0: Werkzeug 3.1.9 reads `shell.p\hp` as `shell.php`,
-which 3.9.0 publishes too and this engine does not. The checks on how the header is
+and both names are published. In a quoted `filename*` 3.9.0 publishes only the name that
+keeps the backslash. The checks on how the header is
 written, and on a `filename*` that decodes to nothing, are those of Go Coraza v3.9.0
 (`originFileName`), which is newer than the version the fixtures pin. Go also flags, and
 this engine does not, `filename*` bytes its `us-ascii` or `iso-8859-1` label does not
