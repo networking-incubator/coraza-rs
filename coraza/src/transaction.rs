@@ -2843,6 +2843,15 @@ fn host_name(value: &[u8]) -> &[u8] {
     host.strip_suffix(b".").unwrap_or(host)
 }
 
+/// How `SERVER_NAME` holds the host that a rule names with `text`, given that a `Host` header has an IPv6 address in
+/// brackets.
+pub(crate) fn server_name_of(text: &str) -> String {
+    if valid_ip_literal(text.as_bytes()) {
+        return format!("[{text}]").to_ascii_lowercase();
+    }
+    String::from_utf8_lossy(host_name(text.as_bytes())).to_ascii_lowercase()
+}
+
 /// `value` without its port, or `None` when Go's `net.SplitHostPort` refuses it (`::1`, `a:b:c`, `[a.example]`): Go
 /// servers route such a value as that literal text, so it must not turn into another host's name.
 fn without_port(value: &[u8]) -> Option<&[u8]> {

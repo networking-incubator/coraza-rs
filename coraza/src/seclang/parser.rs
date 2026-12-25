@@ -584,9 +584,12 @@ impl Parser {
     ///
     /// A warning says a directive loaded but has no effect: `initcol` and `expirevar`
     /// (persistent collections are unsupported), or `block` with no applicable
-    /// `SecDefaultAction`; that a comma may be missing in or after an action value; or that
+    /// `SecDefaultAction`; that a comma may be missing in or after an action value; that
     /// the argument of `@streq`, `@within`, `@contains`, `@strmatch`, `@beginsWith` or
-    /// `@endsWith` ends in a blank, which is compared too.
+    /// `@endsWith` ends in a blank, which is compared too; that the argument of one of
+    /// these names a host in a form that `SERVER_NAME` does not have, such as with capitals or
+    /// a port; or that `@ipMatch` compares `SERVER_NAME` with an IPv6 address, which it holds
+    /// in brackets.
     pub fn warnings(&self) -> &[String] {
         &self.warnings
     }
