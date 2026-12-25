@@ -161,8 +161,7 @@ pub(crate) struct Part<'a> {
     /// The charset and language of the `filename*` parameter
     pub(crate) filename_encoding: Option<FilenameEncoding>,
 
-    /// Whether a parser that ignores `filename*`, or reads it differently, may find no filename: a file here is then
-    /// published as a field too
+    /// Whether another parser may find no filename: a file here is then published as a field too
     pub(crate) also_field: bool,
 
     /// Whether its Content-Disposition is malformed, or written so that other parsers read another name or filename
@@ -838,6 +837,13 @@ fn parse_part<'a>(
     let mut seen_headers = std::collections::HashSet::with_capacity(headers.len());
     let repeats_header =
         disposition.repeats_param || headers.iter().any(|(name, _)| !seen_headers.insert(header_key(name)));
+    // Django, python-multipart, multiparty and formidable 1 read the last one, this engine the first.
+    let repeats_disposition = repeats_header
+        && headers
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("content-disposition"))
+            .count()
+            > 1;
 
     Ok(Part {
         name: disposition.name,
@@ -845,7 +851,7 @@ fn parse_part<'a>(
         alt_filename: disposition.alt_filename,
         backslash_filenames: disposition.backslash_filenames,
         filename_encoding: disposition.filename_encoding,
-        also_field: disposition.also_field,
+        also_field: disposition.malformed_extended_filename || ambiguity.hides_filename || repeats_disposition,
         malformed_disposition: disposition.malformed_extended_filename || ambiguity.spelling,
         headers,
         repeats_header,
@@ -1036,8 +1042,6 @@ struct ContentDisposition {
     backslash_filenames: [Option<Vec<u8>>; 2],
     /// The charset and language of `filename*`
     filename_encoding: Option<FilenameEncoding>,
-    /// Whether another parser may find no filename, or an empty one, and so read a field
-    also_field: bool,
     /// Whether the header is present and does not parse, continues `filename` (`filename*0`), or has a `filename*`
     /// that isn't `charset'language'value`, names a charset outside [`FILENAME_CHARSETS`], holds an invalid escape,
     /// decodes to nothing or stands without a non-empty plain `filename`
@@ -1086,7 +1090,6 @@ fn extract_content_disposition(headers: &Headers) -> ContentDisposition {
             alt_filename: None,
             backslash_filenames: [None, None],
             filename_encoding: None,
-            also_field: false,
             malformed_extended_filename: !disposition.is_empty(),
             repeats_param: !disposition.is_empty() && has_duplicate_param,
             quoted_extended_filename: false,
@@ -1118,22 +1121,19 @@ fn extract_content_disposition(headers: &Headers) -> ContentDisposition {
     let continuation = has_filename_continuation(&params);
     // PHP, python-multipart and formidable 1 ignore `filename*` and its continuations. Those that join a
     // continuation do not agree on its segments: Django reads an empty filename from `filename=a; filename*1=""`.
-    let also_field = continuation || plain.as_ref().is_none_or(Vec::is_empty);
+    let no_plain = plain.as_ref().is_none_or(Vec::is_empty);
     let mut content_disposition = ContentDisposition {
         name,
         filename: plain.clone(),
         alt_filename: None,
         backslash_filenames: [unescaped_plain, kept_extended],
         filename_encoding: None,
-        also_field,
         malformed_extended_filename: continuation,
         repeats_param: false,
         quoted_extended_filename,
     };
     if let Some(raw) = raw_extended {
         let extended = unquote(raw, |_| true).unwrap_or_else(|| raw.to_vec());
-        // Django reads an empty filename from `filename*=""`.
-        content_disposition.also_field |= extended.is_empty();
         let segments: Vec<&[u8]> = extended.splitn(3, |&byte| byte == b'\'').collect();
         match segments.as_slice() {
             [charset, language, value] => {
@@ -1143,11 +1143,12 @@ fn extract_content_disposition(headers: &Headers) -> ContentDisposition {
                     .filter(|raw| !raw.is_empty() && raw.as_slice() != decoded.as_slice());
                 // Parsers disagree on an empty one: beside a `filename`, Django reads a field and this engine a file.
                 // Bytes that are not empty here can be in another charset: `utf-16''%FF%FE` is only a byte order mark.
-                content_disposition.also_field |= decoded.is_empty()
+                content_disposition.malformed_extended_filename |= invalid_escape
+                    || no_plain
+                    || decoded.is_empty()
                     || !FILENAME_CHARSETS
                         .iter()
                         .any(|known| charset.eq_ignore_ascii_case(known));
-                content_disposition.malformed_extended_filename |= invalid_escape || content_disposition.also_field;
                 content_disposition.filename = Some(decoded);
                 content_disposition.filename_encoding = Some(FilenameEncoding {
                     charset: (*charset).to_vec(),
@@ -1176,12 +1177,18 @@ fn extract_content_disposition(headers: &Headers) -> ContentDisposition {
 
 /// How a Content-Disposition is written that other parsers read differently from this one, so that they may find
 /// another name, or a field where this one finds a file.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "these flags report independent Coraza multipart conditions"
+)]
 struct Ambiguity {
     /// Its quoting: a parser may end a value elsewhere
     quoting: bool,
     /// Its type, parameter names, white space or encoding: a parser may miss a parameter or read another value
     spelling: bool,
+    /// Whether that parameter or value may be the filename, so that a parser reads a field
+    hides_filename: bool,
 }
 
 /// Checks the raw Content-Disposition `value`, whose parameters are read whatever this finds.
@@ -1195,7 +1202,8 @@ fn disposition_ambiguity(value: &[u8]) -> Ambiguity {
     let disposition_type = segments.next().unwrap_or_default();
     let mut found = Ambiguity {
         quoting: disposition_type.contains(&b'\''),
-        spelling: disposition_type != b"form-data" || has_encoded_word(value),
+        spelling: disposition_type != b"form-data",
+        hides_filename: false,
     };
     let (mut names_file, mut loose) = (false, false);
     for segment in segments {
@@ -1216,20 +1224,29 @@ fn disposition_ambiguity(value: &[u8]) -> Ambiguity {
         found.spelling |= value.len() != sent.len();
 
         found.quoting |= key.contains(&b'\'');
-        found.quoting |= if value.starts_with(b"\"") {
+        // What only changes the text of `filename` leaves a filename, as in `it's.txt`, which .NET sends unquoted.
+        let is_filename = || name.eq_ignore_ascii_case(b"filename");
+        if value.starts_with(b"\"") {
             // The quote ends the value, so the backslash before it is itself escaped. A parser that does not see
             // that reads on into the next parameters.
-            value.ends_with(b"\\\"") || (value.contains(&b'\\') && name.eq_ignore_ascii_case(b"name"))
+            let escapes = value.contains(&b'\\');
+            found.quoting |= value.ends_with(b"\\\"") || (escapes && name.eq_ignore_ascii_case(b"name"));
+            found.hides_filename |= escapes && !is_filename() && memchr::memmem::find(value, b"\\\"").is_some();
         } else {
             // `filename*=charset'language'value` holds two single quotes; elsewhere one opens a string for PHP.
             let expected = if name.eq_ignore_ascii_case(b"filename*") { 2 } else { 0 };
-            value.iter().filter(|&&byte| byte == b'\'').count() > expected
-                || value.iter().any(|byte| b"{}*".contains(byte))
-        };
+            let single_quotes = value.iter().filter(|&&byte| byte == b'\'').count() > expected;
+            let special = value.iter().any(|byte| b"{}*".contains(byte));
+            found.quoting |= single_quotes || special;
+            found.hides_filename |= special || (single_quotes && (!is_filename() || value.starts_with(b"'")));
+        }
     }
     // Without a filename the part is a field to every parser and its data is inspected as one, so only the
     // separators next to a filename can hide data. Go does not flag `name="field";` either.
     found.spelling |= names_file && loose;
+    found.hides_filename |= found.spelling;
+    // An encoded-word in a filename, as .NET and Spring send it, is a filename to a parser that does not decode it.
+    found.spelling |= has_encoded_word(value);
     found
 }
 
@@ -1954,8 +1971,8 @@ DATA\r\n\
             (&neither, false, false),
         ] {
             for value in values {
-                let expected = Ambiguity { quoting, spelling };
-                assert_eq!(disposition_ambiguity(value.as_bytes()), expected, "{value}");
+                let found = disposition_ambiguity(value.as_bytes());
+                assert_eq!((found.quoting, found.spelling), (quoting, spelling), "{value}");
             }
         }
         // `mime.ParseMediaType` rejects a double quote inside an unquoted value.

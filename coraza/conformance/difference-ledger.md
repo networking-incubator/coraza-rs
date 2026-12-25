@@ -617,11 +617,11 @@ quote; this engine sets only the strict error.
 ## Ambiguous multipart Content-Disposition
 
 A `Content-Disposition` in a form checked here, which other parsers read differently, sets
-`MULTIPART_STRICT_ERROR`, and for its quoting `MULTIPART_INVALID_QUOTING`; the part is
-published as before, some files also as a field (below). A backslash inside a quoted
-`filename` sets neither, as in 3.9.0: Werkzeug 3.1.9 reads `shell.p\hp` as `shell.php`,
-and both names are published. In a quoted `filename*` 3.9.0 publishes only the name that
-keeps the backslash. The checks on how the header is
+`MULTIPART_STRICT_ERROR`, and for its quoting `MULTIPART_INVALID_QUOTING`. The part is still
+published, and a file also as a field where another parser may find no filename (below).
+A backslash inside a quoted `filename` sets neither, as in 3.9.0: Werkzeug 3.1.9 reads
+`shell.p\hp` as `shell.php`, and both names are published. In a quoted `filename*` 3.9.0
+publishes only the name that keeps the backslash. The checks on how the header is
 written, and on a `filename*` that decodes to nothing, are those of Go Coraza v3.9.0
 (`originFileName`), which is newer than the version the fixtures pin. Go also flags, and
 this engine does not, `filename*` bytes its `us-ascii` or `iso-8859-1` label does not
@@ -634,11 +634,20 @@ flags more:
 - loose separators next to a `filename*` alone, not only next to a `filename`;
 - a single quote, brace or asterisk in any unquoted value, `filename*` keeping its two quotes.
 
-A part is published both as a file and as a field, with the strict error, when it has a
-`filename*` or a continuation of it (`filename*0`) and another parser may find no filename
-(GHSA-q5vr-wvcf-w8cg, GHSA-gvqj-wf68-gqjj):
+A part is published both as a file and as a field, with the strict error, when another parser
+may find no filename (GHSA-q5vr-wvcf-w8cg, GHSA-gvqj-wf68-gqjj):
 
-- no plain `filename`, or an empty one, beside it: PHP, python-multipart and formidable 1
+- a plain `filename` spelled so that parsers miss it, where 3.9.0 publishes only the file:
+  Werkzeug, formidable 1 and multiparty read a field from `filename ="a.txt"`, Django from
+  `x="\\"; filename="a.txt"`. This holds for every spelling and quoting flagged here but those
+  that leave a filename, which clients send: an encoded-word, a quoted `filename*`, in
+  `filename` a backslash or a single quote after its start, and in a quoted `name` a backslash
+  that is not right before a `"`, as in `name="a\b"`. A file beside `name="a\\"` or
+  `name="a\"b"` is a field too.
+- a repeated `Content-Disposition`, whose first header names a file: Django, python-multipart,
+  multiparty and formidable 1 read the last one. 3.9.0 publishes only the file.
+- a malformed `filename*`, as in `filename="a.txt"; filename*=x`; 3.9.0 publishes only the file.
+- no plain `filename`, or an empty one, beside a `filename*`: PHP, python-multipart and formidable 1
   read a field. 3.9.0 publishes only the field; this engine keeps the file, so that rules on
   `FILES` and a host that refuses uploads still see it.
 - a `filename*` that is empty, decodes to nothing or has a charset not listed above, whose
