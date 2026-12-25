@@ -27,7 +27,7 @@ use std::{
 
 use crate::{
     actions::RuleMetadata,
-    rules::{Rule, VariableSpec},
+    rules::{Rule, VariableSpec, rule::HeldNames},
 };
 
 /// Callback invoked synchronously after a rule is inserted.
@@ -108,8 +108,9 @@ impl RuleGroup {
     /// Finalize phase metadata once all chain links and target updates are present.
     pub(crate) fn finalize_multiphase(&mut self, multiphase_evaluation: bool) {
         if multiphase_evaluation {
+            let mut held = HeldNames::default();
             for rule in &mut self.rules {
-                rule.finalize_multiphase();
+                rule.finalize_multiphase(&mut held);
             }
         }
     }

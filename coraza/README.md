@@ -136,6 +136,16 @@ A chain runs only in its own phase when a link before the last has a `setvar`,
 its rule has no id, so that nothing runs twice. Write such a chain in phase 1 or
 2 when it must stop a request before the backend.
 
+A rule also waits for the variables that `%{...}` reads in its operator argument,
+`setvar` or `setenv`, at most until its own phase. `ENV` and other variables
+without a fixed phase, and `TX` in an operator argument, mean the rule's own
+phase; `RULE` and `MATCHED_VAR` and the like are not waited for. `TX` in `setvar`
+or `setenv` waits only for a name written by an earlier rule that waits past the
+headers for its macros, or by a chain of phase 2 or later that runs only in its
+own phase. A `setvar` that writes such a name waits too, unless it and the
+earlier writes only add to or subtract from it. A rule or chain with a `ctl`
+waits for none of this, so it can act on a value that is not filled yet.
+
 ## Debug logging
 
 `SecDebugLog` selects an append-only path; `/dev/stdout` and `/dev/stderr` select

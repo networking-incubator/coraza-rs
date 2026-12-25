@@ -21,7 +21,7 @@
 //! Operator evaluation and SecLang negation.
 
 use crate::{
-    operators::{OperatorEnum, OperatorOutcome, Outputs},
+    operators::{Macro, OperatorEnum, OperatorOutcome, Outputs},
     transaction::Transaction,
     types::RuleVariable,
 };
@@ -76,6 +76,11 @@ impl RuleOperator {
             OperatorOutcome::NotMatched if self.negated => OperatorOutcome::Matched,
             outcome => outcome,
         }
+    }
+
+    /// The parsed argument, if the operator expands macros in it.
+    pub(crate) fn macro_param(&self) -> Option<&Macro> {
+        self.operator.macro_param()
     }
 
     /// Whether an uninspected result from this operator must interrupt the transaction.

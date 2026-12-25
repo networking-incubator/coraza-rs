@@ -160,6 +160,8 @@ pub(crate) struct CompiledAction {
     pub(crate) action_type: ActionType,
     /// Built-in name dispatch or a parser-resolved host implementation.
     pub(crate) implementation: ActionImplementation,
+    /// [`Macro::ready_phase`] of what a `setvar` or `setenv` expands; `msg`, `logdata` and the like hold no rule back.
+    pub(crate) macro_phase: RulePhase,
 }
 
 /// Runtime implementation selected while compiling an action.
@@ -193,6 +195,29 @@ impl PartialEq for CompiledAction {
 impl Eq for CompiledAction {}
 
 impl CompiledAction {
+    /// The `TX` name a `setvar` writes and the text it or a `setenv` expands, as written.
+    pub(crate) fn assignment(&self) -> Option<(Option<&str>, &str)> {
+        if matches!(self.implementation, ActionImplementation::Custom(_)) {
+            return None;
+        }
+        match self.name.as_str() {
+            "setvar" => {
+                let (_, assignment) = self.argument.split_once('.')?;
+                let (name, value) = assignment.split_once('=').unwrap_or((assignment, ""));
+                // A removal ignores its value.
+                let value = if self.argument.starts_with('!') { "" } else { value };
+                Some((Some(name), value))
+            },
+            "setenv" => Some((None, self.argument.split_once('=')?.1)),
+            _ => None,
+        }
+    }
+
+    /// A `ctl`, one that selects a custom body processor too; not a host action registered under that name.
+    pub(crate) fn is_ctl(&self) -> bool {
+        self.name == "ctl" && !matches!(self.implementation, ActionImplementation::Custom(_))
+    }
+
     /// Whether a built-in action was selected instead of a registered override.
     pub(crate) fn is_builtin(&self, name: &str) -> bool {
         matches!(self.implementation, ActionImplementation::Builtin) && self.name == name
@@ -447,6 +472,7 @@ pub(crate) fn compile_action(
             argument: argument.to_owned(),
             action_type,
             implementation: ActionImplementation::Custom(Arc::from(action)),
+            macro_phase: RulePhase::Unknown,
         }));
     }
 
@@ -623,8 +649,10 @@ pub(crate) fn compile_action(
             Some(compiled(name, argument, ActionType::Flow))
         },
         "setvar" => {
-            validate_setvar(argument)?;
-            Some(compiled(name, argument, ActionType::Nondisruptive))
+            let macro_phase = validate_setvar(argument)?;
+            let mut action = compiled(name, argument, ActionType::Nondisruptive);
+            action.macro_phase = macro_phase;
+            Some(action)
         },
         "ctl" => {
             validate_ctl(argument, context.custom_body_processors)?;
@@ -642,8 +670,10 @@ pub(crate) fn compile_action(
             if key.trim().is_empty() || value.is_empty() {
                 return Err(ActionError::InvalidArguments("missing env key or value".to_owned()));
             }
-            Macro::new(value)?;
-            Some(compiled(name, argument, ActionType::Nondisruptive))
+            let macro_phase = Macro::new(value)?.ready_phase(false);
+            let mut action = compiled(name, argument, ActionType::Nondisruptive);
+            action.macro_phase = macro_phase;
+            Some(action)
         },
         _ => return Err(ActionError::UnknownAction(name)),
     };
@@ -657,6 +687,7 @@ fn compiled(name: String, argument: &str, action_type: ActionType) -> CompiledAc
         argument: argument.to_owned(),
         action_type,
         implementation: ActionImplementation::Builtin,
+        macro_phase: RulePhase::Unknown,
     }
 }
 
@@ -703,8 +734,8 @@ fn parse_level(value: &str, label: &str) -> Result<u8, ActionError> {
     Ok(level)
 }
 
-/// Validates the syntax supported by this port for `setvar`.
-fn validate_setvar(argument: &str) -> Result<(), ActionError> {
+/// Validates the syntax supported by this port for `setvar`, and returns [`Macro::ready_phase`] of its macros.
+fn validate_setvar(argument: &str) -> Result<RulePhase, ActionError> {
     require_argument(argument)?;
     let argument = argument.strip_prefix('!').unwrap_or(argument);
     let (collection, key_and_value) = argument
@@ -717,11 +748,8 @@ fn validate_setvar(argument: &str) -> Result<(), ActionError> {
     if key.trim().is_empty() {
         return Err(ActionError::InvalidArguments("expected a non-empty TX key".to_owned()));
     }
-    Macro::new(key)?;
-    if !value.is_empty() {
-        Macro::new(value)?;
-    }
-    Ok(())
+    let key = Macro::new(key)?.ready_phase(false);
+    Ok(key.max(Macro::new(value)?.ready_phase(false)))
 }
 
 /// Validates a `ctl` command without applying its runtime effect.

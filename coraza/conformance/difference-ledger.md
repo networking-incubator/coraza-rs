@@ -197,6 +197,16 @@ adding them requires a shared-corpus fixture first.
   `chains_multiphase_2`, `chains_multiphase_crs_931130` and
   `chains_multiphase_crs_933120` expect the earlier run;
   `tests/go_profiles_replay.rs` lists their mismatches.
+- Multiphase macros: only the operator argument, `setvar` and `setenv` make a
+  rule wait for the variables they read. Go Coraza v3.9.0 also waits for those
+  in `logdata`, `redirect` and other non-metadata actions, so here such a rule
+  can act earlier, with that text still empty. A rule or chain with a `ctl`
+  waits for no macro, where Go holds it back, so that later header rules get the
+  `ctl` in time; it can so act on a value that is not filled yet. A `setvar` or
+  `setenv` that expands a `TX` name waits too when an earlier rule that writes it
+  is held back by its macros or, as a chain, runs only in its own phase; Go lets
+  it run early. A `setvar` that writes such a name also waits here, unless both
+  only add to or subtract from it.
 - `!@rx` compiles without the multi-line flag, so `^` and `$` anchor the whole
   value and one matching line does not satisfy a negated allow-list. Go prepends
   `(?sm)` to every text pattern unless built with `coraza.rule.no_regex_multiline`

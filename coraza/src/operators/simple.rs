@@ -60,7 +60,7 @@ fn parameter_int(parameter: &Macro, tx: &Transaction) -> i64 {
 #[derive(Debug, Clone)]
 pub struct Eq {
     /// The operator's macro-expanded integer parameter.
-    macro_param: Macro,
+    pub(super) macro_param: Macro,
 }
 
 impl Operator for Eq {
@@ -84,7 +84,7 @@ pub(crate) fn eq(parameter: &str) -> Result<Eq, MacroError> {
 #[derive(Debug, Clone)]
 pub struct Gt {
     /// The operator's macro-expanded integer parameter.
-    macro_param: Macro,
+    pub(super) macro_param: Macro,
 }
 
 impl Operator for Gt {
@@ -108,7 +108,7 @@ pub(crate) fn gt(parameter: &str) -> Result<Gt, MacroError> {
 #[derive(Debug, Clone)]
 pub struct Ge {
     /// The operator's macro-expanded integer parameter.
-    macro_param: Macro,
+    pub(super) macro_param: Macro,
 }
 
 impl Operator for Ge {
@@ -132,7 +132,7 @@ pub(crate) fn ge(parameter: &str) -> Result<Ge, MacroError> {
 #[derive(Debug, Clone)]
 pub struct Lt {
     /// The operator's macro-expanded integer parameter.
-    macro_param: Macro,
+    pub(super) macro_param: Macro,
 }
 
 impl Operator for Lt {
@@ -156,7 +156,7 @@ pub(crate) fn lt(parameter: &str) -> Result<Lt, MacroError> {
 #[derive(Debug, Clone)]
 pub struct Le {
     /// The operator's macro-expanded integer parameter.
-    macro_param: Macro,
+    pub(super) macro_param: Macro,
 }
 
 impl Operator for Le {
@@ -180,7 +180,7 @@ pub(crate) fn le(parameter: &str) -> Result<Le, MacroError> {
 #[derive(Debug, Clone)]
 pub struct StrEq {
     /// The operator's macro-expanded byte parameter.
-    macro_param: Macro,
+    pub(super) macro_param: Macro,
 }
 
 impl Operator for StrEq {
@@ -204,7 +204,7 @@ pub fn streq(parameter: &str) -> Result<StrEq, MacroError> {
 #[derive(Debug, Clone)]
 pub struct Contains {
     /// The operator's macro-expanded byte parameter.
-    macro_param: Macro,
+    pub(super) macro_param: Macro,
 }
 
 impl Operator for Contains {
@@ -228,7 +228,7 @@ pub fn contains(parameter: &str) -> Result<Contains, MacroError> {
 #[derive(Debug, Clone)]
 pub struct BeginsWith {
     /// The operator's macro-expanded byte parameter.
-    macro_param: Macro,
+    pub(super) macro_param: Macro,
 }
 
 impl Operator for BeginsWith {
@@ -252,7 +252,7 @@ pub(crate) fn begins_with(parameter: &str) -> Result<BeginsWith, MacroError> {
 #[derive(Debug, Clone)]
 pub struct EndsWith {
     /// The operator's macro-expanded byte parameter.
-    macro_param: Macro,
+    pub(super) macro_param: Macro,
 }
 
 impl Operator for EndsWith {
