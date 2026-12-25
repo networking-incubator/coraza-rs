@@ -131,6 +131,11 @@ per-transaction switch. The default is `false`, preserving the ordinary
 phase-matched evaluation behavior. A compiled rule set cannot be paired with a
 WAF config that changes this setting.
 
+A chain runs only in its own phase when a link before the last has a `setvar`,
+`setenv` or custom non-disruptive action, when it has a `SecAction` link, or when
+its rule has no id, so that nothing runs twice. Write such a chain in phase 1 or
+2 when it must stop a request before the backend.
+
 ## Debug logging
 
 `SecDebugLog` selects an append-only path; `/dev/stdout` and `/dev/stderr` select

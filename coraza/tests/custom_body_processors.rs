@@ -238,6 +238,34 @@ fn read_map<T: Default>(tx: &Transaction, variable: RuleVariable, read: impl FnO
 }
 
 #[test]
+fn a_chain_selects_a_custom_processor_in_time_under_multiphase() {
+    for multiphase in [false, true] {
+        let mut parser = Parser::new();
+        parser.config_mut().request_body_access = true;
+        parser.config_mut().multiphase_evaluation = multiphase;
+        parser.register_body_processor("Emit", Arc::new(|| Box::new(Emit(literal("custom")))));
+        parser
+            .from_string(
+                "SecRule REQUEST_HEADERS:Content-Type \"@contains custom\" \
+                 \"id:1,phase:2,pass,chain,ctl:requestBodyProcessor=EMIT\"\n\
+                 SecRule REQUEST_METHOD \"@streq POST\" \"t:none\"\n\
+                 SecRule ARGS_POST:source \"@streq custom\" \"id:2,phase:2,deny\"",
+            )
+            .unwrap();
+
+        let waf = parser.compile().unwrap();
+        let tx = request_transaction(&waf, b"body", b"application/x-custom");
+
+        // Without multiphase a phase 2 `ctl` comes after the body was read.
+        assert_eq!(
+            tx.interruption().map(|found| found.rule_id),
+            multiphase.then_some(2),
+            "multiphase={multiphase}"
+        );
+    }
+}
+
+#[test]
 fn json_lines_processor_selected_by_ctl_survives_waf_compile_and_runs_rules() {
     let mut parser = Parser::new();
     parser.config_mut().request_body_access = true;

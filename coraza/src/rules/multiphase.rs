@@ -497,7 +497,7 @@ mod tests {
     }
 
     #[test]
-    fn operatorless_chain_link_keeps_level_zero_and_is_never_a_duplicate() {
+    fn operatorless_chain_link_keeps_level_zero_and_waits_for_the_rules_phase() {
         let mut parser = Parser::new();
         parser.config_mut().multiphase_evaluation = true;
         parser
@@ -505,7 +505,7 @@ mod tests {
                 "SecRule REQUEST_URI \"@streq /\" \"id:1,phase:2,pass,chain\"\n\
                  SecAction \"chain\"\n\
                  SecRule REQUEST_URI \"@streq /\" \"setvar:tx.count=+1\"\n\
-                 SecRule TX:count \"@eq 2\" \"id:2,phase:2,deny,status:403\"",
+                 SecRule TX:count \"@eq 1\" \"id:2,phase:2,deny,status:403\"",
             )
             .expect("test rules are valid");
         let waf = parser.into_waf().expect("test WAF compiles");
@@ -513,7 +513,13 @@ mod tests {
         tx.process_uri("/", "GET", "HTTP/1.1");
         tx.process_request_headers();
 
-        let matched = tx.matched_rules().first().expect("chain matches at request headers");
+        assert!(tx.matched_rules().is_empty());
+
+        let interruption = tx
+            .process_request_body(b"")
+            .expect("the chain counts once and rule 2 fires");
+        assert_eq!(interruption.rule_id, 2);
+        let matched = tx.matched_rules().first().expect("chain matches in its own phase");
         assert_eq!(
             matched
                 .matches
@@ -524,13 +530,6 @@ mod tests {
             "an operatorless link records level 0 like Go's zero-valued match"
         );
         assert_eq!(tx.get_variable(RuleVariable::TX, Some("count")).as_deref(), Some("1"));
-
-        // The level 0 short-circuit keeps the link itself out of the suppression path,
-        // and the missing level 1 part means no completed chain can repeat, so the
-        // re-evaluation runs the inner actions again, as in Go.
-        let interruption = tx.process_request_body(b"").expect("count reaches 2 and rule 2 fires");
-        assert_eq!(interruption.rule_id, 2);
-        assert_eq!(tx.get_variable(RuleVariable::TX, Some("count")).as_deref(), Some("2"));
     }
 
     #[test]
@@ -1081,28 +1080,129 @@ mod tests {
 
     #[test]
     fn multiphase_chain_repeats_count_once_and_new_keys_count() {
-        /// A chain of rule 2 that scores on its last link, and a deny of rule 1 on the score.
-        fn chain(starter: &str, link: &str, deny: &str) -> String {
-            format!(
-                "SecRule {starter} \"id:2,phase:2,pass,chain\"\n\
-                 SecRule {link} \"setvar:tx.s=+5\"\n\
-                 SecRule TX:s \"{deny}\" \"id:1,phase:2,deny\""
-            )
+        /// A chain starting at rule 2 and a deny of rule 1 on `tx.<name>`.
+        fn chain(links: &[(&str, &str)], deny: &str) -> String {
+            let mut rules = String::new();
+            for (index, (target, actions)) in links.iter().enumerate() {
+                let head = if index == 0 { "id:2,phase:2,pass," } else { "" };
+                let next = if index + 1 < links.len() { "chain," } else { "" };
+                let directive = if target.is_empty() {
+                    "SecAction".to_owned()
+                } else {
+                    format!("SecRule {target}")
+                };
+                rules.push_str(&[&directive, " \"", head, next, actions, "\"\n"].concat());
+            }
+            format!("{rules}SecRule {deny} \"id:1,phase:2,deny\"")
         }
+        const METHOD: &str = "REQUEST_METHOD \"@streq POST\"";
+        const EVIL: &str = "ARGS \"@streq evil\"";
+        const ADD: &str = "setvar:tx.s=+5";
+        // A flag cleared by a `SecAction` and set again by one link of a chain.
+        fn reset(set: &str, read: &str, links: &[(&str, bool)]) -> String {
+            let on = format!("{set}=1");
+            let links: Vec<_> = links
+                .iter()
+                .map(|(target, sets)| (*target, if *sets { on.as_str() } else { "t:none" }))
+                .collect();
+            let rules = chain(&links, &format!("{read} \"@eq 1\""));
+            format!("SecAction \"id:3,phase:2,pass,{set}=0\"\n{rules}")
+        }
+        // A deny chain with `starter` actions, after a `SecAction` of the same phase.
+        let excluded = |action: &str, starter: &str| {
+            let pass = if action == "allow" { "" } else { "pass," };
+            format!(
+                "SecAction \"id:3,phase:2,{pass}{action}\"\n\
+                 SecRule REQUEST_METHOD \"@streq POST\" \"id:1,phase:2,deny,chain,{starter}\"\n\
+                 SecRule REQUEST_URI \"@beginsWith /\" \"t:none\""
+            )
+        };
+        // A `ctl` on a starter must reach a header rule that runs, only, with the headers.
+        let early_ctl = |ctl: &str| {
+            format!(
+                "SecRule REQUEST_HEADERS:Content-Type \"@contains urlencoded\" \"id:2,phase:2,pass,chain,{ctl}\"\n\
+                 SecRule REQUEST_METHOD \"@streq POST\" \"t:none\"\n\
+                 SecRule REQUEST_HEADERS:Content-Type \"@contains form\" \"id:1,phase:2,deny\""
+            )
+        };
         let signals = format!(
             "SecRule ARGS_GET:t \"@streq 1\" \"id:3,phase:1,pass,setvar:tx.signal_tool=1\"\n\
              SecRule ARGS_POST:u \"@streq 1\" \"id:4,phase:2,pass,setvar:tx.signal_user=1\"\n{}",
-            chain("REQUEST_METHOD \"@streq POST\"", "TX:/^signal_/ \"@eq 1\"", "@ge 10")
+            chain(
+                &[(METHOD, "t:none"), ("TX:/^signal_/ \"@eq 1\"", ADD)],
+                "TX:s \"@ge 10\""
+            )
         );
-        let same_value = |deny| chain("ARGS \"@streq evil\"", "MATCHED_VARS \"@streq evil\"", deny);
+        let same_value = |deny| chain(&[(EVIL, "t:none"), ("MATCHED_VARS \"@streq evil\"", ADD)], deny);
+        let flag = |links: &[&str]| {
+            let mut all: Vec<_> = links.iter().map(|target| (*target, "setvar:tx.f=0")).collect();
+            all.push((METHOD, "setvar:tx.f=1"));
+            chain(&all, "TX:f \"@eq 1\"")
+        };
+        let uri = "REQUEST_URI \"@beginsWith /\"";
+        let starter_adds = |deny| chain(&[(EVIL, ADD), (METHOD, "t:none")], deny);
 
         #[rustfmt::skip]
         let cases = [
             ("two TX keys, one value, set in different phases", signals, "/?t=1", "u=1", 0, DENY, DENY),
-            ("same value in a query and a body argument", same_value("@ge 10"), "/?a=evil", "b=evil", 0, DENY, DENY),
-            ("a repeated match scores once", same_value("@gt 5"), "/?a=evil", "", 0, PASS, PASS),
+            ("same value in a query and a body argument", same_value("TX:s \"@ge 10\""), "/?a=evil", "b=evil", 0, DENY, DENY),
+            ("a repeated match scores once", same_value("TX:s \"@gt 5\""), "/?a=evil", "", 0, PASS, PASS),
+            ("starter does not undo the last link", flag(&[uri]), "/", "", 0, DENY, DENY),
+            ("middle link does not undo the last link", flag(&[uri, METHOD]), "/", "", 0, DENY, DENY),
+            ("starter and last link score once", chain(&[(uri, ADD), (METHOD, ADD)], "TX:s \"@gt 10\""), "/", "", 0, PASS, PASS),
+            ("starter scores each value once", starter_adds("TX:s \"@eq 10\""), "/?a=evil", "b=evil", 0, DENY, DENY),
+            ("starter scores no value twice", starter_adds("TX:s \"@gt 10\""), "/?a=evil", "b=evil", 0, PASS, PASS),
+            ("a path argument scores once", chain(&[("ARGS \"@streq attack\"", ADD), (METHOD, "t:none")], "TX:s \"@gt 5\""), "/", "", 1, PASS, PASS),
+            ("SecAction link", chain(&[(uri, "t:none"), ("", "setvar:tx.s=+1"), (METHOD, "t:none")], "TX:s \"@gt 1\""), "/", "", 0, PASS, PASS),
+            ("a count scores once", chain(&[("&ARGS \"@gt 0\"", ADD), (METHOD, "t:none")], "TX:s \"@gt 5\""), "/?a=1", "b=1", 0, PASS, PASS),
+            ("starter sets before the last link, with two values", chain(&[(EVIL, "setvar:tx.f=0"), (METHOD, "setvar:tx.f=1")], "TX:f \"@eq 1\""), "/?a=evil", "b=evil", 0, DENY, DENY),
+            ("starter sets again after a reset", reset("setvar:tx.a", "TX:a", &[(uri, true), (METHOD, false)]), "/", "", 0, DENY, DENY),
+            ("starter sets again after a reset of ENV", reset("setenv:a", "ENV:a", &[(uri, true), (METHOD, false)]), "/", "", 0, DENY, DENY),
+            ("middle link sets again after a reset", reset("setvar:tx.a", "TX:a", &[(uri, false), (METHOD, true), (uri, false)]), "/", "", 0, DENY, DENY),
+            ("chain without id is not repeated", format!(
+                "SecRule {uri} \"phase:2,pass,chain\"\nSecRule {METHOD} \"{ADD}\"\n\
+                 SecRule TX:s \"@gt 5\" \"id:1,phase:2,deny\""), "/", "", 0, PASS, PASS),
+            // A chain that runs early is not reached by what its own phase does before it.
+            ("metadata actions on the starter keep the early run", excluded("ctl:ruleRemoveById=1",
+                "t:none,t:lowercase,log,msg:m,tag:t,logdata:d,capture,multiMatch,status:403"), "/", "", 0, PASS, DENY),
+            ("removed before a chain with a starter setvar", excluded("ctl:ruleRemoveById=1", ADD), "/", "", 0, PASS, PASS),
+            ("allowed before a chain with a starter setvar", excluded("allow", ADD), "/", "", 0, PASS, PASS),
+            ("starter ctl turns the engine on in time", format!("SecRuleEngine DetectionOnly\n{}", early_ctl("ctl:ruleEngine=On")), "/", "", 0, DENY, DENY),
+            ("starter ctl removes a rule in time", early_ctl("ctl:ruleRemoveById=1"), "/", "", 0, PASS, PASS),
+            // Such a link has an operator, so it is no `SecAction`: it must not hold the chain.
+            ("starter ctl before a link with every target excluded", format!(
+                "SecRuleEngine DetectionOnly\n\
+                 SecRule REQUEST_URI \"@beginsWith /\" \"id:2,phase:2,pass,chain,ctl:ruleEngine=On\"\n\
+                 SecRule !ARGS:a \"@streq x\" \"t:none\"\n{}", rule("REQUEST_URI", "@beginsWith /", 2)), "/", "", 0, DENY, DENY),
+            ("phase 1 chain with a body target and a starter setvar", format!(
+                "SecRule {METHOD} \"id:1,phase:1,deny,chain,{ADD}\"\nSecRule &ARGS_POST \"@eq 0\" \"t:none\""), "/", "", 0, DENY, DENY),
         ];
         assert_decisions(&cases);
+    }
+
+    #[test]
+    fn a_later_phase_chain_with_a_starter_setvar_denies_in_its_own_phase() {
+        for phase in [3, 4] {
+            let mut parser = Parser::new();
+            parser.config_mut().multiphase_evaluation = true;
+            parser
+                .from_string(&format!(
+                    "SecRule REQUEST_URI \"@streq /\" \"id:1,phase:{phase},deny,chain,setvar:tx.a=1\"\n\
+                     SecRule REQUEST_METHOD \"@streq GET\" \"t:none\""
+                ))
+                .expect("test rules are valid");
+            let waf = parser.into_waf().expect("test WAF compiles");
+            let mut tx = waf.new_transaction_with_id("multiphase-late-chain");
+            tx.process_uri("/", "GET", "HTTP/1.1");
+            assert!(tx.process_request_headers().is_none(), "phase {phase}");
+            assert!(tx.process_request_body(b"").is_none(), "phase {phase}");
+            let mut interruption = tx.process_response_headers(200, "HTTP/1.1");
+            if phase == 4 {
+                assert!(interruption.is_none());
+                interruption = tx.process_response_body(b"");
+            }
+            assert_eq!(interruption.map(|found| found.rule_id), Some(1), "phase {phase}");
+        }
     }
 
     #[test]
@@ -1113,8 +1213,8 @@ mod tests {
             .from_string(
                 "SecRequestBodyAccess On\n\
                  SecRule REQUEST_URI \"@streq /\" \"id:10,phase:1,pass,setvar:tx.flag=yes\"\n\
-                 SecRule ARGS_POST:foo \"@streq yes\" \"id:11,phase:2,pass,chain,setvar:tx.count=+1\"\n\
-                 SecRule TX:flag \"@streq yes\" \"t:none\"",
+                 SecRule ARGS_POST:foo \"@streq yes\" \"id:11,phase:2,pass,chain\"\n\
+                 SecRule TX:flag \"@streq yes\" \"t:none,setvar:tx.count=+1\"",
             )
             .expect("test rules are valid");
         let waf = parser.into_waf().expect("test WAF compiles");

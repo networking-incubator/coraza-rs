@@ -211,8 +211,32 @@ impl Rule {
                 chain_min_phase = chain_min_phase.max(minimum);
             }
         }
+        if self.metadata.has_chain && self.chain_runs_once() {
+            chain_min_phase = self.metadata.phase;
+        }
         self.chain_min_phase = chain_min_phase;
         self.has_phase_unknown_variable
+    }
+
+    /// Whether evaluating the chain in more than one phase could change what it does: a link but
+    /// the last would run its actions again, after what later rules set; a `SecAction` link, which
+    /// has no targets, the same; and a chain without id is not recorded, so all of it would repeat.
+    /// A `ctl` does not hold the chain: rules that run early need it early, so it is repeated.
+    fn chain_runs_once(&self) -> bool {
+        let mut all_but_last = std::iter::once(self).chain(&self.chain).take(self.chain.len());
+        self.metadata.id == 0
+            || self
+                .chain
+                .iter()
+                .any(|link| link.operator.is_none() && link.variables.is_empty())
+            || all_but_last.any(|rule| {
+                rule.actions.iter().any(|action| {
+                    // A `ctl` that selects a custom body processor is still a `ctl`; a host action
+                    // registered under that name is not.
+                    action.action_type() == ActionType::Nondisruptive
+                        && (action.name != "ctl" || matches!(action.implementation, ActionImplementation::Custom(_)))
+                })
+            })
     }
 
     /// Whether the Go multiphase phase gate selects this rule for `phase`.
