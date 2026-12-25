@@ -20,7 +20,10 @@
 
 //! Compile-time and evaluation helpers for Go-compatible multiphase rules.
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use ahash::RandomState;
 
@@ -97,7 +100,7 @@ pub(crate) fn matched_chain_depth(matched_values: &[MatchData]) -> usize {
 ///
 /// Go compares the Cartesian products of the per-level matches, but the levels are
 /// independent: a candidate chain repeats an earlier record exactly when each of its
-/// levels holds a variable and value recorded at that level. The counts kept here give
+/// levels holds a variable, key and value recorded at that level. The counts kept here give
 /// the same answer with one hash lookup per match and earlier record.
 #[derive(Default)]
 pub(crate) struct CollectiveMatches {
@@ -186,14 +189,15 @@ impl ChainIndex {
     }
 }
 
-/// The values recorded at one chain level for one variable.
-type RecordedValues = HashSet<Vec<u8>, RandomState>;
+/// The values recorded at one chain level for one variable, each with the keys that had it. A value
+/// is kept once however many keys share it.
+type RecordedValues = HashMap<Vec<u8>, HashSet<Arc<str>, RandomState>, RandomState>;
 
 /// One earlier record of the rule and how many collected matches repeat its parts.
 struct RecordedChain {
     /// The record's chain depth; only a candidate chain of the same depth can repeat it.
     depth: usize,
-    /// Recorded values by chain level and variable.
+    /// Recorded values and their keys by chain level and variable.
     parts: HashMap<(usize, RuleVariable), RecordedValues, RandomState>,
     /// Collected matches at each level `0..=depth` equal to a recorded part of that level.
     hits: Vec<usize>,
@@ -208,10 +212,13 @@ impl RecordedChain {
         charge_check_work(matches.len());
         let mut parts: HashMap<_, RecordedValues, RandomState> = HashMap::default();
         for matched in matches {
-            parts
-                .entry((matched.chain_level, matched.variable))
-                .or_default()
-                .insert(matched.value.clone());
+            let values = parts.entry((matched.chain_level, matched.variable)).or_default();
+            let key = Arc::clone(&matched.key);
+            if let Some(keys) = values.get_mut(matched.value.as_slice()) {
+                keys.insert(key);
+            } else {
+                values.entry(matched.value.clone()).or_default().insert(key);
+            }
         }
         let depth = matched_chain_depth(matches);
         Self {
@@ -229,7 +236,8 @@ impl RecordedChain {
         let repeated = self
             .parts
             .get(&(matched.chain_level, matched.variable))
-            .is_some_and(|values| values.contains(matched.value.as_slice()));
+            .and_then(|values| values.get(matched.value.as_slice()))
+            .is_some_and(|keys| keys.contains(&*matched.key));
         if !repeated {
             return;
         }
@@ -326,6 +334,7 @@ mod tests {
                     recorded.iter().any(|previous| {
                         previous.chain_level == level
                             && previous.variable == matched.variable
+                            && previous.key == matched.key
                             && previous.value == matched.value
                     })
                 })
@@ -412,7 +421,7 @@ mod tests {
     }
 
     #[test]
-    fn chain_parts_are_compared_per_level_by_variable_and_value() {
+    fn chain_parts_are_compared_per_level_by_variable_key_and_value() {
         fn part(variable: RuleVariable, value: &str, level: usize) -> MatchData {
             let mut matched = MatchData::new(variable, "", value);
             matched.chain_level = level;
@@ -435,7 +444,10 @@ mod tests {
 
         let parent_a = part(RuleVariable::RequestURI, "/a", 0);
         let parent_b = part(RuleVariable::RequestURI, "/b", 0);
-        let child_a = part(RuleVariable::RequestBody, "body", 1);
+        let child_a = MatchData {
+            key: "a".into(),
+            ..part(RuleVariable::RequestBody, "body", 1)
+        };
         let child_b = part(RuleVariable::RequestHeaders, "body", 1);
         let deep = part(RuleVariable::RequestBody, "deep", 2);
         let recorded = vec![parent_a.clone(), parent_b, child_a.clone(), child_b];
@@ -456,6 +468,13 @@ mod tests {
             !repeats(&tx, &[parent_a.clone(), other_variable]),
             "same value, other variable"
         );
+        for key in ["b", "A"] {
+            let other_key = MatchData {
+                key: key.into(),
+                ..child_a.clone()
+            };
+            assert!(!repeats(&tx, &[parent_a.clone(), other_key]), "same value, key {key}");
+        }
         let other_level = part(RuleVariable::RequestURI, "/a", 1);
         assert!(
             !repeats(&tx, &[parent_a.clone(), other_level]),
@@ -605,7 +624,8 @@ mod tests {
             }
             let mut matched = MatchData::new(
                 VARIABLES[rng.usize(..VARIABLES.len())],
-                "k",
+                // Now and then another key, which does not repeat a `"k"`.
+                if rng.u8(..8) == 0 { "K" } else { "k" },
                 VALUES[rng.usize(..VALUES.len())],
             );
             matched.chain_level = level;
@@ -1057,6 +1077,32 @@ mod tests {
                 "multiphase={multiphase}"
             );
         }
+    }
+
+    #[test]
+    fn multiphase_chain_repeats_count_once_and_new_keys_count() {
+        /// A chain of rule 2 that scores on its last link, and a deny of rule 1 on the score.
+        fn chain(starter: &str, link: &str, deny: &str) -> String {
+            format!(
+                "SecRule {starter} \"id:2,phase:2,pass,chain\"\n\
+                 SecRule {link} \"setvar:tx.s=+5\"\n\
+                 SecRule TX:s \"{deny}\" \"id:1,phase:2,deny\""
+            )
+        }
+        let signals = format!(
+            "SecRule ARGS_GET:t \"@streq 1\" \"id:3,phase:1,pass,setvar:tx.signal_tool=1\"\n\
+             SecRule ARGS_POST:u \"@streq 1\" \"id:4,phase:2,pass,setvar:tx.signal_user=1\"\n{}",
+            chain("REQUEST_METHOD \"@streq POST\"", "TX:/^signal_/ \"@eq 1\"", "@ge 10")
+        );
+        let same_value = |deny| chain("ARGS \"@streq evil\"", "MATCHED_VARS \"@streq evil\"", deny);
+
+        #[rustfmt::skip]
+        let cases = [
+            ("two TX keys, one value, set in different phases", signals, "/?t=1", "u=1", 0, DENY, DENY),
+            ("same value in a query and a body argument", same_value("@ge 10"), "/?a=evil", "b=evil", 0, DENY, DENY),
+            ("a repeated match scores once", same_value("@gt 5"), "/?a=evil", "", 0, PASS, PASS),
+        ];
+        assert_decisions(&cases);
     }
 
     #[test]
