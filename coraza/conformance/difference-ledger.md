@@ -184,6 +184,19 @@ adding them requires a shared-corpus fixture first.
   its own phase; it still reads those in each later phase it runs in. A rule of
   a later phase on `ARGS_PATH`, `ARGS_COMBINED_SIZE`, `ENV`, `GEO` or `TIME*`
   no longer acts with the headers.
+- Multiphase chains differ from Go Coraza v3.9.0 where a link before the last
+  has a `setvar`, `setenv` or custom non-disruptive action: the chain runs only
+  in its rule's phase, so that these run once and in rule order. Go runs it in
+  earlier phases too and skips the actions of values it matched before. Here it
+  denies later, and an exclusion, `allow` or `skip` of its own phase that comes
+  before it applies. A chain with a `SecAction` link, or whose rule has no id,
+  also runs only in its own phase, as in Go. A `ctl` alone does not hold a
+  chain back, so it can run again in a later phase and undo what a later link's
+  `ctl` set; in a chain held for another action it runs late too. Go's
+  multiphase profiles
+  `chains_multiphase_2`, `chains_multiphase_crs_931130` and
+  `chains_multiphase_crs_933120` expect the earlier run;
+  `tests/go_profiles_replay.rs` lists their mismatches.
 - `!@rx` compiles without the multi-line flag, so `^` and `$` anchor the whole
   value and one matching line does not satisfy a negated allow-list. Go prepends
   `(?sm)` to every text pattern unless built with `coraza.rule.no_regex_multiline`
