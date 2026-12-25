@@ -198,13 +198,13 @@ fn collection_copy_bytes(name: usize, value: usize, copies: usize, first: bool) 
 /// Bytes the engine retains for one custom file beyond its content, charged conservatively.
 ///
 /// `add_body_processor_file` inserts a file into `MULTIPART_PART_HEADERS` (the content type with its
-/// `Content-Type: ` prefix), `FILES` and `FILES_NAMES` (under an empty key), `MULTIPART_NAME`,
-/// `MULTIPART_FILENAME`, `FILES_SIZES` (the size as decimal text) and `FILES_TMPNAMES` (the temporary path),
-/// and keeps the native `PathBuf` of the temporary file in the transaction's list for cleanup.
-/// Each insertion keeps its key twice, once as the lookup key and once beside the value, and an invalid UTF-8
-/// key byte can cost four bytes per copy, so every insertion is charged `INSERT_OVERHEAD_BYTES` plus its
-/// key bytes times the copies and expansion plus its value. The staged struct and its three byte strings are
-/// added on top. The first file also pays for the initial allocation of the seven collections it touches.
+/// `Content-Type: ` prefix), `FILES`, `FILES_NAMES`, `MULTIPART_NAME`, `MULTIPART_FILENAME`, `FILES_SIZES` (the
+/// size as decimal text) and `FILES_TMPNAMES` (the temporary path), each under the field name, and keeps the native
+/// `PathBuf` of the temporary file in the transaction's list for cleanup. Each insertion keeps its key twice, once as
+/// the lookup key and once beside the value, and an invalid UTF-8 key byte can cost four bytes per copy, so every
+/// insertion is charged `INSERT_OVERHEAD_BYTES` plus its key bytes times the copies and expansion plus its value. The
+/// staged struct and its three byte strings are added on top. The first file also pays for the initial allocation of
+/// the seven collections it touches.
 fn file_metadata_bytes(name: usize, filename: usize, content_type: usize, upload_path: usize, first: bool) -> usize {
     /// Longest decimal rendering of a `u64`, the value in `FILES_SIZES`.
     const SIZE_TEXT_BYTES: usize = 20;
@@ -213,15 +213,15 @@ fn file_metadata_bytes(name: usize, filename: usize, content_type: usize, upload
     /// Key bytes retained per input key byte by one insertion.
     const KEY: usize = KEY_COPIES_PER_INSERT * KEY_RETAINED_BYTES_PER_BYTE;
 
-    // (key bytes, value bytes) of each insertion; the empty key is held for free.
+    // The value bytes of each insertion, whose key is the field name.
     let insertions = [
-        (name, CONTENT_TYPE_PREFIX_BYTES.saturating_add(content_type)),
-        (0, filename),
-        (name, name),
-        (name, filename),
-        (filename, SIZE_TEXT_BYTES),
-        (0, name),
-        (0, upload_path),
+        CONTENT_TYPE_PREFIX_BYTES.saturating_add(content_type),
+        filename,
+        name,
+        filename,
+        SIZE_TEXT_BYTES,
+        name,
+        upload_path,
     ];
     let first_allocations = if first {
         FIRST_INSERT_OVERHEAD_BYTES.saturating_mul(insertions.len())
@@ -232,10 +232,10 @@ fn file_metadata_bytes(name: usize, filename: usize, content_type: usize, upload
         .into_iter()
         .fold(
             size_of::<BodyProcessorFile>().saturating_add(first_allocations),
-            |total, (key, value)| {
+            |total, value| {
                 total
                     .saturating_add(INSERT_OVERHEAD_BYTES)
-                    .saturating_add(key.saturating_mul(KEY))
+                    .saturating_add(name.saturating_mul(KEY))
                     .saturating_add(value)
             },
         )
@@ -246,7 +246,7 @@ fn file_metadata_bytes(name: usize, filename: usize, content_type: usize, upload
         .saturating_add(upload_path)
         .saturating_add(2 * size_of::<PathBuf>())
         // Per-occurrence audit sizes, including the initial four slots.
-        .saturating_add(4 * size_of::<u64>())
+        .saturating_add(4 * size_of::<(usize, u64)>())
 }
 
 /// 256 bytes preserves useful diagnostic context while bounding transaction and log storage.
@@ -567,19 +567,16 @@ mod tests {
     #[test]
     fn metadata_charge_grows_with_every_retained_copy_and_only_the_first_file_pays_for_new_tables() {
         let base = file_metadata_bytes(1, 1, 1, 0, false);
-        // `name` is the key of three insertions (two copies each, up to four times as large for invalid UTF-8)
-        // and a value of two, plus the staged copy; `filename` is the key of one insertion, a value of two and
-        // staged once. The charge must grow at least that fast.
+        // `name` is the key of all seven insertions (two copies each, up to four times as large for invalid UTF-8)
+        // and a value of two, plus the staged copy; `filename` is a value of two and staged once. The charge must
+        // grow at least that fast.
         let more_name = file_metadata_bytes(101, 1, 1, 0, false);
         assert!(
-            more_name - base >= 100 * (3 * 2 * 4 + 3),
+            more_name - base >= 100 * (7 * 2 * 4 + 3),
             "name bytes are charged per copy"
         );
         let more_filename = file_metadata_bytes(1, 101, 1, 0, false);
-        assert!(
-            more_filename - base >= 100 * (2 * 4 + 3),
-            "filename bytes are charged per copy"
-        );
+        assert!(more_filename - base >= 100 * 3, "filename bytes are charged per copy");
         assert_eq!(
             file_metadata_bytes(1, 1, 1, 0, true) - base,
             FIRST_INSERT_OVERHEAD_BYTES * 7,

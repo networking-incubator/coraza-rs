@@ -1369,6 +1369,20 @@ fn a_new_key_in_a_full_table_of_arguments_is_charged_for_the_table_that_replaces
     }
 }
 
+/// Checks that the smallest budget that admits `case` is near what the case allocates, and that the transaction's
+/// estimate covers what it holds then.
+#[track_caller]
+fn assert_charged_what_is_allocated(case: &Case) {
+    let (budget, grown, admitted) = smallest_admitting(case, 1_000 * case.body.len());
+    assert_accounting_is_conservative(case.label, &admitted);
+    // The growths of the collections are charged before any is made, which is all a budget adds.
+    assert!(
+        budget <= grown + grown / 4,
+        "{}: a budget of {budget} for {grown} bytes of growth charges what is not allocated",
+        case.label
+    );
+}
+
 #[test]
 fn a_name_is_charged_what_its_collections_allocate_for_it() {
     let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1442,13 +1456,52 @@ fn a_name_is_charged_what_its_collections_allocate_for_it() {
         ),
     ];
     for case in &cases {
-        let (budget, grown, _) = smallest_admitting(case, 1_000 * case.body.len());
-        // The growths of the collections are charged before any is made, which is all a budget adds.
-        assert!(
-            budget <= grown + grown / 4,
-            "{}: a budget of {budget} for {grown} bytes of growth charges what is not allocated",
-            case.label
-        );
+        assert_charged_what_is_allocated(case);
+    }
+}
+
+#[test]
+fn a_file_is_charged_what_its_collections_allocate_for_it() {
+    let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+    let long = "k".repeat(4096);
+    // The first 25 files are written, and every third file is decoded.
+    let files = |label, count: usize, name: &dyn Fn(usize) -> String, filename: &str| {
+        let part = |i: usize| {
+            let encoding = if i.is_multiple_of(3) {
+                "\r\nContent-Transfer-Encoding: quoted-printable"
+            } else {
+                ""
+            };
+            format!(
+                "--b\r\nContent-Disposition: form-data; name={}; filename={filename}{encoding}\r\n\r\n=41\r\n",
+                name(i)
+            )
+        };
+        let body = format!("{}--b--\r\n", (0..count).map(part).collect::<String>());
+        case(label, "multipart", "SecUploadFileLimit 25", body.into_bytes())
+    };
+    let two_filenames = "x; filename*=utf-8''y";
+    let cases = [
+        // A file is filed under the name of its field in all of its collections.
+        files("files of one field", 300, &|_| "a".to_owned(), "x.txt"),
+        // The budget has less to spare at this count than an undercharged list of sizes for the audit log takes.
+        files("files of distinct fields", 400, &|i| format!("A{i}"), two_filenames),
+        files("fields of 1 KiB", 50, &|i| format!("{long:.1024}{i}"), two_filenames),
+        files(
+            "a field name of 4 KiB in alternating case",
+            50,
+            &|i| {
+                if i.is_multiple_of(2) {
+                    long.clone()
+                } else {
+                    long.to_uppercase()
+                }
+            },
+            "x.txt",
+        ),
+    ];
+    for case in &cases {
+        assert_charged_what_is_allocated(case);
     }
 }
 

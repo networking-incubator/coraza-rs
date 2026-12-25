@@ -321,7 +321,7 @@ pub(crate) fn set_growth(map: &Map, key: &[u8], len: usize) -> Growth {
     let key_part = if map.value_list_shape(&lookup).is_some() {
         LIST_OF_ONE.plus(key_bytes(key, &lookup, false))
     } else {
-        new_key_growth(map, key, &lookup, 0)
+        new_key_growth(map, key, &lookup)
     };
     key_part.plus(Growth {
         grown: allocation_bytes(len),
@@ -370,7 +370,7 @@ pub(crate) fn values_growth_filed(
         .enumerate()
         .fold(Growth::default(), |sum, (added, len)| {
             let growth = match value_list_growth(shape, added) {
-                (_, true) => new_key_growth(map, key, lookup, 0),
+                (_, true) => new_key_growth(map, key, lookup),
                 (list, false) if added == 0 => list.plus(spelling),
                 (list, false) => list,
             };
@@ -381,31 +381,10 @@ pub(crate) fn values_growth_filed(
         })
 }
 
-/// What `Map::set_index` at index 0 allocates in `map` for each of `keys` in turn, rewriting a filed key in place.
-pub(crate) fn first_values_growth<'k>(map: &Map, keys: impl IntoIterator<Item = &'k [u8]>, value_len: usize) -> Growth {
-    let (mut new_keys, mut last_new) = (0, None);
-    keys.into_iter().fold(Growth::default(), |sum, key| {
-        let lookup = map.lookup_key(key);
-        // Filed like the last new key, told without a second lowercase copy, as one copy is charged.
-        let repeat = last_new.is_some_and(|new| map.files_under(new, &lookup));
-        let growth = if repeat || map.value_list_shape(&lookup).is_some() {
-            key_bytes(key, &lookup, false)
-        } else {
-            new_keys += 1;
-            last_new = Some(key);
-            new_key_growth(map, key, &lookup, new_keys - 1)
-        };
-        sum.plus(growth).plus(Growth {
-            grown: allocation_bytes(value_len),
-            freed: 0,
-        })
-    })
-}
-
 /// What a key `map` does not hold takes for its first value besides the value: the key, the list of one it starts, and
-/// the growth of a full table after `earlier` other keys new to it.
-fn new_key_growth(map: &Map, key: &[u8], lookup: &[u8], earlier: usize) -> Growth {
-    map.new_key_table_growth(earlier)
+/// the growth of a full table.
+fn new_key_growth(map: &Map, key: &[u8], lookup: &[u8]) -> Growth {
+    map.new_key_table_growth()
         .plus(LIST_OF_ONE)
         .plus(key_bytes(key, lookup, true))
 }
@@ -641,51 +620,6 @@ mod tests {
                     assert_eq!(added, growth.grown - growth.freed, "{key:?} after {round}");
                 }
             }
-        }
-    }
-
-    #[test]
-    fn first_values_set_in_turn_are_charged_what_the_map_allocates_for_them() {
-        use super::first_values_growth;
-        use crate::{collection::Map, types::RuleVariable};
-
-        // Each round a new name, then one new every other round, so either can be the one the table grows for.
-        let mut map = Map::new(RuleVariable::FilesSizes);
-        for round in 0..1_000_usize {
-            let names = [format!("new{round}"), format!("Held{}", round / 2)];
-            let growth = first_values_growth(&map, names.iter().map(String::as_bytes), 20);
-            let before = map.allocated_bytes();
-            for name in &names {
-                map.set_index(name, 0, round.to_string());
-            }
-            let (added, charged) = (map.allocated_bytes() - before, growth.grown - growth.freed);
-            // A held name is charged a new value and spelling, which its rewrite in place does not need.
-            assert!(
-                added <= charged && charged <= added + 64,
-                "{names:?}: {added} allocated, {charged} charged"
-            );
-        }
-
-        // A `filename` and a `filename*` that fold alike are one key, which the second rewrites in place, whichever
-        // needs a lowercase copy, and two keys otherwise (`ß` has no simple lowercase form).
-        for names in [
-            [b"A.TXT".as_slice(), b"a.txt"],
-            [b"a.txt", b"A.TXT"],
-            [b"Q1.txt", b"q1.TXT"],
-            ["\u{c9}.TXT".as_bytes(), "\u{e9}.txt".as_bytes()],
-            [b"k\xff.txt", b"K\xff.TXT"],
-            [b"SS.txt", "\u{df}.txt".as_bytes()],
-        ] {
-            let mut map = Map::new(RuleVariable::FilesSizes);
-            let growth = first_values_growth(&map, names, 20);
-            for name in names {
-                map.set_index(name, 0, "1");
-            }
-            let (added, charged) = (map.allocated_bytes(), growth.grown - growth.freed);
-            assert!(
-                added <= charged && charged <= added + 64,
-                "{names:?}: {added} allocated, {charged} charged"
-            );
         }
     }
 }

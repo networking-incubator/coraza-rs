@@ -529,24 +529,6 @@ impl Map {
         }
     }
 
-    /// Whether the map files `key` under `lookup`, a key as [`Map::lookup_key`] files it, told without the lowercase
-    /// copy that makes: `key` folded a byte at a time as [`lower_bytes`] folds it.
-    pub(crate) fn files_under(&self, key: &[u8], lookup: &[u8]) -> bool {
-        if self.case_sensitive {
-            return key == lookup;
-        }
-        key.utf8_chunks()
-            .flat_map(|chunk| {
-                let lowered = chunk.valid().chars().flat_map(|character| {
-                    let mut buffer = [0_u8; 4];
-                    let len = crate::utils::lowercase_char(character).encode_utf8(&mut buffer).len();
-                    buffer.into_iter().take(len)
-                });
-                lowered.chain(chunk.invalid().iter().copied())
-            })
-            .eq(lookup.iter().copied())
-    }
-
     /// Every key, with its original casing, and value, in insertion order.
     ///
     /// Keyless selections walk the map in this order, so the last keyless match (and the
@@ -936,11 +918,9 @@ impl Map {
         }
     }
 
-    /// What adding one key that the map does not hold takes from its table once `earlier` other keys new to it have
-    /// grown it, see [`index_growth`].
-    pub(crate) fn new_key_table_growth(&self, earlier: usize) -> Growth {
-        let len = self.data.len().saturating_add(earlier);
-        index_growth::<(Key, Vec<KeyValue>)>(len, self.data.capacity().max(index_capacity_for(len)))
+    /// What adding one key that the map does not hold takes from its table, see [`index_growth`].
+    pub(crate) fn new_key_table_growth(&self) -> Growth {
+        index_growth::<(Key, Vec<KeyValue>)>(self.data.len(), self.data.capacity())
     }
 
     /// The capacity of the table of keys.
@@ -1892,7 +1872,7 @@ mod tests {
 
         let mut map = Map::new_case_sensitive(RuleVariable::Args);
         for index in 0..2_000 {
-            let growth = map.new_key_table_growth(0);
+            let growth = map.new_key_table_growth();
             let capacity = map.key_table_capacity();
             map.add(&format!("key{index}"), "v");
             if growth == Growth::default() {
@@ -1907,21 +1887,6 @@ mod tests {
                 assert!(map.key_table_capacity() > capacity);
             }
         }
-
-        // Four keys new to a full table of three grow it to seven and fill it: the fifth grows it again.
-        let mut map = Map::new_case_sensitive(RuleVariable::Args);
-        for index in 0..3 {
-            map.add(&format!("held{index}"), "v");
-        }
-        let ahead = map.new_key_table_growth(4);
-        for index in 0..4 {
-            map.add(&format!("new{index}"), "v");
-        }
-        assert_eq!(
-            ahead,
-            map.new_key_table_growth(0),
-            "the fifth new key grows the table again"
-        );
     }
 
     #[test]

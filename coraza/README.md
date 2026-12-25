@@ -374,9 +374,10 @@ error through `BodyProcessorOutput`; they do not receive `Transaction` access.
 Request arguments enter `ARGS_POST` and `ARGS`, response arguments enter
 `RESPONSE_ARGS`, and XML values enter `REQUEST_XML` or `RESPONSE_XML` by
 direction. File bytes are written by the engine to its private temporary-file
-path and populate `FILES`, `FILES_NAMES`, `FILES_SIZES`, `FILES_TMPNAMES`,
-`FILES_COMBINED_SIZE`, `MULTIPART_NAME`, `MULTIPART_FILENAME`, and
-`MULTIPART_PART_HEADERS`; the processor cannot supply a path. Argument/file
+path and populate `FILES_COMBINED_SIZE` and, under the field name as for a
+multipart body, `FILES`, `FILES_NAMES`, `FILES_SIZES`, `FILES_TMPNAMES`,
+`MULTIPART_NAME`, `MULTIPART_FILENAME`, and `MULTIPART_PART_HEADERS`; the
+processor cannot supply a path. Argument/file
 limit drops follow the transaction's existing flags. A
 processor error (returned or set with `set_error`) sets the corresponding
 `REQBODY_*` or response body error variables while retaining output already
@@ -740,8 +741,8 @@ Coraza.
   decoded as Go's `mime/multipart` does, and published twice when decoding
   changes it: the decoded body first, as Go publishes it, then the body as it
   was sent. A field's two values are both values of its name in `ARGS_POST` and
-  `ARGS`; a file is two temporary uploads in `FILES_TMPNAMES` and two values of
-  its name in `FILES_SIZES`. A backend that decodes the part, as Go's does, and
+  `ARGS`; a file is two temporary uploads in `FILES_TMPNAMES` and two values for
+  each of its filenames in `FILES_SIZES`. A backend that decodes the part, as Go's does, and
   one that takes it as sent (busboy, Starlette's `MultipartParser`, PHP) act on
   different text, so a rule reads both. The second value does not count against
   `SecArgumentsLimit`, is charged to the body memory budget, and counts in
