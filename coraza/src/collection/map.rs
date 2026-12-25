@@ -29,9 +29,13 @@
 //! Text interfaces use the lossy view described on [`Map::iter`]; they never decide which
 //! entries exist.
 
+mod php_names;
+
 use std::{borrow::Cow, hash::Hash, mem::size_of, sync::Arc};
 
 use indexmap::IndexMap;
+pub(crate) use php_names::PHP_NAMED_BYTES;
+use php_names::PhpNames;
 
 use crate::{transformations::text_of, types::RuleVariable};
 
@@ -64,14 +68,20 @@ pub struct Map {
     /// dozens of them do not grow: a full word per map measurably slowed short requests. It saturates, which
     /// four billion values of memory would never reach.
     values: u32,
+    /// The values whose sent name PHP changes, by the name PHP gives them, in insertion order. `None` for nearly every
+    /// request.
+    ///
+    /// Such a name is not one more value: only a selector with a key and the names views read it, not a count of the
+    /// map, a limit, a size, a macro or the audit log.
+    php_names: Option<Box<PhpNames>>,
 }
 
-// The counter must stay in the padding, see `Map::values`. (On 32-bit targets a word is as small as the counter, so
-// there is no padding to use and no measurement behind the layout.)
+// The counter must stay in the padding, see `Map::values`, and the PHP names must take one word. (On 32-bit targets a
+// word is as small as the counter, so there is no padding to use and no measurement behind the layout.)
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(
-    size_of::<Map>() <= size_of::<IndexMap<Key, Vec<KeyValue>, ahash::RandomState>>() + size_of::<usize>(),
-    "the value counter must fit the padding after the map's small fields"
+    size_of::<Map>() <= size_of::<IndexMap<Key, Vec<KeyValue>, ahash::RandomState>>() + 2 * size_of::<usize>(),
+    "the value counter must fit the padding after the map's small fields, and the PHP names one word"
 );
 
 /// The most a heap allocator keeps beyond the bytes asked for, for charging an allocation whose size is not
@@ -374,6 +384,8 @@ pub(crate) struct IndexedValue<'a> {
     pub(crate) entry_index: usize,
     /// Index of the value under the entry's key.
     pub(crate) value_index: usize,
+    /// Whether the key is the PHP name of the value, and the two indexes are those of [`Map::php_names`].
+    pub(crate) php_name: bool,
     /// The key bytes, exactly as stored.
     pub(crate) key: &'a [u8],
     /// The key as text, invalid UTF-8 replaced with U+FFFD: the view the map computed once when it stored the key.
@@ -388,6 +400,7 @@ impl<'a> IndexedValue<'a> {
         Self {
             entry_index,
             value_index,
+            php_name: false,
             key: kv.key_bytes(map_key),
             key_text: kv.key_text(map_key),
             value: kv.value(),
@@ -493,6 +506,10 @@ fn push_lowercase(out: &mut Vec<u8>, text: &str) {
     crate::utils::lowercase::push_lowercase_like_go(out, text);
 }
 
+#[expect(
+    clippy::multiple_inherent_impl,
+    reason = "the impl of the map is split with a submodule"
+)]
 impl Map {
     /// Create a new map with case-insensitive keys.
     ///
@@ -503,6 +520,7 @@ impl Map {
             data: IndexMap::with_hasher(ahash::RandomState::new()),
             variable,
             values: 0,
+            php_names: None,
         }
     }
 
@@ -515,6 +533,7 @@ impl Map {
             data: IndexMap::with_hasher(ahash::RandomState::new()),
             variable,
             values: 0,
+            php_names: None,
         }
     }
 
@@ -615,12 +634,18 @@ impl Map {
             })
     }
 
-    /// Return one selected value by its stable map-entry/value position: its key as text, as
-    /// [`IndexedValue::key_text`] gives it, and its value, or its key bytes when `names`.
-    pub(crate) fn value_at(&self, entry_index: usize, value_index: usize, names: bool) -> Option<(&str, &[u8])> {
+    /// Return one selected value by its stable map-entry/value position, `php_name` as in [`IndexedValue`].
+    pub(crate) fn value_at(&self, entry_index: usize, value_index: usize, php_name: bool) -> Option<IndexedValue<'_>> {
+        if php_name {
+            return self.php_named_at(entry_index, value_index);
+        }
         let (map_key, values) = self.data.get_index(entry_index)?;
-        let value = IndexedValue::new(entry_index, value_index, map_key, values.get(value_index)?);
-        Some((value.key_text, if names { value.key } else { value.value }))
+        Some(IndexedValue::new(
+            entry_index,
+            value_index,
+            map_key,
+            values.get(value_index)?,
+        ))
     }
 
     /// Keys and values whose (lookup) key `matches` accepts, as bytes and as text, with stable map-entry/value
@@ -747,6 +772,7 @@ impl Map {
     /// The list keeps its capacity: trimming it would copy what stays beside it, which a body that ran out of budget
     /// has no room for.
     pub(crate) fn truncate_values(&mut self, key: &[u8], keep: usize) {
+        self.assert_no_php_names();
         let lookup = self.lookup_key(key);
         let Some(values) = self.data.get_mut(lookup.as_ref()) else {
             return;
@@ -762,6 +788,7 @@ impl Map {
     /// Moves `key` to just before `other` in insertion order if it comes after it; nothing changes if either is
     /// absent. It restores the order values were meant to be inserted in when they were added as they were read.
     pub(crate) fn order_before(&mut self, key: &[u8], other: &[u8]) {
+        self.assert_no_php_names();
         let (key, other) = (self.lookup_key(key), self.lookup_key(other));
         if let (Some(from), Some(to)) = (
             self.data.get_index_of(key.as_ref()),
@@ -775,6 +802,7 @@ impl Map {
     /// Replaces the values of `key`, which keeps its position in insertion order if it is
     /// already present. Returns the bytes that dropping the values it replaced freed.
     pub(crate) fn set<V: AsRef<[u8]>>(&mut self, key: impl AsRef<[u8]>, values: impl IntoIterator<Item = V>) -> usize {
+        self.assert_no_php_names();
         let key = key.as_ref();
         let lookup = self.lookup_key(key);
         let key_values: Vec<KeyValue> = values
@@ -879,12 +907,14 @@ impl Map {
     pub(crate) fn reset(&mut self) {
         self.data.clear();
         self.values = 0;
+        self.php_names = None;
     }
 
     /// Remove all entries while retaining only a bounded amount of table capacity.
     pub(crate) fn reset_for_reuse(&mut self) {
         self.data.clear();
         self.values = 0;
+        self.php_names = None;
         self.trim_for_reuse();
     }
 
@@ -892,6 +922,7 @@ impl Map {
     pub(crate) fn reset_and_release(&mut self) {
         self.data.clear();
         self.values = 0;
+        self.php_names = None;
         self.data.shrink_to_fit();
     }
 
@@ -902,6 +933,7 @@ impl Map {
         if self.allocated_bytes() > MAX_RETAINED_TABLE_BYTES {
             self.data = IndexMap::with_hasher(ahash::RandomState::new());
             self.values = 0;
+            self.php_names = None;
         }
     }
 
@@ -998,7 +1030,7 @@ impl Map {
                 .saturating_add(Self::list_frees(values.capacity(), values))
                 .saturating_add(Self::shared_spelling_bytes(values));
         }
-        total
+        total.saturating_add(self.php_names_bytes())
     }
 }
 
@@ -1565,8 +1597,12 @@ mod tests {
         assert_eq!(values, [&b"a"[..], b"b", b"c", b"d"]);
         // The entries are keyed by the lower-case form.
         assert_eq!(map.entries().keys().collect::<Vec<_>>(), ["user-agent"]);
-        assert_eq!(map.value_at(0, 2, true), Some(("USER-AGENT", &b"USER-AGENT"[..])));
-        assert_eq!(map.value_at(0, 1, false), Some(("user-agent", &b"b"[..])));
+        let at = |index| {
+            map.value_at(0, index, false)
+                .map(|found| (found.key_text, found.key, found.value))
+        };
+        assert_eq!(at(2), Some(("USER-AGENT", &b"USER-AGENT"[..], &b"c"[..])));
+        assert_eq!(at(1), Some(("user-agent", &b"user-agent"[..], &b"b"[..])));
         let indexed: Vec<&[u8]> = map.iter_bytes_indexed().map(|value| value.key).collect();
         assert_eq!(indexed, bytes);
         let indexed: Vec<&str> = map.iter_bytes_indexed().map(|value| value.key_text).collect();
@@ -1624,8 +1660,10 @@ mod tests {
         assert_eq!(bytes, [&b"a\xff"[..], b"a\xff", b"a\xfe"]);
         assert_eq!(exact.iter().count(), 3);
         assert_eq!(exact.iter_key_exact(b"a\xff").count(), 2);
-        assert_eq!(exact.value_at(0, 1, true), Some(("a\u{fffd}", &b"a\xff"[..])));
-        assert_eq!(exact.value_at(0, 1, false), Some(("a\u{fffd}", &b"2"[..])));
+        let second = exact
+            .value_at(0, 1, false)
+            .map(|found| (found.key_text, found.key, found.value));
+        assert_eq!(second, Some(("a\u{fffd}", &b"a\xff"[..], &b"2"[..])));
         let texts: Vec<&str> = exact.iter_bytes_indexed().map(|value| value.key_text).collect();
         assert_eq!(
             texts, ["a\u{fffd}"; 3],

@@ -31,6 +31,7 @@ use crate::{
         FIRST_INSERT_OVERHEAD_BYTES, INSERT_OVERHEAD_BYTES, KEY_COPIES_PER_INSERT, KEY_RETAINED_BYTES_PER_BYTE,
     },
     config::UploadKeepFiles,
+    utils::strings::PhpName,
 };
 
 /// Whether a custom body processor is handling request or response bytes.
@@ -182,7 +183,8 @@ fn metadata_capacity(byte_capacity: usize) -> usize {
 /// charged conservatively with the model [`file_metadata_bytes`] uses for each insertion.
 ///
 /// A processor emitting minimal entries pays little for them staged, but each publication into a collection costs
-/// hundreds of bytes of tables and a copy of its key at least twice, and a request argument goes into two.
+/// hundreds of bytes of tables and a copy of its key at least twice, and a request argument goes into two. Those also
+/// file it under its PHP name, which [`php_name_copy_bytes`] charges.
 fn collection_copy_bytes(name: usize, value: usize, copies: usize, first: bool) -> usize {
     /// Key bytes retained per input key byte by one insertion.
     const KEY: usize = KEY_COPIES_PER_INSERT * KEY_RETAINED_BYTES_PER_BYTE;
@@ -195,6 +197,12 @@ fn collection_copy_bytes(name: usize, value: usize, copies: usize, first: bool) 
         .saturating_mul(copies)
 }
 
+/// Bytes `copies` collections retain for filing an entry under the name PHP gives `name` too, nothing if that is no
+/// other: one more insertion in each, of a position and not of a value.
+fn php_name_copy_bytes(name: &[u8], copies: usize) -> usize {
+    PhpName::of(name).map_or(0, |_| collection_copy_bytes(name.len(), 0, copies, false))
+}
+
 /// Bytes the engine retains for one custom file beyond its content, charged conservatively.
 ///
 /// `add_body_processor_file` inserts a file into `MULTIPART_PART_HEADERS` (the content type with its
@@ -204,7 +212,8 @@ fn collection_copy_bytes(name: usize, value: usize, copies: usize, first: bool) 
 /// the lookup key and once beside the value, and an invalid UTF-8 key byte can cost four bytes per copy, so every
 /// insertion is charged `INSERT_OVERHEAD_BYTES` plus its key bytes times the copies and expansion plus its value. The
 /// staged struct and its three byte strings are added on top. The first file also pays for the initial allocation of
-/// the seven collections it touches.
+/// the seven collections it touches. The four `FILES*` collections also file it under its PHP name, which
+/// [`php_name_copy_bytes`] charges.
 fn file_metadata_bytes(name: usize, filename: usize, content_type: usize, upload_path: usize, first: bool) -> usize {
     /// Longest decimal rendering of a `u64`, the value in `FILES_SIZES`.
     const SIZE_TEXT_BYTES: usize = 20;
@@ -362,7 +371,11 @@ impl BodyProcessorOutput {
         let staged = size_of::<(Vec<u8>, Vec<u8>)>()
             .checked_add(name.len())
             .and_then(|total| total.checked_add(value.len()));
-        let metadata = collection_copy_bytes(name.len(), value.len(), copies, first);
+        let mut metadata = collection_copy_bytes(name.len(), value.len(), copies, first);
+        // Only an argument of a request goes into two collections, and only those file PHP names.
+        if copies == 2 {
+            metadata = metadata.saturating_add(php_name_copy_bytes(name, copies));
+        }
         self.reserve(
             Some(staged.unwrap_or(usize::MAX)),
             metadata,
@@ -426,7 +439,8 @@ impl BodyProcessorOutput {
             content_type.len(),
             self.upload_path_bytes,
             self.files.is_empty(),
-        );
+        )
+        .saturating_add(php_name_copy_bytes(name, 4));
         if !self.reserve(Some(bytes.len()), metadata, METADATA_BYTE_LIMIT_ERROR) {
             return;
         }
@@ -473,7 +487,7 @@ pub(crate) mod xml;
 
 #[cfg(test)]
 mod tests {
-    use super::{BodyProcessorOutput, FIRST_INSERT_OVERHEAD_BYTES, file_metadata_bytes};
+    use super::{BodyProcessorOutput, FIRST_INSERT_OVERHEAD_BYTES, collection_copy_bytes, file_metadata_bytes};
 
     #[test]
     fn file_output_is_rejected_without_a_storage_sink() {
@@ -582,6 +596,23 @@ mod tests {
             FIRST_INSERT_OVERHEAD_BYTES * 7,
             "the first file pays for the initial allocation of its seven collections"
         );
+    }
+
+    #[test]
+    fn only_a_request_name_that_php_changes_costs_more_than_its_entry() {
+        let charged = |copies, add: fn(&mut BodyProcessorOutput)| {
+            let mut output = BodyProcessorOutput::new(4, 4, 1 << 20, true).with_argument_copies(copies);
+            add(&mut output);
+            output.metadata_charged()
+        };
+        let entry = |copies| collection_copy_bytes(3, 1, copies, true);
+        assert_eq!(charged(2, |output| output.add_argument(b"a_b", b"1")), entry(2));
+        assert_eq!(charged(1, |output| output.add_argument(b"a.b", b"1")), entry(1));
+        assert_eq!(charged(2, |output| output.add_xml(b"a.b", b"1")), entry(1));
+        assert!(charged(2, |output| output.add_argument(b"a.b", b"1")) > entry(2));
+        let file = file_metadata_bytes(3, 1, 1, 0, true);
+        assert_eq!(charged(2, |output| output.add_file(b"a_b", b"f", b"t", b"")), file);
+        assert!(charged(2, |output| output.add_file(b"a.b", b"f", b"t", b"")) > file);
     }
 
     #[test]

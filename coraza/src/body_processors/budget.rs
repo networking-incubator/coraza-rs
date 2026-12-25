@@ -28,7 +28,13 @@ use std::{
     sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
 };
 
-use crate::collection::{Growth, Map, VALUE_ENTRY_BYTES, allocation_bytes, grown_list_capacity, key_bytes};
+use crate::{
+    collection::{
+        Growth, Map, PHP_NAMED_BYTES, VALUE_ENTRY_BYTES, allocation_bytes, grown_list_capacity, key_bytes,
+        vec_grown_capacity,
+    },
+    utils::strings::PhpName,
+};
 
 /// What a body processor may still retain, or no limit at all.
 ///
@@ -381,6 +387,32 @@ pub(crate) fn values_growth_filed(
         })
 }
 
+/// [`values_growth`] for values that `map` files under `php_name` too, the name PHP gives theirs (see
+/// [`Map::add_php_name`]).
+pub(crate) fn named_values_growth(
+    map: &Map,
+    key: &[u8],
+    php_name: Option<&[u8]>,
+    lens: impl IntoIterator<Item = usize>,
+) -> Growth {
+    let mut count = 0_usize;
+    let values = values_growth(map, key, lens.into_iter().inspect(|_| count = count.saturating_add(1)));
+    let Some(name) = php_name else {
+        return values;
+    };
+    let lookup = map.lookup_key(name);
+    let shape = map.php_name_shape(&lookup);
+    let grow = |shape, added| list_growth(shape, added, PHP_NAMED_BYTES, vec_grown_capacity);
+    (0..count).fold(values, |sum, added| {
+        let (list, new) = match shape {
+            Some(shape) => (grow(shape, added), false),
+            None if added == 0 => (map.new_php_name_growth(), true),
+            None => (grow((1, 1), added - 1), false),
+        };
+        sum.plus(list).plus(key_bytes(name, &lookup, new))
+    })
+}
+
 /// What a key `map` does not hold takes for its first value besides the value: the key, the list of one it starts, and
 /// the growth of a full table.
 fn new_key_growth(map: &Map, key: &[u8], lookup: &[u8]) -> Growth {
@@ -410,6 +442,14 @@ pub(crate) fn value_list_growth(shape: Option<(usize, usize)>, added: usize) -> 
 /// The largest lowercase copy any of `maps` makes of `key`, which only one of them holds at a time.
 pub(crate) fn lookup_scratch_bytes(maps: &[&Map], key: &[u8]) -> usize {
     maps.iter().map(|map| map.lookup_scratch_bytes(key)).max().unwrap_or(0)
+}
+
+/// What filing a name takes besides what is kept: `fold`, the lowercase copy of the name, and for a name PHP changes
+/// the PHP name and its lowercase copy, which is no longer than `fold`.
+pub(crate) fn name_copies_bytes(php_name: Option<PhpName<'_>>, fold: usize) -> usize {
+    php_name.map_or(fold, |name| {
+        allocation_bytes(name.len()).saturating_add(fold.saturating_mul(2))
+    })
 }
 
 /// The growth of a list of `element`-byte slots that holds `len` values in `capacity` slots when it takes one more,
@@ -587,7 +627,7 @@ mod tests {
 
     #[test]
     fn values_are_charged_what_the_map_allocates_for_them() {
-        use super::values_growth;
+        use super::named_values_growth;
         use crate::{collection::Map, types::RuleVariable};
 
         // Repeated keys that share the map's spelling or keep their own, lowercase forms that are longer, and keys
@@ -603,18 +643,27 @@ mod tests {
             b"K\xff",
         ];
         let three: [&[u8]; 3] = [b"", b"x", b"xy"];
-        for mut map in [
-            Map::new(RuleVariable::Args),
-            Map::new_case_sensitive(RuleVariable::Args),
+        // With PHP names, 300 rounds grow lists of names to 512 slots at least and tables to 896.
+        for (mut map, named, rounds) in [
+            (Map::new(RuleVariable::Args), false, 1_500),
+            (Map::new_case_sensitive(RuleVariable::Args), false, 1_500),
+            (Map::new(RuleVariable::Args), true, 300),
+            (Map::new_case_sensitive(RuleVariable::Args), true, 300),
         ] {
-            for round in 0..1_500 {
+            for round in 0..rounds {
                 for key in keys {
                     // One to three values at a time.
                     let values = three.get(..=round % 3).unwrap_or_default();
-                    let growth = values_growth(&map, key, values.iter().map(|value| value.len()));
+                    // PHP names of values that share one, and new ones that fill the table.
+                    let mut name = key.to_vec();
+                    if round % 2 == 0 {
+                        name.extend_from_slice(round.to_string().as_bytes());
+                    }
+                    let name = named.then_some(name.as_slice());
+                    let growth = named_values_growth(&map, key, name, values.iter().map(|value| value.len()));
                     let before = map.allocated_bytes();
                     for value in values {
-                        map.add_bytes(key, value);
+                        map.add_named(key, name, value);
                     }
                     let added = map.allocated_bytes() - before;
                     assert_eq!(added, growth.grown - growth.freed, "{key:?} after {round}");

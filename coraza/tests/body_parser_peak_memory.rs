@@ -749,11 +749,35 @@ fn admitted_cases() -> Vec<Case> {
             "",
             repeated(b"", b"A", 256 * 1024, b"=1"),
         ),
+        // PHP reads a dot as `_`: the value is filed under a second name, which has a lowercase copy of its own.
+        case(
+            "urlencoded, a long name with capitals and dots",
+            "urlencoded",
+            "",
+            repeated(b"", b"A.", 256 * 1024, b"=1"),
+        ),
+        case(
+            "urlencoded, many pairs with a dot in their name",
+            "urlencoded",
+            "SecArgumentsLimit 100000000",
+            repeated(b"", b"n.me=value&", 60_000, b""),
+        ),
         case(
             "json, a long name with capitals",
             "json",
             "",
             repeated(b"{\"", b"A", 64 * 1024, b"\":1}"),
+        ),
+        case(
+            "multipart, a long name with capitals and dots",
+            "multipart",
+            "",
+            repeated(
+                b"--b\r\nContent-Disposition: form-data; name=\"",
+                b"A.",
+                64 * 1024,
+                b"\"\r\n\r\n1\r\n--b--\r\n",
+            ),
         ),
         case(
             "multipart, a long name with capitals",
@@ -1421,6 +1445,11 @@ fn a_name_is_charged_what_its_collections_allocate_for_it() {
             false,
             (0..2000).map(|i| format!("a{i}=1")).collect::<Vec<_>>().join("&"),
         ),
+        form(
+            "two thousand names with a dot",
+            false,
+            (0..2000).map(|i| format!("a.{i}=1")).collect::<Vec<_>>().join("&"),
+        ),
         case(
             "two thousand JSON names",
             "json",
@@ -1500,6 +1529,13 @@ fn a_file_is_charged_what_its_collections_allocate_for_it() {
             14,
             &|i| format!("a{i}"),
             &format!(r#""{0}"; filename*="utf-8''{0}x""#, r"\ab".repeat(2000)),
+        ),
+        files("fields with a dot", 400, &|i| format!("A.{i}"), two_filenames),
+        files(
+            "fields of 1 KiB with a dot",
+            50,
+            &|i| format!("{long:.1024}.{i}"),
+            two_filenames,
         ),
         files(
             "a field name of 4 KiB in alternating case",

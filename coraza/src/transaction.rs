@@ -67,7 +67,7 @@ use crate::{
     types::{AuditEngineStatus, AuditLogPart, AuditLogParts, RuleEngineStatus, RulePhase, RuleSeverity, RuleVariable},
     utils::{
         lowercase::lowercases_to,
-        strings::{percent_decode_lenient, trim_space_tab},
+        strings::{PhpName, percent_decode_lenient, trim_space_tab},
         time::LocalTime,
     },
     waf::ConfigError,
@@ -2647,8 +2647,9 @@ impl Transaction {
     ///
     /// The caller has already checked the argument limit.
     fn insert_get_argument(&mut self, key: &[u8], value: &[u8]) {
-        self.args_get.add_bytes(key, value);
-        self.args.add_bytes(key, value);
+        let php_name = PhpName::of(key).map(PhpName::to_vec);
+        self.args_get.add_named(key, php_name.as_deref(), value);
+        self.args.add_named(key, php_name.as_deref(), value);
         self.update_args_combined_size(key, value);
     }
 
@@ -2657,16 +2658,17 @@ impl Transaction {
         let key = key.as_ref();
         let value = value.as_ref();
         if self.within_argument_limit(self.args_post.value_count()) {
-            self.insert_post_argument(key, value);
+            let php_name = PhpName::of(key).map(PhpName::to_vec);
+            self.insert_post_argument(key, php_name.as_deref(), value);
         }
     }
 
-    /// Insert an admitted request body argument into `ARGS_POST` and `ARGS`.
+    /// Insert an admitted request body argument into `ARGS_POST` and `ARGS`, `php_name` being its [`PhpName`].
     ///
     /// The caller has already checked the argument limit.
-    fn insert_post_argument(&mut self, key: &[u8], value: &[u8]) {
-        self.args_post.add_bytes(key, value);
-        self.args.add_bytes(key, value);
+    fn insert_post_argument(&mut self, key: &[u8], php_name: Option<&[u8]>, value: &[u8]) {
+        self.args_post.add_named(key, php_name, value);
+        self.args.add_named(key, php_name, value);
         self.update_args_combined_size(key, value);
     }
 
@@ -3579,6 +3581,27 @@ mod tests {
             let entries = byte_entries(&tx, RuleVariable::Args);
             assert_eq!(entries, [(supplied.as_bytes().to_vec(), b"an attack".to_vec())]);
         }
+    }
+
+    #[test]
+    fn a_php_name_is_not_one_more_argument() {
+        let waf = build_waf(
+            "SecArgumentsLimit 2\n\
+                 SecRule ARGS:/_/ \"@unconditionalMatch\" \"id:1,phase:1,pass,\
+                 setvar:'tx.seen=%{tx.seen} %{MATCHED_VAR_NAME}=%{MATCHED_VAR}',\
+                 setvar:'tx.macro=<%{ARGS.a_a}>'\"",
+        );
+        let mut tx = waf.new_transaction_with_id("php-name");
+        tx.process_uri("/?a.a=1&b.b=2&c.c=3", "GET", "HTTP/1.1");
+        tx.process_request_headers();
+        assert_eq!(tx.args.iter().map(|(key, _)| key).collect::<Vec<_>>(), ["a.a", "b.b"]);
+        let logged = tx.audit_log().transaction.request.args;
+        assert_eq!(logged.iter().map(|(key, _)| key).collect::<Vec<_>>(), ["a.a", "b.b"]);
+        assert_eq!(tx.args_combined_size, 8);
+        // Each value is read again after the actions of the one before it.
+        assert_eq!(tx.tx.get("seen"), [" ARGS:a_a=1 ARGS:b_b=2"]);
+        // A macro reads the names that were sent, as in Go.
+        assert_eq!(tx.tx.get("macro"), ["<>"]);
     }
 
     #[test]

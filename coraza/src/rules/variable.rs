@@ -275,12 +275,7 @@ impl VariableSpec {
                             self.variable,
                             selected.key_text,
                             selected.value,
-                            MatchLocation::Map {
-                                source: map.variable(),
-                                entry_index: selected.entry_index,
-                                value_index: selected.value_index,
-                                names: false,
-                            },
+                            MatchLocation::of(&selected, map, false),
                         );
                     }
                 }),
@@ -291,12 +286,7 @@ impl VariableSpec {
                             variable,
                             selected.key_text,
                             selected.key,
-                            MatchLocation::Map {
-                                source: map.variable(),
-                                entry_index: selected.entry_index,
-                                value_index: selected.value_index,
-                                names: true,
-                            },
+                            MatchLocation::of(&selected, map, true),
                         );
                     }
                 }),
@@ -400,24 +390,44 @@ impl VariableSpec {
 
     /// Visit the map entries selected by this specification, with keys as stored.
     ///
-    /// `exact` is set for the names views: Go looks a literal names selector up as
-    /// `data[key]`, without folding it (`internal/collections/named.go:129-131`), while
-    /// a value view folds the selector through the map's own key.
-    fn select<'a>(&'a self, map: &'a Map, exact: bool, found: impl FnMut(IndexedValue<'a>)) {
+    /// A selector with a key also finds the values PHP reads under it: after those sent under it, and under the PHP
+    /// name, which the exclusions then see. The values sent under other names are found once, under the sent name.
+    /// `names` is set for the names views, which list both names of such a value but count it once.
+    fn select<'a>(&'a self, map: &'a Map, names: bool, mut found: impl FnMut(IndexedValue<'a>)) {
+        if map.has_php_names() {
+            self.select_with_php_names(map, names, &mut found);
+        } else {
+            self.select_sent(map, found);
+        }
+    }
+
+    /// The values [`VariableSpec::select`] finds by the name they were sent under.
+    fn select_sent<'a>(&'a self, map: &'a Map, found: impl FnMut(IndexedValue<'a>)) {
         match &self.key {
             Some(VariableKey::Regex(regex)) => map
                 .iter_matching_indexed(|key, text| regex.is_match(key, text))
                 .for_each(found),
-            // The parser has already folded a selector that Go folds, and the map is keyed by the folded bytes
-            // (case-insensitive) or the raw bytes (case-sensitive), so a single exact-byte lookup covers both cases
-            // and allocates nothing on this path.
-            Some(VariableKey::String(key)) if !key.is_empty() && exact => {
-                map.iter_key_exact_indexed(key.as_bytes()).for_each(found);
-            },
             Some(VariableKey::String(key)) if !key.is_empty() => {
                 map.iter_key_bytes_indexed(key.as_bytes()).for_each(found);
             },
             _ => map.iter_bytes_indexed().for_each(found),
+        }
+    }
+
+    /// [`VariableSpec::select`] for a map with PHP names. Kept out of line: few requests have one.
+    #[inline(never)]
+    fn select_with_php_names<'a>(&'a self, map: &'a Map, names: bool, found: &mut dyn FnMut(IndexedValue<'a>)) {
+        self.select_sent(map, &mut *found);
+        let lists_both = names && !self.count;
+        match &self.key {
+            Some(VariableKey::Regex(regex)) => map
+                .iter_php_names_matching_indexed(|key, text| regex.is_match(key, text), lists_both)
+                .for_each(found),
+            Some(VariableKey::String(key)) if !key.is_empty() => {
+                map.iter_php_name_indexed(key.as_bytes()).for_each(found);
+            },
+            _ if lists_both => map.iter_php_names_matching_indexed(|_, _| true, true).for_each(found),
+            _ => {},
         }
     }
 }
@@ -688,12 +698,7 @@ mod tests {
     }
 
     #[test]
-    fn names_view_literal_selector_is_an_exact_lookup() {
-        // A folded map is keyed by the folded bytes, so the exact selector finds it while the original spelling does
-        // not: `?Id=secret` stores the lookup key `id`, and Go's names view (`data[key]`,
-        // `internal/collections/named.go:129-131`) finds the written `Id` only after it is folded, which it never
-        // does. A case-sensitive map keeps the raw bytes, so the written spelling is the key. Nothing is allocated
-        // by the lookup.
+    fn names_view_literal_selector_is_folded_as_the_map_folds_its_keys() {
         let mut folded_header = Map::new(RuleVariable::RequestHeaders);
         folded_header.add("X-Foo", "value");
         let mut raw_arg = Map::new_case_sensitive(RuleVariable::Args);
@@ -710,10 +715,15 @@ mod tests {
                 "x-foo",
                 Some("X-Foo"),
             ),
-            (RuleVariable::RequestHeadersNames, &folded_header, "X-Foo", None),
+            (
+                RuleVariable::RequestHeadersNames,
+                &folded_header,
+                "X-Foo",
+                Some("X-Foo"),
+            ),
             (RuleVariable::ArgsNames, &raw_arg, "Id", Some("Id")),
             (RuleVariable::ArgsNames, &raw_arg, "id", None),
-            (RuleVariable::ArgsGetNames, &folded_get, "Id", None),
+            (RuleVariable::ArgsGetNames, &folded_get, "Id", Some("Id")),
             (RuleVariable::ArgsGetNames, &folded_get, "id", Some("Id")),
             (RuleVariable::ArgsGetNames, &raw_get, "Id", Some("Id")),
             (RuleVariable::ArgsGetNames, &raw_get, "id", None),
