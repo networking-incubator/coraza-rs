@@ -151,7 +151,7 @@ fn valid_userinfo(text: &[u8]) -> bool {
 ///
 /// Go's `netip.ParseAddr` requires a non-empty zone but does not require it to be UTF-8
 /// (`net/netip/netip.go:214-220`). Only the address part is parsed.
-fn valid_ip_literal(hostname: &[u8]) -> bool {
+pub(super) fn valid_ip_literal(hostname: &[u8]) -> bool {
     let (address, zone) = match hostname.iter().position(|&byte| byte == b'%') {
         Some(percent) => (
             hostname.get(..percent).unwrap_or_default(),

@@ -47,6 +47,11 @@ impl Single {
         self.data.extend_from_slice(value.as_ref());
     }
 
+    /// Lower the ASCII letters of the value, in place.
+    pub(crate) fn make_ascii_lowercase(&mut self) {
+        self.data.make_ascii_lowercase();
+    }
+
     /// Set a value assembled from a prefix, separator, and suffix.
     pub(crate) fn set_joined(&mut self, prefix: &[u8], separator: &[u8], suffix: &[u8]) {
         self.data.clear();

@@ -43,7 +43,7 @@ use std::{
 
 use body_buffer::BodyBuffer;
 pub use body_buffer::BodyIngestionStats;
-use go_url::{EscapeMode, authority_host, split_scheme, unescape};
+use go_url::{EscapeMode, authority_host, split_scheme, unescape, valid_ip_literal};
 use request_body::{decode_pair, split_urlencoded};
 use variables::BodyProcessor;
 pub use variables::VariableCollection;
@@ -65,7 +65,11 @@ use crate::{
     rules::{RuleGroup, VariableException},
     transformations::text_of,
     types::{AuditEngineStatus, AuditLogPart, AuditLogParts, RuleEngineStatus, RulePhase, RuleSeverity, RuleVariable},
-    utils::{lowercase::lowercases_to, strings::percent_decode_lenient, time::LocalTime},
+    utils::{
+        lowercase::lowercases_to,
+        strings::{percent_decode_lenient, trim_space_tab},
+        time::LocalTime,
+    },
     waf::ConfigError,
 };
 
@@ -2538,9 +2542,13 @@ impl Transaction {
         self.set_single(RuleVariable::ServerPort, value.to_string());
     }
 
-    /// Set the server name supplied by the connector.
+    /// Set the server name from a host value supplied by the connector, such as the `Host` header.
+    ///
+    /// As in Go Coraza 3.9.0, `SERVER_NAME` holds it in ASCII lower case, without port or one trailing dot. An IPv6
+    /// literal keeps its brackets: `[::1]:8080` gives `[::1]`.
     pub fn set_server_name(&mut self, value: impl AsRef<[u8]>) {
-        self.set_single(RuleVariable::ServerName, value);
+        self.server_name.set(host_name(value.as_ref()));
+        self.server_name.make_ascii_lowercase();
     }
 
     /// Set the response status supplied by the connector.
@@ -2662,7 +2670,7 @@ impl Transaction {
         }
     }
 
-    /// Store a request header value as supplied by the connector.
+    /// Store a request header value, without the spaces and tabs at its ends, which the next hop drops too.
     ///
     /// `Cookie` headers are also parsed into `REQUEST_COOKIES`, as Go Coraza does, up to the
     /// argument limit. Connectors that already split cookies may keep using
@@ -2673,7 +2681,7 @@ impl Transaction {
         if key.is_empty() {
             return;
         }
-        let value = value.as_ref();
+        let value = trim_space_tab(value.as_ref());
         let first_content_type =
             lowercases_to(key, "content-type") && self.request_headers.first("content-type").is_none();
         self.request_headers.add(key, value);
@@ -2727,18 +2735,18 @@ impl Transaction {
         }
     }
 
-    /// Store a response header value as supplied by the connector.
+    /// Store a response header value, without the spaces and tabs at its ends.
     pub fn add_response_header(&mut self, key: &str, value: impl AsRef<[u8]>) {
         if key.is_empty() {
             return;
         }
-        let value = value.as_ref();
+        let value = trim_space_tab(value.as_ref());
         let content_type = lowercases_to(key, "content-type");
         self.response_headers.add(key, value);
         if content_type {
             // Go sets this on every `Content-Type` header, so the last one wins. It
-            // keeps the raw bytes before the first `;`, with no trimming and no UTF-8
-            // requirement (`internal/corazawaf/transaction.go:444-457`, v3.8.1).
+            // keeps the bytes before the first `;`, a blank before the `;` included, with
+            // no UTF-8 requirement (`AddResponseHeader`, v3.9.0).
             let end = value.iter().position(|&byte| byte == b';').unwrap_or(value.len());
             self.response_content_type.set(value.get(..end).unwrap_or(value));
         }
@@ -2816,6 +2824,30 @@ impl Transaction {
         let combined_size = self.args_combined_size.to_string();
         self.args_combined_size_value.set(combined_size);
     }
+}
+
+/// The host that a host value such as a `Host` header names, cut out as Go Coraza 3.9.0's `normalizeServerName` does.
+fn host_name(value: &[u8]) -> &[u8] {
+    let host = without_port(value).unwrap_or(value);
+    host.strip_suffix(b".").unwrap_or(host)
+}
+
+/// `value` without its port, or `None` when Go's `net.SplitHostPort` refuses it (`::1`, `a:b:c`, `[a.example]`): Go
+/// servers route such a value as that literal text, so it must not turn into another host's name.
+fn without_port(value: &[u8]) -> Option<&[u8]> {
+    let colon = value.iter().rposition(|&byte| byte == b':')?;
+    let (host, port) = value.split_at_checked(colon)?;
+    let name = match host.strip_prefix(b"[") {
+        Some(rest) => rest.strip_suffix(b"]")?,
+        None if host.contains(&b':') => return None,
+        None => host,
+    };
+    if name.iter().chain(port).any(|byte| matches!(byte, b'[' | b']')) {
+        return None;
+    }
+    // Only an IPv6 address is written in brackets: Go routes `[192.0.2.1]:80` to `192.0.2.1`.
+    let ipv6 = host.len() > name.len() && valid_ip_literal(name);
+    Some(if ipv6 { host } else { name })
 }
 
 /// Trim the ASCII control bytes and spaces Go trims around a cookie name or value.
@@ -5567,13 +5599,84 @@ v\r\n\
     }
 
     #[test]
-    fn response_content_type_keeps_the_raw_bytes_before_the_first_semicolon() {
-        // Go's AddResponseHeader does `name, _, _ := strings.Cut(value, ";")` and sets
-        // `name` unchanged (`internal/corazawaf/transaction.go:451-455`, v3.8.1), so a
-        // leading space and non-UTF-8 bytes survive.
+    fn server_name_is_the_host_go_makes_of_a_host_value() {
+        let cases: &[(&[u8], &[u8])] = &[
+            // The rows of Go Coraza 3.9.0's `TestTxSetServerName`.
+            (b"", b""),
+            (b"coraza.io", b"coraza.io"),
+            (b"ADMIN.example.com", b"admin.example.com"),
+            (b"admin.example.com:80", b"admin.example.com"),
+            (b"admin.example.com.", b"admin.example.com"),
+            (b"Admin.Example.Com.:8080", b"admin.example.com"),
+            (b"admin.example.com:", b"admin.example.com"),
+            (b":80", b""),
+            (b"[::1]", b"[::1]"),
+            (b"[::1]:8080", b"[::1]"),
+            (b"[FE80::1]:443", b"[fe80::1]"),
+            (b"[admin.example.com]", b"[admin.example.com]"),
+            (b"[admin.example.com]:80", b"admin.example.com"),
+            (b"[fe80::1%eth0]:80", b"[fe80::1%eth0]"),
+            (b"[192.0.2.1]:80", b"192.0.2.1"),
+            (b"[::ffff:192.0.2.1]:80", b"[::ffff:192.0.2.1]"),
+            (b"::1", b"::1"),
+            (b"www.coraza.io:1:2", b"www.coraza.io:1:2"),
+            (b"192.0.2.1:8080", b"192.0.2.1"),
+            ("\u{212a}ey.example".as_bytes(), "\u{212a}ey.example".as_bytes()),
+            (b"xn--BCHER-KVA.example", b"xn--bcher-kva.example"),
+            // What follows the last colon is not read, but for a bracket.
+            (b"A.example:x\xff", b"a.example"),
+            (b"A\xff.example:80", b"a\xff.example"),
+            (b"a.example:8]", b"a.example:8]"),
+            (b"a[.example:80", b"a[.example:80"),
+            (b"[::1]:8[", b"[::1]:8["),
+            (b"[::1]x:80", b"[::1]x:80"),
+            (b"[::1:80", b"[::1:80"),
+            (b"[a]b]:80", b"[a]b]:80"),
+            (b"[]:80", b""),
+            // Not an IPv6 address: an empty zone.
+            (b"[fe80::1%]:80", b"fe80::1%"),
+        ];
+        for (value, expected) in cases {
+            let mut tx = Transaction::new("server-name");
+            for value in [value, expected] {
+                tx.set_server_name(value);
+                assert_eq!(tx.server_name.get_bytes(), *expected, "{}", value.escape_ascii());
+            }
+        }
+
+        let mut tx = Transaction::new("server-name-two-dots");
+        tx.set_server_name("a.example..");
+        assert_eq!(tx.server_name.get_bytes(), b"a.example.", "one dot is removed");
+    }
+
+    #[test]
+    fn header_values_lose_the_spaces_and_tabs_at_their_ends() {
+        let cases: &[(&[u8], &[u8])] = &[
+            (b" evil ", b"evil"),
+            (b"\t evil\t ", b"evil"),
+            (b"a \tb", b"a \tb"),
+            (b" \t ", b""),
+            (b"", b""),
+            ("\u{a0}evil\u{a0}".as_bytes(), "\u{a0}evil\u{a0}".as_bytes()),
+            (b"\x0b\xffevil\r", b"\x0b\xffevil\r"),
+        ];
+        for (value, expected) in cases {
+            let mut tx = Transaction::new("header-blanks");
+            tx.add_request_header("X-Value", value);
+            tx.add_response_header("X-Value", value);
+            for headers in [&tx.request_headers, &tx.response_headers] {
+                assert_eq!(headers.values("x-value").collect::<Vec<_>>(), [*expected], "{value:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn response_content_type_keeps_the_bytes_before_the_first_semicolon() {
+        // Go 3.9.0's AddResponseHeader trims the value, does `name, _, _ := strings.Cut(value, ";")` and sets
+        // `name` unchanged, so a blank before the `;` and non-UTF-8 bytes survive.
         let mut tx = Transaction::new("response-content-type-bytes");
-        tx.add_response_header("Content-Type", b" text/plain; charset=utf-8");
-        assert_eq!(tx.response_content_type.get_bytes(), b" text/plain", "no trimming");
+        tx.add_response_header("Content-Type", b" text/plain ; charset=utf-8");
+        assert_eq!(tx.response_content_type.get_bytes(), b"text/plain ");
 
         let mut tx = Transaction::new("response-content-type-semicolon");
         tx.add_response_header("Content-Type", b"text/plain;charset=utf-8;boundary=x");
@@ -6802,11 +6905,14 @@ v\r\n\
         tx.add_response_header("Content-Type", b"text/plain");
         assert!(tx.is_response_body_processable());
 
-        // Go compares with `stringsutil.InSlice` (`slices.Contains`), so neither case nor
-        // whitespace is folded.
+        // Blanks at the ends of the header are not part of its value.
+        tx.add_response_header("Content-Type", b" text/plain\t");
+        assert!(tx.is_response_body_processable());
+
+        // Go 3.8.1 matches exactly too; 3.9.0 ignores case and outer whitespace.
         tx.add_response_header("Content-Type", b"TEXT/PLAIN");
         assert!(!tx.is_response_body_processable());
-        tx.add_response_header("Content-Type", b" text/plain");
+        tx.add_response_header("Content-Type", b"text/plain ;charset=utf-8");
         assert!(!tx.is_response_body_processable());
     }
 
