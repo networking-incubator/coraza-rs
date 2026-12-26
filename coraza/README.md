@@ -572,8 +572,10 @@ Coraza.
   but deny unless every value passes, as in
   `SecRule ARGS_PATH:name "!@rx ^[a-z.]+$" "id:1,phase:1,deny"`.
 - `RESPONSE_CONTENT_TYPE` keeps the last `Content-Type` header, as Go does, and
-  stores the raw bytes before the first `;` without trimming. Response-body MIME
-  selection is an exact comparison, not a case-insensitive one.
+  stores the bytes before the first `;` in the case sent and with any blank
+  before that `;`. Response-body MIME selection, as in Go Coraza 3.9.0, ignores
+  case and the whitespace around the media type, so `Text/HTML` and
+  `text/html ; charset=utf-8` both select `text/html`.
 - `TX:0` through `TX:10` are always present and empty on a fresh transaction.
   `TX:0` through `TX:9` are cleared before every rule, so `TX:10` persists.
   This mirrors Go's seed of `TX:0` through `TX:10` and its reset of `TX:0`

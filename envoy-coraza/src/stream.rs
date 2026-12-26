@@ -6412,6 +6412,22 @@ mod scripted_host_tests {
     }
 
     #[test]
+    fn a_content_type_in_another_case_or_with_a_blank_does_not_skip_the_body() {
+        for content_type in ["Text/PLAIN", "text/plain ; charset=utf-8"] {
+            let mut stream = requested("GET");
+            test_hostcalls::set_response_headers(&[(":status", b"200"), ("content-type", content_type.as_bytes())]);
+            assert_eq!(
+                stream.on_http_response_headers(2, false),
+                Action::Pause,
+                "{content_type}"
+            );
+            test_hostcalls::set_response_body(b"secret");
+            let action = stream.on_http_response_body(6, true);
+            refused_once(&mut stream, action, 502, content_type);
+        }
+    }
+
+    #[test]
     fn response_headers_that_cannot_be_read_are_refused_with_one_local_reply() {
         let mut stream = requested("GET");
         let action = stream.on_http_response_headers(MAX_HEADER_COUNT + 1, false);

@@ -41,16 +41,18 @@ use crate::{
 impl Transaction {
     /// Whether the response body matches the configured MIME types or is forced on.
     ///
-    /// The match is exact: Go uses `stringsutil.InSlice`, which is `slices.Contains`
-    /// (`internal/strings/strings.go:108-110`), so neither case nor whitespace is folded.
+    /// As in Go Coraza v3.9.0, the comparison ignores ASCII case and the whitespace around the
+    /// media type. Whitespace around a configured type is ignored too. `RESPONSE_CONTENT_TYPE` is
+    /// left unchanged.
     pub fn is_response_body_processable(&self) -> bool {
         let content_type = self.response_content_type.get();
+        let content_type = content_type.trim();
         self.force_response_body_variable
             || self
                 .config
                 .response_body_mime_types
                 .iter()
-                .any(|mime| mime.as_str() == &*content_type)
+                .any(|mime| mime.trim().eq_ignore_ascii_case(content_type))
     }
 
     /// Process an eligible response body and evaluate response-body rules.
