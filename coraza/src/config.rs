@@ -121,8 +121,12 @@ pub struct WafConfig {
     /// What happens when the response body exceeds its limit (`SecResponseBodyLimitAction`).
     pub response_body_limit_action: BodyLimitAction,
 
-    /// Response content types, without parameters, whose body is inspected; none by
-    /// default, as in Go Coraza (`SecResponseBodyMimeType`).
+    /// Response content types, without parameters, whose body is inspected when
+    /// [`Self::response_body_access`] is on; `text/plain` and `text/html` by default
+    /// (`SecResponseBodyMimeType`).
+    ///
+    /// The first `SecResponseBodyMimeType` a parser reads replaces what is here, so a host that
+    /// wants its own list whatever the rules say sets it after parsing them.
     pub response_body_mime_types: Vec<String>,
 
     /// Deepest nesting of objects and arrays a JSON request body may have, and of
@@ -302,7 +306,7 @@ impl Default for WafConfig {
             response_body_limit: 512 * 1024,
             max_response_body_limit: 0,
             response_body_limit_action: BodyLimitAction::ProcessPartial,
-            response_body_mime_types: Vec::new(),
+            response_body_mime_types: vec!["text/plain".to_owned(), "text/html".to_owned()],
             request_body_json_depth_limit: DEFAULT_JSON_DEPTH_LIMIT,
             response_body_json_depth_limit: DEFAULT_JSON_DEPTH_LIMIT,
             audit_engine: AuditEngineStatus::Off,
