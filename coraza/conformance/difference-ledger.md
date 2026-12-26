@@ -178,16 +178,15 @@ adding them requires a shared-corpus fixture first.
   literal keys, so they select nothing. This is a pre-existing selector-parser
   deviation (`coraza/src/seclang/variable_parser.rs::parse_key`) with no engine
   case ID or fixture hash yet.
-- Multiphase negation is scoped by family: `!ARGS_NAMES:x` does not remove
-  `ARGS_GET:x`/`ARGS_POST:x`, and `!ARGS:x` does not remove the `*_NAMES`
-  views. Go's `AddVariableNegation` applies the cross product
-  (`internal/corazawaf/rule.go:615-619,645-650` in v3.8.1); Go's own
-  `RemoveRuleTargetByID` maps by family (`transaction.go:721-745`), as this
-  engine's `ctl:ruleRemoveTarget*` path does. Both paths share
-  `RuleVariable::multiphase_split`, and for a rule that lists `ARGS` or
-  `ARGS_NAMES` the result equals multiphase off. On a rule that lists a split
-  variable itself (`ARGS_GET`), `!ARGS:x` removes `ARGS_GET:x` under
-  multiphase only, as in Go. CRS's
+- Under multiphase an exclusion, by negation, `SecRuleUpdateTarget*` or
+  `ctl:ruleRemoveTarget*`, is compared with the variable the rule was written
+  with, so what a rule matches equals multiphase off: `!ARGS_NAMES:x` keeps the
+  value of `x` inspected, `!ARGS:x` leaves a target written as `ARGS_GET` alone,
+  and `!ARGS_GET:x` one written as `ARGS`. That also holds for a rule that lets
+  a request through (`allow`, `skip`, a `ctl`, a count of zero): an exclusion of
+  `ARGS` does not switch it off on `ARGS_GET`. Go Coraza 3.9.0 does the same
+  (`writtenVariable` in `internal/corazawaf/rule.go`); v3.8.1 applied a negation
+  to every part of both families. CRS's
   `SecRuleUpdateTargetById 930120 "!ARGS_NAMES:/^json\.profile[.\w\-]*$/"` keeps
   the value of `json.profile` inspected.
 - Multiphase late values differ from Go Coraza v3.8.1. `ARGS` and `ARGS_NAMES`

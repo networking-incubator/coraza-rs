@@ -47,9 +47,8 @@ pub(crate) fn parse_variables(input: &str) -> ParseResult<Vec<VariableSpec>> {
 
 /// Parse variable expressions under the selected argument key and multiphase compilation modes.
 ///
-/// In multiphase, a negated selector excludes from the variables its own family is split
-/// into, as the runtime `ctl:ruleRemoveTarget*` path does: `!ARGS_NAMES:x` leaves the
-/// values of `x` inspected. Go's load-time path applies it to both families.
+/// In multiphase, a negated selector excludes from the parts of the variable it names, as the
+/// runtime `ctl:ruleRemoveTarget*` path does: `!ARGS_NAMES:x` leaves the values of `x` inspected.
 pub(crate) fn parse_variables_in_mode(
     input: &str,
     case_sensitive_args_keys: bool,
@@ -99,10 +98,7 @@ impl VariableList {
                     }
                 },
                 Element::Exclude(variable, key) => {
-                    for spec in variables.iter_mut().filter(|spec| {
-                        spec.variable() == *variable
-                            || (multiphase && variable.multiphase_split().contains(&spec.variable()))
-                    }) {
+                    for spec in variables.iter_mut().filter(|spec| spec.written() == *variable) {
                         match key {
                             Some(VariableKey::String(key)) => spec.add_exception_string(key),
                             Some(VariableKey::Regex(key)) => spec.add_exception_regex(key.clone()),

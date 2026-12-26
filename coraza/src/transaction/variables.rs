@@ -393,7 +393,7 @@ impl Transaction {
         }
         spec.get_match_refs_filter(
             collection,
-            |variable, key| self.is_rule_target_removed(id, variable, key),
+            |_, key| self.is_rule_target_removed(id, spec.written(), key),
             &self.computed.rule_budget,
         )
     }

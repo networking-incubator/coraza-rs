@@ -927,6 +927,19 @@ mod tests {
             ("ctl ARGS:user", ctl("ARGS:user", &attack("ARGS", 2)), "/", "", 1, PASS, PASS),
             ("ctl ARGS_NAMES:user", ctl("ARGS_NAMES:user", &rule("ARGS_NAMES", "@streq user", 2)), "/", "", 1, PASS, PASS),
             ("ctl ARGS:user leaves ARGS_PATH alone", ctl("ARGS:user", &attack("ARGS|ARGS_PATH", 2)), "/", "", 1, DENY, DENY),
+            // An exclusion names the variable a target was written with, not a part of it or the whole it belongs to.
+            ("ctl ARGS leaves ARGS_GET alone", ctl("ARGS", &attack("ARGS_GET:q", 2)), "/?q=attack", "", 0, DENY, DENY),
+            ("ctl ARGS:q leaves ARGS_POST alone", ctl("ARGS:q", &attack("ARGS_POST", 2)), "/", "q=attack", 0, DENY, DENY),
+            ("ctl ARGS_NAMES leaves ARGS_GET_NAMES alone", ctl("ARGS_NAMES", &rule("ARGS_GET_NAMES", "@streq q", 2)), "/?q=1", "", 0, DENY, DENY),
+            ("ctl ARGS_GET:q leaves ARGS alone", ctl("ARGS_GET:q", &attack("ARGS", 2)), "/?q=attack", "", 0, DENY, DENY),
+            ("ctl by tag leaves ARGS_GET alone", format!("SecAction \"id:3,phase:1,pass,ctl:ruleRemoveTargetByTag=t;ARGS\"\n{}", attack("ARGS_GET", 2).replace("deny", "deny,tag:t")), "/?q=attack", "", 0, DENY, DENY),
+            ("!ARGS:q leaves ARGS_GET alone", attack("ARGS_GET|!ARGS:q", 2), "/?q=attack", "", 0, DENY, DENY),
+            ("!ARGS_GET:q leaves ARGS alone", attack("ARGS|!ARGS_GET:q", 2), "/?q=attack", "", 0, DENY, DENY),
+            ("update target !ARGS:q leaves ARGS_POST alone", update("!ARGS:q", &attack("ARGS_POST", 2)), "/", "q=attack", 0, DENY, DENY),
+            // So a rule that lets a request through keeps its target as well.
+            ("ctl ARGS leaves an allow on ARGS_GET alone", format!("{}\nSecAction \"id:2,phase:2,deny\"",
+                ctl("ARGS", &attack("ARGS_GET:q", 2).replace("deny", "allow"))), "/?q=attack", "", 0, PASS, PASS),
+            ("!ARGS:q leaves a count of ARGS_GET alone", rule("&ARGS_GET|!ARGS:q", "@eq 0", 2), "/?q=1", "", 0, PASS, PASS),
             ("update target ARGS:user", update("!ARGS:user", &attack("ARGS", 2)), "/", "", 1, PASS, PASS),
             ("update target ARGS_NAMES:user", update("!ARGS_NAMES:user", &rule("ARGS_NAMES", "@streq user", 2)), "/", "", 1, PASS, PASS),
         ];

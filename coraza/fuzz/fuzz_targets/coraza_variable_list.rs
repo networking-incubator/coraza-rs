@@ -47,6 +47,7 @@ mod rules {
         count: bool,
         exceptions: Vec<VariableKey>,
         path_args: bool,
+        written: RuleVariable,
     }
 
     impl VariableSpec {
@@ -57,6 +58,7 @@ mod rules {
                 count: false,
                 exceptions: Vec::new(),
                 path_args: false,
+                written: variable,
             }
         }
 
@@ -86,6 +88,10 @@ mod rules {
 
         pub(crate) fn variable(&self) -> RuleVariable {
             self.variable
+        }
+
+        pub(crate) fn written(&self) -> RuleVariable {
+            self.written
         }
 
         pub(crate) fn split_args(self) -> Result<[Self; 3], Self> {
