@@ -29,18 +29,18 @@ mod variable_parser;
 pub(crate) use action_parser::parse_actions;
 pub use parser::{ParseError, Parser};
 
-/// Go Coraza's recommended engine configuration, `coraza.conf-recommended`.
+/// The recommended engine configuration of Go Coraza v3.9.0, `coraza.conf-recommended`.
 ///
-/// This is a verbatim copy of the file that the pinned Go Coraza release ships;
-/// `cargo xtask go-fixtures-check` compares it with that release byte for byte. Load
+/// It has Go's rules; comments that do not hold for this engine are changed. Load
 /// it before a rule set such as the OWASP CRS, then set `SecRuleEngine On`: like
 /// upstream, it starts in `DetectionOnly`.
 ///
 /// Its rules turn the engine's error flags into blocks: 200002 (`REQBODY_ERROR`),
 /// 200003 (`MULTIPART_STRICT_ERROR`), 200004 and 200005 (`ARGUMENTS_LIMIT_REACHED`)
-/// and 200009 (`URI_PARSE_ERROR`); 200000, 200001 and 200006 select the XML and
-/// JSON body processors. The CRS reads none of those flags, so without these rules a
-/// body that could not be parsed is neither inspected nor blocked.
+/// and 200009 (`URI_PARSE_ERROR`), and 200012 for a response. 200000, 200001 and 200006
+/// select the XML and JSON body processors. 200007, 200010, 200011, 200013 and 200016 deny
+/// charsets, `Content-Type` headers and part names that a backend may read differently. The CRS reads none of those
+/// flags, so without these rules a body that could not be parsed is neither inspected nor blocked.
 ///
 /// The file sets `SecRequestBodyInMemoryLimit` and `SecDataDir`, which need a
 /// filesystem. The envoy-coraza filter ships a copy without them as

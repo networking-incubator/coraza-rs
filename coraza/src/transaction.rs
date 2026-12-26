@@ -5426,9 +5426,10 @@ payload\r\n\
             (b"multipart/form-data", "MULTIPART"),
             (b"MULTIPART/FORM-DATA; boundary=b", "MULTIPART"),
             (b"multipart/form-datax", "MULTIPART"),
-            // Go only recognizes the form-data prefix, so other multipart subtypes
-            // stay unselected until ctl:requestBodyProcessor selects MULTIPART.
-            (b"multipart/mixed; boundary=b", ""),
+            (b"multipart/mixed; boundary=b", "MULTIPART"),
+            // Go recognizes no other multipart subtype, so these stay unselected
+            // until ctl:requestBodyProcessor selects MULTIPART.
+            (b"multipart/related; boundary=b", ""),
             (b"application/xwww-form-urlencoded", ""),
             (b"application/json", ""),
             (b"text/plain", ""),
@@ -5477,39 +5478,39 @@ payload\r\n\
     }
 
     #[test]
-    fn ctl_selects_the_multipart_processor_for_a_multipart_mixed_body() {
-        // Go recognizes only the `multipart/form-data` prefix
-        // (`internal/corazawaf/transaction.go:414`), while its multipart processor
-        // accepts any `multipart/` media type
-        // (`internal/bodyprocessors/multipart.go:32`).
-        let body = b"--b\r\n\
-Content-Disposition: form-data; name=\"k\"\r\n\
-\r\n\
-v\r\n\
---b--";
+    fn a_multipart_mixed_body_is_read_as_a_form_and_other_subtypes_on_request() {
+        // Go's `AddRequestHeader` recognizes `multipart/form-data` and `multipart/mixed`, while its multipart
+        // processor accepts any `multipart/` media type (v3.9.0).
+        let body = b"--b\r\nContent-Disposition: form-data; name=\"k\"\r\n\r\nv\r\n\
+--b\r\nContent-Type: text/plain\r\n\r\nno disposition\r\n\
+--b\r\nContent-Disposition: attachment; name=\"a\"\r\n\r\nattachment\r\n\
+--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\n\r\nfile\r\n--b--";
+        let ctl = "SecAction \"id:36,phase:1,ctl:requestBodyProcessor=MULTIPART,pass\"";
+        for (content_type, directive, read) in [
+            ("multipart/mixed; boundary=b", "", 4),
+            ("multipart/related; boundary=b", "", 0),
+            ("multipart/related; boundary=b", ctl, 3),
+        ] {
+            let waf = build_waf(&format!("SecRequestBodyAccess On\n{directive}"));
+            let mut tx = waf.new_transaction_with_id("multipart-subtype");
+            tx.add_request_header("Content-Type", content_type);
+            tx.process_request_headers();
+            assert_eq!(tx.process_request_body(body), None);
 
-        let waf = build_waf("SecRequestBodyAccess On");
-        let mut tx = waf.new_transaction_with_id("multipart-mixed-auto");
-        tx.add_request_header("Content-Type", b"multipart/mixed; boundary=b");
-        tx.process_request_headers();
-
-        assert_eq!(tx.process_request_body(body), None);
-        assert_eq!(tx.get_variable(RuleVariable::ArgsPost, Some("k")), None);
-
-        let waf = build_waf(
-            "SecRequestBodyAccess On\n\
-             SecAction \"id:36,phase:1,ctl:requestBodyProcessor=MULTIPART,pass\"",
-        );
-        let mut tx = waf.new_transaction_with_id("multipart-mixed-ctl");
-        tx.add_request_header("Content-Type", b"multipart/mixed; boundary=b");
-        tx.process_request_headers();
-
-        assert_eq!(tx.process_request_body(body), None);
-        assert_eq!(
-            tx.get_variable(RuleVariable::ReqbodyProcessor, None).as_deref(),
-            Some("MULTIPART")
-        );
-        assert_eq!(tx.get_variable(RuleVariable::ArgsPost, Some("k")).as_deref(), Some("v"));
+            let values: Vec<_> = tx.args_post.iter().collect();
+            // Only a `form-data` part has a name; the value of any other is still inspected. A file is a field too
+            // in `multipart/mixed` alone.
+            let expected: [(&str, &[u8]); 4] = [
+                ("k", b"v"),
+                ("", b"no disposition"),
+                ("", b"attachment"),
+                ("f", b"file"),
+            ];
+            assert!(
+                values.iter().eq(expected.iter().take(read)),
+                "{content_type} {directive}: {values:?}"
+            );
+        }
     }
 
     #[test]

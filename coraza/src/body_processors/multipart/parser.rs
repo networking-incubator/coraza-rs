@@ -161,7 +161,8 @@ pub(crate) struct Part<'a> {
     /// The charset and language of the `filename*` parameter
     pub(crate) filename_encoding: Option<FilenameEncoding>,
 
-    /// Whether another parser may find no filename: a file here is then published as a field too
+    /// Whether another parser may find no filename, or reads the file as text: a file here is then published as a
+    /// field too
     pub(crate) also_field: bool,
 
     /// Whether its Content-Disposition is malformed, or written so that other parsers read another name or filename
@@ -852,7 +853,9 @@ fn parse_part<'a>(
         backslash_filenames: disposition.backslash_filenames,
         filename_encoding: disposition.filename_encoding,
         also_field: disposition.malformed_extended_filename || ambiguity.hides_filename || repeats_disposition,
-        malformed_disposition: disposition.malformed_extended_filename || ambiguity.spelling,
+        malformed_disposition: disposition.malformed_extended_filename
+            || disposition.bytes_outside_charset
+            || ambiguity.spelling,
         headers,
         repeats_header,
         invalid_quoting: disposition.quoted_extended_filename || ambiguity.quoting,
@@ -1046,6 +1049,8 @@ struct ContentDisposition {
     /// that isn't `charset'language'value`, names a charset outside [`FILENAME_CHARSETS`], holds an invalid escape,
     /// decodes to nothing or stands without a non-empty plain `filename`
     malformed_extended_filename: bool,
+    /// Whether `filename*` decodes to a byte its charset does not have: a parser that converts it stores another name
+    bytes_outside_charset: bool,
     /// Whether a parameter appears more than once; the last one counts
     repeats_param: bool,
     /// Whether `filename*` is a quoted string
@@ -1091,6 +1096,7 @@ fn extract_content_disposition(headers: &Headers) -> ContentDisposition {
             backslash_filenames: [None, None],
             filename_encoding: None,
             malformed_extended_filename: !disposition.is_empty(),
+            bytes_outside_charset: false,
             repeats_param: !disposition.is_empty() && has_duplicate_param,
             quoted_extended_filename: false,
         };
@@ -1129,6 +1135,7 @@ fn extract_content_disposition(headers: &Headers) -> ContentDisposition {
         backslash_filenames: [unescaped_plain, kept_extended],
         filename_encoding: None,
         malformed_extended_filename: continuation,
+        bytes_outside_charset: false,
         repeats_param: false,
         quoted_extended_filename,
     };
@@ -1149,6 +1156,12 @@ fn extract_content_disposition(headers: &Headers) -> ContentDisposition {
                     || !FILENAME_CHARSETS
                         .iter()
                         .any(|known| charset.eq_ignore_ascii_case(known));
+                // Decoders reject the C1 controls of iso-8859-1 or read them as windows-1252.
+                content_disposition.bytes_outside_charset = decoded.iter().any(|byte| match byte {
+                    0x80..=0x9F => !charset.eq_ignore_ascii_case(b"utf-8"),
+                    0xA0..=0xFF => charset.eq_ignore_ascii_case(b"us-ascii"),
+                    _ => false,
+                });
                 content_disposition.filename = Some(decoded);
                 content_disposition.filename_encoding = Some(FilenameEncoding {
                     charset: (*charset).to_vec(),
@@ -1771,22 +1784,30 @@ file content\r\n\
         assert!(malformed, "PHP reads a field without a plain filename");
 
         // Whatever the charset, the escapes are decoded to bytes, as Coraza's own
-        // originFileName does; a charset outside the list is flagged.
-        for (charset, flagged) in [
-            ("iso-8859-1", false),
-            ("ISO-8859-1", false),
-            ("UTF-8", false),
-            ("US-ASCII", false),
-            ("", true),
-            ("utf-16", true),
-            ("utf-8-sig", true),
-            ("punycode", true),
-            ("latin1", true),
+        // originFileName does; a charset outside the list is flagged, and so is a byte the charset does not have.
+        for (charset, byte, flagged) in [
+            ("iso-8859-1", 0xFF, false),
+            ("ISO-8859-1", 0xFF, false),
+            ("iso-8859-1", 0xA0, false),
+            ("iso-8859-1", 0x9F, true),
+            ("ISO-8859-1", 0x80, true),
+            ("iso-8859-1", 0x7F, false),
+            ("UTF-8", 0xFF, false),
+            ("UTF-8", 0x85, false),
+            ("US-ASCII", 0xFF, true),
+            ("us-ascii", 0x80, true),
+            ("us-ascii", 0x7F, false),
+            ("", 0xFF, true),
+            ("utf-16", 0xFF, true),
+            ("utf-8-sig", 0xFF, true),
+            ("punycode", 0xFF, true),
+            ("latin1", 0xFF, true),
         ] {
-            let (_, filename, _, malformed) =
-                rfc2231_fields(&format!("form-data; name=f; filename=a; filename*={charset}''%FF.txt"));
-            assert_eq!(filename.as_deref(), Some(&b"\xff.txt"[..]), "{charset}");
-            assert_eq!(malformed, flagged, "{charset}");
+            let (_, filename, _, malformed) = rfc2231_fields(&format!(
+                "form-data; name=f; filename=a; filename*={charset}''%{byte:X}.txt"
+            ));
+            assert_eq!(filename, Some([&[byte], &b".txt"[..]].concat()), "{charset} {byte:X}");
+            assert_eq!(malformed, flagged, "{charset} {byte:X}");
         }
 
         // Go does not reassemble a continuation itself for the primary filename.

@@ -2820,7 +2820,7 @@
         "go_reference": "internal/variables/variables.go",
         "fixtures": [],
         "differences": [
-          "Kept for compatibility in Go and absent from Rust storage."
+          "Go Coraza 3.9.0 sets it past SecUploadFileLimit; absent from Rust storage, where only MULTIPART_STRICT_ERROR is set."
         ]
       },
       {

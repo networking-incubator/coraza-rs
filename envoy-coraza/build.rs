@@ -99,9 +99,9 @@ const RECOMMENDED_HEADER: &str = "\
 # envoy-coraza built-in baseline, loaded with `Include @recommended-conf`.
 #
 # Derived at build time by envoy-coraza/build.rs from
-# coraza/coraza.conf-recommended, the verbatim copy of Go Coraza's
+# coraza/coraza.conf-recommended, the engine's version of Go Coraza's
 # coraza.conf-recommended (Copyright 2022 Juan Pablo Tosso and the OWASP Coraza
-# contributors, Apache-2.0). Every line below is upstream's, except that these
+# contributors, Apache-2.0). Every line below is that file's, except that these
 # directives are commented out, each under a note that gives the reason:
 #
 ";
