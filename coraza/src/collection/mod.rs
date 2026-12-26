@@ -34,13 +34,15 @@ mod single;
 
 pub use map::Map;
 #[cfg(test)]
-pub(crate) use map::keys_scanned;
+use map::note_key_read;
 pub(crate) use map::{
     ALLOCATION_OVERHEAD_BYTES, ARC_COUNTS_BYTES, FIRST_INSERT_OVERHEAD_BYTES, Growth, INSERT_OVERHEAD_BYTES,
     IndexedValue, KEY_COPIES_PER_INSERT, KEY_RETAINED_BYTES_PER_BYTE, PHP_NAMED_BYTES, VALUE_ENTRY_BYTES,
     allocation_bytes, fold_scratch_bytes, grown_list_capacity, index_capacity_for, index_growth, index_table_bytes,
     key_bytes, map_capacity_bytes, vec_grown_capacity,
 };
+#[cfg(test)]
+pub(crate) use map::{key_bytes_read, keys_scanned};
 pub use single::Single;
 
 /// Metadata about a matched variable during rule evaluation.
@@ -74,6 +76,17 @@ pub(crate) fn match_key_bytes(shared: Option<&Arc<str>>, key: &str) -> usize {
     } else {
         allocation_bytes(key.len().saturating_add(ARC_COUNTS_BYTES))
     }
+}
+
+/// Whether two keys are the same. The address is compared first, because all headers of a multipart part share one
+/// name, which can be very long; otherwise the texts are compared.
+fn same_text(one: &str, other: &str) -> bool {
+    if std::ptr::eq(one, other) {
+        return true;
+    }
+    #[cfg(test)]
+    note_key_read(other.len());
+    one == other
 }
 
 /// A stable position for fetching one selected value after its collection borrow ends.
@@ -150,14 +163,20 @@ impl MatchRef<'_> {
         MatchData::new(self.variable, self.key, self.value.as_ref())
     }
 
-    /// [`MatchRef::to_owned`] for a list whose last item is `previous`: the key is shared with it when it is the same.
-    /// What is copied goes through `charge` first, and nothing is copied when that refuses it.
+    /// [`MatchRef::to_owned`] for a list whose last item is `previous`, the value and its copy: the key is shared with
+    /// it when it is the same. What is copied goes through `charge` first, and nothing is copied when that refuses it.
     pub(crate) fn copy_after(
         &self,
-        previous: Option<&MatchData>,
+        previous: Option<(&MatchRef<'_>, &MatchData)>,
         charge: impl FnOnce(usize) -> bool,
     ) -> Option<MatchData> {
-        let shared = MatchData::shared_key(previous, self.key);
+        let shared = if self.key.is_empty() {
+            Some(Arc::default())
+        } else {
+            previous
+                .filter(|(source, _)| same_text(source.key, self.key))
+                .map(|(_, copy)| Arc::clone(&copy.key))
+        };
         let key_bytes = match_key_bytes(shared.as_ref(), self.key);
         charge(key_bytes.saturating_add(allocation_bytes(self.value.len()))).then(|| {
             let key = shared.unwrap_or_else(|| self.key.into());
@@ -191,7 +210,7 @@ impl MatchData {
             return Some(Arc::default());
         }
         previous
-            .filter(|previous| *previous.key == *key)
+            .filter(|previous| same_text(&previous.key, key))
             .map(|previous| Arc::clone(&previous.key))
     }
 
@@ -210,14 +229,38 @@ impl MatchData {
 
 #[cfg(test)]
 mod tests {
-    use super::MatchData;
+    use std::{borrow::Cow, sync::Arc};
+
+    use super::{MatchData, MatchRef, allocation_bytes};
     use crate::types::RuleVariable;
+
+    #[test]
+    fn a_copy_shares_the_key_of_the_one_before_wherever_it_is_stored() {
+        let (name, elsewhere) = ("name".to_owned(), "name".to_owned());
+        let value = |key| MatchRef {
+            variable: RuleVariable::Args,
+            key,
+            value: Cow::Borrowed(b"v"),
+            location: None,
+        };
+        let source = value(&name);
+        let copy = source.to_owned();
+        for (key, shared) in [(&*name, true), (&*elsewhere, true), ("other", false)] {
+            let mut charged = 0;
+            let next = value(key).copy_after(Some((&source, &copy)), |bytes| {
+                charged = bytes;
+                true
+            });
+            assert!(next.is_some_and(|next| *next.key == *key && Arc::ptr_eq(&next.key, &copy.key) == shared));
+            assert_eq!(charged == allocation_bytes(1), shared, "{key}");
+        }
+    }
 
     #[test]
     fn value_text_borrows_valid_utf8() {
         let matched = MatchData::new(RuleVariable::Args, "id", b"value".to_vec());
 
-        assert!(matches!(matched.value_text(), std::borrow::Cow::Borrowed("value")));
+        assert!(matches!(matched.value_text(), Cow::Borrowed("value")));
     }
 
     #[test]

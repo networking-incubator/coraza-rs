@@ -559,17 +559,19 @@ impl Rule {
                         outcome,
                         matched,
                     });
+                    let mut source = value;
                     for remaining in borrowed_values.iter().skip(index + 1) {
                         if snapshot_rest {
                             // A copy of each value that is left, which lives as long as the rule does.
                             let previous = match pending.last() {
-                                Some(PendingMatch::Owned(previous)) => Some(previous),
+                                Some(PendingMatch::Owned(previous)) => Some((source, previous)),
                                 _ => None,
                             };
                             let Some(copy) = remaining.copy_after(previous, |bytes| tx.charge_rule_scratch(bytes))
                             else {
                                 return matched_values;
                             };
+                            source = remaining;
                             pending.push(PendingMatch::Owned(copy));
                         } else if let Some(location) = remaining.location() {
                             pending.push(PendingMatch::Located {
@@ -584,6 +586,12 @@ impl Rule {
                 }
                 pending
             };
+            // Most variables of a request match nothing: skip the setup below.
+            if pending.is_empty() {
+                continue;
+            }
+            // Where the source or the snapshot of the last match stores its key.
+            let mut last_key = None;
             for value in pending {
                 match value {
                     PendingMatch::PreEvaluated {
@@ -608,15 +616,17 @@ impl Rule {
                         }
                     },
                     PendingMatch::Owned(value) => {
+                        let stored = std::ptr::from_ref(&*value.key);
                         if self.metadata.multi_match {
                             let (slots, errors) = self.metadata.transformations.apply_multimatch_slots(&value.value);
                             Self::log_transformation_errors(tx, id, value.variable, &errors);
                             for slot in slots {
+                                let made = matched_values.len();
                                 // One result per step of the chain, so a step counts once, whichever reading matched.
                                 let target = ValueRef {
                                     rule_id: id,
                                     variable: value.variable,
-                                    key: &value.key,
+                                    key: Self::key_of(&value.key, last_key, &matched_values),
                                     previous: matched_values.last(),
                                 };
                                 Self::log_operator_argument(tx, id, value.variable, slot.primary.as_bytes());
@@ -654,12 +664,16 @@ impl Rule {
                                 ) {
                                     return matched_values;
                                 }
+                                if matched_values.len() > made {
+                                    last_key = Some(stored);
+                                }
                             }
                         } else {
+                            let made = matched_values.len();
                             let target = ValueRef {
                                 rule_id: id,
                                 variable: value.variable,
-                                key: &value.key,
+                                key: Self::key_of(&value.key, last_key, &matched_values),
                                 previous: matched_values.last(),
                             };
                             let (outputs, outcome, matched) = self
@@ -679,6 +693,9 @@ impl Rule {
                             ) {
                                 return matched_values;
                             }
+                            if matched_values.len() > made {
+                                last_key = Some(stored);
+                            }
                         }
                     },
                     PendingMatch::Located { variable, location } => {
@@ -686,17 +703,19 @@ impl Rule {
                             let Some(value) = tx.find_match_ref_at(variable, location) else {
                                 continue;
                             };
+                            let stored = std::ptr::from_ref(value.key());
                             let target = ValueRef {
                                 rule_id: id,
                                 variable: value.variable(),
-                                key: value.key(),
+                                key: Self::key_of(value.key(), last_key, &matched_values),
                                 previous: matched_values.last(),
                             };
                             let (outputs, outcome, matched) = self
                                 .evaluate_single_value(tx, operator, target, value.value())
                                 .unwrap_or_else(|| self.plain_miss());
-                            (value.variable(), outputs, outcome, matched)
+                            (value.variable(), outputs, outcome, matched, stored)
                         };
+                        let made = matched_values.len();
                         if !self.apply_operator_result(
                             tx,
                             id,
@@ -711,11 +730,28 @@ impl Rule {
                         ) {
                             return matched_values;
                         }
+                        if matched_values.len() > made {
+                            last_key = Some(result.4);
+                        }
                     },
                 }
             }
         }
         matched_values
+    }
+
+    /// `key`, or the key of the last of the matches `made` when `last_key`, the place that one was stored in, is where
+    /// `key` is: [`MatchData::shared_key`] then sees one text instead of comparing a long name for each match.
+    ///
+    /// Equal addresses mean the same text: every key of the selection is allocated before the loop over it starts, and
+    /// nothing changes the collection while the loop runs, or its values were copied first (see
+    /// [`Self::must_snapshot_match_values`]). The address of a freed snapshot cannot appear again among the pending
+    /// ones, because they were all alive together.
+    fn key_of<'a>(key: &'a str, last_key: Option<*const str>, made: &'a [MatchData]) -> &'a str {
+        match made.last() {
+            Some(last) if last_key == Some(std::ptr::from_ref(key)) => &last.key,
+            _ => key,
+        }
     }
 
     /// Warn once with all the errors of the transformations of one value.
@@ -946,6 +982,7 @@ impl Rule {
                 return !tx.rule_memory_stopped();
             };
             matched.chain_level = chain_level;
+            let previous = matched_values.last();
             if tx.multiphase_evaluation() {
                 // The duplicate check keeps a copy of every match until the rule is done, which shares its key.
                 let value_bytes = allocation_bytes(matched.value.capacity());
@@ -954,7 +991,7 @@ impl Rule {
                 }
                 if is_multiphase_double_evaluation(tx, id, collective_matched_values, &matched) {
                     // `new_match` charged the key only if the match before does not share it.
-                    let shared = MatchData::shared_key(matched_values.last(), &matched.key);
+                    let shared = MatchData::shared_key(previous, &matched.key);
                     let key_bytes = match_key_bytes(shared.as_ref(), &matched.key);
                     tx.release_rule_matches(MATCH_SLOT_BYTES.saturating_add(key_bytes).saturating_add(value_bytes));
                     // The check dropped its copy of the value, which is freed: what stays is its slot in the list,
@@ -963,7 +1000,7 @@ impl Rule {
                     return true;
                 }
             }
-            tx.record_matched_variable(&matched);
+            tx.record_match_after(previous, &matched);
             if tx.rule_memory_stopped() {
                 return false;
             }
@@ -1040,7 +1077,7 @@ mod tests {
     use super::{CollectiveMatches, MAX_MATCH_TEXT_BYTES, Rule};
     use crate::{
         actions::{ActionType, CustomAction, RuleMetadata},
-        collection::MatchData,
+        collection::{MatchData, key_bytes_read},
         operators::OperatorEnum,
         seclang::Parser,
         transaction::{Transaction, VariableCollection},
@@ -1646,6 +1683,114 @@ mod tests {
         assert_eq!(
             matched.matches.iter().map(|item| &*item.key).collect::<Vec<_>>(),
             ["first", "second"]
+        );
+    }
+
+    /// Every header line of a part has the part's name as its key: the work for a match does not grow with the name,
+    /// whichever way the rule reads its values.
+    #[test]
+    fn matches_of_one_long_name_do_not_read_it_each_time() {
+        const LINES: usize = 300;
+        let name = "Name\u{c9}".repeat(1_000);
+        let part = "--b\r\nContent-Disposition: form-data; name=";
+        let mut body = format!("{part}\"a\"\r\n\r\nv\r\n{part}\"{name}\"\r\n");
+        body.push_str(&"X-A: v\r\n".repeat(LINES - 2));
+        body.push_str("\r\nv\r\n--b--\r\n");
+        for (rule, links) in [
+            ("SecRule MULTIPART_PART_HEADERS \"@rx :\" \"id:1,phase:2,pass\"", 1),
+            (
+                "SecRule MULTIPART_PART_HEADERS \"@rx :\" \"id:1,phase:2,pass,t:none,t:lowercase,multiMatch\"",
+                2,
+            ),
+            (
+                "SecRule MULTIPART_PART_HEADERS \"@rx :\" \"id:1,phase:2,pass,chain\"\nSecRule MATCHED_VARS \"@rx :\"",
+                2,
+            ),
+        ] {
+            for (multiphase, budget) in [(false, None), (false, Some(1 << 30)), (true, None)] {
+                let mut parser = Parser::new();
+                parser.config_mut().multiphase_evaluation = multiphase;
+                parser.from_string(&format!("SecRequestBodyAccess On\n{rule}")).unwrap();
+                let waf = parser.into_waf().unwrap();
+                let mut tx = waf.new_transaction_with_id("one-long-name");
+                tx.set_body_memory_budget(budget);
+                tx.add_request_header("Content-Type", "multipart/form-data; boundary=b");
+                assert!(tx.process_request_headers().is_none());
+                let before = key_bytes_read();
+                assert!(tx.process_request_body(body.as_bytes()).is_none());
+                let names_read = (key_bytes_read() - before) / name.len();
+
+                let matches = &tx.matched_rules().first().unwrap().matches;
+                assert_eq!(matches.len(), LINES * links, "{rule}");
+                let named = matches.iter().filter(|matched| matched.key.ends_with(&name));
+                assert_eq!(named.count(), (LINES - 1) * links, "{rule}");
+                assert!(names_read < 40, "{rule}: read the name {names_read} times");
+            }
+        }
+    }
+
+    #[test]
+    fn a_match_after_a_miss_of_its_name_has_its_own_key() {
+        for rules in [
+            "SecRule ARGS \"@rx 1\" \"id:1,phase:1,pass\"",
+            "SecRule ARGS \"@rx 1\" \"id:1,phase:1,pass,multiMatch\"",
+            "SecRule ARGS \"@rx .\" \"id:1,phase:1,pass,chain\"\nSecRule MATCHED_VARS \"@rx 1\"",
+        ] {
+            let waf = build_waf(rules);
+            let mut tx = waf.new_transaction_with_id("miss-between-matches");
+            tx.process_uri("/?a=1&b=2&b=1&c=2&c=1", "GET", "HTTP/1.1");
+            assert!(tx.process_request_headers().is_none());
+
+            let matches = &tx.matched_rules().first().unwrap().matches;
+            let keys: Vec<_> = matches.iter().rev().take(3).map(|item| &*item.key).collect();
+            let expected = ["c", "b", "a"];
+            assert!(
+                keys.iter().zip(expected).all(|(key, name)| key.ends_with(name)),
+                "{rules}: {keys:?}"
+            );
+            let name = tx.get_variable(RuleVariable::MatchedVarName, None);
+            assert!(name.is_some_and(|name| name.ends_with("ARGS:c")), "{rules}");
+        }
+    }
+
+    /// Runs a later phase inside a rule, as an embedder's action can.
+    struct RunResponseHeaders;
+
+    impl CustomAction for RunResponseHeaders {
+        fn action_type(&self) -> ActionType {
+            ActionType::Nondisruptive
+        }
+
+        fn evaluate(&self, _rule: &RuleMetadata, tx: &mut Transaction) {
+            tx.process_response_headers(200, "HTTP/1.1");
+        }
+    }
+
+    #[test]
+    fn a_match_after_a_phase_run_inside_the_rule_is_recorded_under_its_own_name() {
+        let mut parser = Parser::new();
+        parser
+            .register_action("runphase", Arc::new(|_| Ok(Box::new(RunResponseHeaders))))
+            .unwrap();
+        parser
+            .from_string(
+                "SecRule ARGS \"@rx .\" \"id:1,phase:1,pass,runphase\"\n\
+                 SecRule REQUEST_METHOD \"@streq GET\" \"id:2,phase:3,pass\"",
+            )
+            .unwrap();
+        let waf = parser.into_waf().unwrap();
+        let mut tx = waf.new_transaction_with_id("phase-inside-a-rule");
+        tx.process_uri("/?a=1&a=2", "GET", "HTTP/1.1");
+        assert!(tx.process_request_headers().is_none());
+
+        assert_eq!(tx.matched_rules().len(), 2, "the phase ran");
+        assert_eq!(
+            tx.get_variable(RuleVariable::MatchedVarName, None).as_deref(),
+            Some("ARGS:a")
+        );
+        assert_eq!(
+            tx.get_variable(RuleVariable::MatchedVars, Some("ARGS:a")).as_deref(),
+            Some("2")
         );
     }
 
