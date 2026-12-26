@@ -197,13 +197,14 @@ A `ctl` for the logs holds no rule back, and neither does a `skip` or
 early.
 
 A chain runs only in its own phase when a link before the last has a `setvar`,
-`setenv` or custom non-disruptive action, when it has a `SecAction` link, or
-when its rule has no id, so that nothing runs twice. Write such a chain in phase
-1 or 2 when it must stop a request before the backend. A known limit: a chain
-that uses its own last match or a count, and whose head mixes early data other
-than `ARGS` with data that fills later (`REQUEST_HEADERS:a|REQBODY_PROCESSOR`),
-can run early on the early part and block a request that passes without
-multiphase evaluation.
+`setenv` or custom non-disruptive action, when it has a `SecAction` link, when a
+link fills after the phase of the rule, or when its rule has no id. Any other
+chain can run in more than one phase, and add in each. Write such a chain in
+phase 1 or 2 when it must stop a request before the backend. A known limit: a
+chain that uses its own last match or a count, and whose head mixes early data
+other than `ARGS` with data that fills later
+(`REQUEST_HEADERS:a|REQBODY_PROCESSOR`), can run early on the early part and
+block a request that passes without multiphase evaluation.
 
 ## Debug logging
 

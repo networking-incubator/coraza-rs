@@ -61,10 +61,37 @@ pub(crate) const fn starts_with_headers(variable: RuleVariable) -> bool {
     )
 }
 
+/// The phase from which a chain reads `variable` whole: before it, a count or what a body writes holds another value
+/// than the one the rule reads in its own phase.
+fn whole_from(variable: &VariableSpec) -> Option<RulePhase> {
+    use RuleVariable as V;
+    match variable.variable() {
+        // What rules write, and what `waits` orders.
+        V::TX | V::MatchedVar | V::MatchedVarName | V::MatchedVars | V::MatchedVarsNames | V::Rule => None,
+        V::ArgsCombinedSize => Some(RulePhase::RequestBody),
+        other if starts_with_headers(other) => variable.multiphase_phase(),
+        V::ResBodyError
+        | V::ResBodyErrorMsg
+        | V::ResBodyProcessor
+        | V::ResBodyProcessorError
+        | V::ResBodyProcessorErrorMsg => Some(RulePhase::ResponseBody),
+        _ => variable.multiphase_phase().or(Some(RulePhase::RequestBody)),
+    }
+}
+
+/// Whether a chain reads `variable` before it is whole and before the phase of its rule, where it reads it
+/// whatever it holds, as without multiphase evaluation.
+pub(crate) fn read_in_part(variable: &VariableSpec, phase: RulePhase, rule_phase: RulePhase) -> bool {
+    phase < rule_phase && whole_from(variable).is_some_and(|whole| phase < whole)
+}
+
 /// Whether a top-level variable must be skipped during this phase.
 pub(crate) fn multiphase_skip_variable(rule: &Rule, variable: &VariableSpec, phase: RulePhase) -> bool {
     let has_chain = rule.metadata().has_chain;
     let rule_phase = rule.metadata().phase;
+    if has_chain && read_in_part(variable, phase, rule_phase) {
+        return true;
+    }
     if !has_chain && rule_phase == RulePhase::RequestHeaders {
         // A phase 1 rule reads `ARGS` whole in its phase, and in a later one only the body part split off it.
         let whole = matches!(variable.variable(), RuleVariable::Args | RuleVariable::ArgsNames) && !variable.is_count();
@@ -76,7 +103,9 @@ pub(crate) fn multiphase_skip_variable(rule: &Rule, variable: &VariableSpec, pha
     if !has_chain || phase >= rule.chain_min_phase {
         if let Some(minimum) = variable.multiphase_phase() {
             if has_chain {
-                if minimum < rule.chain_min_phase && phase != rule.chain_min_phase {
+                // Read again in the rule's own phase, where every link is filled; a chain that matched before is
+                // a duplicate there.
+                if minimum < rule.chain_min_phase && phase != rule.chain_min_phase && phase != rule_phase {
                     return true;
                 }
                 // Chained variables stay eligible in later phases so later links can match.
@@ -1422,6 +1451,11 @@ mod tests {
             case("skip of a chain with request data in a link", format!("SecAction \"id:4,phase:1,pass,setvar:tx.x=1\"\nSecRule TX:x \"@eq 1\" \"id:2,phase:2,pass,skipAfter:M,chain\"\n{P}\n{deny}\nSecMarker M"), PASS, PASS),
             case("removal by a tag with a semicolon", format!("{}\n{}", ctl("ctl:ruleRemoveByTag=a;b"), deny.replace("deny", "deny,tag:'a;b'")), PASS, PASS),
             case("removal by a message with a semicolon", format!("{}\n{}", ctl("ctl:ruleRemoveByMsg=a;b"), deny.replace("deny", "deny,msg:'a;b'")), PASS, PASS),
+            // A chain is ready in the phase of its rule at the latest, and reads its starter again there.
+            case("chain link that fills after the phase of the rule", format!("{P} \"id:1,phase:2,deny,chain\"\nSecRule RESPONSE_STATUS \"!@streq 200\""), DENY, DENY),
+            case("ctl on the starter of a chain with a response link", format!("{P} \"id:2,phase:1,pass,chain,ctl:ruleRemoveById=3\"\nSecRule RESPONSE_STATUS \"@eq 0\"\n{}\n{BODY}", deny.replace("id:1,phase:2,deny", "id:3,phase:2,allow")), DENY, DENY),
+            case("chain link that counts the arguments", format!("{P} \"id:1,phase:2,deny,chain\"\nSecRule &ARGS:a \"@eq 0\""), PASS, PASS),
+            case("chain starter read again in the phase of the rule", format!("{P} \"id:1,phase:3,deny,chain\"\nSecRule ARGS_POST:none|RESPONSE_HEADERS:x-path \"@contains attack\""), DENY, DENY),
             // A rule that sets a value still reads late what is filled after its phase, but sets nothing then.
             case("phase 1 deny on body data, with a value", rule("ARGS", "@streq attack2", 1).replace("deny", "deny,setvar:tx.f=1"), PASS, DENY),
             case("phase 1 deny on body data, with a ctl", rule("ARGS", "@streq attack2", 1).replace("deny", "deny,ctl:ruleRemoveById=9"), PASS, DENY),
@@ -1765,7 +1799,13 @@ mod tests {
             ("chain link read with the headers", chain("REQUEST_METHOD \"@streq POST\"", "ENV:x|ARGS_POST \"@streq yes\""), "/", "", 0, PASS, PASS),
             ("chain starter count read with the headers",
                 "SecRule &ARGS \"@eq 1\" \"id:1,phase:2,deny,chain\"\n\
-                 SecRule REQUEST_METHOD \"@streq POST\" \"t:none\"".to_owned(), "/?a=1", "b=2", 0, PASS, DENY),
+                 SecRule REQUEST_METHOD \"@streq POST\" \"t:none\"".to_owned(), "/?a=1", "b=2", 0, PASS, PASS),
+            ("chain link count read with the headers",
+                "SecRule REQUEST_METHOD \"@streq POST\" \"id:1,phase:2,deny,chain\"\n\
+                 SecRule REQUEST_HEADERS:x-n|&ARGS_POST \"@eq 0\" \"t:none\"".to_owned(), "/", "b=2", 0, PASS, PASS),
+            ("chain link reads what the body writes, with the headers",
+                "SecRule REQUEST_METHOD \"@streq POST\" \"id:1,phase:2,deny,chain\"\n\
+                 SecRule REQUEST_HEADERS:x-n|ARGS_COMBINED_SIZE \"@lt 1\" \"t:none\"".to_owned(), "/", "b=2", 0, PASS, PASS),
             ("combined size with a body", rule("ARGS_COMBINED_SIZE", "@gt 256", 2), "/", &format!("a={}", "x".repeat(300)), 0, DENY, DENY),
             ("env set in phase 2", format!(
                 "SecAction \"id:4,phase:2,pass,setenv:x=yes\"\n{}", rule("ENV:x", "@streq yes", 2)), "/", "", 0, DENY, DENY),

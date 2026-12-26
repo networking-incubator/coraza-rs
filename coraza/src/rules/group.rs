@@ -832,7 +832,8 @@ mod tests {
         group.finalize_multiphase(true);
 
         let root = group.rules().first().expect("parent rule exists");
-        assert_eq!(root.chain_min_phase, RulePhase::ResponseHeaders);
+        // The last link fills in phase 3, after the phase of the rule, which is where the chain runs.
+        assert_eq!(root.chain_min_phase, RulePhase::RequestBody);
         assert!(!root.has_phase_unknown_variable);
         assert!(root.chain[0].has_phase_unknown_variable);
         assert_eq!(root.inferred_phases, (1 << 1) | (1 << 2));

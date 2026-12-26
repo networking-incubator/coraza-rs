@@ -30,7 +30,8 @@ use crate::{
     rules::{
         CmdLineReading, RuleOperator, TransformationValue, VariableSpec,
         multiphase::{
-            CollectiveMatches, is_multiphase_double_evaluation, multiphase_skip_variable, starts_with_headers,
+            CollectiveMatches, is_multiphase_double_evaluation, multiphase_skip_variable, read_in_part,
+            starts_with_headers,
         },
         plain_names_missed,
     },
@@ -217,10 +218,14 @@ impl Rule {
         let mut chain_min_phase = wait;
         for link in &mut self.chain {
             link.finalize_multiphase(RulePhase::Unknown);
+            // A link is not scheduled: this holds the phase of its rule.
+            link.chain_min_phase = self.metadata.phase;
             if let Some(minimum) = link
                 .variables
                 .iter()
                 .filter_map(|spec| match spec.variable() {
+                    // A count of the arguments is whole only with the body.
+                    _ if spec.counts_args() => Some(RulePhase::RequestBody),
                     variable if starts_with_headers(variable) => Some(RulePhase::RequestHeaders),
                     variable => variable.min_phase(),
                 })
@@ -229,7 +234,10 @@ impl Rule {
                 chain_min_phase = chain_min_phase.max(minimum);
             }
         }
-        if self.metadata.has_chain && self.chain_runs_once() {
+        // A chain does not run after its own phase, so a link that fills later is read there, as it is written.
+        let late = chain_min_phase > self.metadata.phase;
+        let once = self.metadata.has_chain && self.chain_runs_once();
+        if late || once {
             chain_min_phase = self.metadata.phase;
         }
         self.chain_min_phase = chain_min_phase;
@@ -531,6 +539,9 @@ impl Rule {
 
         let mut matched_values = Vec::new();
         for variable in &self.variables {
+            if tx.multiphase_evaluation() && !top_level && read_in_part(variable, phase, self.chain_min_phase) {
+                continue;
+            }
             if tx.multiphase_evaluation() && top_level && multiphase_skip_variable(self, variable, phase) {
                 // What the rule was passed over for in an earlier phase, it reads in its own.
                 let read_in = variable.multiphase_phase().map(|ready| ready.max(self.chain_min_phase));
