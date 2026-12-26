@@ -312,7 +312,7 @@ impl Rule {
                     "block" => "block",
                     _ => "custom",
                 });
-            tx.record_match(rule, matched_values, disruptive_action);
+            tx.record_match(rule, phase, matched_values, disruptive_action);
             // The record did not fit: the rule is not recorded, so it does not score or deny either, and the phase
             // stops with the memory 503 instead of a denial that `matched_rules()` cannot show.
             if tx.rule_memory_stopped() {

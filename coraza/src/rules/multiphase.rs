@@ -457,8 +457,9 @@ mod tests {
         let mut tx = waf.new_transaction_with_id("multiphase-chain-parts");
         let mut rule = RuleMetadata::new();
         rule.id = 1;
-        tx.record_match(rule.clone(), recorded, None);
-        tx.record_match(rule, vec![parent_a.clone(), child_a.clone(), deep.clone()], None);
+        tx.record_match(rule.clone(), RulePhase::RequestBody, recorded, None);
+        let repeat = vec![parent_a.clone(), child_a.clone(), deep.clone()];
+        tx.record_match(rule, RulePhase::RequestBody, repeat, None);
 
         assert!(repeats(&tx, &[parent_a.clone(), child_a.clone()]));
         let other = part(RuleVariable::RequestURI, "/other", 0);
@@ -641,7 +642,7 @@ mod tests {
                 matches.extend((0..parts).map(|_| part(rng, level)));
             }
             if !matches.is_empty() {
-                tx.record_match(rule, matches, None);
+                tx.record_match(rule, RulePhase::RequestBody, matches, None);
             }
         }
 

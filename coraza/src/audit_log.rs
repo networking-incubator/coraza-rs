@@ -42,7 +42,7 @@ use crate::{
     actions::RuleMetadata,
     collection::MatchData,
     config::WafConfig,
-    types::{AuditLogFormat, AuditLogPart, AuditLogParts, AuditLogType},
+    types::{AuditLogFormat, AuditLogPart, AuditLogParts, AuditLogType, RuleEngineStatus, RulePhase},
     utils::{
         strings::{go_quote, push_go_quoted},
         time::LocalTime,
@@ -81,6 +81,92 @@ pub struct AuditLog {
     /// What the rules with `auditlog` that matched have to say: one per value they
     /// matched with part `K`, or one per rule with only part `H`
     pub messages: Vec<AuditMessage>,
+    /// The rule engine mode when the decision was made, or the current one when there is none.
+    pub engine_mode: RuleEngineStatus,
+    /// What the engine decided before the logging phase. A block wins over a "would block".
+    pub outcome: AuditOutcome,
+    /// The stop behind `outcome`, unless that is [`AuditOutcome::Passed`]. It is given even when
+    /// the deciding rule has `nolog` or `noauditlog`.
+    pub decision: Option<AuditDecision>,
+    /// One record per match of a rule with `auditlog`, in match order, whatever `parts` says.
+    /// A stop of the engine itself is not a match of a rule; see `decision`.
+    pub matches: Vec<AuditMatch>,
+}
+
+/// One match of a rule, with its chain, in an [`AuditLog`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditMatch {
+    /// The rule's id
+    pub id: i32,
+    /// The rule's severity, if set
+    pub severity: Option<crate::types::RuleSeverity>,
+    /// The rule's tags
+    pub tags: Vec<String>,
+    /// The phase in which the rule ran, which with multiphase evaluation can be earlier than the
+    /// one written in the rule
+    pub phase: RulePhase,
+    /// The rule's file
+    pub file: String,
+    /// The rule's line
+    pub line: usize,
+    /// One per matched value, also when its texts are empty
+    pub values: Vec<AuditMatchValue>,
+}
+
+/// What a rule says about one value it matched. The value itself is not kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditMatchValue {
+    /// The rule's `msg`, as expanded for this value
+    pub message: String,
+    /// The rule's `logdata`, as expanded for this value
+    pub log_data: String,
+}
+
+/// What the engine decided about a transaction. The logging phase never changes it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AuditOutcome {
+    /// Nothing stopped the transaction.
+    #[default]
+    Passed,
+    /// The engine was `DetectionOnly` and would have stopped the transaction.
+    WouldBlock,
+    /// The engine stopped the request or the response.
+    Blocked,
+}
+
+impl AuditOutcome {
+    /// Returns the string representation of the outcome.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            AuditOutcome::Passed => "passed",
+            AuditOutcome::WouldBlock => "would_block",
+            AuditOutcome::Blocked => "blocked",
+        }
+    }
+}
+
+impl fmt::Display for AuditOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// The stop an [`AuditLog`] reports, as a rule or the engine made it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditDecision {
+    /// The ID of the rule, or 0 when the engine stopped the transaction without one.
+    pub rule_id: i32,
+    /// The disruptive action, such as `deny`, `drop` or `redirect`.
+    pub action: String,
+    /// The HTTP status of the stop.
+    pub status: u16,
+    /// The phase in which the rule ran, which with multiphase evaluation can be earlier than the
+    /// one written in the rule. For a stop by the engine or the host, the last phase that started;
+    /// `None` only when the host called [`crate::transaction::Transaction::interrupt`] before any
+    /// phase.
+    pub phase: Option<RulePhase>,
+    /// The name of the engine's own stop, such as `RequestBodyLimit`; `None` for a rule action.
+    pub reason: Option<&'static str>,
 }
 
 /// Formats an audit entry for an embedder-provided audit sink.
@@ -313,6 +399,9 @@ pub struct MatchedRule {
     pub rule: RuleMetadata,
     /// Values matched by the rule and its chain.
     pub matches: Vec<MatchData>,
+    /// The phase in which the rule ran, which with multiphase evaluation can be earlier than
+    /// the one written in the rule.
+    pub phase: RulePhase,
     /// The selected disruptive action, if any.
     pub disruptive_action: Option<&'static str>,
     /// Whether the disruptive action took effect.
@@ -884,6 +973,11 @@ impl AuditLog {
                 interruption_rule_id,
             },
             messages,
+            engine_mode: self.engine_mode,
+            outcome: self.outcome,
+            // No format reads these. The one that does must copy them within `budget`.
+            decision: None,
+            matches: Vec::new(),
         }
     }
 
@@ -3736,6 +3830,7 @@ pub(crate) mod tests {
                 },
                 ..AuditMessage::default()
             }],
+            ..AuditLog::default()
         };
 
         for format in [
@@ -3799,6 +3894,7 @@ pub(crate) mod tests {
                 },
                 ..AuditMessage::default()
             }],
+            ..AuditLog::default()
         };
         for format in [AuditLogFormat::Json, AuditLogFormat::JsonLegacy, AuditLogFormat::Ocsf] {
             for limit in [0_usize, 10, 18, 40, 300, 1000, 4000, 16 * 1024] {
@@ -3992,6 +4088,7 @@ pub(crate) mod tests {
                 ..AuditTransaction::default()
             },
             messages,
+            ..AuditLog::default()
         };
         for format in [AuditLogFormat::Json, AuditLogFormat::JsonLegacy, AuditLogFormat::Ocsf] {
             let whole = entry.format(format);
@@ -4058,6 +4155,7 @@ pub(crate) mod tests {
                 },
                 ..AuditMessage::default()
             }],
+            ..AuditLog::default()
         };
         for format in [AuditLogFormat::Json, AuditLogFormat::JsonLegacy, AuditLogFormat::Ocsf] {
             let whole = entry.format(format);
@@ -4104,6 +4202,7 @@ pub(crate) mod tests {
                 },
                 ..AuditMessage::default()
             }],
+            ..AuditLog::default()
         };
         for format in [AuditLogFormat::Json, AuditLogFormat::JsonLegacy, AuditLogFormat::Ocsf] {
             let (formatted, truncated) = entry.format_bounded(format, 4096);
@@ -4171,6 +4270,7 @@ pub(crate) mod tests {
                     ..AuditMessage::default()
                 },
             ],
+            ..AuditLog::default()
         };
         let whole = entry.format(AuditLogFormat::Ocsf);
         assert!(whole.len() < 2048, "{}", whole.len());
@@ -4195,6 +4295,7 @@ pub(crate) mod tests {
                 ..AuditTransaction::default()
             },
             messages: (1..=3000).map(|id| message_of(id, 0)).collect(),
+            ..AuditLog::default()
         };
         let whole = entry.format(AuditLogFormat::JsonLegacy);
         assert!(whole.len() < 16 * 1024, "{}", whole.len());
@@ -4216,6 +4317,7 @@ pub(crate) mod tests {
                 ..AuditTransaction::default()
             },
             messages: vec![message_of(1, 3000), message_of(2, 3000)],
+            ..AuditLog::default()
         };
         let (formatted, truncated) = entry.format_bounded(AuditLogFormat::Json, 16 * 1024);
         assert!(truncated);
@@ -4251,6 +4353,7 @@ pub(crate) mod tests {
                 ..AuditTransaction::default()
             },
             messages,
+            ..AuditLog::default()
         };
         for format in [AuditLogFormat::Json, AuditLogFormat::JsonLegacy, AuditLogFormat::Ocsf] {
             let (formatted, truncated) = entry.format_bounded(format, 4096);
@@ -4293,6 +4396,7 @@ pub(crate) mod tests {
                 ..AuditTransaction::default()
             },
             messages: vec![deny],
+            ..AuditLog::default()
         };
         for format in [AuditLogFormat::Json, AuditLogFormat::JsonLegacy, AuditLogFormat::Ocsf] {
             // JSONLegacy does not write tags, so its record fits whole.
@@ -4341,6 +4445,7 @@ pub(crate) mod tests {
                 ..AuditTransaction::default()
             },
             messages: (1..=300).map(|id| message_of(id, 100)).collect(),
+            ..AuditLog::default()
         };
         let (formatted, truncated) = entry.format_bounded(AuditLogFormat::Json, 4096);
         assert!(truncated);
@@ -4364,6 +4469,7 @@ pub(crate) mod tests {
                 ..AuditTransaction::default()
             },
             messages,
+            ..AuditLog::default()
         };
         let plan = super::AuditShrinkPlan {
             request_bytes: 16 * 1024,
@@ -4484,6 +4590,7 @@ pub(crate) mod tests {
         super::MatchedRule {
             rule,
             matches,
+            phase: RulePhase::RequestHeaders,
             disruptive_action: None,
             disruptive: false,
             client_ip: "192.0.2.1".to_owned(),
