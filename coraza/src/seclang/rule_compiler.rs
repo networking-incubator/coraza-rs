@@ -105,6 +105,7 @@ pub(crate) fn compile_sec_rule_in(
     }
 
     rule = rule.with_operator(rule_operator);
+    operator.as_ref().clone_into(&mut rule.operator_text);
 
     let mut rule = add_actions(rule, &parsed_actions, defaults, action_context)?;
     // Any other transformation can give the value the form of the argument.

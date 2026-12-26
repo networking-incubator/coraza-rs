@@ -212,12 +212,25 @@ impl CompiledAction {
                 return;
             },
             ActionImplementation::BodyProcessor(factory) => {
-                tx.apply_ctl_with_body_processor(&self.argument, factory);
+                if !tx.after_own_phase() {
+                    tx.apply_ctl_with_body_processor(&self.argument, factory);
+                }
                 return;
             },
         }
 
+        // After its own phase, where a rule reads what was filled later, it must not act on the rules of that phase.
+        let late = tx.after_own_phase();
         match self.name.as_str() {
+            "allow" | "skip" | "skipafter" if late => {},
+            "ctl"
+                if late
+                    && (self.argument.starts_with("rule")
+                        || self
+                            .argument
+                            .split('=')
+                            .next()
+                            .is_some_and(|command| command.contains("Body"))) => {},
             "deny" | "drop" => {
                 let status = if rule.status == 0 { 403 } else { rule.status };
                 tx.interrupt(rule.id, self.name.as_str(), status, "");

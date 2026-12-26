@@ -69,6 +69,18 @@ impl CustomAction for ObserveMetadata {
     }
 }
 
+struct RunResponseHeaders;
+
+impl CustomAction for RunResponseHeaders {
+    fn action_type(&self) -> ActionType {
+        ActionType::Nondisruptive
+    }
+
+    fn evaluate(&self, _rule: &RuleMetadata, tx: &mut Transaction) {
+        tx.process_response_headers(200, "HTTP/1.1");
+    }
+}
+
 struct SkipOne;
 
 impl CustomAction for SkipOne {
@@ -219,6 +231,38 @@ fn the_last_disruptive_action_wins_across_builtin_and_custom_actions() {
         let interruption = tx.interruption().unwrap();
         assert_eq!(interruption.action, expected_action);
         assert_eq!(interruption.status, 451);
+    }
+}
+
+#[test]
+fn no_rule_runs_early_past_a_host_action_under_multiphase() {
+    for multiphase in [false, true] {
+        let mut parser = Parser::new();
+        parser.config_mut().multiphase_evaluation = multiphase;
+        parser
+            .register_action("seth", set_value_factory(ActionType::Nondisruptive, "1"))
+            .unwrap();
+        // The allow needs the chain to read `TX:h` before the host action of the first rule has written it.
+        parser
+            .from_string(
+                "SecRule REQUEST_METHOD \"@streq GET\" \"id:1,phase:2,pass,seth:h\"\n\
+                 SecRule REQUEST_METHOD \"@streq GET\" \"id:2,phase:2,pass,chain\"\n\
+                 SecRule &TX:h \"@eq 0\" \"setvar:tx.ok=+1\"\n\
+                 SecRule TX:ok \"@eq 1\" \"id:3,phase:2,allow\"\n\
+                 SecRule REQUEST_METHOD \"@streq GET\" \"id:4,phase:2,deny\"",
+            )
+            .unwrap();
+
+        let mut tx = parser.compile().unwrap().new_transaction();
+        tx.process_uri("/", "GET", "HTTP/1.1");
+        tx.process_request_headers();
+        tx.process_request_body(b"");
+
+        assert_eq!(
+            tx.interruption().map(|found| found.rule_id),
+            Some(4),
+            "multiphase={multiphase}"
+        );
     }
 }
 
@@ -519,4 +563,24 @@ fn logging_pass_reports_its_name_without_disruption() {
     assert!(tx.process_request_headers().is_none());
     assert_eq!(tx.matched_rules().len(), 1);
     assert!(tx.matched_rules().iter().all(|m| !m.disruptive));
+}
+
+#[test]
+fn a_phase_run_inside_a_rule_leaves_the_rule_in_its_own_phase_under_multiphase() {
+    let mut parser = Parser::new();
+    parser.config_mut().multiphase_evaluation = true;
+    let factory: CustomActionFactory = Arc::new(|_| Ok(Box::new(RunResponseHeaders)));
+    parser.register_action("runresponse", factory).unwrap();
+    parser
+        .from_string(
+            "SecRule RESPONSE_STATUS \"@rx .\" \"id:5,phase:1,pass\"\n\
+             SecRule REQUEST_METHOD \"@streq POST\" \"id:1,phase:2,pass,runresponse,setvar:tx.done=1\"",
+        )
+        .unwrap();
+    let waf = parser.into_waf().unwrap();
+    let mut tx = waf.new_transaction();
+    tx.process_uri("/", "POST", "HTTP/1.1");
+    tx.process_request_headers();
+    tx.process_request_body(b"");
+    assert_eq!(tx.get_variable(RuleVariable::TX, Some("done")).as_deref(), Some("1"));
 }

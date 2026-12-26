@@ -27,7 +27,8 @@ use std::{
 
 use crate::{
     actions::RuleMetadata,
-    rules::{Rule, VariableSpec},
+    rules::{Rule, VariableSpec, multiphase::waits},
+    types::RulePhase,
 };
 
 /// Callback invoked synchronously after a rule is inserted.
@@ -108,8 +109,21 @@ impl RuleGroup {
     /// Finalize phase metadata once all chain links and target updates are present.
     pub(crate) fn finalize_multiphase(&mut self, multiphase_evaluation: bool) {
         if multiphase_evaluation {
+            let waits = waits(&self.rules);
+            for (rule, wait) in self.rules.iter_mut().zip(waits) {
+                let phase_1 = rule.metadata().phase == RulePhase::RequestHeaders;
+                if wait == rule.metadata().phase || phase_1 {
+                    // A phase 1 rule without a chain runs again with the body, and reads only that part then.
+                    rule.join_args_variables(phase_1 && !rule.metadata().has_chain);
+                }
+                rule.finalize_multiphase(wait);
+            }
+        } else {
             for rule in &mut self.rules {
-                rule.finalize_multiphase();
+                rule.operator_text = String::new();
+                rule.chain
+                    .iter_mut()
+                    .for_each(|link| link.operator_text = String::new());
             }
         }
     }

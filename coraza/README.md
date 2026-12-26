@@ -139,10 +139,71 @@ per-transaction switch. The default is `false`, preserving the ordinary
 phase-matched evaluation behavior. A compiled rule set cannot be paired with a
 WAF config that changes this setting.
 
+Only a rule that can do no more than interrupt, log and add a number that is not
+negative to a `TX` name (`capture` and `severity` also act early, which no rule
+can see: captures are cleared before each rule, and a reader of
+`HIGHEST_SEVERITY` keeps its place) runs before its own phase. It can then see
+only part of its targets, so it can block a request that passes with multiphase
+off, or add more than once. Any other rule waits for its phase: one
+with `allow`, `skip`, `skipAfter`, `setenv`, a host action, a `ctl` that
+removes rules or targets, sets the rule engine or is about a request or response
+body, or any other `setvar` (a text, a subtraction, a value from the request, a
+name with a macro, the sum of a `TX` name that can hold a text). So does a rule
+with a target that reads its own `MATCHED_VARS`, `MATCHED_VARS_NAMES` or
+captures (`TX:0` to `TX:9`).
+
+A rule that could run early still waits for its own phase when a rule that
+runs before it as written would then run after it, and that rule:
+
+- has an `allow`, a `ctl:ruleEngine`, or a `skip` or `skipAfter` on request
+  data that is ready before its phase;
+- has a `ctl` that removes rules or targets by the id, a tag or the message of
+  the rule, or by a range of ids;
+- writes a `TX` name that the rule reads, or sets one that it adds to;
+- reads a `TX` name that the rule adds to, other than as the whole operand of a
+  sum (`setvar:tx.a=+%{tx.b}`).
+
+Rules share more than `TX`: no rule runs early past one with `@restpath`, a
+custom operator, `setenv` or a host action, nor past or before one that reads
+`HIGHEST_SEVERITY`, or `MATCHED_VAR` or `MATCHED_VAR_NAME` in its first link, so
+with such a rule in phase 2 the rules after it block in their own phase instead
+of early.
+
+A phase 5 rule that reads `MATCHED_VAR` or `MATCHED_VAR_NAME` may see another
+match than without multiphase evaluation; phase 5 cannot stop a request.
+
+A rule also waits for the variables that `%{...}` reads in its operator argument
+and actions, at most until its own phase, where it reads what is filled later as
+empty, as without multiphase evaluation. `@validateSchema` waits in the same way
+for the body documents it reads. A rule that waits for its phase, and every
+phase 1 rule, reads `ARGS` whole, in the order of the collection: the values of
+one name together. With the body, a phase 1 rule without a chain reads only what
+the body added to it, as `ARGS_POST`. A rule with an `ARGS` or `ARGS_NAMES`
+target that uses its own matches (`MATCHED_VAR`, `MATCHED_VARS` or their names)
+or captures, in a later link or in an action other than `msg` and `logdata`,
+waits too, so that the names and the last match are those it has without
+multiphase evaluation. A later link that tests all of `MATCHED_VARS`, without a
+key, count or exclusion, is not such a use: it asks whether any matched value
+passes, so what passes on a part of the values passes on all of them. What is
+filled after its own phase it reads again in that later phase, but there it only
+interrupts and logs: it writes no variable and changes no rule and no body; a
+host action still runs there in full. Later rules do not see its `MATCHED_VAR`
+or severity in `HIGHEST_SEVERITY`, which the audit entry still has. What a
+`skipAfter`, an `allow` or an interruption passes over in an earlier phase, a
+rule reads in its own, and `skip` counts the rules of its own phase.
+
+A `ctl` for the logs holds no rule back, and neither does a `skip` or
+`skipAfter` that reads no request data, so a rule after it can still interrupt
+early.
+
 A chain runs only in its own phase when a link before the last has a `setvar`,
-`setenv` or custom non-disruptive action, when it has a `SecAction` link, or when
-its rule has no id, so that nothing runs twice. Write such a chain in phase 1 or
-2 when it must stop a request before the backend.
+`setenv` or custom non-disruptive action, when it has a `SecAction` link, or
+when its rule has no id, so that nothing runs twice. Write such a chain in phase
+1 or 2 when it must stop a request before the backend. A known limit: a chain
+that uses its own last match or a count, and whose head mixes early data other
+than `ARGS` with data that fills later (`REQUEST_HEADERS:a|REQBODY_PROCESSOR`),
+can run early on the early part and block a request that passes without
+multiphase evaluation.
 
 ## Debug logging
 

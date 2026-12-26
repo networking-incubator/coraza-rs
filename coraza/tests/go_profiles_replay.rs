@@ -124,6 +124,12 @@ const KNOWN_MULTIPHASE_MISMATCHES: &[(&str, &str, &str)] = &[
         "933120 / stage 0",
         "rule 11 expected not to match, actual matched [11, 933120]",
     ),
+    // A `ctl:ruleEngine` runs in its own phase, so the phase 1 rule 60 written after it has run by then.
+    (
+        "multiphase_ruleengine_off.yaml",
+        "Off from a later-phase rule ends the inferred phase / stage 0",
+        "rule 60 expected not to match, actual matched [60, 50]",
+    ),
 ];
 
 #[test]

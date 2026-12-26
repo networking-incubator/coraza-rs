@@ -2137,3 +2137,17 @@ fn a_multiphase_duplicate_gives_back_the_copy_it_was_checked_by() {
         "each duplicate costs {per_duplicate} bytes, and its value is {SIZE}"
     );
 }
+
+/// A late run of multiphase evaluation writes its match beside the earlier one, into one buffer that is charged once.
+#[test]
+fn late_matches_are_charged_once_under_multiphase() {
+    let rules: String = (100..130)
+        .map(|id| format!("SecRule ARGS_POST:p \"@rx v\" \"id:{id},phase:1,pass\"\n"))
+        .collect();
+    let mut parser = Parser::new();
+    parser.config_mut().multiphase_evaluation = true;
+    let waf = waf_in(parser, &rules);
+    let mut tx = request(&waf, "application/x-www-form-urlencoded", Some(5_000_000));
+    let body = format!("p={}", "v".repeat(100_000));
+    assert!(tx.process_request_body(body.as_bytes()).is_none());
+}

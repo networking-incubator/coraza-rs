@@ -204,19 +204,39 @@ adding them requires a shared-corpus fixture first.
   its own phase; it still reads those in each later phase it runs in. A rule of
   a later phase on `ARGS_PATH`, `ARGS_COMBINED_SIZE`, `ENV`, `GEO` or `TIME*`
   no longer acts with the headers.
+- Under multiphase a phase 1 rule reads `ARGS` whole in its phase; one without a
+  chain reads only the body part again with the body. A rule on `ARGS` or
+  `ARGS_NAMES` that uses its own matches or captures, other than by a later link
+  that tests all of `MATCHED_VARS`, waits for its phase and reads `ARGS` whole
+  too. Go Coraza 3.9.0 reads it in parts (`internal/corazawaf/rule.go`), so
+  names (`ARGS_GET:x`) and the last match can differ. A phase 5 rule that reads
+  `MATCHED_VAR` may see another match than with multiphase off.
 - Multiphase chains differ from Go Coraza v3.9.0 where a link before the last
   has a `setvar`, `setenv` or custom non-disruptive action: the chain runs only
   in its rule's phase, so that these run once and in rule order. Go runs it in
   earlier phases too and skips the actions of values it matched before. Here it
   denies later, and an exclusion, `allow` or `skip` of its own phase that comes
   before it applies. A chain with a `SecAction` link, or whose rule has no id,
-  also runs only in its own phase, as in Go. A `ctl` alone does not hold a
-  chain back, so it can run again in a later phase and undo what a later link's
-  `ctl` set; in a chain held for another action it runs late too. Go's
+  also runs only in its own phase, as in Go. A `ctl` for the logs alone does not
+  hold a chain back, so it can run again in a later phase and undo what a later
+  link's `ctl` set; in a chain held for another action it runs late too. Go's
   multiphase profiles
   `chains_multiphase_2`, `chains_multiphase_crs_931130` and
   `chains_multiphase_crs_933120` expect the earlier run;
   `tests/go_profiles_replay.rs` lists their mismatches.
+- Multiphase order differs from Go Coraza v3.9.0, which keeps only `allow`,
+  `skip` and `skipAfter` in their phase and waits for the variables of macros,
+  not for `TX` in actions. Here every rule that can do more than interrupt, log
+  and add to a number waits for its own phase, and so does a rule that would
+  pass a rule it depends on (see the README): such a rule denies later than in
+  Go. That includes every `ctl` about a body, which Go runs as early as its
+  rule: here it does not act on the body of its own phase, as with multiphase
+  off. Where Go reads a rule with `allow`, `skip` or `skipAfter` only in its own
+  phase, here it still reads what is filled later, but only to interrupt and
+  log. Like Go, a rule passed over in an earlier phase reads in its own phase
+  what it missed. A `skip` on `TX` alone holds no rule back, so a sum it would
+  have skipped can be added early and reach an `allow`: a request then passes
+  that is denied with multiphase off.
 - `!@rx` compiles without the multi-line flag, so `^` and `$` anchor the whole
   value and one matching line does not satisfy a negated allow-list. Go prepends
   `(?sm)` to every text pattern unless built with `coraza.rule.no_regex_multiline`

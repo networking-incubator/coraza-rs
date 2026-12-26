@@ -88,6 +88,11 @@ impl RuleOperator {
         self.operator.fails_closed_on_not_inspected()
     }
 
+    /// The macros of what the operator reads that its rule does not name.
+    pub(crate) fn unnamed_reads(&self) -> &'static str {
+        self.operator.unnamed_reads()
+    }
+
     /// Whether this operator can mutate the transaction's selected argument maps.
     pub(crate) fn may_write_path_arguments(&self) -> bool {
         self.operator.may_write_path_arguments()
