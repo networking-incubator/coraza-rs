@@ -5937,7 +5937,7 @@ v\r\n\
         let mut tx = waf.new_transaction_with_id("response-controls");
         tx.process_request_headers();
         tx.process_request_body(b"");
-        tx.add_response_header("Content-Type", "text/plain");
+        tx.add_response_header("Content-Type", "image/png");
         tx.process_response_headers(200, "HTTP/1.1");
 
         assert!(tx.response_body_access());

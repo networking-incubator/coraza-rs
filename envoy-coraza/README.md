@@ -259,6 +259,8 @@ access off: <N>`). Every
 other line is the engine copy's, and a test checks that. The file also enables
 request and response body access with upstream's limits and `RelevantOnly`
 audit logging. Override any of those with directives after the `Include`.
+`SecResponseBodyMimeType` after it adds to the file's types; write
+`SecResponseBodyMimeTypesClear` first to replace them.
 
 The `Include` must name the file exactly: no wildcard pattern selects it, not
 even a bare `Include *`, so a wildcard cannot silently replace a policy's own
@@ -429,6 +431,8 @@ pass, because gRPC carries its status in them.
 
 The filter holds the headers of every response whose body it inspects until
 the body's verdict, so nothing of a response it refuses has reached the client.
+With `SecResponseBodyAccess On` it inspects the types that `SecResponseBodyMimeType`
+names, `text/plain` and `text/html` without one.
 It refuses a response with a local reply at the moment it decides, at the
 response headers, in a body chunk, at the end of the body or at its trailers:
 

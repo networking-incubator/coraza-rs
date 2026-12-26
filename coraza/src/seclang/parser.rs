@@ -207,6 +207,9 @@ struct DirectiveOptions<'a> {
     /// [`Parser::skip_failed_directives`]
     skip_failed: &'a mut bool,
 
+    /// Whether a `SecResponseBodyMimeType` was already read
+    response_mime_types_set: &'a mut bool,
+
     /// Load-time warnings collected from the directives parsed so far; see
     /// [`Parser::warnings`]
     warnings: &'a mut Vec<String>,
@@ -255,9 +258,9 @@ struct ParserState {
 /// assert_eq!(parser.rule_count(), 1);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
-// The three state flags are independent one-shot signals (skip a failed directive,
-// drop the rest of a broken chain, stop on an exhausted budget); folding them into an
-// enum would not make any call site simpler.
+// The four state flags are independent one-shot signals (skip a failed directive,
+// replace the default response types, drop the rest of a broken chain, stop on an
+// exhausted budget); folding them into an enum would not make any call site simpler.
 #[expect(clippy::struct_excessive_bools, reason = "independent one-shot parser state flags")]
 pub struct Parser {
     /// Current parser state
@@ -300,6 +303,9 @@ pub struct Parser {
 
     /// Whether a failing directive is recorded in `skipped` instead of returned
     skip_failed: bool,
+
+    /// Whether a `SecResponseBodyMimeType` was read: the first replaces the list, later ones add
+    response_mime_types_set: bool,
 
     /// Whether later rule directives belong to a chain whose earlier member failed
     dropping_chain: bool,
@@ -349,6 +355,7 @@ impl Parser {
             custom_actions: BTreeMap::new(),
             custom_body_processors: BTreeMap::new(),
             skip_failed: false,
+            response_mime_types_set: false,
             budget_exhausted: false,
             dropping_chain: false,
             skipped: Vec::new(),
@@ -860,6 +867,7 @@ impl Parser {
                 rule_observer: self.rule_observer.as_deref(),
                 rule_data: self.rule_data.as_ref(),
                 skip_failed: &mut self.skip_failed,
+                response_mime_types_set: &mut self.response_mime_types_set,
                 warnings: &mut self.warnings,
             }),
         };
@@ -1673,9 +1681,23 @@ fn directive_sec_response_body_json_depth_limit(options: &mut DirectiveOptions<'
 
 /// `SecResponseBodyMimeType` TYPE...
 ///
-/// Sets the response content types whose body is inspected, replacing earlier ones.
+/// Adds response content types whose body is inspected; the first directive replaces the
+/// default ones. Each type may be quoted on its own.
 fn directive_sec_response_body_mime_type(options: &mut DirectiveOptions<'_>) -> Result<(), String> {
-    options.waf_config.response_body_mime_types = options.opts.split_whitespace().map(str::to_owned).collect();
+    let types: Vec<String> = options
+        .opts
+        .split_whitespace()
+        .map(|mime| mime.trim_matches(['"', '\'']))
+        .filter(|mime| !mime.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if types.is_empty() {
+        return Err("expected a content type".to_owned());
+    }
+    if !std::mem::replace(options.response_mime_types_set, true) {
+        options.waf_config.response_body_mime_types.clear();
+    }
+    options.waf_config.response_body_mime_types.extend(types);
     Ok(())
 }
 
@@ -1740,7 +1762,7 @@ fn directive_sec_remote_rules(_options: &mut DirectiveOptions<'_>) -> Result<(),
 
 /// `SecResponseBodyMimeTypesClear`
 ///
-/// Clears the response content types set by `SecResponseBodyMimeType`.
+/// Empties the response content types, the default ones included.
 fn directive_sec_response_body_mime_types_clear(options: &mut DirectiveOptions<'_>) -> Result<(), String> {
     options.waf_config.response_body_mime_types.clear();
     Ok(())
@@ -2516,12 +2538,80 @@ UnknownDirective
             ("SecWebAppId", "requires an argument"),
             ("SecComponentSignature", "requires an argument"),
             ("SecUploadKeepFiles Always", "expected On, Off, or RelevantOnly"),
+            ("SecResponseBodyMimeType \" \"", "expected a content type"),
+            ("SecResponseBodyMimeType \"", "expected a content type"),
+            ("SecResponseBodyMimeType ''", "expected a content type"),
         ] {
             let error = Parser::new().from_string(directive).err();
             assert!(
                 error.as_ref().is_some_and(|error| error.message.contains(reason)),
                 "{directive}: expected an error containing {reason:?}, got {error:?}"
             );
+        }
+    }
+
+    #[test]
+    fn response_types_default_then_replace_then_add() {
+        let default = ["text/plain", "text/html"].as_slice();
+        let data: Arc<dyn RuleData> = Arc::new(Memory::new([
+            ("a.conf".to_owned(), b"SecResponseBodyMimeType a/a\n".to_vec()),
+            (
+                "ab.conf".to_owned(),
+                b"Include a.conf\nSecResponseBodyMimeType b/b\n".to_vec(),
+            ),
+        ]));
+        // Each row is parsed as one string and then as one string per directive.
+        for (directives, expected) in [
+            ("SecResponseBodyAccess On", default),
+            ("SecResponseBodyMimeType a/a", &["a/a"]),
+            (
+                "SecResponseBodyMimeType a/a b/b\nSecResponseBodyMimeType c/c",
+                &["a/a", "b/b", "c/c"],
+            ),
+            ("SecResponseBodyMimeTypesClear", &[]),
+            ("SecResponseBodyMimeTypesClear\nSecResponseBodyMimeType a/a", &["a/a"]),
+            (
+                "SecResponseBodyMimeType a/a\nSecResponseBodyMimeTypesClear\nSecResponseBodyMimeType b/b",
+                &["b/b"],
+            ),
+            (
+                "SecResponseBodyMimeTypesClear\nSecResponseBodyMimeType a/a\nSecResponseBodyMimeType b/b",
+                &["a/a", "b/b"],
+            ),
+            (
+                "SecResponseBodyMimeType a/a\nSecResponseBodyMimeType b/b\nSecResponseBodyMimeTypesClear",
+                &[],
+            ),
+            ("Include a.conf\nSecResponseBodyMimeType c/c", &["a/a", "c/c"]),
+            ("SecResponseBodyMimeType c/c\nInclude ab.conf", &["c/c", "a/a", "b/b"]),
+            ("SecResponseBodyMimeType \"a/a\" \"b/b\"", &["a/a", "b/b"]),
+            ("SecResponseBodyMimeType \"a/a\" 'b/b'", &["a/a", "b/b"]),
+            ("SecResponseBodyMimeType ' a/a b/b '", &["a/a", "b/b"]),
+            ("SecResponseBodyMimeType a/a \"\"", &["a/a"]),
+            ("SecResponseBodyMimeType \"a/a", &["a/a"]),
+        ] {
+            let mut whole = Parser::new().with_rule_data(Arc::clone(&data));
+            whole.from_string(directives).unwrap();
+            assert_eq!(whole.config().response_body_mime_types, expected, "{directives}");
+
+            let mut split = Parser::new().with_rule_data(Arc::clone(&data));
+            for directive in directives.lines() {
+                split.from_string(directive).unwrap();
+            }
+            assert_eq!(split.config().response_body_mime_types, expected, "split: {directives}");
+        }
+    }
+
+    #[test]
+    fn response_types_set_by_the_host_are_kept_without_a_directive() {
+        for host in [vec![], vec!["a/a".to_owned()]] {
+            let mut parser = Parser::new();
+            parser.config_mut().response_body_mime_types.clone_from(&host);
+            parser.from_string("SecResponseBodyAccess On").unwrap();
+            assert_eq!(parser.config().response_body_mime_types, host);
+
+            parser.from_string("SecResponseBodyMimeType b/b").unwrap();
+            assert_eq!(parser.config().response_body_mime_types, ["b/b"], "{host:?}");
         }
     }
 

@@ -160,6 +160,10 @@ adding them requires a shared-corpus fixture first.
   sentinel for "unset", where the effective memory limit follows `SecRequestBodyLimit`.
   Go instead rejects an explicit zero and distinguishes unset only through its nullable
   configuration value.
+- Empty types in `SecResponseBodyMimeType`. A directive that names no type, such as `" "`
+  or `''`, is a load error, and an empty part next to a type is ignored. Go Coraza 3.9.0
+  loads both and reads quotes alone as an empty type, so `text/html ""` also selects a
+  response without a `Content-Type`.
 - `SecRequestBodyNoFilesLimit` is accepted, validated and documented as not enforced,
   matching Go Coraza v3.8.1 (`internal/corazawaf/waf.go:120`, corazawaf/coraza#896).
   No admission decision depends on it on either side.
