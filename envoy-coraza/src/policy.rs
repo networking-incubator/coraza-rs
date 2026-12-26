@@ -1517,6 +1517,13 @@ mod tests {
     fn embedded_crs_compiles_and_blocks_a_sqli_request() {
         assert!(super::embedded_crs::EMBEDDED_CRS_VERSION.starts_with('v'));
         let generation = crs_without_baseline();
+        let with_baseline = crs_policy(&["Include @recommended-conf", "Include crs/crs-setup.conf"], &[]);
+        for warnings in [generation.warnings(), with_baseline.warnings()].map(Iterator::collect::<Vec<_>>) {
+            assert!(
+                !warnings.iter().any(|warning| warning.contains("has no effect")),
+                "{warnings:?}"
+            );
+        }
         let policy = generation.policies.get("crs").unwrap();
         let mut transaction = policy.waf.new_transaction();
         transaction.process_uri("/?q=1%27%20OR%20%271%27%3D%271", "GET", "HTTP/1.1");

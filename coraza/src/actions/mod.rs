@@ -198,6 +198,21 @@ impl CompiledAction {
         matches!(self.implementation, ActionImplementation::Builtin) && self.name == name
     }
 
+    /// For a built-in `ctl` about a body, the first phase that runs after that body, where it has no effect.
+    pub(crate) fn body_ctl_too_late(&self) -> Option<RulePhase> {
+        let host = matches!(self.implementation, ActionImplementation::Custom(_));
+        let (command, _) = self.argument.split_once('=').filter(|_| self.name == "ctl" && !host)?;
+        match command {
+            "requestBodyAccess" | "requestBodyLimit" | "requestBodyProcessor" | "forceRequestBodyVariable" => {
+                Some(RulePhase::RequestBody)
+            },
+            "responseBodyAccess" | "responseBodyLimit" | "responseBodyProcessor" | "forceResponseBodyVariable" => {
+                Some(RulePhase::ResponseBody)
+            },
+            _ => None,
+        }
+    }
+
     /// Returns when the action runs.
     pub(crate) fn action_type(&self) -> ActionType {
         self.action_type

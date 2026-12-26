@@ -185,16 +185,31 @@ waits too, so that the names and the last match are those it has without
 multiphase evaluation. A later link that tests all of `MATCHED_VARS`, without a
 key, count or exclusion, is not such a use: it asks whether any matched value
 passes, so what passes on a part of the values passes on all of them. What is
-filled after its own phase it reads again in that later phase, but there it only
-interrupts and logs: it writes no variable and changes no rule and no body; a
-host action still runs there in full. Later rules do not see its `MATCHED_VAR`
-or severity in `HIGHEST_SEVERITY`, which the audit entry still has. What a
-`skipAfter`, an `allow` or an interruption passes over in an earlier phase, a
-rule reads in its own, and `skip` counts the rules of its own phase.
+filled after its own phase it reads again in that later phase. There it
+interrupts and logs, and its `setvar`, `setenv`, `allow`, `skip` and `ctl`s
+about rules or bodies do nothing and its `@restpath` adds no path arguments;
+captures and the `ctl`s for the audit and debug logs still apply and a host
+action runs in full. Later rules do not see its `MATCHED_VAR` or severity in
+`HIGHEST_SEVERITY`, which the audit entry still has. What a `skipAfter`, an
+`allow` or an interruption passes over in an earlier phase, a rule reads in its
+own, and `skip` counts the rules of its own phase.
 
-A `ctl` for the logs holds no rule back, and neither does a `skip` or
-`skipAfter` that reads no request data, so a rule after it can still interrupt
+A phase 1 rule on body data, or a phase 2 rule on response data, reads it late
+and still blocks before an `allow`, a rule removal, a body `ctl` or its own
+`ctl:ruleEngine=Off` that waits or is inert then. Multiphase off passes such a
+request, so blocking is the safe side. The `msg` and `logdata` macros of a rule
+that runs early show what is set at that moment; no rule waits for log text.
+
+A `ctl` for the logs holds no rule back. Neither does a `skip` or `skipAfter`
+unless it reads request data that is ready before its own phase, so one on `TX`
+or on the body in phase 2 holds nothing, and a rule after it can still interrupt
 early.
+
+A `ctl` about a body has no effect once that body is past, with or without
+multiphase evaluation, and the parser warns of it: write one about the request
+body in `phase:1` (the default is phase 2), and one about the response body
+before phase 4. Score body data in phase 2: a phase 1 rule reads the body only
+after its own phase, where its `setvar` does nothing.
 
 A chain runs only in its own phase when a link before the last has a `setvar`,
 `setenv` or custom non-disruptive action, when it has a `SecAction` link, when a
