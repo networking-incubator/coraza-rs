@@ -116,6 +116,9 @@ pub(crate) struct VariableSpec {
     /// The path argument part of a split `ARGS` or `ARGS_NAMES`: it reads `ARGS_PATH` under the
     /// combined name, so exclusions of the combined variable reach it and those of `ARGS_PATH` do not.
     path_args: bool,
+    /// The combined variable the rule was written with, for the query or body part multiphase evaluation split
+    /// off it: an exclusion names that one, and one of `ARGS` leaves a target written as `ARGS_GET` alone.
+    written: Option<RuleVariable>,
 }
 
 impl VariableSpec {
@@ -128,6 +131,7 @@ impl VariableSpec {
             count: false,
             exceptions: Vec::new(),
             path_args: false,
+            written: None,
         }
     }
 
@@ -140,6 +144,7 @@ impl VariableSpec {
             count: false,
             exceptions: Vec::new(),
             path_args: false,
+            written: None,
         }
     }
 
@@ -156,6 +161,7 @@ impl VariableSpec {
             count: false,
             exceptions: Vec::new(),
             path_args: false,
+            written: None,
         }
     }
 
@@ -337,16 +343,15 @@ impl VariableSpec {
             count: self.count,
             exceptions: self.exceptions.clone(),
             path_args: self.path_args,
+            written: Some(self.variable),
         }
     }
 
     /// Split the combined argument collections into their sources while retaining their selector
     /// state. A count stays whole: one count per source would compare each with the rule's limit.
     pub(crate) fn split_args(self) -> Result<[Self; 3], Self> {
-        let [get, post] = match self.variable {
-            RuleVariable::Args => [RuleVariable::ArgsGet, RuleVariable::ArgsPost],
-            RuleVariable::ArgsNames => [RuleVariable::ArgsGetNames, RuleVariable::ArgsPostNames],
-            _ => return Err(self),
+        let &[get, post] = self.variable.multiphase_split() else {
+            return Err(self);
         };
         if self.count || self.path_args {
             return Err(self);
@@ -362,6 +367,11 @@ impl VariableSpec {
             get,
             post,
         ])
+    }
+
+    /// The variable an exclusion of this target names: the one the rule was written with.
+    pub(crate) fn written(&self) -> RuleVariable {
+        self.written.unwrap_or(self.variable)
     }
 
     /// The variable whose collection this specification reads.
