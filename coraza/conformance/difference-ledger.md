@@ -432,6 +432,13 @@ adding them requires a shared-corpus fixture first.
   markup cuts a text to a line break with a tab and a space at most on each side
   of it, or to a tab and a space at most. A line feed and then a carriage return
   become CR LF, and any other Unicode blank there a space.
+- Normalized XML attribute values. A value with a tab, CR or LF in it is
+  published as written and, after all other values, with each of these, CR LF
+  as one, as a space (XML 1.0, section 3.3.3); a reference such as `&#10;` keeps
+  its character. Go v3.8.1 publishes it only as written. v3.9.0 publishes both,
+  but none of the second ones for a document that a limit or any error stopped.
+  This engine still adds them, as far as they fit, where it keeps the values
+  before the stop (`coraza/src/body_processors/xml/decoder.rs`).
 - XML value count. Go Coraza publishes every XML attribute and text value; this
   engine stops at `SecArgumentsLimit` values, keeps those, and sets
   `ARGUMENTS_LIMIT_REACHED` and `REQBODY_ERROR`. The values committed before the

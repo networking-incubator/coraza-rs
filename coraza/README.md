@@ -722,9 +722,22 @@ Coraza.
   therefore in at most five values, however deep the document nests. An element that holds only elements is
   not joined, as its children are separate fields. Go Coraza v3.9.0 joins an
   element's own text and its parts, but not its children's.
-- XML values, the joined ones included, count against `SecArgumentsLimit`.
-  Joined text not published yet when that limit or the memory budget stops the
-  document is missing, also that of an element closed before the stop.
+- An XML attribute value with a tab, CR or LF in it is published as written,
+  with CR and CR LF as a line feed, and once more as an XML parser gives it to
+  an application, each of these a space and CR LF one (XML 1.0, section 3.3.3).
+  A reference such as `&#10;` keeps its character. The second ones come after
+  all other values, as in Go Coraza v3.9.0, so they take no room from these. The
+  first that the value limit has no room for, or the memory budget beside 64 KiB
+  that it keeps for the rules, ends them, and the document is an error as for
+  any other value; an error found before keeps its message. Rules that need more
+  than those 64 KiB can stop there, which `rule_evaluation_stopped_by_memory_budget`
+  reports: a host with a budget should refuse such a request. Both have the key
+  `//@*`, so the same rules and exclusions select them, `&XML://@*` counts two,
+  and a rule that matches both adds to an anomaly score twice, as in Go.
+- XML values, the joined and the normalized ones included, count against
+  `SecArgumentsLimit`. Joined text not published yet when that limit or the
+  memory budget stops the document is missing, also that of an element closed
+  before the stop.
   `REQUEST_XML` keeps at most as
   many attribute and text values together as the limit (1000 by default); a
   document with more stops there, keeps the values before it, and sets

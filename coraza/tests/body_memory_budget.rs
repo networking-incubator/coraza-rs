@@ -259,6 +259,31 @@ fn xml_rules_see_the_parent_attribute_when_the_child_exceeds_the_budget() {
 }
 
 #[test]
+fn a_normalized_xml_attribute_value_leaves_the_rules_room_to_record_a_match() {
+    let waf = waf("SecRuleEngine DetectionOnly\n\
+         SecRule XML://@* \"@contains ATTACK\" \"id:1,phase:2,deny,status:403\"");
+    let matched = |body: &str, budget| {
+        let mut tx = request(&waf, "text/xml", Some(budget));
+        tx.process_request_body(body.as_bytes());
+        tx.matched_rules().iter().any(|rule| rule.rule.id() == 1)
+    };
+    for len in [1, 20_000] {
+        let long = "x".repeat(len);
+        // The blank of the second is no line end, so it has the one form alone.
+        let [with_line_end, plain] = ["\n", " "].map(|blank| format!("<r a=\"{long}{blank}\" b=\"ATTACK\"/>"));
+        let budgets = (0..4096)
+            .step_by(64)
+            .flat_map(|budget| [budget, len + budget, 2 * len + budget, 65_536 + 2 * len + budget]);
+        let mut matches = 0;
+        for budget in budgets.filter(|&budget| matched(&plain, budget)) {
+            matches += 1;
+            assert!(matched(&with_line_end, budget), "{len} bytes, budget {budget}");
+        }
+        assert!(matches > 0, "{len} bytes");
+    }
+}
+
+#[test]
 fn an_xml_syntax_error_still_discards_every_value_under_a_budget() {
     let waf = waf("");
     for budget in [None, Some(1_000_000)] {

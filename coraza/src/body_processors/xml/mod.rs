@@ -169,10 +169,10 @@ pub(crate) struct Limits {
 /// Why a body is an error although the values read from it stay in the collection.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Stop {
-    /// The host's memory budget ran out; the message names its size.
+    /// The host's memory budget ran out; the message names its size, or is that of the error found before it did.
     MemoryBudget(String),
     /// The collection held as many values as the argument limit allows and the document had more; the message
-    /// names the limit.
+    /// names the limit, or is that of the error found before.
     ArgumentLimit(String),
     /// An `&` starts no reference to a predefined entity or a character, or elements nest past the depth limit, where
     /// reading ends; the message is of the first.
@@ -180,6 +180,16 @@ pub(crate) enum Stop {
     /// The body is not one complete document: its root element is missing or not closed, or has text or another
     /// element outside it, or end tags are missing in it where a void element of HTML has content.
     NotDocument,
+}
+
+impl Stop {
+    /// What the body error says.
+    pub(crate) fn into_message(self) -> String {
+        match self {
+            Self::MemoryBudget(message) | Self::ArgumentLimit(message) | Self::Syntax(message) => message,
+            Self::NotDocument => "body is not a complete XML document".to_owned(),
+        }
+    }
 }
 
 /// Parse a request body into `REQUEST_XML`, accepting a document without its end only when `truncated`, a body limit
@@ -223,13 +233,22 @@ fn read(
     sink: &mut impl Sink,
 ) -> Result<Option<Stop>, DecodeError> {
     let mut decoder = Decoder::new(xml, memory, limits, truncated);
-    let stop = match read_tokens(&mut decoder, truncated, sink) {
-        Ok(stop) => return Ok(stop),
-        Err(error @ DecodeError::MemoryBudget { .. }) => Stop::MemoryBudget(error.to_string()),
-        Err(error @ DecodeError::ArgumentLimit { .. }) => Stop::ArgumentLimit(error.to_string()),
-        Err(error) => return Err(error),
+    let stop = read_tokens(&mut decoder, truncated, sink);
+    // Also where the document stopped early, as its values stay, and that stop is the one to report. Those of a refused
+    // one the caller takes back.
+    let normalized = decoder.publish_normalized_attributes(sink);
+    let (earlier, error) = match (stop, normalized) {
+        (Ok(stop), Ok(())) => return Ok(stop),
+        (Ok(stop), Err(error)) => (stop, error),
+        (Err(error), _) => (None, error),
     };
-    Ok(Some(stop))
+    // Rules may compare the message, so a normalized value without room does not replace that of an earlier error.
+    let message = earlier.map_or_else(|| error.to_string(), Stop::into_message);
+    Ok(Some(match error {
+        DecodeError::MemoryBudget { .. } => Stop::MemoryBudget(message),
+        DecodeError::ArgumentLimit { .. } => Stop::ArgumentLimit(message),
+        _ => return Err(error),
+    }))
 }
 
 /// [`read`] until the document or what the budget or the limit admits of it ends.
@@ -255,7 +274,7 @@ fn read_tokens(decoder: &mut Decoder<'_>, truncated: bool, sink: &mut impl Sink)
                 joined.node(decoder, sink)?;
                 joined
                     .start(name.is_void(), decoder)
-                    .inspect_err(|_| sink.discard_attributes(decoder.unfinished_attributes()))?;
+                    .inspect_err(|_| decoder.discard_attributes(sink))?;
             },
             Ok(Some(Token::End(_))) => {
                 let has_end_tag = !decoder.closes_outer_element();
@@ -281,7 +300,7 @@ fn read_tokens(decoder: &mut Decoder<'_>, truncated: bool, sink: &mut impl Sink)
                 break;
             },
             Err(error) => {
-                sink.discard_attributes(decoder.unfinished_attributes());
+                decoder.discard_attributes(sink);
                 return Err(error);
             },
         }
@@ -378,7 +397,10 @@ fn parse(body: &[u8]) -> Result<Document, String> {
 #[expect(clippy::unwrap_used, reason = "XML budget tests use fixed documents")]
 mod tests {
     use super::{Document, Limits, MemoryBudget, NO_LIMITS, Stop, parse, read, value_cost};
-    use crate::{collection::Map, config::DEFAULT_ARGUMENT_LIMIT as LIMIT, types::RuleVariable};
+    use crate::{
+        body_processors::budget::RULE_RESERVE_AFTER_STOP_BYTES as RESERVE, collection::Map,
+        config::DEFAULT_ARGUMENT_LIMIT as LIMIT, types::RuleVariable,
+    };
 
     /// A document with one attribute value and two text values, `a`, `b` and `c`.
     const THREE_VALUES: &[u8] = b"<r x=\"a\"><i>b</i><i>c</i></r>";
@@ -514,6 +536,14 @@ mod tests {
             // A tag that fits is kept whole, and text after one that filled the limit is what stops.
             ("<r>x<b a=\"1\"/></r>", &["1", "x"], false),
             ("<r>x<b a=\"1\"/>y</r>", &["1", "x"], true),
+            // A value with a line end in it counts twice, the second time after all others.
+            ("<r a=\"1\n2\"/>", &["1\n2", "1 2"], false),
+            ("<r a=\"1\n2\" b=\"3\"/>", &["1\n2", "3"], true),
+            ("<r a=\"1\n2\">x</r>", &["1\n2", "x"], true),
+            ("<r a=\"1\n2\"><i b=\"3\"/></r>", &["1\n2", "3"], true),
+            // A tag that is taken back leaves room for that of one before it, and gets none itself.
+            ("<r a=\"1\n2\" b=\"3\" c=\"4\"/>", &[], true),
+            ("<r><i a=\"1\n2\"/><b a=\"3\n4\" b=\"5\"/></r>", &["1\n2", "1 2"], true),
         ] {
             let mut map = collection();
             let result = parse_into(body.as_bytes(), MemoryBudget::default(), 2, false, &mut map);
@@ -645,6 +675,119 @@ mod tests {
     }
 
     #[test]
+    fn an_attribute_value_with_a_tab_or_a_line_end_is_also_published_normalized() {
+        for (body, values) in [
+            ("<r a=\"x\ny\"/>", &["x\ny", "x y"][..]),
+            ("<r a=\"x\ry\"/>", &["x\ny", "x y"]),
+            ("<r a=\"x\r\ny\"/>", &["x\ny", "x y"]),
+            ("<r a=\"x\ty\"/>", &["x\ty", "x y"]),
+            ("<r a=\"x\n\r\r\ny\"/>", &["x\n\n\ny", "x   y"]),
+            ("<r a='\n\"'/>", &["\n\"", " \""]),
+            // The character of a reference is no blank as written, also next to one.
+            ("<r a=\"x&#9;&#10;&#13;y\"/>", &["x\t\n\ry"]),
+            ("<r a=\"a&#10;b\nc\"/>", &["a\nb\nc", "a\nb c"]),
+            ("<r a=\"a&#13;\nb&amp;\"/>", &["a\r\nb&", "a\r b&"]),
+            // They come after all values as written.
+            (
+                "<r a=\"1\n2\" b=\"3\"><i c=\"4\t5\"/></r>",
+                &["1\n2", "3", "4\t5", "1 2", "4 5"],
+            ),
+            // Blanks around a value are not in it, and a text value is not normalized.
+            ("<r a\n=\n\"x y\"\n b=z\n c\n/>", &["x y", "z", "c"]),
+            ("<r a=\"1\">x\ty</r>", &["1"]),
+        ] {
+            let document = parse(body.as_bytes()).unwrap();
+            assert_eq!(document.stop, None, "{body:?}");
+            assert_eq!(document.attribute_values, values, "{body:?}");
+        }
+        // An error that keeps the values as written keeps these too.
+        for (body, values) in [
+            (&b"<r a=\"\n&p;\"/>"[..], ["\n&p;", " &p;"]),
+            (b"<r><i a=\"x\ny\"/></r>", ["x\ny", "x y"]),
+        ] {
+            let mut document = Document::default();
+            let limits = Limits { depth: 1, ..NO_LIMITS };
+            let stop = read(body, MemoryBudget::default(), limits, false, &mut document).unwrap();
+            assert!(matches!(stop, Some(Stop::Syntax(_))), "{stop:?}");
+            assert_eq!(document.attribute_values, values);
+        }
+    }
+
+    #[test]
+    fn a_normalized_attribute_value_takes_no_room_from_a_value_as_written() {
+        let mixed =
+            "<r a=\"1\n2\" b=\"3\">x<i c=\"4\t5\" d=\"\n\"/>y<i>z</i><i e=\"\r6\" f=\"\n\"/><i g=\"\n7\" h=\"8\"/></r>";
+        // What the name takes while it is read leaves no room to note the value, and then room for both forms of it.
+        let long_name = format!("<r {}=\"\n\"/>", "n".repeat(2000));
+        let mark = |value: &str| value.replace(['\t', '\r', '\n'], "_");
+        for body in [mixed, &long_name] {
+            // The same document with nothing to normalize takes the same room for what is as written.
+            let plain = mark(body);
+            let limits = (0..24).map(|values| (values, None));
+            // Without and with room for the reserve that the normalized values leave.
+            let budgets = (0..4096).step_by(3).flat_map(|budget| [budget, RESERVE + budget]);
+            for (values, budget) in limits.chain(budgets.map(|budget| (LIMIT, Some(budget)))) {
+                for cut in (0..=body.len()).rev().step_by(body.len() / 6) {
+                    let read_cut = |body: &str| {
+                        let mut document = Document::default();
+                        let limits = Limits { values, ..NO_LIMITS };
+                        let kept = body.as_bytes().get(..cut).unwrap();
+                        document.stop = read(kept, MemoryBudget::new(budget), limits, true, &mut document).unwrap();
+                        document
+                    };
+                    let (all, written) = (read_cut(body), read_cut(&plain));
+                    let context = format!("{values} values, {budget:?} bytes, {:?}", body.get(..cut));
+                    assert_eq!(all.text, written.text, "{context}");
+                    let kept = written.attribute_values.len();
+                    let (first, normalized) = all.attribute_values.split_at_checked(kept).unwrap();
+                    let first: Vec<_> = first.iter().map(|value| mark(value)).collect();
+                    assert_eq!(first, written.attribute_values, "{context}");
+                    let mut expected = first
+                        .iter()
+                        .filter(|value| value.contains('_'))
+                        .map(|value| value.replace('_', " "));
+                    let blanks = expected.clone().count();
+                    assert!(
+                        normalized.iter().all(|value| expected.any(|other| other == *value)),
+                        "{context}"
+                    );
+                    if budget.is_none() {
+                        assert_eq!(
+                            normalized.len(),
+                            blanks.min(values - written.text.len() - kept),
+                            "{context}"
+                        );
+                    }
+                    let is_whole = written.stop.is_none() && normalized.len() == blanks;
+                    assert_eq!(all.stop.is_none(), is_whole, "{context}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_normalized_attribute_value_is_added_where_a_budget_has_room_left_for_it() {
+        let long_text = format!("<r a=\"1\n2\">{}</r>", "x".repeat(RESERVE + 5000));
+        let mut map = collection();
+        // Each document adds its own to what is there.
+        for (body, budget, values) in [
+            // It has to leave the rules their reserve.
+            ("<r a=\"x\ty\"/>", Some(RESERVE), &["x\ty"][..]),
+            ("<r a=\"x\ty\"/>", None, &["x\ty", "x y"]),
+            // The text does not fit, and what it leaves is enough.
+            (&long_text, Some(RESERVE + 4000), &["1\n2", "1 2"]),
+        ] {
+            let before = map.value_count();
+            let result = parse_into(body.as_bytes(), MemoryBudget::new(budget), LIMIT, false, &mut map);
+            let stop = budget
+                .map(|budget| Stop::MemoryBudget(format!("parsed XML exceeds the {budget} byte body memory budget")));
+            assert_eq!(result, Ok(stop));
+            let added: Vec<_> = entries(&map).into_iter().skip(before).map(|(_, value)| value).collect();
+            assert_eq!(added, values);
+        }
+    }
+
+    #[test]
     fn an_uncommitted_start_tag_leaves_no_attributes() {
         let mut admitted = false;
         for budget in 0..4096 {
@@ -764,6 +907,10 @@ mod tests {
             (b"<r a=\"x &am", &["x &am"], &[]),
             (b"<r a='x &#x4", &["x &#x4"], &[]),
             (b"<r a=\"x &amp; y &", &["x & y &"], &[]),
+            (b"<r a=\"x\ny", &["x\ny", "x y"], &[]),
+            (b"<r a=\"x\r", &["x\n", "x "], &[]),
+            (b"<r a=\"x\ty &am", &["x\ty &am", "x y &am"], &[]),
+            (b"<p><r a=\"x\ny\" b=PWNED", &["x\ny", "PWNED", "x y"], &[]),
             (b"<r a=\"x\">", &["x"], &[]),
             (b"<r a=\"x\">tex", &["x"], &["tex"]),
             (b"<a b=\"1\"><c d=\"2\"", &["1", "2"], &[]),
@@ -800,6 +947,7 @@ mod tests {
         for body in [
             &b"<r a=\"x\""[..],
             b"<r a=\"x",
+            b"<r a=\"x\ty",
             b"<r a=\"x &am",
             b"<a b=\"1\"><c d=\"2\"",
             b"<r a=x",
