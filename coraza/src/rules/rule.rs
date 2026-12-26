@@ -20,10 +20,10 @@
 
 //! Compiled SecLang rule data.
 
-use std::mem::size_of;
+use std::{borrow::Cow, mem::size_of};
 
 use crate::{
-    actions::{ActionImplementation, ActionType, CompiledAction, RuleMetadata},
+    actions::{ActionImplementation, ActionType, CompiledAction, Effect, RuleMetadata},
     collection::{MATCH_SLOT_BYTES, MatchData, MatchLocation, allocation_bytes, match_key_bytes},
     debug_log::{DebugEvent, DebugField, DebugLevel},
     operators::{OperatorOutcome, Outputs},
@@ -36,7 +36,7 @@ use crate::{
         plain_names_missed,
     },
     transaction::Transaction,
-    transformations::TransformationError,
+    transformations::{TransformationError, lowercase},
     types::{RulePhase, RuleVariable},
 };
 
@@ -197,6 +197,55 @@ impl Rule {
     pub(crate) fn join_args_variables(&mut self, keep_body: bool) {
         self.variables.retain_mut(|variable| variable.join_args(keep_body));
         self.chain.iter_mut().for_each(|link| link.join_args_variables(false));
+    }
+
+    /// Mark the `@restpath` operators of a rule whose match can let a request through, once its actions are final.
+    pub(crate) fn finalize_restpath(&mut self) {
+        use RuleVariable::{
+            Args, ArgsCombinedSize, ArgsNames, ArgsPath, MatchedVar, MatchedVarName, MatchedVars, MatchedVarsNames,
+        };
+        /// How a macro that reads what matched starts, in any case.
+        const MATCHED: &[u8] = b"%{matched_var";
+        let links = || std::iter::once(&*self).chain(&self.chain);
+        let lets_through = |action: &CompiledAction| matches!(action.effect(), Effect::Skips | Effect::Loosens);
+        let can_let_through = |link: &Rule| link.actions.iter().any(lets_through);
+        let ends = |action: &CompiledAction| ["deny", "drop", "redirect"].iter().any(|name| action.is_builtin(name));
+        // A rule that only ends the request lets nothing through. In a chain, what a link before the last sets stays
+        // when a later one fails.
+        let blocks = self.actions.iter().any(ends);
+        let denies = blocks
+            && !links()
+                .flat_map(|link| &link.actions)
+                .any(|action| action.argument.starts_with("ruleEngine=") && lets_through(action))
+            && !links().take(self.chain.len()).any(can_let_through);
+        if denies || !links().any(can_let_through) {
+            return;
+        }
+        let reads = |wanted: &[RuleVariable]| {
+            let mut read = self.chain.iter().flat_map(|link| &link.variables);
+            read.any(|variable| wanted.contains(&variable.variable()))
+        };
+        // Whether what matched shows later: as a severity, which is a score, or to a later link that reads it, as a
+        // variable or by a macro.
+        let shown = self.metadata.severity.is_some()
+            || reads(&[MatchedVar, MatchedVarName, MatchedVars, MatchedVarsNames])
+            || self.chain.iter().any(|link| {
+                let directive = link.metadata.raw.as_bytes();
+                directive
+                    .windows(MATCHED.len())
+                    .any(|text| text.eq_ignore_ascii_case(MATCHED))
+            });
+        // What scores, sets or adds inspection must not lose a match of ours.
+        let only_skips = !shown
+            && links()
+                .flat_map(|link| &link.actions)
+                .all(|action| matches!(action.effect(), Effect::Logs | Effect::Skips));
+        // `ARGS` and `ARGS_NAMES`, which are split later, hold the path arguments too.
+        let reads_path_arguments = reads(&[Args, ArgsNames, ArgsPath, ArgsCombinedSize]);
+        let links = self.chain.iter_mut().filter_map(|link| link.operator.as_mut());
+        for operator in self.operator.iter_mut().chain(links) {
+            operator.set_deciding(only_skips, reads_path_arguments);
+        }
     }
 
     /// Calculate per-rule inferred phases and return whether this rule has an
@@ -505,6 +554,11 @@ impl Rule {
             .map(|value| value.expand_capped(tx, MAX_MATCH_TEXT_BYTES));
         let severity = self.metadata.severity.map_or("unknown", |value| value.as_str());
         tx.set_rule_variables(id, message, &self.metadata.rev, log_data, severity);
+
+        if self.restpath_refuses(tx, id, phase, top_level) && tx.refuse_restpath(id) {
+            *inspection_refused = true;
+            return Vec::new();
+        }
 
         let Some(operator) = &self.operator else {
             if !self.variables.is_empty() || self.metadata.sec_mark.is_some() {
@@ -836,6 +890,78 @@ impl Rule {
     /// The result of a value that did not match and left nothing to keep.
     fn plain_miss(&self) -> Verdict {
         (Outputs::new(self.metadata.capture), OperatorOutcome::NotMatched, None)
+    }
+
+    /// Whether this link of a rule that can let a request through reads the request two ways: Go's answer for a value
+    /// differs from the one the rule gives, the path as sent and the decoded one disagree, a transformation changes
+    /// what Go reads in a path with an escape, or a later link reads path arguments that Go and we capture differently.
+    fn restpath_refuses(&self, tx: &Transaction, id: i32, phase: RulePhase, top_level: bool) -> bool {
+        let Some((operator, as_go, reads_path_arguments)) =
+            self.operator.as_ref().and_then(RuleOperator::deciding_rest_path)
+        else {
+            return false;
+        };
+        let escaped = operator.has_escape(tx);
+        // Without an escape the two differ only in how far a `!@restpath` reads, or by a `%2F` of the template: a rule
+        // that answers as Go takes Go's answer there.
+        if !escaped && (as_go || !(operator.negated() || operator.template_escapes())) {
+            return false;
+        }
+        let chain = &self.metadata.transformations;
+        let lowercases = chain.iter_names().any(|name| name.eq_ignore_ascii_case("lowercase"));
+        for variable in &self.variables {
+            if tx.multiphase_evaluation() && top_level && multiphase_skip_variable(self, variable, phase) {
+                continue;
+            }
+            let values = tx.find_match_refs_for_rule(variable, id);
+            if tx.rule_memory_stopped() {
+                return false;
+            }
+            for value in values {
+                let raw = value.value();
+                // Every value the operator reads: each step under `multiMatch`, else the last one, and the other
+                // readings of `t:cmdLine`.
+                let (primary, backtick, _) = chain.apply_primary_cow(raw);
+                let others: Vec<Cow<'_, [u8]>> = if self.metadata.multi_match {
+                    let (slots, _) = chain.apply_multimatch_slots(raw);
+                    slots
+                        .into_iter()
+                        .flat_map(|slot| {
+                            let alternates = slot.alternates.into_iter().flatten().map(Cow::Owned);
+                            std::iter::once(Cow::Owned(slot.primary.into_owned())).chain(alternates)
+                        })
+                        .collect()
+                } else {
+                    CmdLineReading::ALL
+                        .into_iter()
+                        .filter(|_| backtick)
+                        .filter_map(|reading| chain.apply_cmd_line_fallback(raw, &primary, reading).0)
+                        .map(Cow::Owned)
+                        .collect()
+                };
+                // What a transformed value is compared with: the path as sent, lowercased if the rule does that.
+                let untransformed = if lowercases {
+                    Cow::Owned(lowercase(raw).0)
+                } else {
+                    Cow::Borrowed(raw)
+                };
+                let last = (!self.metadata.multi_match).then_some(&*primary);
+                for candidate in others.iter().map(|other| &**other).chain(last) {
+                    let before = if candidate == raw { raw } else { &*untransformed };
+                    let variable = value.variable();
+                    let (mut theirs, mut ours) = (Outputs::default(), Outputs::default());
+                    let go = operator.evaluate_variable(tx, (variable, candidate), &mut theirs, true);
+                    let main = operator.evaluate_variable(tx, (variable, candidate), &mut ours, false);
+                    if !as_go && main != go
+                        || escaped && operator.disagrees(tx, variable, (candidate, before), go)
+                        || reads_path_arguments && !theirs.same_path_arguments(&ours)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
 
     /// Evaluate the operator on one value of a rule without `multiMatch`, and make the match if there is one. `None` is

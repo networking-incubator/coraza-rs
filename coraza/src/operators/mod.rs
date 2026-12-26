@@ -266,6 +266,12 @@ impl Outputs {
         self.captures.drain(..)
     }
 
+    /// Whether both publish the same path arguments, of which a name keeps each distinct value once.
+    pub(crate) fn same_path_arguments(&self, other: &Self) -> bool {
+        let within = |a: &Self, b: &Self| a.path_arguments.iter().all(|pair| b.path_arguments.contains(pair));
+        within(self, other) && within(other, self)
+    }
+
     /// Take the path arguments in the order they were produced.
     pub(crate) fn take_path_arguments(&mut self) -> std::vec::Drain<'_, (String, Vec<u8>)> {
         self.path_arguments.drain(..)

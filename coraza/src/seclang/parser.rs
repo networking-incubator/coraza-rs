@@ -511,7 +511,7 @@ impl Parser {
     ///
     /// Returns an error when the parsed configuration is invalid for WAF construction.
     pub fn compile(mut self) -> Result<Waf, ConfigError> {
-        self.rules.finalize_multiphase(self.waf_config.multiphase_evaluation);
+        self.rules.finalize(self.waf_config.multiphase_evaluation);
         Waf::with_rules(
             self.waf_config,
             self.rules,

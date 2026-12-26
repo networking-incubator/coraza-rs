@@ -182,6 +182,16 @@ adding them requires a shared-corpus fixture first.
   literal keys, so they select nothing. This is a pre-existing selector-parser
   deviation (`coraza/src/seclang/variable_parser.rs::parse_key`) with no engine
   case ID or fixture hash yet.
+- `@restpath` on `REQUEST_URI` and `REQUEST_FILENAME` matches the path as sent
+  or decoded, and `!@restpath` needs the template to reach the end; Go Coraza
+  3.9.0 reads the path as sent and leaves the end open. A rule that can let a
+  request through refuses the request (403,
+  `coraza-rs/engine/RestPathAmbiguous`) where the readings disagree, such as a
+  path that goes on after a `!@restpath` template; a `!@restpath` that only
+  allows, skips, removes rules or their targets, or turns the engine off,
+  without `severity`, reads as Go does there, unless its template holds an
+  encoded `/`, `?` or `%` or its chain reads `MATCHED_VAR` (see the README;
+  `coraza/src/operators/restpath.rs`).
 - Under multiphase an exclusion, by negation, `SecRuleUpdateTarget*` or
   `ctl:ruleRemoveTarget*`, is compared with the variable the rule was written
   with, so what a rule matches equals multiphase off: `!ARGS_NAMES:x` keeps the

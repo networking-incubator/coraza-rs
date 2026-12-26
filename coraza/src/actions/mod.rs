@@ -190,6 +190,21 @@ impl PartialEq for CompiledAction {
     }
 }
 
+/// What an action does to a verdict, which a `@restpath` rule that reads a request two ways has to mind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Effect {
+    /// It passes on, or only logs.
+    Logs,
+    /// It lets nothing through by itself: it adds to a score, to inspection or to enforcement, or picks how a body is
+    /// read.
+    Tightens,
+    /// It skips rules: `allow`, `skip`, `skipAfter`, removing rules and turning the engine off.
+    Skips,
+    /// It may let a request through otherwise: it sets what a later rule may read as a flag, or takes something out of
+    /// inspection. A host action may do either.
+    Loosens,
+}
+
 impl Eq for CompiledAction {}
 
 impl CompiledAction {
@@ -216,6 +231,57 @@ impl CompiledAction {
     /// Returns when the action runs.
     pub(crate) fn action_type(&self) -> ActionType {
         self.action_type
+    }
+
+    /// The class of the action; see [`Effect`].
+    pub(crate) fn effect(&self) -> Effect {
+        if matches!(self.implementation, ActionImplementation::Custom(_)) {
+            return Effect::Loosens;
+        }
+        match self.name.as_str() {
+            "pass" => Effect::Logs,
+            "allow" | "skip" | "skipafter" => Effect::Skips,
+            "setenv" => Effect::Loosens,
+            "ctl" => {
+                let (name, value) = self.argument.split_once('=').unwrap_or_default();
+                match name {
+                    "auditEngine" | "auditLogParts" | "debugLogLevel" => Effect::Logs,
+                    "requestBodyProcessor" | "responseBodyProcessor" => Effect::Tightens,
+                    "ruleEngine"
+                    | "requestBodyAccess"
+                    | "responseBodyAccess"
+                    | "forceRequestBodyVariable"
+                    | "forceResponseBodyVariable"
+                        if value.eq_ignore_ascii_case("on") =>
+                    {
+                        Effect::Tightens
+                    },
+                    "ruleEngine" if value.eq_ignore_ascii_case("off") => Effect::Skips,
+                    _ if name.starts_with("ruleRemove") => Effect::Skips,
+                    _ => Effect::Loosens,
+                }
+            },
+            // Adding to a score, as CRS does with a number or a macro of its own.
+            "setvar" => {
+                let added = self
+                    .argument
+                    .split_once('=')
+                    .and_then(|(_, value)| value.strip_prefix('+'));
+                let adds = added.is_some_and(|added| {
+                    added.parse::<u64>().is_ok()
+                        || added
+                            .strip_prefix("%{")
+                            .and_then(|name| name.strip_suffix('}'))
+                            .is_some_and(|name| !name.contains('}'))
+                });
+                if adds && !self.argument.starts_with('!') {
+                    Effect::Tightens
+                } else {
+                    Effect::Loosens
+                }
+            },
+            _ => Effect::Tightens,
+        }
     }
 
     /// Apply the runtime effect of a compiled action.
