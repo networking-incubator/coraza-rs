@@ -249,12 +249,12 @@ impl Transaction {
                         self.arguments_limit_reached.set("1");
                         (Some(message), false)
                     },
-                    Ok(Some(xml::Stop::NotDocument)) => (Some("body is not a complete XML document".to_owned()), false),
                     // Go stores the processor's own error unchanged, which for XML is
                     // `encoding/xml`'s `XML syntax error on line N: ...`
                     // (`internal/corazawaf/transaction.go:1780-1786`, v3.8.1). Its text quotes the document, so it
                     // says nothing about the budget.
-                    Err(message) | Ok(Some(xml::Stop::Syntax(message))) => (Some(message), false),
+                    Err(message) => (Some(message), false),
+                    Ok(Some(stop)) => (Some(stop.into_message()), false),
                 };
                 if let Some(message) = error {
                     self.report_body_error(true, "XML", message, budget_stopped);
@@ -4879,6 +4879,58 @@ mod xml_limit_tests {
                     Some("XML: parsed XML exceeds the 1000 value argument limit")
                 );
             }
+        }
+    }
+
+    #[test]
+    fn a_normalized_xml_value_without_room_is_signalled_under_the_message_of_an_earlier_error() {
+        const REFERENCE: &str = "XML syntax error on line 2: invalid character entity &unknown;";
+        const INCOMPLETE: &str = "body is not a complete XML document";
+        for (body, limit, budget, message) in [
+            ("<r a=\"x\ny\" b=\"&unknown;\"/>", 2, None, REFERENCE),
+            ("<r a=\"x\ny\" b=\"&unknown;\"/>", 1000, Some(4096), REFERENCE),
+            ("<r a=\"x\ny\">", 1, None, INCOMPLETE),
+            ("<r a=\"x\ny\">", 1000, Some(4096), INCOMPLETE),
+            // With no earlier error it has its own.
+            (
+                "<r a=\"x\ny\"/>",
+                1,
+                None,
+                "parsed XML exceeds the 1 value argument limit",
+            ),
+            (
+                "<r a=\"x\ny\"/>",
+                1000,
+                Some(4096),
+                "parsed XML exceeds the 4096 byte body memory budget",
+            ),
+        ] {
+            let mut parser = crate::seclang::Parser::new();
+            parser
+                .from_string(&format!(
+                    "SecRequestBodyAccess On\nSecArgumentsLimit {limit}\n\
+                     SecAction \"id:1,phase:1,pass,nolog,ctl:requestBodyProcessor=XML\""
+                ))
+                .unwrap();
+            let mut tx = parser.into_waf().unwrap().new_transaction();
+            tx.set_body_memory_budget(budget);
+            tx.process_request_headers();
+            tx.process_request_body(body.as_bytes());
+            assert_eq!(
+                tx.get_variable(RuleVariable::ReqbodyProcessorErrorMsg, None).as_deref(),
+                Some(message)
+            );
+            let context = format!("{body} {limit} {budget:?}");
+            assert_eq!(
+                raised(&tx, RuleVariable::ArgumentsLimitReached),
+                budget.is_none(),
+                "{context}"
+            );
+            assert_eq!(
+                tx.request_body_stopped_by_memory_budget(),
+                budget.is_some(),
+                "{context}"
+            );
         }
     }
 

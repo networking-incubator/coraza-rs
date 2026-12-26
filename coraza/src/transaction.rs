@@ -56,7 +56,7 @@ use crate::{
     },
     body_processors::{
         BodyProcessor as CustomBodyProcessor, BodyProcessorFactory,
-        budget::{self, MemoryBudget, RuleBudget},
+        budget::{self, MemoryBudget, RULE_RESERVE_AFTER_STOP_BYTES, RuleBudget},
     },
     collection::{MATCH_SLOT_BYTES, Map, MatchData, Single, allocation_bytes, map_capacity_bytes, match_key_bytes},
     config::{UploadKeepFiles, WafConfig},
@@ -437,10 +437,6 @@ struct TransactionPoolState {
     /// Estimated dynamic capacity retained by those states.
     retained_bytes: usize,
 }
-
-/// What a parse that the memory budget stopped leaves the rules of its phase at least, to record the match of the rule
-/// that denies on the body error.
-const RULE_RESERVE_AFTER_STOP_BYTES: usize = 64 * 1024;
 
 /// Maximum number of finished states retained by one WAF.
 // shortcut: raise the 16-state cap only after profiling worker concurrency.

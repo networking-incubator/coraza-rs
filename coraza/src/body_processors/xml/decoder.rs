@@ -18,7 +18,7 @@ use super::{
     tables::{FIRST, HTML_VOID, SECOND},
 };
 use crate::{
-    body_processors::budget::{self, MemoryBudget},
+    body_processors::budget::{self, MemoryBudget, RULE_RESERVE_AFTER_STOP_BYTES, push_growth},
     collection::{ALLOCATION_OVERHEAD_BYTES, Growth, allocation_bytes},
 };
 
@@ -159,6 +159,13 @@ pub(super) struct Decoder<'a> {
     past_prolog: bool,
     /// The first error that keeps the values read: an `&` that starts no reference, or nesting past the depth limit
     kept_error: Option<DecodeError>,
+    /// Where the attribute values with a tab or a line end in them start, for
+    /// [`Decoder::publish_normalized_attributes`]
+    with_blanks: Vec<usize>,
+    /// The error for a budget with no room to keep where one of them starts
+    lost_blanks: Option<DecodeError>,
+    /// Where the token read last begins
+    token_start: usize,
     /// Bytes of the names of the elements open now
     open_name_bytes: usize,
     /// The most `open_name_bytes` has reached, which is what has been charged for names
@@ -199,6 +206,9 @@ impl<'a> Decoder<'a> {
             tag_attributes: None,
             past_prolog: false,
             kept_error: None,
+            with_blanks: Vec::new(),
+            lost_blanks: None,
+            token_start: 0,
             open_name_bytes: 0,
             name_bytes_charged: 0,
         }
@@ -209,18 +219,30 @@ impl<'a> Decoder<'a> {
         self.memory.refund(bytes);
     }
 
-    /// Reserves `bytes` of the host's memory budget, which is a no-op without one.
+    /// Reserves `bytes` of the host's memory budget, which is a no-op without one. The list of the values to normalize
+    /// gives way where they fit without it, so that it never costs a value as written.
     ///
     /// # Errors
     ///
     /// [`DecodeError::MemoryBudget`] when the budget cannot cover it. The budget is not reduced then.
     pub(super) fn reserve(&mut self, bytes: usize) -> Result<(), DecodeError> {
         if self.memory.charge(bytes) {
-            Ok(())
-        } else {
-            Err(DecodeError::MemoryBudget {
-                budget: self.memory.limit(),
-            })
+            return Ok(());
+        }
+        let list = allocation_bytes(self.with_blanks.capacity().saturating_mul(size_of::<usize>()));
+        if !self.memory.charge(bytes.saturating_sub(list)) {
+            return Err(self.over_budget());
+        }
+        self.memory.refund(list.saturating_sub(bytes));
+        self.with_blanks = Vec::new();
+        self.lost_blanks = Some(self.over_budget());
+        Ok(())
+    }
+
+    /// The error for what the memory budget has no room for.
+    fn over_budget(&self) -> DecodeError {
+        DecodeError::MemoryBudget {
+            budget: self.memory.limit(),
         }
     }
 
@@ -401,6 +423,7 @@ impl<'a> Decoder<'a> {
     fn raw_token(&mut self, sink: &mut dyn super::Sink) -> Result<Option<Token>, DecodeError> {
         // A start tag that a token follows was opened, and keeps its attributes.
         self.tag_attributes = None;
+        self.token_start = self.offset;
         if let Some(name) = self.pending_end.take() {
             // The name is a token now, which holds it until the token ends and gives its scratch back.
             self.scratch = self.scratch.saturating_add(std::mem::take(&mut self.pending_charged));
@@ -411,7 +434,7 @@ impl<'a> Decoder<'a> {
         };
         if b != b'<' {
             self.ungetc();
-            return Ok(Some(Token::CharData(self.text(TextEnd::Markup)?)));
+            return Ok(Some(Token::CharData(self.text(TextEnd::Markup, false)?)));
         }
         let token = match self.mustgetc()? {
             b'/' => {
@@ -440,7 +463,7 @@ impl<'a> Decoder<'a> {
                             return Err(self.syntax_error("invalid <![ sequence"));
                         }
                     }
-                    Token::CharData(self.text(TextEnd::Cdata)?)
+                    Token::CharData(self.text(TextEnd::Cdata, false)?)
                 },
                 first => {
                     self.directive(first)?;
@@ -687,8 +710,8 @@ impl<'a> Decoder<'a> {
     ///
     /// A single start tag can hold as many attributes as the body has bytes, so each value is admitted under the
     /// argument limit and charged as it is read, and handed to the sink at once, instead of waiting in a list beside
-    /// the collection it joins. A tag the budget or the limit ends in leaves them with the caller, who is told how many
-    /// by [`Decoder::unfinished_attributes`] and drops them, as a token that was never returned never had them. One the
+    /// the collection it joins. A tag the budget or the limit ends in leaves them with the caller, who drops them by
+    /// [`Decoder::discard_attributes`], as a token that was never returned never had them. One the
     /// input ends in, as a body limit cut it, keeps them.
     fn start_tag(&mut self, sink: &mut dyn super::Sink) -> Result<Token, DecodeError> {
         self.tag_attributes = Some(0);
@@ -717,20 +740,74 @@ impl<'a> Decoder<'a> {
             self.space();
             let value = if self.mustgetc()? == b'=' {
                 self.space();
-                self.attribute_value()?
+                let start = self.offset;
+                let value = self.attribute_value(false)?;
+                self.note_blanks(start);
+                value
             } else {
                 self.ungetc();
                 attribute.local
             };
             self.release_scratch_to(mark);
-            self.admit(sink.value_count())?;
-            let cost = self.cost(value.len(), value.capacity(), |len| sink.attribute_cost(len));
-            self.reserve(cost.grown)?;
+            self.publish_attribute(value, sink)?;
             self.tag_attributes = Some(self.unfinished_attributes().saturating_add(1));
-            sink.attribute(value);
-            self.release(cost.freed);
         }
         Ok(Token::Start { name })
+    }
+
+    /// Hands an attribute value to the sink, admitted and charged first.
+    fn publish_attribute(&mut self, value: String, sink: &mut dyn super::Sink) -> Result<(), DecodeError> {
+        self.admit(sink.value_count())?;
+        let cost = self.cost(value.len(), value.capacity(), |len| sink.attribute_cost(len));
+        self.reserve(cost.grown)?;
+        sink.attribute(value);
+        self.release(cost.freed);
+        Ok(())
+    }
+
+    /// Notes the attribute value just read, from `start`, if it has a tab or a line end in it.
+    fn note_blanks(&mut self, start: usize) {
+        let written = self.input.get(start..self.offset).unwrap_or_default();
+        if memchr::memchr3(b'\t', b'\r', b'\n', written).is_none() {
+            return;
+        }
+        let starts = &mut self.with_blanks;
+        let growth = push_growth(starts.len(), starts.capacity(), size_of::<usize>());
+        if self.memory.charge(growth.grown) {
+            starts.push(start);
+            self.memory.refund(growth.freed);
+        } else {
+            self.lost_blanks = Some(self.over_budget());
+        }
+    }
+
+    /// Takes back the attribute values that the start tag the budget or the limit ended in, or the one read last, had
+    /// handed over.
+    pub(super) fn discard_attributes(&mut self, sink: &mut dyn super::Sink) {
+        sink.discard_attributes(self.unfinished_attributes());
+        while self.with_blanks.pop_if(|start| *start > self.token_start).is_some() {}
+    }
+
+    /// Hands over the attribute values with a tab or a line end in them once more, as an XML parser gives them to an
+    /// application, see [`Decoder::text`], until one does not fit. It comes after the document, so that they take no
+    /// room from a value as written.
+    ///
+    /// # Errors
+    ///
+    /// The argument limit, or the memory budget, also where it had no room to keep where one of them starts.
+    pub(super) fn publish_normalized_attributes(&mut self, sink: &mut dyn super::Sink) -> Result<(), DecodeError> {
+        if !self.with_blanks.is_empty() {
+            // The rules need room to record a match on a value as written. Nothing is read after this, so it stays
+            // reserved.
+            self.reserve(RULE_RESERVE_AFTER_STOP_BYTES)?;
+        }
+        for start in std::mem::take(&mut self.with_blanks) {
+            self.offset = start;
+            let value = self.attribute_value(true)?;
+            self.release_scratch_to(0);
+            self.publish_attribute(value, sink)?;
+        }
+        self.lost_blanks.take().map_or(Ok(()), Err)
     }
 
     /// Whether the end tag that closed the element whose end was read last is that of an outer one, which it closes
@@ -746,16 +823,16 @@ impl<'a> Decoder<'a> {
 
     /// How many attribute values the start tag that the input, the budget or the limit ended in, or the one read last,
     /// had handed over.
-    pub(super) fn unfinished_attributes(&self) -> usize {
+    fn unfinished_attributes(&self) -> usize {
         self.tag_attributes.unwrap_or_default()
     }
 
     /// Reads an attribute's value, after its `=` (Go's `attrval`). An unquoted value that a body limit cut the input
-    /// in ends there, like a quoted one, and keeps what it had read.
-    fn attribute_value(&mut self) -> Result<String, DecodeError> {
+    /// in ends there, like a quoted one, and keeps what it had read. `blanks_as_spaces` is that of [`Decoder::text`].
+    fn attribute_value(&mut self, blanks_as_spaces: bool) -> Result<String, DecodeError> {
         let b = self.mustgetc()?;
         if b == b'"' || b == b'\'' {
-            return self.text(TextEnd::Quote(b));
+            return self.text(TextEnd::Quote(b), blanks_as_spaces);
         }
         self.ungetc();
         let mut value = String::new();
@@ -780,10 +857,12 @@ impl<'a> Decoder<'a> {
 
     /// Reads text up to `end`, past it for a quote or `]]>`. Outside CDATA sections, the
     /// entities XML predefines and numeric character references are replaced, and any other
-    /// `&` is kept as written, see [`Decoder::kept_error`]; `\r\n` and `\r` read as `\n`.
+    /// `&` is kept as written, see [`Decoder::kept_error`]; `\r\n` and `\r` read as `\n`. With `blanks_as_spaces`
+    /// these, `\n` and `\t` read as a space, as XML 1.0 section 3.3.3 normalizes an attribute value, but not the
+    /// character a reference such as `&#10;` stands for.
     /// Text that reaches the end of the input ends there, but for a CDATA section's, and so does the text of a
     /// reference that a body limit cut the input in.
-    fn text(&mut self, end: TextEnd) -> Result<String, DecodeError> {
+    fn text(&mut self, end: TextEnd, blanks_as_spaces: bool) -> Result<String, DecodeError> {
         let (mut b0, mut b1) = (0, 0);
         let mut text = Vec::new();
         // The text cannot outgrow the input it is read from, so under a budget the buffer is sized once, and charged,
@@ -818,10 +897,11 @@ impl<'a> Decoder<'a> {
                 (b0, b1) = (0, 0);
                 continue;
             }
-            if b == b'\r' {
-                text.push(b'\n');
-            } else if b1 != b'\r' || b != b'\n' {
-                text.push(b);
+            match b {
+                b'\n' if b1 == b'\r' => {},
+                b'\t' | b'\r' | b'\n' if blanks_as_spaces => text.push(b' '),
+                b'\r' => text.push(b'\n'),
+                _ => text.push(b),
             }
             (b0, b1) = (b1, b);
         }

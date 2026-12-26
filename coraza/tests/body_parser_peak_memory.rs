@@ -664,6 +664,20 @@ fn admitted_cases() -> Vec<Case> {
             XML_LIMIT,
             repeated(b"<r>", b"&amp;", 250_000, b"</r>"),
         ),
+        // Each value is stored as written and with its line ends as spaces.
+        case(
+            "xml, attribute values of lines",
+            "xml",
+            XML_LIMIT,
+            format!("<r a=\"{0}\" b=\"{0}\"/>", "x\r\n".repeat(MIB / 32)).into_bytes(),
+        ),
+        // Where these values start is held while the document is read.
+        case(
+            "xml, many attribute values with a line end",
+            "xml",
+            XML_LIMIT,
+            repeated(b"<r>", b"<a b=\"\n\"/>", 60_000, b"</r>"),
+        ),
         // 513 values take the list of `/*` past 512 slots, which grows to 1,024 beside the old one.
         case(
             "xml, one past a full list",

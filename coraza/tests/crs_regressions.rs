@@ -496,6 +496,21 @@ fn crs_942100_sees_a_comment_terminator_followed_by_a_line_break() {
     }
 }
 
+/// An XML parser gives an application each line end of an attribute value as a space, but that of a reference as
+/// written, which ends a comment in `MySQL`. The value as written passed every CRS rule at PL1, and so does one with
+/// each of them as a space.
+#[test]
+fn crs_942100_sees_an_xml_attribute_value_as_an_application_reads_it() {
+    let order_by = |line_end: &str| ["1", "order", "by", "10--", "-"].join(line_end);
+    let after_comment = "1#&#10;order\nby\n10--\n-".to_owned();
+    for value in [order_by("\n"), order_by("\r"), order_by("\r\n"), after_comment] {
+        let body = format!("<r a=\"{value}\"/>");
+        for paranoia in 1..=3 {
+            assert_blocked_by(paranoia, 942_100, "/", Some("application/xml"), body.as_bytes());
+        }
+    }
+}
+
 /// A token keeps 31 bytes of a comment, and the terminator rules took that for its end, so padding the comment to 32
 /// bytes passed every CRS rule at PL1. So did a control byte after the `--`, which opens a comment in `MySQL`.
 #[test]

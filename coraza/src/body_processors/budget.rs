@@ -36,6 +36,10 @@ use crate::{
     utils::strings::PhpName,
 };
 
+/// What a parse that the memory budget stopped leaves the rules of its phase at least, to record the match of the rule
+/// that denies on the body error, and what the normalized XML attribute values leave free.
+pub(crate) const RULE_RESERVE_AFTER_STOP_BYTES: usize = 64 * 1024;
+
 /// What a body processor may still retain, or no limit at all.
 ///
 /// The default is unlimited, which is the engine's behaviour without a connector budget: charging is then one
