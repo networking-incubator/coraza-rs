@@ -443,6 +443,9 @@ impl Transaction {
 
     /// Set one stored single-value variable.
     pub(super) fn set_single(&mut self, variable: RuleVariable, value: impl AsRef<[u8]>) {
+        if matches!(variable, RuleVariable::RequestURIRaw | RuleVariable::RequestMethod) {
+            self.computed.sent_target.take();
+        }
         if let Some(VariableCollection::Single(single)) = self.collection_mut(variable) {
             single.set(value);
         }
