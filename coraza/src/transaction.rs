@@ -5701,10 +5701,10 @@ v\r\n\
     #[test]
     fn response_content_type_keeps_the_bytes_before_the_first_semicolon() {
         // Go 3.9.0's AddResponseHeader trims the value, does `name, _, _ := strings.Cut(value, ";")` and sets
-        // `name` unchanged, so a blank before the `;` and non-UTF-8 bytes survive.
+        // `name` unchanged, so the case, a blank before the `;` and non-UTF-8 bytes survive.
         let mut tx = Transaction::new("response-content-type-bytes");
-        tx.add_response_header("Content-Type", b" text/plain ; charset=utf-8");
-        assert_eq!(tx.response_content_type.get_bytes(), b"text/plain ");
+        tx.add_response_header("Content-Type", b" Text/Plain ; charset=utf-8");
+        assert_eq!(tx.response_content_type.get_bytes(), b"Text/Plain ");
 
         let mut tx = Transaction::new("response-content-type-semicolon");
         tx.add_response_header("Content-Type", b"text/plain;charset=utf-8;boundary=x");
@@ -6923,25 +6923,34 @@ v\r\n\
     }
 
     #[test]
-    fn response_body_mime_types_match_exactly() {
-        let config = WafConfig {
-            response_body_access: true,
-            response_body_mime_types: vec!["text/plain".to_owned()],
-            ..WafConfig::default()
-        };
-        let mut tx = Transaction::with_config("mime-exact", Arc::new(config));
-        tx.add_response_header("Content-Type", b"text/plain");
-        assert!(tx.is_response_body_processable());
-
-        // Blanks at the ends of the header are not part of its value.
-        tx.add_response_header("Content-Type", b" text/plain\t");
-        assert!(tx.is_response_body_processable());
-
-        // Go 3.8.1 matches exactly too; 3.9.0 ignores case and outer whitespace.
-        tx.add_response_header("Content-Type", b"TEXT/PLAIN");
-        assert!(!tx.is_response_body_processable());
-        tx.add_response_header("Content-Type", b"text/plain ;charset=utf-8");
-        assert!(!tx.is_response_body_processable());
+    fn response_body_mime_types_ignore_case_and_outer_whitespace() {
+        // Configured type, header value, whether the body is inspected.
+        let cases: [(&str, &[u8], bool); 14] = [
+            ("text/html", b"text/html", true),
+            ("text/html", b" text/html\t", true),
+            ("text/html", b"Text/HTML", true),
+            ("text/html", b"TEXT/HTML; charset=utf-8", true),
+            ("text/html", b"text/html ;charset=utf-8", true),
+            ("text/html", b"text/html\t; charset=utf-8", true),
+            ("text/html", b"\x0btext/html\x0c", true),
+            ("Text/HTML", b"text/html", true),
+            ("text/html ", b"text/html ;charset=utf-8", true),
+            ("text/html", b"text/htmlx", false),
+            ("text/html", b"text /html", false),
+            ("text/html", b"text/html\xff", false),
+            ("text/html", b"text/plain", false),
+            ("text/html", b"", false),
+        ];
+        for (mime, header, inspected) in cases {
+            let config = WafConfig {
+                response_body_mime_types: vec![mime.to_owned()],
+                ..WafConfig::default()
+            };
+            let mut tx = Transaction::with_config("mime-match", Arc::new(config));
+            tx.add_response_header("Content-Type", header);
+            let label = header.escape_ascii();
+            assert_eq!(tx.is_response_body_processable(), inspected, "{mime} for {label}");
+        }
     }
 
     #[cfg(target_os = "linux")]
