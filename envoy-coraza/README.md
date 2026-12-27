@@ -344,8 +344,10 @@ with the `inspection_reason` shown:
   (`inspection_reason=incomplete`, `inspection_complete=false`). With
   `@recommended-conf`, its rule 200005 answers 400 first;
 * 413 for a request with more than `SecArgumentsLimit` cookies (1000 by
-  default), counted across all its `Cookie` headers, in any engine mode but
-  `Off`, `DetectionOnly` included, also when the request ends at its headers
+  default), counted across all its `Cookie` headers, or with another reading of
+  a cookie that finds no room, such as 501 cookies in double quotes (see
+  [`REQUEST_COOKIES`](../coraza/README.md#behavior-changes)), in any engine mode
+  but `Off`, `DetectionOnly` included, also when the request ends at its headers
   (`inspection_reason=incomplete`, `inspection_complete=false`), whatever
   `SecRequestBodyAccess` says. With `@recommended-conf` and `SecRuleEngine On`,
   its rule 200004 answers 400 first;

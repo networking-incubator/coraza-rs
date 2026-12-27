@@ -1406,7 +1406,7 @@
         "go_reference": null,
         "fixtures": [],
         "differences": [
-          "Also bounds REQUEST_COOKIES: cookies from every Cookie header and Transaction::add_request_cookie count against the limit, and the first one past it is dropped with the rest of its header and sets ARGUMENTS_LIMIT_REACHED (coraza/src/transaction.rs:parse_request_cookies). The other readings of a cookie that Go 3.9.0 stores too are dropped, and set it, once there are as many values. Go applies the limit to arguments only and stores every cookie."
+          "Also bounds REQUEST_COOKIES: cookies from every Cookie header and Transaction::add_request_cookie count against the limit, and the first one past it is dropped with the rest of its header and sets ARGUMENTS_LIMIT_REACHED (coraza/src/transaction.rs:parse_request_cookies). Other readings of a cookie are dropped too, and set it: those Go has once they and the cookies reach the limit, unquoted values once all values do. Go applies the limit to arguments only and stores every cookie."
         ]
       },
       {
