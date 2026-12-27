@@ -895,7 +895,9 @@ const MAX_CACHED_DYNAMIC_PM_BYTES: usize = 256 * 1024;
 )]
 impl Transaction {
     /// Evaluate a macro-backed phrase matcher, reusing the last pattern set for this request.
-    pub(crate) fn evaluate_dynamic_pm(&self, patterns: String, input: &[u8], out: &mut Outputs) -> bool {
+    pub(crate) fn evaluate_dynamic_pm(&self, mut patterns: String, input: &[u8], out: &mut Outputs) -> bool {
+        // The matcher takes lower-cased phrases.
+        patterns.make_ascii_lowercase();
         let mut cache = self
             .dynamic_pm_matcher
             .lock()
@@ -904,7 +906,7 @@ impl Transaction {
         // re-enter it.
         if patterns.len() > MAX_DYNAMIC_PM_PATTERN_BYTES {
             drop(cache.take());
-            return DynamicPmMatcher::evaluate_uncached(&patterns, input, out);
+            return DynamicPmMatcher::new(patterns).evaluate(input, out);
         }
         if let Some(matcher) = cache.as_ref().filter(|matcher| matcher.matches_patterns(&patterns)) {
             return matcher.evaluate(input, out);
@@ -3322,7 +3324,7 @@ mod tests {
     #[test]
     fn dynamic_pm_cache_bounds_compiled_automaton_memory() {
         let small = Transaction::new("small-dynamic-pm");
-        assert!(small.evaluate_dynamic_pm("needle".to_owned(), b"needle", &mut Outputs::default()));
+        assert!(small.evaluate_dynamic_pm("Needle".to_owned(), b"needle", &mut Outputs::default()));
         assert!(
             small.dynamic_pm_matcher.lock().unwrap().is_some(),
             "a small compiled matcher should be reused"

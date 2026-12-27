@@ -20,7 +20,7 @@
 
 //! Pattern operators: `@rx`, `@pm` (inline, file and dataset), `@within` and `@strmatch`.
 
-use std::{mem::size_of, path::Path};
+use std::{mem::size_of, ops::Range, path::Path};
 
 use aho_corasick::{AhoCorasick, MatchKind};
 
@@ -490,21 +490,45 @@ pub struct Pm {
 }
 
 /// The last macro-expanded phrase set evaluated by one transaction.
+///
+/// A request can choose these phrases, and `aho_corasick` builds every kind of its automaton in quadratic time for some
+/// lists, distinct and sorted ones too: the phrases `~0 ~1 ... ~00 ~01 ...` all begin with `~`, which is not one of
+/// them. This Aho-Corasick automaton takes linear time for every list, once the phrases are sorted.
 #[derive(Debug)]
 pub(crate) struct DynamicPmMatcher {
-    /// The [`phrase_forms`] of the macro expansion this matcher represents.
+    /// The [`phrase_forms`] of the macro expansion this matcher represents, with ASCII letters lower-cased.
     patterns: String,
-    /// Matcher compilation can fail for an oversized state graph.
-    matcher: Option<AhoCorasick>,
+    /// The distinct beginnings of the phrases, the shorter ones first.
+    states: Vec<PhraseState>,
+    /// The state that each byte leads to from state 0, where most of an input is read.
+    starts: Vec<u32>,
     /// Shortest phrase size used to skip impossible inputs.
     min_pattern_len: usize,
 }
 
+/// The beginning of a phrase, as a state of [`DynamicPmMatcher`]; state 0 is the empty one.
+#[derive(Debug, Default)]
+struct PhraseState {
+    /// Last byte.
+    byte: u8,
+    /// First of the states that are longer by one byte: in byte order, up to the `children` of the next state.
+    children: u32,
+    /// The longest other state that this one ends with, or [`NO_STATE`] when that would lose a phrase already found.
+    fallback: u32,
+    /// Length of the phrase to report in this state.
+    phrase_len: Option<u32>,
+}
+
+/// The index of no state: the search ends. The highest body limit leaves the real ones far below it.
+const NO_STATE: u32 = u32::MAX;
+
 impl DynamicPmMatcher {
-    /// Build a matcher for the [`phrase_forms`] of one macro expansion.
+    /// Build a matcher for the lower-cased [`phrase_forms`] of one macro expansion.
     pub(crate) fn new(patterns: String) -> Self {
+        let (states, starts) = phrase_states(&patterns);
         Self {
-            matcher: compile_pm_matcher(&patterns),
+            states,
+            starts,
             min_pattern_len: shortest_phrase(&patterns),
             patterns,
         }
@@ -514,7 +538,8 @@ impl DynamicPmMatcher {
     pub(crate) fn retained_memory_bytes(&self) -> usize {
         size_of::<Self>()
             .saturating_add(self.patterns.capacity())
-            .saturating_add(self.matcher.as_ref().map_or(0, AhoCorasick::memory_usage))
+            .saturating_add(self.states.capacity().saturating_mul(size_of::<PhraseState>()))
+            .saturating_add(self.starts.capacity().saturating_mul(size_of::<u32>()))
     }
 
     /// Include the temporary phrase-reference vector used while compiling.
@@ -530,18 +555,30 @@ impl DynamicPmMatcher {
 
     /// Evaluate the compiled phrases, preserving the empty-pattern and capture behavior.
     pub(crate) fn evaluate(&self, input: &[u8], out: &mut Outputs) -> bool {
-        self.matcher
-            .as_ref()
-            .is_some_and(|matcher| evaluate_pm_matcher(matcher, self.min_pattern_len, input, out))
+        if !out.wants_captures() {
+            return self.find(input).is_some();
+        }
+        capture_phrases(input, out, |rest| self.find(rest))
     }
 
-    /// Compile and evaluate once without retaining oversized macro expansions.
-    pub(crate) fn evaluate_uncached(patterns: &str, input: &[u8], out: &mut Outputs) -> bool {
-        let min_pattern_len = shortest_phrase(patterns);
-        input.len() >= min_pattern_len
-            && compile_pm_matcher(patterns)
-                .as_ref()
-                .is_some_and(|matcher| evaluate_pm_matcher(matcher, min_pattern_len, input, out))
+    /// The leftmost phrase in `input`, and the longest of those that start there.
+    ///
+    /// With an empty phrase in the list, the match may be a later one, exactly as in the matcher of a static `@pm`.
+    fn find(&self, input: &[u8]) -> Option<Range<usize>> {
+        let mut found = (self.min_pattern_len == 0).then_some(0..0);
+        let mut index = 0;
+        for (position, byte) in input.iter().enumerate() {
+            index = next_state(&self.states, &self.starts, index, byte.to_ascii_lowercase());
+            if index == 0 && found.is_some() {
+                break;
+            }
+            let Some(state) = self.states.get(index) else { break };
+            let end = position + 1;
+            if let Some(len) = state.phrase_len {
+                found = Some(end - len as usize..end);
+            }
+        }
+        found
     }
 
     /// Whether this cache entry represents the requested expansion.
@@ -618,12 +655,79 @@ fn compile_pm_matcher(patterns: &str) -> Option<AhoCorasick> {
         .ok()
 }
 
+/// The `states` and the `starts` of a [`DynamicPmMatcher`] for lower-cased phrases.
+fn phrase_states(patterns: &str) -> (Vec<PhraseState>, Vec<u32>) {
+    let mut phrases: Vec<&[u8]> = patterns.split(' ').map(str::as_bytes).collect();
+    phrases.sort_unstable();
+    let id = |index: usize| u32::try_from(index).unwrap_or(NO_STATE);
+    let mut states = vec![PhraseState {
+        phrase_len: phrases.first().filter(|phrase| phrase.is_empty()).map(|_| 0),
+        ..PhraseState::default()
+    }];
+    let mut starts = vec![0; 256];
+    // The phrases that begin with each state, and its length. A phrase is read once for each of its bytes.
+    let mut groups = vec![(phrases.as_slice(), 0)];
+    let mut index = 0;
+    while let (Some(&(group, len)), Some(state)) = (groups.get(index), states.get_mut(index)) {
+        state.children = id(groups.len());
+        let parent_fallback = state.fallback as usize;
+        for longer in group.chunk_by(|one, next| one.get(len) == next.get(len)) {
+            let Some((phrase, &byte)) = longer.first().and_then(|phrase| Some((phrase, phrase.get(len)?))) else {
+                continue;
+            };
+            // A phrase sorts before the longer ones that begin with it.
+            let (fallback, phrase_len) = if phrase.len() == len + 1 {
+                (NO_STATE, u32::try_from(len + 1).ok())
+            } else if index == 0 {
+                (0, None)
+            } else {
+                let fallback = next_state(&states, &starts, parent_fallback, byte);
+                (id(fallback), states.get(fallback).and_then(|state| state.phrase_len))
+            };
+            if index == 0
+                && let Some(start) = starts.get_mut(usize::from(byte))
+            {
+                *start = id(states.len());
+            }
+            states.push(PhraseState {
+                byte,
+                children: 0,
+                fallback,
+                phrase_len,
+            });
+            groups.push((longer, len + 1));
+        }
+        index += 1;
+    }
+    states.shrink_to_fit();
+    (states, starts)
+}
+
+/// The state that `byte` leads to from state `index` or, when it has none, from its fallbacks.
+fn next_state(states: &[PhraseState], starts: &[u32], mut index: usize, byte: u8) -> usize {
+    while let Some(state) = states.get(index) {
+        if index == 0 {
+            return starts.get(usize::from(byte)).map_or(0, |start| *start as usize);
+        }
+        let first = state.children as usize;
+        let end = states
+            .get(index + 1)
+            .map_or(states.len(), |next| next.children as usize);
+        let children = states.get(first..end).unwrap_or_default();
+        if let Ok(child) = children.binary_search_by_key(&byte, |child| child.byte) {
+            return first + child;
+        }
+        index = state.fallback as usize;
+    }
+    NO_STATE as usize
+}
+
 /// The shortest phrase length in bytes, including empty phrases.
 fn shortest_phrase(patterns: &str) -> usize {
     patterns.split(' ').map(str::len).min().unwrap_or(0)
 }
 
-/// Match phrases, restarting one byte after each match start when captures are enabled.
+/// Match phrases, and capture them when captures are enabled.
 fn evaluate_pm_matcher(matcher: &AhoCorasick, min_len: usize, input: &[u8], out: &mut Outputs) -> bool {
     if input.len() < min_len {
         return false;
@@ -631,16 +735,21 @@ fn evaluate_pm_matcher(matcher: &AhoCorasick, min_len: usize, input: &[u8], out:
     if !out.wants_captures() {
         return matcher.is_match(input);
     }
+    capture_phrases(input, out, |rest| {
+        matcher.find_iter(rest).next().map(|found| found.range())
+    })
+}
+
+/// Capture up to ten phrases that `find` finds.
+fn capture_phrases(input: &[u8], out: &mut Outputs, find: impl Fn(&[u8]) -> Option<Range<usize>>) -> bool {
     let mut matched = false;
     // Go restarts matching after each match's start, so overlapping phrases are captured.
     let mut offset = 0;
     for index in 0..10 {
-        let Some(rest) = input.get(offset..) else { break };
-        let Some(found) = matcher.find_iter(rest).next() else {
+        let Some(found) = input.get(offset..).and_then(&find) else {
             break;
         };
-        let start = offset + found.start();
-        let end = offset + found.end();
+        let (start, end) = (offset + found.start, offset + found.end);
         out.capture(index, input.get(start..end).unwrap_or_default());
         matched = true;
         offset = start + 1;
@@ -1485,6 +1594,76 @@ mod tests {
         tx.set_tx_variable("terms", b"good");
         assert!(!operator.evaluate(&tx, b"bad", &mut Outputs::default()));
         assert!(operator.evaluate(&tx, b"good", &mut Outputs::default()));
+    }
+
+    /// At least `count` words, the shorter ones first and the empty one included.
+    fn all_words(letters: &str, count: usize) -> Vec<String> {
+        let mut words = vec![String::new()];
+        let mut index = 0;
+        while words.len() < count {
+            let word = words.get(index).cloned().unwrap();
+            words.extend(letters.chars().map(|letter| format!("{word}{letter}")));
+            index += 1;
+        }
+        words
+    }
+
+    #[test]
+    fn phrases_of_a_macro_match_like_static_ones() {
+        let mut tx = Transaction::new("operator-test");
+        let mut assert_same = |phrases: &str, inputs: &[&[u8]]| {
+            tx.set_tx_variable("phrases", phrases);
+            let operators = [pm(phrases).unwrap(), pm("%{TX.phrases}").unwrap()];
+            for input in inputs {
+                let [expected, found] = operators.each_ref().map(|operator| {
+                    let mut out = Outputs::new(true);
+                    let matched = operator.evaluate(&tx, input, &mut out);
+                    assert_eq!(operator.evaluate(&tx, input, &mut Outputs::default()), matched);
+                    (matched, out.take_captures().collect::<Vec<_>>())
+                });
+                assert_eq!(found, expected, "{phrases:?} in {input:?}");
+            }
+        };
+
+        assert_same("a", &[b"aaaaaaaaaaaaaaa"]);
+        assert_same("he She hers HIS she", &[b"usHErs, tHIS and she"]);
+        assert_same("abcd bc abce c", &[b"abcxabceabcdab"]);
+        assert_same("\0 a\0B", &[b"xA\0b\0"]);
+        assert_same("\u{c9}T caf\u{e9}", &[b"\xc3\x89t \xc3\xa9T \xc3 CAF\xc3\xa9 \xff"]);
+
+        // Every pair of phrases of up to three letters in every input of up to five.
+        let words = all_words("ab", 63);
+        let inputs: Vec<&[u8]> = words.iter().map(String::as_bytes).collect();
+        for one in words.iter().take(15) {
+            for other in words.iter().take(15) {
+                assert_same(&format!("{one} {other}"), &inputs);
+            }
+        }
+
+        let mut out = Outputs::new(true);
+        assert!(pm("a").unwrap().evaluate(&tx, &[b'a'; 15], &mut out));
+        assert_eq!(out.take_captures().count(), 10);
+    }
+
+    #[test]
+    fn hostile_phrases_of_a_macro_take_linear_time_and_memory() {
+        // A quadratic step in the build or in the search takes minutes for any of these.
+        const SIZE: usize = 256 * 1024;
+        let long = || "z".repeat(SIZE);
+        // All begin with `~`, which is not one of them: quadratic in `aho_corasick`, distinct and sorted too.
+        let nested = all_words("0123456789abcdefghijklmnopqrstuvwxyz", 100_000).join(" ~");
+        for (phrases, input, expected) in [
+            (long(), "x".repeat(SIZE), false),
+            (long(), format!("{}y", "z".repeat(SIZE - 1)).repeat(2), false),
+            (long(), long(), true),
+            (" ".repeat(SIZE), long(), true),
+            (format!("{}zx", "zy ".repeat(SIZE / 3)), long(), false),
+            (nested.trim_start().to_owned(), "~".repeat(SIZE), false),
+        ] {
+            let matcher = super::DynamicPmMatcher::new(phrases);
+            assert_eq!(matcher.evaluate(input.as_bytes(), &mut Outputs::new(true)), expected);
+            assert!(matcher.retained_memory_bytes() < 32 * matcher.patterns.len());
+        }
     }
 
     #[test]
