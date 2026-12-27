@@ -422,6 +422,7 @@ impl Transaction {
                     variable,
                     key: selected.key_text,
                     value: Cow::Borrowed(if names { selected.key } else { selected.value }),
+                    plain_name: names && selected.plain_key(),
                     location: Some(location),
                 })
             },
@@ -433,6 +434,7 @@ impl Transaction {
                     variable,
                     key: "",
                     value: Cow::Borrowed(single.get_bytes()),
+                    plain_name: false,
                     location: Some(location),
                 })
             },
@@ -712,8 +714,60 @@ fn record_matched_value_within_budget(
 mod tests {
     use std::sync::Arc;
 
-    use super::{BodyProcessor, MatchData, RuleVariable, allocation_bytes};
-    use crate::transaction::Transaction;
+    use super::{BodyProcessor, MatchData, RuleVariable, VariableSpec, allocation_bytes};
+    use crate::{transaction::Transaction, utils::strings::is_plain_name};
+
+    /// The names views take what is known of the stored keys rather than read the names, and must say plain of exactly
+    /// the names that are, however a name got into its map.
+    #[test]
+    fn a_names_view_knows_which_of_its_names_are_plain() {
+        let longs = [127, 128, 129].map(|len| "a".repeat(len));
+        let mut tx = Transaction::new("plain-names");
+        // The second round is on the transaction reset as the pool resets it.
+        for _ in 0..2 {
+            // Other spellings, names that PHP changes, and names that lower to plain ones.
+            let names = ["user", "User", "a.b", "A b", "\u{212A}ey", "Key", "x<", "caf\u{e9}"];
+            for name in names.iter().copied().chain(longs.iter().map(String::as_str)) {
+                tx.add_get_argument(name, "");
+                tx.add_request_header(name, "");
+            }
+            // Names that are not UTF-8, filed as sent and filed lower-cased.
+            for name in [&b"\xff"[..], b"A\xff"] {
+                tx.add_get_argument(name, "");
+            }
+            tx.add_request_header("Cookie", b"\xff=1; A\xff=2; A.b=2");
+            // Each of the two `key` headers replaced under the other's kind of spelling, and a name removed.
+            tx.request_headers.set_index("KEY", 0, "");
+            tx.request_headers.set_index("\u{212A}ey", 1, "");
+            tx.request_headers.remove("x<");
+            // Only names are ever evaluated together, so no other value may say it is one.
+            for variable in [RuleVariable::Args, RuleVariable::RequestHeaders] {
+                let spec = VariableSpec::new(variable);
+                assert!(
+                    tx.find_match_refs_for_rule(&spec, 1)
+                        .iter()
+                        .all(|value| !value.plain_name)
+                );
+            }
+            for variable in [
+                RuleVariable::ArgsNames,
+                RuleVariable::RequestHeadersNames,
+                RuleVariable::RequestCookiesNames,
+            ] {
+                let spec = VariableSpec::new(variable);
+                let found = tx.find_match_refs_for_rule(&spec, 1);
+                assert!(found.iter().any(|name| name.plain_name) && !found.iter().all(|name| name.plain_name));
+                for name in found {
+                    let text = name.value().escape_ascii();
+                    assert_eq!(name.plain_name, is_plain_name(name.value()), "{text}");
+                    let again = name.location().and_then(|at| tx.find_match_ref_at(variable, at));
+                    let again = again.map(|again| (again.value().to_vec(), again.plain_name));
+                    assert_eq!(again, Some((name.value().to_vec(), name.plain_name)), "{text}");
+                }
+            }
+            tx.reset_for_pool();
+        }
+    }
 
     /// `MATCHED_VAR_NAME` is charged for what it grows by, to the byte: a name longer than the buffer that holds the
     /// last one is built by three appends, which grew it twice, the second time past what was charged.

@@ -32,6 +32,7 @@ use crate::{
         multiphase::{
             CollectiveMatches, is_multiphase_double_evaluation, multiphase_skip_variable, starts_with_headers,
         },
+        plain_names_missed,
     },
     transaction::Transaction,
     transformations::TransformationError,
@@ -531,9 +532,21 @@ impl Rule {
                 if tx.rule_memory_stopped() {
                     return matched_values;
                 }
+                let mut missed = 0;
+                if borrowed_values.len() > 1 {
+                    let transformed = self.metadata.transformations.plain_names();
+                    missed = plain_names_missed(tx, operator, transformed, &borrowed_values);
+                }
+                // Every name missed, or nothing was selected.
+                if missed == borrowed_values.len() {
+                    continue;
+                }
                 let mut pending = Vec::new();
                 let snapshot_rest = self.must_snapshot_match_values(variable.variable());
                 for (index, value) in borrowed_values.iter().enumerate() {
+                    if missed > 0 && value.plain_name {
+                        continue;
+                    }
                     let target = ValueRef {
                         rule_id: id,
                         variable: value.variable(),

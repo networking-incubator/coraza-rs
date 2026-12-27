@@ -887,7 +887,9 @@ none; without a budget, the crate's default, nothing is charged.
 
 What a rule needs for one value while it evaluates it is not charged: it is gone
 when the value is, and bounded by the policy and the largest value, never by the
-number of values or of rules. A `capture` rule takes up to `G + min(G, 10)`
+number of values or of rules. A rule on names first evaluates the short ones
+together, in a copy made only if the budget has room for it. A `capture` rule
+takes up to `G + min(G, 10)`
 copies of the value (one per group of its pattern, `G` counting the whole match,
 and the first ten again in the operator's outputs; nine nested groups that each
 hold the whole value measure 19, and CRS 4.31.0's own `capture` rules have at

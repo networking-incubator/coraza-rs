@@ -78,6 +78,11 @@ impl RuleOperator {
         }
     }
 
+    /// Whether a miss on several lines of plain names is a miss on each of them, without captures.
+    pub(crate) fn miss_covers_lines(&self) -> bool {
+        !self.negated && self.operator.miss_covers_lines()
+    }
+
     /// Whether an uninspected result from this operator must interrupt the transaction.
     pub(crate) fn fails_closed_on_not_inspected(&self) -> bool {
         self.operator.fails_closed_on_not_inspected()

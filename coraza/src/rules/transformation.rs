@@ -29,6 +29,7 @@ use std::{borrow::Cow, sync::Arc};
 
 use crate::{
     collection::allocation_bytes,
+    rules::PlainNames,
     transformations::{
         CustomTransformation, Transformation, TransformationError, TransformationResult, cmd_line, cmd_line_go,
         cmd_line_powershell, cmd_line_primary,
@@ -167,6 +168,8 @@ pub struct TransformationChain {
     transformations: Vec<NamedTransformation>,
     /// Whether one of them is the built-in `t:cmdLine`.
     has_cmd_line: bool,
+    /// What the chain makes of a plain name.
+    plain_names: PlainNames,
 }
 
 impl TransformationChain {
@@ -175,6 +178,7 @@ impl TransformationChain {
         Self {
             transformations: Vec::new(),
             has_cmd_line: false,
+            plain_names: PlainNames::Kept,
         }
     }
 
@@ -192,6 +196,7 @@ impl TransformationChain {
             return Err("transformation name cannot be empty".to_owned());
         }
 
+        self.plain_names = self.plain_names.max(PlainNames::after(&name));
         self.transformations.push(NamedTransformation {
             name,
             function: TransformationFunction::Builtin(function),
@@ -214,6 +219,7 @@ impl TransformationChain {
         }
 
         self.has_cmd_line = true;
+        self.plain_names = self.plain_names.max(PlainNames::Lowered);
         self.transformations.push(NamedTransformation {
             name,
             function: TransformationFunction::CmdLine,
@@ -236,11 +242,17 @@ impl TransformationChain {
             return Err("transformation name cannot be empty".to_owned());
         }
 
+        self.plain_names = PlainNames::Changed;
         self.transformations.push(NamedTransformation {
             name,
             function: TransformationFunction::Custom(transformation),
         });
         Ok(())
+    }
+
+    /// What the chain of a rule makes of plain names.
+    pub(crate) fn plain_names(&self) -> PlainNames {
+        self.plain_names
     }
 
     /// Bytes a copy of this chain allocates: its list and the name of each transformation. A custom transformation is
@@ -260,6 +272,7 @@ impl TransformationChain {
     pub fn clear(&mut self) {
         self.transformations.clear();
         self.has_cmd_line = false;
+        self.plain_names = PlainNames::Kept;
     }
 
     /// Get the number of transformations in the chain.

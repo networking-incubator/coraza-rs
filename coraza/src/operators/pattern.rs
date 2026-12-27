@@ -37,6 +37,27 @@ use crate::{
 pub struct Rx {
     /// Compiled pattern.
     regex: CompiledRx,
+    /// See [`Rx::miss_covers_lines`].
+    miss_covers_lines: bool,
+}
+
+impl Rx {
+    /// Whether a line matches on its own only if the text it is in matches.
+    pub(super) fn miss_covers_lines(&self) -> bool {
+        self.miss_covers_lines
+    }
+}
+
+/// Whether a multi-line `pattern` reads the ends of a line as those of a text: `^`, `$` and `\b` do, but not `\A` and
+/// `\z`, nor `^` and `$` once `m` is turned off. A pattern that only looks so is refused too.
+fn reads_lines_as_texts(pattern: &str) -> bool {
+    !pattern.contains(r"\A")
+        && !pattern.contains(r"\z")
+        && pattern.split('?').skip(1).all(|rest| {
+            let end = rest.find(|c: char| !c.is_ascii_alphabetic() && c != '-');
+            let flags = rest.get(..end.unwrap_or(rest.len())).unwrap_or_default();
+            !(flags.contains('-') && flags.contains('m'))
+        })
 }
 
 /// A compiled pattern that matches either Unicode text or raw bytes.
@@ -462,6 +483,7 @@ impl Operator for Rx {
 pub fn rx(pattern: &str) -> Result<Rx, Box<dyn std::error::Error>> {
     Ok(Rx {
         regex: CompiledRx::new(pattern, true)?,
+        miss_covers_lines: reads_lines_as_texts(pattern),
     })
 }
 
@@ -473,6 +495,7 @@ pub fn rx(pattern: &str) -> Result<Rx, Box<dyn std::error::Error>> {
 pub(crate) fn rx_for_negated_rule(pattern: &str) -> Result<Rx, Box<dyn std::error::Error>> {
     Ok(Rx {
         regex: CompiledRx::new(pattern, false)?,
+        miss_covers_lines: false,
     })
 }
 
@@ -584,6 +607,14 @@ impl DynamicPmMatcher {
     /// Whether this cache entry represents the requested expansion.
     pub(crate) fn matches_patterns(&self, patterns: &str) -> bool {
         self.patterns == patterns
+    }
+}
+
+impl Pm {
+    /// Not for phrases from a macro: the transaction keeps the matcher built for the first value that is as long as one
+    /// of them, which the lines can be when no value is.
+    pub(super) fn miss_covers_lines(&self) -> bool {
+        !self.dynamic
     }
 }
 
