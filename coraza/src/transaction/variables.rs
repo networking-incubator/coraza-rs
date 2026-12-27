@@ -186,7 +186,7 @@ pub(super) enum BodyProcessor {
     Raw,
     /// Parse `application/x-www-form-urlencoded` arguments.
     UrlEncoded,
-    /// Parse `multipart/form-data` fields and file uploads.
+    /// Parse `multipart/form-data` or `multipart/mixed` fields and file uploads.
     Multipart,
     /// Parse JSON bodies into flattened POST arguments.
     Json,
@@ -215,7 +215,7 @@ impl BodyProcessor {
     /// Detect a body processor from a content type, if present.
     ///
     /// Go trims the header value, lower-cases it with `strings.ToLower` and
-    /// prefix-matches both media types (`internal/corazawaf/transaction.go:411-416`),
+    /// prefix-matches the media types (`AddRequestHeader` in `internal/corazawaf/transaction.go`, v3.9.0),
     /// so parameters, a malformed suffix, and invalid bytes after the prefix never
     /// suppress the selection, and `multİpart/form-data` (U+0130) selects multipart.
     /// Matching a parsed MIME value instead would skip bodies that a prefix-matching
@@ -224,7 +224,10 @@ impl BodyProcessor {
         let content_type = trim_leading_space(content_type);
         if starts_with_folded(content_type, "application/x-www-form-urlencoded") {
             Some(Self::UrlEncoded)
-        } else if starts_with_folded(content_type, "multipart/form-data") {
+        } else if starts_with_folded(content_type, "multipart/form-data")
+            // Go's `MultipartReader` and other form parsers read it as a form too.
+            || starts_with_folded(content_type, "multipart/mixed")
+        {
             Some(Self::Multipart)
         } else {
             None
@@ -825,6 +828,10 @@ mod tests {
             ("mult\u{130}part/form-data; boundary=b".as_bytes(), Some("MULTIPART")),
             (b"MULTIPART/FORM-DATA", Some("MULTIPART")),
             (" \t\u{a0}mult\u{130}part/form-data".as_bytes(), Some("MULTIPART")),
+            (b"\tMultipart/Mixed; boundary=b", Some("MULTIPART")),
+            ("mult\u{130}part/m\u{130}xed".as_bytes(), Some("MULTIPART")),
+            (b"multipart/mixe\xff", None),
+            (b"multipart/related; boundary=b", None),
             // What follows the prefix is not read, whatever it is.
             ("multipart/form-data\u{130}".as_bytes(), Some("MULTIPART")),
             (b"multipart/form-data\xff\xc4", Some("MULTIPART")),

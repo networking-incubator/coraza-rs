@@ -176,7 +176,13 @@ fn parse_charged<'a>(header: &[u8], body: &'a [u8], truncated: bool, memory: &mu
     let parser = parser::MultipartParser::new(boundary, body)
         .truncated(truncated)
         .with_memory_budget(*memory);
-    let (parts, error) = parser.parse();
+    let (mut parts, error) = parser.parse();
+    // Batch and mail readers read each part of this type as text, whatever its disposition says.
+    if content_type.media_type().starts_with(b"multipart/mixed") {
+        for part in &mut parts {
+            part.also_field = true;
+        }
+    }
     *memory = parser.memory_left();
     let failure = error.map(|error| ParseFailure {
         // The host's memory budget is not one of Go's reader errors, but a body that could not be decoded before it

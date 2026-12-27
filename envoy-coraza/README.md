@@ -240,12 +240,15 @@ could not parse is neither inspected nor blocked.
 | 200002 | Denies with 400 when the request body processor fails (`REQBODY_ERROR`). |
 | 200003 | Denies with 400 when a multipart body fails strict validation (`MULTIPART_STRICT_ERROR`). |
 | 200004, 200005 | Deny with 400 when arguments or cookies were dropped at `SecArgumentsLimit` (`ARGUMENTS_LIMIT_REACHED`); cookies are dropped in phase 1, so rule 200004 answers for them. |
+| 200007, 200016 | Deny with 400 a multipart `filename*` in a charset other than `utf-8`, `iso-8859-1` and `us-ascii`, and a quoted part name that holds a `filename` parameter. |
+| 200010, 200011 | Deny with 400 a `Content-Type` with a charset other than `utf-8`, `us-ascii`, `iso-8859-1`, `iso-8859-15` and `windows-1252`, or with two. |
+| 200012 | Denies with 500 when values of a parsed JSON response were dropped at `SecArgumentsLimit`. |
+| 200013 | Denies with 400 a request with several `Content-Type` headers. |
 | 200009 | Denies with 400 when the request target does not parse, holds a raw `#` or is `scheme:rest` (`URI_PARSE_ERROR`). |
 
 The file has a single source, the engine copy
-[`coraza/coraza.conf-recommended`](../coraza/coraza.conf-recommended), which
-`cargo xtask go-fixtures-check` keeps byte-identical to the pinned Go Coraza
-release. [`build.rs`](build.rs) derives the built-in file from it on every build:
+[`coraza/coraza.conf-recommended`](../coraza/coraza.conf-recommended), which has
+the rules of Go Coraza v3.9.0. [`build.rs`](build.rs) derives the built-in file from it on every build:
 it adds a header and comments out `SecRequestBodyInMemoryLimit` and `SecDataDir`,
 because this filter has no filesystem and keeps the whole request body in memory.
 It also comments out upstream's `SecRuleEngine DetectionOnly` under its own note,
@@ -267,7 +270,7 @@ even a bare `Include *`, so a wildcard cannot silently replace a policy's own
 body and audit settings with the file's. A configured `rule_data` entry named
 `@recommended-conf` replaces the built-in file, and wildcards match that entry
 like any other configured file. The file uses one of the 1024 `rule_data` file
-slots and about 12 KiB of the 8 MiB total budget.
+slots and about 18 KiB of the 8 MiB total budget.
 
 ## Request body access
 
@@ -324,7 +327,7 @@ with the `inspection_reason` shown:
   (`inspection_reason=body_too_large`). Envoy answers 413 or 500 itself first
   when the body is over its `per_connection_buffer_limit_bytes` or the route's
   `request_body_buffer_limit` (1 MiB by default);
-* 413 for every `multipart/form-data` request with a file part, a part with a
+* 413 for every `multipart/form-data` or `multipart/mixed` request with a file part, a part with a
   non-empty `filename` or `filename*`, when the policy is in `SecRuleEngine On`:
   the filter has no filesystem, so the engine refuses uploads instead of
   storing them (`inspection_reason=denied`; the interruption properties carry
@@ -339,7 +342,7 @@ with the `inspection_reason` shown:
   for XML content types), with more than `SecArgumentsLimit` fields, or XML
   attribute and text values (1000 by default), in any engine mode but `Off`
   (`inspection_reason=incomplete`, `inspection_complete=false`). With
-  `@recommended-conf`, its rules 200002, 200004 and 200005 answer 400 first;
+  `@recommended-conf`, its rule 200005 answers 400 first;
 * 413 for a request with more than `SecArgumentsLimit` cookies (1000 by
   default), counted across all its `Cookie` headers, in any engine mode but
   `Off`, `DetectionOnly` included, also when the request ends at its headers
@@ -351,7 +354,8 @@ with the `inspection_reason` shown:
   but `Off` (`inspection_reason=unsupported`): the engine cannot read a
   compressed body.
 
-To read larger forms, raise `SecArgumentsLimit`. To accept larger bodies, raise
+To read larger forms, raise `SecArgumentsLimit`; a multipart body of more than
+1000 parts fails the request body processor whatever its value. To accept larger bodies, raise
 `SecRequestBodyLimit`, up to its maximum of 16777216, together with Envoy's
 buffer limits (see
 [Required Envoy configuration](#required-envoy-configuration)), or set
@@ -549,7 +553,7 @@ allocating past it. A deployment that must pass such bodies raises `MAX_ROOT_RET
 
 The budget is not all that bounds an XML body: its values count against `SecArgumentsLimit`, and a document with
 more stops at the limit as it stops at the budget, keeping the values before it, but with `ARGUMENTS_LIMIT_REACHED`
-and `REQBODY_ERROR` set instead of the budget's telemetry. Rule 200002 of `@recommended-conf` answers 400; where no
+and `REQBODY_ERROR` set instead of the budget's telemetry. Rule 200005 of `@recommended-conf` answers 400; where no
 rule denies, as in detection-only mode, the filter answers 413 as for any dropped argument, in every engine mode but
 `Off`. The values after the stop were not inspected, so that refusal is reported as incomplete
 (`inspection_reason=incomplete`, `inspection_complete=false`), and the body never reaches the backend; a rule that
@@ -574,7 +578,8 @@ reported as for a body released unread (`inspection_reason=request_body_not_insp
 `terminal_outcome` and the status as for any request; see [Request body access](#request-body-access) and [Recommended
 baseline](#recommended-baseline-recommended-conf)).
 
-When a response processor drops fields at `SecArgumentsLimit`, a permitted response still completes.
+When a response processor drops fields at `SecArgumentsLimit`, rule 200012 of `@recommended-conf` denies the response
+with 500. Without that rule, a permitted response still completes.
 Filter state reports `inspection_complete=false`. The reason follows the precedence above. A finalization error
 or an unread or failed request body takes priority over `body_partially_inspected`. For example, a request body
 released unread keeps `inspection_reason=request_body_not_inspected` even if the response processor drops fields.

@@ -1436,10 +1436,10 @@ mod tests {
 
     #[test]
     fn build_rs_derives_the_built_in_baseline_from_the_engine_copy() {
-        // build.rs derives the built-in copy from the engine copy, which is byte-identical to Go Coraza's file
-        // (`cargo xtask go-fixtures-check`), and leaves out only the two directives that need a filesystem and the
-        // engine mode, so every rule and every other setting stays upstream's. Undoing the derivation must give back
-        // the engine copy byte for byte: drop the comment header and each note, and uncomment the directive below it.
+        // build.rs derives the built-in copy from the engine copy, and leaves out only the two directives that need a
+        // filesystem and the engine mode, so every rule and every other setting stays the engine copy's. Undoing the
+        // derivation must give back the engine copy byte for byte: drop the comment header and each note, and uncomment
+        // the directive below it.
         let derived = std::str::from_utf8(super::RECOMMENDED_CONF).unwrap();
         let (header, body) = derived.split_once("\n\n").expect("a blank line ends the header");
         assert!(

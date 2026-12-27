@@ -3627,6 +3627,12 @@ DATA\r\n\
             (r#"name="a\\b"; filename="a.txt""#, file("a.txt"), "1"),
             ("name=q; filename=\"=?x?B?YQ==?=\"", file("=?x?B?YQ==?="), "0"),
             ("name=q; filename=a; filename*=\"utf-8''b\"", file("b"), "1"),
+            // A byte that is not in its charset gives another filename, not a field.
+            (
+                "name=q; filename=a; filename*=iso-8859-1''x%C2%85",
+                file("x\u{85}"),
+                "0",
+            ),
             // A `filename*` that decodes to nothing, here or in its charset, is a field too.
             ("name=q; filename=x; filename*=utf-8''", both("x"), "0"),
             ("name=q; filename=x; filename*=hz''~%0A", both("~\n"), "0"),

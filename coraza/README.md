@@ -7,12 +7,11 @@ logging. It is not the upstream Go implementation. The `exec`, `initcol`, and
 
 ## Recommended configuration
 
-[`coraza.conf-recommended`](coraza.conf-recommended) is a verbatim copy of the
-recommended engine configuration that the pinned Go Coraza release ships
-(Copyright 2022 Juan Pablo Tosso and the OWASP Coraza contributors,
-Apache-2.0). `cargo xtask go-fixtures-check` compares it with that release byte
-for byte, and `cargo xtask go-fixtures-refresh` updates it with the other Go
-fixtures. The text is also available as `coraza::seclang::RECOMMENDED_CONF`:
+[`coraza.conf-recommended`](coraza.conf-recommended) is the recommended engine
+configuration of Go Coraza v3.9.0 (Copyright 2022 Juan Pablo Tosso and the OWASP
+Coraza contributors, Apache-2.0), with the same rules and the differences the
+[ledger](conformance/difference-ledger.md#recommended-configuration) lists. The
+text is also available as `coraza::seclang::RECOMMENDED_CONF`:
 
 ```rust
 use coraza::{
@@ -36,6 +35,15 @@ baseline a body the engine could not parse is neither inspected nor blocked:
 - 200002 denies a request whose body processor failed (`REQBODY_ERROR`).
 - 200003 denies a multipart body that failed strict validation
   (`MULTIPART_STRICT_ERROR`).
+- 200007 denies a multipart `filename*` in a charset other than `utf-8`,
+  `iso-8859-1` and `us-ascii`, and 200016 a quoted part name that holds a
+  `filename` parameter.
+- 200010 and 200011 deny a `Content-Type` with a charset outside a short list, or
+  with two. **Forms sent as `shift_jis`, `gb2312` or `windows-1251`, say, need
+  their charset added to rule 200010.**
+- 200013 denies several `Content-Type` headers.
+- 200012 denies with 500 a response whose JSON values were dropped at
+  `SecArgumentsLimit`.
 - 200004 and 200005 deny a request whose arguments or cookies were dropped at
   `SecArgumentsLimit` (`ARGUMENTS_LIMIT_REACHED`).
 - 200009 denies a request target that does not parse (`URI_PARSE_ERROR`), one

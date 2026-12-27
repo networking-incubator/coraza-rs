@@ -662,10 +662,9 @@ published, and a file also as a field where another parser may find no filename 
 A backslash inside a quoted `filename` sets neither, as in 3.9.0: Werkzeug 3.1.9 reads
 `shell.p\hp` as `shell.php`, and both names are published. In a quoted `filename*` 3.9.0
 publishes only the name that keeps the backslash. The checks on how the header is
-written, and on a `filename*` that decodes to nothing, are those of Go Coraza v3.9.0
-(`originFileName`), which is newer than the version the fixtures pin. Go also flags, and
-this engine does not, `filename*` bytes its `us-ascii` or `iso-8859-1` label does not
-allow. A `filename*` charset other than `utf-8`, `us-ascii` or `iso-8859-1` is a strict
+written, on a `filename*` that decodes to nothing, and on `filename*` bytes its
+`us-ascii` or `iso-8859-1` label does not allow, are those of Go Coraza v3.9.0
+(`originFileName`), which is newer than the version the fixtures pin. A `filename*` charset other than `utf-8`, `us-ascii` or `iso-8859-1` is a strict
 error here; Go leaves it to rule 200007 of its recommended configuration. This engine
 flags more:
 
@@ -694,6 +693,8 @@ may find no filename (GHSA-q5vr-wvcf-w8cg, GHSA-gvqj-wf68-gqjj):
   bytes may stand for nothing, beside a plain `filename`: Django reads a field, and so does
   Go's `net/http` for an empty `utf-8` or `us-ascii` one, the only case where 3.9.0 publishes
   the field.
+- any file of a `multipart/mixed` body, whose readers may take every part as text. 3.9.0
+  publishes only the file.
 - any continuation, as parsers join its segments differently. 3.9.0 publishes the field only
   where Go resolves it to nothing or there is no plain `filename`.
 
@@ -868,6 +869,26 @@ last two on a body that is not valid XML:
   any other root.
 
 The code is `joined.rs` and `mod.rs` in `coraza/src/body_processors/xml/`.
+
+## Recommended configuration
+
+`coraza/coraza.conf-recommended` has the rules, ids and order of the file Go Coraza
+v3.9.0 ships, which is newer than the version the fixtures pin. The pinned version does
+not select the multipart processor for `multipart/mixed` either; this engine does, as 3.9.0
+(GHSA-jw4w-cm73-8xmp). The file differs from Go's in:
+
+- Rule 200003 does not log `MULTIPART_FILE_LIMIT_EXCEEDED`, which this engine never sets.
+  Past `SecUploadFileLimit` it sets `MULTIPART_STRICT_ERROR`, so the rule denies as in Go.
+- Comments: a limit of 0 there allows no file, where Go has no limit; an XML body
+  over `SecArgumentsLimit` and a multipart body of more than 1000 parts, whatever the
+  limits, set `REQBODY_ERROR`, where Go sets it for every body over `SecArgumentsLimit`
+  and has no limit of 1000 parts; cookies count against `SecArgumentsLimit`; a part named
+  by `filename*` alone is a file and a field, where Go has the field; outside phase 2, a
+  rule without `log` or `auditlog` is not logged.
+
+Rule 200003 answers for a `filename*` charset before rule 200007 can, as that is a strict
+error here. In the patterns, `\s` does not match a vertical tab (0x0B), which it does in Go:
+rule 200010 denies `charset=utf-8` with one after it, and Go does not.
 
 ## Row format
 

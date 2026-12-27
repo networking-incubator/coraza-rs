@@ -20,15 +20,16 @@
 
 //! The shipped `coraza.conf-recommended` fails closed on the engine's error flags.
 
-use std::collections::BTreeSet;
-
 use coraza::{
     Waf,
     seclang::{Parser, RECOMMENDED_CONF},
 };
 
 /// The rules the recommended configuration ships, in file order.
-const RECOMMENDED_RULE_IDS: [i32; 8] = [200_000, 200_001, 200_006, 200_009, 200_002, 200_003, 200_004, 200_005];
+const RECOMMENDED_RULE_IDS: [i32; 14] = [
+    200_013, 200_000, 200_001, 200_006, 200_009, 200_004, 200_005, 200_002, 200_010, 200_011, 200_003, 200_007,
+    200_016, 200_012,
+];
 
 /// A complete multipart body with one benign field.
 const BENIGN_MULTIPART: &[u8] = b"--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nvalue\r\n--b--\r\n";
@@ -55,10 +56,15 @@ fn enforcing() -> Waf {
 
 /// The rule and status that interrupt one request, if any.
 fn interruption(waf: &Waf, uri: &str, content_type: Option<&str>, body: &[u8]) -> Option<(i32, u16)> {
+    interruption_of(waf, uri, content_type.map(str::as_bytes).as_slice(), body)
+}
+
+/// [`interruption`] of a request with several `Content-Type` headers.
+fn interruption_of(waf: &Waf, uri: &str, content_types: &[&[u8]], body: &[u8]) -> Option<(i32, u16)> {
     let mut tx = waf.new_transaction();
     tx.process_uri(uri, "POST", "HTTP/1.1");
     tx.add_request_header("Host", "example.com");
-    if let Some(content_type) = content_type {
+    for content_type in content_types {
         tx.add_request_header("Content-Type", content_type);
     }
     if let Some(interruption) = tx.process_request_headers() {
@@ -78,14 +84,14 @@ fn arguments(count: usize) -> String {
 
 #[test]
 fn the_recommended_configuration_ships_the_upstream_rules() {
-    let ids: BTreeSet<i32> = RECOMMENDED_CONF
+    let ids: Vec<i32> = RECOMMENDED_CONF
         .match_indices("\"id:'")
         .filter_map(|(start, marker)| {
             let digits = RECOMMENDED_CONF.get(start + marker.len()..)?;
             digits.get(..6)?.parse().ok()
         })
         .collect();
-    assert_eq!(ids, RECOMMENDED_RULE_IDS.into_iter().collect::<BTreeSet<_>>());
+    assert_eq!(ids, RECOMMENDED_RULE_IDS);
     assert_eq!(enforcing().rule_count(), RECOMMENDED_RULE_IDS.len());
 }
 
@@ -115,6 +121,103 @@ fn body_processor_rules_select_json_and_xml() {
             "{content_type} {}",
             String::from_utf8_lossy(body)
         );
+    }
+}
+
+#[test]
+fn a_content_type_a_backend_may_read_differently_is_parsed_or_denied() {
+    let waf = enforcing();
+    let (bad_json, bad_xml, form) = (&b"{\"a\":"[..], &b"<a>"[..], &b"a=1"[..]);
+    let (parsed, charset, two_charsets) = (Some((200_002, 400)), Some((200_010, 400)), Some((200_011, 400)));
+    for (content_types, body, expected) in [
+        // A backend trims what is before the media type. As above, the body only fails if it was parsed.
+        (&["\u{a0}application/json".as_bytes()][..], bad_json, parsed),
+        (&["\u{3000}text/xml".as_bytes()], bad_xml, parsed),
+        (&[b"\xa0application/vnd.a+json"], bad_json, parsed),
+        (&[b"\0\xff;application/soap+xml"], bad_xml, parsed),
+        (&[b"application/vnd.a_b!\xff+json; x=1"], bad_json, parsed),
+        (&[b"xapplication/json"], bad_json, None),
+        (&[b"application/a; x=b+json"], bad_json, None),
+        (&[b"text/plain; charset=\"UTF-8\"; x=1"], form, None),
+        (&[b"text/plain;charset = windows-1252"], form, None),
+        (&[b"text/plain; charset=ibm037"], form, charset),
+        (&[b"text/plain; charset=utf-8\xa0"], form, charset),
+        (&[b"text/plain; charset=utf-8, x"], form, charset),
+        (&[b"text/plain; charset=utf-8; Charset=utf-8"], form, two_charsets),
+        (&[b"text/plain", b"text/plain"], form, Some((200_013, 400))),
+    ] {
+        let types: Vec<_> = content_types
+            .iter()
+            .map(|value| String::from_utf8_lossy(value))
+            .collect();
+        assert_eq!(interruption_of(&waf, "/", content_types, body), expected, "{types:?}");
+    }
+}
+
+#[test]
+fn a_multipart_part_whose_filename_a_backend_may_read_differently_is_denied() {
+    let baseline = enforcing();
+    let without_strict = waf("SecRuleEngine On\nSecRuleRemoveById 200003");
+    let strict = Some((200_003, 400));
+    let charset = Some((200_007, 400));
+    let in_name = Some((200_016, 400));
+    for (disposition, denied, denied_without_strict) in [
+        (
+            "name=\"q\"; filename=\"a.txt\"; filename*=ISO-8859-1''caf%E9.txt",
+            None,
+            None,
+        ),
+        (
+            "name=\"q\"; filename=\"a.txt\"; filename*=iso-8859-1''shell.ph%85p",
+            strict,
+            None,
+        ),
+        (
+            "name=\"q\"; filename=\"a.txt\"; filename*=ibm037''a.txt",
+            strict,
+            charset,
+        ),
+        ("name=\"q; filename=shell.php; x\"", in_name, in_name),
+        ("name=\"q; FileName* =x\"", in_name, in_name),
+        ("name=\"q; xfilename=x\"", None, None),
+        ("name=\"q\"; filename=\"a; filename=b.txt\"", None, None),
+    ] {
+        let body = format!("--b\r\nContent-Disposition: form-data; {disposition}\r\n\r\nv\r\n--b--\r\n");
+        for (waf, expected) in [(&baseline, denied), (&without_strict, denied_without_strict)] {
+            let multipart = Some("multipart/form-data; boundary=b");
+            assert_eq!(
+                interruption(waf, "/", multipart, body.as_bytes()),
+                expected,
+                "{disposition}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_multipart_mixed_body_is_checked_and_inspected_as_a_form() {
+    let waf = waf("SecRuleEngine On\nSecRule ARGS_POST \"@detectSQLi\" \"id:1,phase:2,deny,status:403\"");
+    let mixed = Some("multipart/mixed; boundary=b");
+    let sqli = b"--b\r\nContent-Type: text/plain\r\n\r\n1' UNION SELECT password FROM users--\r\n--b--\r\n";
+    assert_eq!(interruption(&waf, "/", mixed, BENIGN_MULTIPART), None);
+    assert_eq!(interruption(&waf, "/", mixed, sqli), Some((1, 403)));
+    assert_eq!(interruption(&waf, "/", mixed, b"text"), Some((200_002, 400)));
+}
+
+#[test]
+fn a_response_with_dropped_arguments_is_denied() {
+    let waf = waf("SecRuleEngine On\nSecResponseBodyMimeType application/json\n\
+         SecAction \"id:1,phase:3,pass,nolog,ctl:responseBodyProcessor=JSON\"");
+    for (values, denied) in [(1000, None), (1001, Some((200_012, 500)))] {
+        let mut tx = waf.new_transaction();
+        tx.process_uri("/", "GET", "HTTP/1.1");
+        assert!(tx.process_request_headers().is_none());
+        assert!(tx.process_request_body(b"").is_none());
+        tx.add_response_header("Content-Type", "application/json");
+        assert!(tx.process_response_headers(200, "HTTP/1.1").is_none());
+        let body = format!("[{}]", vec!["1"; values].join(","));
+        let interruption = tx.process_response_body(body.as_bytes());
+        assert_eq!(interruption.map(|stop| (stop.rule_id, stop.status)), denied, "{values}");
     }
 }
 
@@ -313,6 +416,12 @@ fn uri_parse_errors_and_argument_limits_fail_closed() {
         Some((200_005, 400))
     );
     assert_eq!(interruption(&waf, "/", form, arguments(1000).as_bytes()), None);
+    // An XML body over the limit is a body error too, but is reported as the overflow it is.
+    let xml = format!("<a>{}</a>", "<b>1</b>".repeat(1001));
+    assert_eq!(
+        interruption(&waf, "/", Some("text/xml"), xml.as_bytes()),
+        Some((200_005, 400))
+    );
 }
 
 #[test]
