@@ -97,6 +97,8 @@ struct ValueRef<'a> {
     variable: RuleVariable,
     /// The key of the value in the variable.
     key: &'a str,
+    /// Whether the value is a count.
+    count: bool,
     /// The match the rule made before this value, whose key a match of this one shares when it is the same.
     previous: Option<&'a MatchData>,
 }
@@ -514,6 +516,7 @@ impl Rule {
             tx.debug_log(DebugLevel::Debug, "Selecting rule variable", || {
                 [DebugField::RuleId(id), DebugField::Variable(variable.variable().name())]
             });
+            let count = variable.is_count();
             let pending = if self.metadata.multi_match {
                 let owned = tx.find_matches_for_rule(variable, id);
                 // The list that holds them pending; a selection the budget cut short has stopped it.
@@ -535,6 +538,7 @@ impl Rule {
                         rule_id: id,
                         variable: value.variable(),
                         key: value.key(),
+                        count,
                         previous: matched_values.last(),
                     };
                     let Some((outputs, outcome, matched)) =
@@ -627,6 +631,7 @@ impl Rule {
                                     rule_id: id,
                                     variable: value.variable,
                                     key: Self::key_of(&value.key, last_key, &matched_values),
+                                    count,
                                     previous: matched_values.last(),
                                 };
                                 Self::log_operator_argument(tx, id, value.variable, slot.primary.as_bytes());
@@ -674,6 +679,7 @@ impl Rule {
                                 rule_id: id,
                                 variable: value.variable,
                                 key: Self::key_of(&value.key, last_key, &matched_values),
+                                count,
                                 previous: matched_values.last(),
                             };
                             let (outputs, outcome, matched) = self
@@ -708,6 +714,7 @@ impl Rule {
                                 rule_id: id,
                                 variable: value.variable(),
                                 key: Self::key_of(value.key(), last_key, &matched_values),
+                                count,
                                 previous: matched_values.last(),
                             };
                             let (outputs, outcome, matched) = self
@@ -1036,7 +1043,9 @@ impl Rule {
             }
         }
         let key = shared.unwrap_or_else(|| target.key.into());
-        Some(MatchData::new(target.variable, key, candidate.into_owned()))
+        let mut matched = MatchData::new(target.variable, key, candidate.into_owned());
+        matched.count = target.count;
+        Some(matched)
     }
 
     /// Reserves what the text of `matched` takes, which `describe_match` has just made; the text is cut to a size
@@ -1896,6 +1905,40 @@ mod tests {
                 tx.matched_rules().iter().any(|matched| matched.rule.id == 967),
                 "@detectSQLi missed {transaction_id}"
             );
+        }
+    }
+
+    #[test]
+    fn a_match_is_named_as_an_element_or_as_a_whole() {
+        // As in Go 3.9.0, an element has a colon after its collection even when its name is empty; a count of all of
+        // them and a variable that is no collection have none.
+        for (variables, expected) in [
+            ("ARGS", &["ARGS:", "ARGS:a"][..]),
+            ("ARGS_NAMES", &["ARGS_NAMES:", "ARGS_NAMES:a"]),
+            ("REQUEST_COOKIES", &["REQUEST_COOKIES:"]),
+            ("&ARGS", &["ARGS"]),
+            ("&ARGS:a", &["ARGS:a"]),
+            ("REQUEST_URI", &["REQUEST_URI"]),
+            ("&REQUEST_URI", &["REQUEST_URI"]),
+            // The count and the first element have the same variable and key, in a row.
+            ("&ARGS|ARGS", &["ARGS", "ARGS:", "ARGS:a"]),
+        ] {
+            for action in ["pass", "pass,multiMatch"] {
+                let waf = build_waf(&format!(
+                    "SecRule {variables} \"@unconditionalMatch\" \"id:1,phase:1,{action}\""
+                ));
+                let mut tx = waf.new_transaction_with_id("match-names");
+                tx.process_uri("/?=v&a=1", "GET", "HTTP/1.1");
+                tx.add_request_header("Cookie", "=v");
+                assert!(tx.process_request_headers().is_none());
+                let recorded = tx.find_matches(&crate::rules::VariableSpec::new(RuleVariable::MatchedVars));
+                let names: Vec<_> = recorded.iter().map(|matched| &*matched.key).collect();
+                assert_eq!(names, expected, "{variables} {action}");
+                assert_eq!(
+                    tx.get_variable(RuleVariable::MatchedVarName, None).as_deref(),
+                    expected.last().copied()
+                );
+            }
         }
     }
 

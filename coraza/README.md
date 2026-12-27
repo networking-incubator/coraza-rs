@@ -553,12 +553,16 @@ Coraza.
   argument: `&ARGS`, `SecArgumentsLimit`, `ARGS_COMBINED_SIZE`, `%{ARGS.user_id}`,
   `ARGS` without a key and the audit log use the sent name only.
   With a key a count does see it: `&ARGS:user_id` is 1 for `user.id=1`, as in Go.
+  The body memory budget is charged for both forms of a name that PHP changes.
   `ARGS|!ARGS:user_id` still inspects `user.id`. JSON members, cookies and
   `ARGS_PATH` have no PHP name.
 - A literal `*_NAMES` selector ignores case as the other selectors do:
   `ARGS_GET_NAMES:Id` finds `Id` and `id`. `ARGS_PATH` literals are
   lowered like Go, so `ARGS_PATH:UserId` becomes `userid` and, under
   `case_sensitive_args_keys`, does not select a stored `UserId`.
+- In `MATCHED_VAR_NAME` and `MATCHED_VARS_NAMES`, an element with an empty name has
+  a colon after its collection, such as `ARGS:` or `REQUEST_COOKIES:`, as in Go
+  Coraza 3.9.0. A count of the whole collection (`&ARGS`) is `ARGS`.
 - Count-mode `MATCHED_VAR_NAME` reports Go's compile-time key, qualified by the
   variable as Go's `matchVariable` does: `&ARGS:/re/` reports `ARGS:/re/` and
   `&REQUEST_HEADERS:X-Foo` reports `REQUEST_HEADERS:x-foo`, because the key is
@@ -617,6 +621,15 @@ Coraza.
   request in phase 1. A policy without rules 200004 and 200005 must deny on
   `ARGUMENTS_LIMIT_REACHED` itself; otherwise the dropped cookies are never
   inspected.
+- `REQUEST_COOKIES` also holds what other servers read in a `Cookie` header, as in
+  Go Coraza 3.9.0: the value with its leading spaces (`a= x`), a pair without `=`
+  as a value without a name, and the name and value without the Unicode white
+  space around them. `&REQUEST_COOKIES` counts these readings. They are stored
+  while there are fewer than `SecArgumentsLimit` values, never in place of a
+  cookie; one that is dropped sets `ARGUMENTS_LIMIT_REACHED` too. These readings
+  come after the cookie, and `MATCHED_VAR` holds the last match only, so a chained
+  rule must read `MATCHED_VARS` to see every reading that matched.
+  `Transaction::add_request_cookie` stores the cookie as given only.
 - A `redirect` target has every ASCII control byte, below 0x20 and 0x7f,
   percent-encoded in upper case in `Interruption::data`, so a target that a
   macro expanded from request data, such as `redirect:/login?next=%{ARGS_GET.next}`
