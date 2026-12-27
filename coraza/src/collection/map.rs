@@ -540,6 +540,8 @@ impl Map {
     /// The key `key` is stored under: as it is in a case-sensitive map, lowercase otherwise.
     /// Borrowed when that is `key` itself, which spares lookups an allocation.
     pub(crate) fn lookup_key<'k>(&self, key: &'k [u8]) -> Cow<'k, [u8]> {
+        #[cfg(test)]
+        note_key_read(key.len());
         if self.case_sensitive || !key.iter().any(|b| b.is_ascii_uppercase() || !b.is_ascii()) {
             Cow::Borrowed(key)
         } else {
@@ -707,15 +709,30 @@ impl Map {
         self.add_bytes(key.as_bytes(), value);
     }
 
-    /// Appends `value` to the values of the exact key bytes.
-    pub(crate) fn add_bytes(&mut self, key: &[u8], value: impl AsRef<[u8]>) {
+    /// Appends `value` to the values of the exact key bytes. Returns the map entry it went to, see [`Map::add_again`].
+    pub(crate) fn add_bytes(&mut self, key: &[u8], value: impl AsRef<[u8]>) -> usize {
         let lookup = self.lookup_key(key);
-        self.add_filed(key, &lookup, value.as_ref());
+        self.add_filed(key, &lookup, value.as_ref())
     }
 
     /// [`Map::add_bytes`] for a key whose lookup form, see [`Map::lookup_key`], the caller has already worked out.
-    pub(crate) fn add_filed(&mut self, key: &[u8], lookup: &[u8], value: &[u8]) {
-        self.push_value(key, lookup, KeyValue::stored(value));
+    pub(crate) fn add_filed(&mut self, key: &[u8], lookup: &[u8], value: &[u8]) -> usize {
+        self.push_value(key, lookup, KeyValue::stored(value))
+    }
+
+    /// [`Map::add_bytes`] for the key the last value of the map entry `entry` was added under, which is not read again.
+    /// Returns whether the entry was there to take the value.
+    pub(crate) fn add_again(&mut self, entry: usize, value: &[u8]) -> bool {
+        let Some((_, values)) = self.data.get_index_mut(entry) else {
+            return false;
+        };
+        let Some(spelling) = values.last().map(|last| last.spelling.clone()) else {
+            return false;
+        };
+        let value = KeyValue::stored(value);
+        push_grown(values, KeyValue { spelling, value });
+        self.values = self.values.saturating_add(1);
+        true
     }
 
     /// Appends `value`, which the map takes without copying, to the values of the exact key bytes.
@@ -752,19 +769,22 @@ impl Map {
         }
     }
 
-    /// Files `value`, added under `key`, under the map key `lookup`, creating the map key if it is new.
-    fn push_value(&mut self, key: &[u8], lookup: &[u8], value: Vec<u8>) {
+    /// Files `value`, added under `key`, under the map key `lookup`, creating the map key if it is new. Returns the
+    /// position of the map key.
+    fn push_value(&mut self, key: &[u8], lookup: &[u8], value: Vec<u8>) -> usize {
+        self.values = self.values.saturating_add(1);
         match self.data.get_full_mut(lookup) {
-            Some((_, map_key, values)) => {
+            Some((entry, map_key, values)) => {
                 let kv = KeyValue::after(values.last(), key, map_key, value);
                 push_grown(values, kv);
+                entry
             },
             None => {
                 self.data
-                    .insert(Key::from_slice(lookup), vec![KeyValue::owned(key, lookup, value)]);
+                    .insert_full(Key::from_slice(lookup), vec![KeyValue::owned(key, lookup, value)])
+                    .0
             },
         }
-        self.values = self.values.saturating_add(1);
     }
 
     /// Keeps the first `keep` values of `key` and drops the rest, removing the key if none stay.
@@ -963,6 +983,12 @@ impl Map {
     /// the map does not hold it.
     pub(crate) fn value_list_shape(&self, lookup: &[u8]) -> Option<(usize, usize)> {
         let values = self.data.get(lookup)?;
+        Some((values.len(), values.capacity()))
+    }
+
+    /// [`Map::value_list_shape`] of the map entry `entry`.
+    pub(crate) fn value_list_shape_at(&self, entry: usize) -> Option<(usize, usize)> {
+        let (_, values) = self.data.get_index(entry)?;
         Some((values.len(), values.capacity()))
     }
 
@@ -1206,6 +1232,20 @@ fn index_buckets_bytes(capacity: usize) -> usize {
 thread_local! {
     /// Keys visited by [`Map::summed_value_count`] on this thread.
     static KEYS_SCANNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Key bytes that lookups and comparisons of match keys read on this thread.
+    static KEY_BYTES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The bytes [`note_key_read`] has counted on this thread so far.
+#[cfg(test)]
+pub(crate) fn key_bytes_read() -> usize {
+    KEY_BYTES_READ.with(std::cell::Cell::get)
+}
+
+/// Counts the bytes of a key that is read, so that tests can bound the work for a long name without a clock.
+#[cfg(test)]
+pub(crate) fn note_key_read(bytes: usize) {
+    KEY_BYTES_READ.with(|read| read.set(read.get().saturating_add(bytes)));
 }
 
 /// Keys the key-scanning count has visited on this thread so far, which tests read to bound work without a clock.

@@ -352,6 +352,8 @@ pub struct TransactionInner {
     matched_vars: Map,
     /// Whether matched variables or TX captures need clearing before the next rule.
     matched_vars_dirty: bool,
+    /// The entry of `matched_vars` that has the latest value, whose name `matched_var_name` holds.
+    matched_vars_entry: Option<usize>,
     /// Last dynamic `@pm` matcher, bounded to one pattern set per transaction.
     dynamic_pm_matcher: Mutex<Option<DynamicPmMatcher>>,
     /// Metadata of the rule currently being evaluated.
@@ -1065,6 +1067,7 @@ impl Transaction {
             matched_var_name: Single::new(RuleVariable::MatchedVarName),
             matched_vars: map(RuleVariable::MatchedVars),
             matched_vars_dirty: true,
+            matched_vars_entry: None,
             dynamic_pm_matcher: Mutex::new(None),
             rule: map(RuleVariable::Rule),
             request_uri: Single::new(RuleVariable::RequestURI),
@@ -2352,6 +2355,8 @@ impl Transaction {
             }
         }
         self.skip = 0;
+        // A custom action can run a phase inside a rule, whose next match is then not in a row with its last.
+        self.matched_vars_entry = None;
         // `skipAfter` is phase-scoped (Go's own action documentation says so). Clearing
         // it here keeps a missing target marker from disabling every later phase,
         // including logging, which Go's implementation accidentally does.

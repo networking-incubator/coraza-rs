@@ -391,6 +391,15 @@ pub(crate) fn values_growth_filed(
         })
 }
 
+/// [`values_growth`] for one value of `len` bytes added to a list in `shape` under the spelling of its last value.
+pub(crate) fn next_value_growth(shape: (usize, usize), len: usize) -> Growth {
+    let (list, _) = value_list_growth(Some(shape), 0);
+    list.plus(Growth {
+        grown: allocation_bytes(len),
+        freed: 0,
+    })
+}
+
 /// [`values_growth`] for values that `map` files under `php_name` too, the name PHP gives theirs (see
 /// [`Map::add_php_name`]).
 pub(crate) fn named_values_growth(

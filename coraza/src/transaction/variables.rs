@@ -20,7 +20,7 @@
 
 //! Transaction variable storage and lookup.
 
-use std::{borrow::Cow, mem::size_of};
+use std::{borrow::Cow, mem::size_of, sync::Arc};
 
 use super::{TX_CAPTURE_KEYS, Transaction, TransactionInner, request_body::SIZE_TEXT};
 use crate::{
@@ -365,11 +365,13 @@ impl Transaction {
             return Vec::new();
         }
         let mut owned = Vec::with_capacity(selected.len());
+        let mut previous = None;
         for value in &selected {
-            let Some(copy) = value.copy_after(owned.last(), |bytes| budget.charge_scratch(bytes)) else {
+            let Some(copy) = value.copy_after(previous.zip(owned.last()), |bytes| budget.charge_scratch(bytes)) else {
                 return Vec::new();
             };
             owned.push(copy);
+            previous = Some(value);
         }
         owned
     }
@@ -547,29 +549,46 @@ impl Transaction {
 
     /// Record the value and variable name matched by an operator.
     pub(crate) fn record_matched_variable(&mut self, matched: &MatchData) {
+        self.record_match_after(None, matched);
+    }
+
+    /// [`Transaction::record_matched_variable`] for a rule that recorded `previous` just before.
+    pub(crate) fn record_match_after(&mut self, previous: Option<&MatchData>, matched: &MatchData) {
         let Some(inner) = self.inner.as_deref_mut() else {
             return;
         };
         inner.matched_vars_dirty = true;
-        let variable = matched.variable.name().as_bytes();
-        if inner.computed.rule_budget.is_armed() && !charge_matched_var_name(inner, variable, &matched.key) {
-            return;
+        // Consecutive matches of one name share its text: `MATCHED_VAR_NAME` holds the name already, and `MATCHED_VARS`
+        // an entry for it. A long name is then not copied, folded and looked up for each of any number of values.
+        let again = previous
+            .filter(|previous| previous.variable == matched.variable && Arc::ptr_eq(&previous.key, &matched.key))
+            .and(inner.matched_vars_entry);
+        let armed = inner.computed.rule_budget.is_armed();
+        if again.is_none() {
+            let variable = matched.variable.name().as_bytes();
+            if armed && !charge_matched_var_name(inner, variable, &matched.key) {
+                return;
+            }
+            if matched.key.is_empty() {
+                inner.matched_var_name.set(variable);
+            } else {
+                inner
+                    .matched_var_name
+                    .set_joined(variable, b":", matched.key.as_bytes());
+            }
         }
-        if matched.key.is_empty() {
-            inner.matched_var_name.set(variable);
+        inner.matched_vars_entry = if armed {
+            record_matched_value_within_budget(inner, again, &matched.value)
         } else {
-            inner
-                .matched_var_name
-                .set_joined(variable, b":", matched.key.as_bytes());
-        }
-        if inner.computed.rule_budget.is_armed() {
-            record_matched_value_within_budget(inner, &matched.value);
-        } else {
-            inner
-                .matched_vars
-                .add_bytes(inner.matched_var_name.get_bytes(), &matched.value);
+            let entry = match again {
+                Some(entry) if inner.matched_vars.add_again(entry, &matched.value) => entry,
+                _ => inner
+                    .matched_vars
+                    .add_bytes(inner.matched_var_name.get_bytes(), &matched.value),
+            };
             inner.matched_var.set(&matched.value);
-        }
+            Some(entry)
+        };
     }
 
     /// Makes the capture keys of `removed` (one bit for each, lowest for `TX:0`) that are not there, which a rule
@@ -653,24 +672,43 @@ fn charge_matched_var_name(inner: &TransactionInner, variable: &[u8], key: &str)
 /// of line so that recording a match without a budget does not carry it. The entry in `MATCHED_VARS` is a second copy
 /// of the value, which the next rule's clearing frees; `MATCHED_VAR` is a third, which is rewritten in place and keeps
 /// the capacity of the largest value.
+///
+/// `again` is the entry of `MATCHED_VARS` that has the name, when the match before had it too. Returns the entry the
+/// value went to, or `None` when its charge does not fit.
 #[inline(never)]
-fn record_matched_value_within_budget(inner: &mut TransactionInner, value: &[u8]) {
-    let name = inner.matched_var_name.get_bytes();
+fn record_matched_value_within_budget(
+    inner: &mut TransactionInner,
+    again: Option<usize>,
+    value: &[u8],
+) -> Option<usize> {
     let budget = &inner.computed.rule_budget;
     let var_growth = buffer_growth(inner.matched_var.allocated_bytes(), value.len());
-    let lookup = inner.matched_vars.lookup_key(name);
-    let growth = budget::values_growth_filed(&inner.matched_vars, name, &lookup, [value.len()]);
-    let added = budget.charge_matched_vars(growth);
-    if added {
-        inner.matched_vars.add_filed(name, &lookup, value);
-    }
-    if added && (var_growth == 0 || budget.charge(var_growth)) {
+    let held = again.and_then(|entry| Some((entry, inner.matched_vars.value_list_shape_at(entry)?)));
+    let entry = if let Some((entry, shape)) = held {
+        if !budget.charge_matched_vars(budget::next_value_growth(shape, value.len())) {
+            return None;
+        }
+        inner.matched_vars.add_again(entry, value);
+        entry
+    } else {
+        let name = inner.matched_var_name.get_bytes();
+        let lookup = inner.matched_vars.lookup_key(name);
+        let growth = budget::values_growth_filed(&inner.matched_vars, name, &lookup, [value.len()]);
+        if !budget.charge_matched_vars(growth) {
+            return None;
+        }
+        inner.matched_vars.add_filed(name, &lookup, value)
+    };
+    if var_growth == 0 || budget.charge(var_growth) {
         inner.matched_var.set(value);
     }
+    Some(entry)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::{BodyProcessor, MatchData, RuleVariable, allocation_bytes, buffer_growth};
     use crate::transaction::Transaction;
 
@@ -705,6 +743,71 @@ mod tests {
                 let grown = allocation_bytes(tx.matched_var_name.allocated_bytes()) - allocation_bytes(held);
                 assert_eq!(grown, charged, "{}:{} after {held} bytes", variable.name(), key.len());
             }
+        }
+    }
+
+    /// A match that shares its key with the one before it takes the short way to `MATCHED_VARS`. It leaves what the
+    /// long way does, which is taken when the keys are copies: the same variables, order, sizes and budget.
+    #[test]
+    fn matches_that_share_a_key_are_recorded_as_those_with_copies_are() {
+        use RuleVariable::{Args, ArgsNames, RequestHeaders};
+        let long = "Long.Name".repeat(200);
+        let runs: [&[(RuleVariable, &str, usize)]; 5] = [
+            &[(Args, "a", 100)],
+            // The entry that takes the last values is not the last one.
+            &[
+                (Args, "a", 2),
+                (Args, "b", 3),
+                (Args, "a", 4),
+                (Args, "A", 2),
+                (Args, "a", 1),
+            ],
+            &[(Args, "a", 2), (ArgsNames, "a", 2), (RequestHeaders, "a", 2)],
+            &[
+                (RequestHeaders, "", 3),
+                (Args, "", 2),
+                (RequestHeaders, "\u{fffd}\u{c9}", 3),
+            ],
+            &[(RequestHeaders, &long, 80), (Args, "a", 2), (RequestHeaders, &long, 3)],
+        ];
+        for (run, budget) in runs
+            .iter()
+            .flat_map(|run| [None, Some(1 << 30), Some(5_000)].map(|budget| (run, budget)))
+        {
+            let state = |shared: bool| {
+                let mut tx = Transaction::new("matched-vars-shared-key");
+                if let Some(budget) = budget {
+                    tx.computed.rule_budget.arm(budget, 0);
+                }
+                let mut previous: Option<MatchData> = None;
+                let mut steps = Vec::new();
+                for &(variable, key, count) in *run {
+                    let text = MatchData::shared_key(previous.as_ref(), key).unwrap_or_else(|| key.into());
+                    for index in 0..count {
+                        let key = if shared { Arc::clone(&text) } else { key.into() };
+                        let matched = MatchData::new(variable, key, vec![b'v'; index * 7 % 50]);
+                        tx.record_match_after(previous.as_ref(), &matched);
+                        if tx.rule_memory_stopped() {
+                            break;
+                        }
+                        previous = Some(matched);
+                        steps.push((
+                            tx.get_variable(RuleVariable::MatchedVarName, None),
+                            tx.get_variable(RuleVariable::MatchedVar, None),
+                            tx.matched_vars.allocated_bytes(),
+                            tx.computed.rule_budget.remaining(),
+                        ));
+                    }
+                }
+                let recorded: Vec<_> = tx
+                    .matched_vars
+                    .iter()
+                    .map(|(key, value)| (key.to_owned(), value.to_vec()))
+                    .collect();
+                assert_eq!(tx.matched_vars.value_count(), tx.matched_vars.summed_value_count());
+                (steps, recorded, tx.rule_memory_stopped())
+            };
+            assert_eq!(state(true), state(false), "{run:?} with a budget of {budget:?}");
         }
     }
 
