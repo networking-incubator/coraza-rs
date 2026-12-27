@@ -287,6 +287,15 @@ impl TransformationChain {
         self.transformations.is_empty()
     }
 
+    /// Whether every step leaves a decimal number as it is.
+    pub(crate) fn keeps_numbers(&self) -> bool {
+        const KEEPING: [&str; 5] = ["lowercase", "uppercase", "trim", "trimleft", "trimright"];
+        self.transformations.iter().all(|step| {
+            matches!(step.function, TransformationFunction::Builtin(_))
+                && KEEPING.iter().any(|name| step.name.eq_ignore_ascii_case(name))
+        })
+    }
+
     /// The names of the transformations, in application order.
     pub(crate) fn iter_names(&self) -> impl Iterator<Item = &str> {
         self.transformations.iter().map(|t| t.name.as_str())

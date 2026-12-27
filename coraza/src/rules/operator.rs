@@ -41,6 +41,11 @@ impl RuleOperator {
         Self { operator, negated }
     }
 
+    /// Whether it is `@gt` or `@ge`, not negated.
+    pub(crate) fn matches_more_when_larger(&self) -> bool {
+        !self.negated && matches!(self.operator, OperatorEnum::Gt(_) | OperatorEnum::Ge(_))
+    }
+
     /// Whether the operator matched, applying SecLang negation.
     #[cfg(test)]
     pub(crate) fn evaluate(&self, tx: &Transaction, input: &[u8], out: &mut Outputs) -> bool {

@@ -236,12 +236,8 @@ adding them requires a shared-corpus fixture first.
   log. Like Go, a rule passed over in an earlier phase reads in its own phase
   what it missed, and a chain is ready in the phase of its rule at the latest.
   A `skip` on `TX`, or on data that is not ready before its own phase (the body
-  in phase 2), holds no rule back, so a sum it would have skipped can be added
-  early and reach an `allow`: a request then passes that is denied with
-  multiphase off. A rule that only sums the name a rule adds to
-  (`setvar:tx.a=+%{tx.b}`) does not hold that rule back either, so its sum can
-  take a value it would not have had then, and an `allow` that tests `tx.a` can
-  let such a request through.
+  in phase 2), holds no rule back. A rule that adds to a name whose larger
+  number can let a request through waits for its phase anyway (see the README).
 - `!@rx` compiles without the multi-line flag, so `^` and `$` anchor the whole
   value and one matching line does not satisfy a negated allow-list. Go prepends
   `(?sm)` to every text pattern unless built with `coraza.rule.no_regex_multiline`

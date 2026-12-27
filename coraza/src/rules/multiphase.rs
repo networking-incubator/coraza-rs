@@ -31,7 +31,7 @@ use crate::{
     actions::ActionImplementation,
     collection::MatchData,
     operators::Macro,
-    rules::{Rule, VariableSpec, key_regex::KeyRegex, variable::VariableKey},
+    rules::{Rule, RuleOperator, VariableSpec, key_regex::KeyRegex, variable::VariableKey},
     transaction::{MatchedRule, Transaction},
     types::{RulePhase, RuleVariable},
     utils::lowercase_like_go,
@@ -199,6 +199,8 @@ struct Order<'a> {
     follows: bool,
     /// Whether a macro read so far is of a match.
     matched: bool,
+    /// The `TX` names it reads where a larger number than as written can let a request through.
+    strict: Vec<String>,
 }
 
 impl<'a> Order<'a> {
@@ -215,6 +217,7 @@ impl<'a> Order<'a> {
         for operator in links().filter_map(|link| link.operator.as_ref()) {
             order.read(operator.unnamed_reads(), Use::Tests);
         }
+        order.strict = order.reads().map(str::to_owned).collect();
         // Whether a `skip` here acts on request data before the phase of its rule.
         let mut ready = links()
             .flat_map(Rule::variables)
@@ -228,6 +231,14 @@ impl<'a> Order<'a> {
         }) || links()
             .flat_map(Rule::variables)
             .any(|target| target.variable() == RuleVariable::HighestSeverity);
+        // A later link can test what an earlier one matched.
+        let retested = rule.chain.iter().any(|link| {
+            link.operator_text.to_ascii_uppercase().contains("%{MATCHED_VAR")
+                || link
+                    .variables()
+                    .iter()
+                    .any(|target| target.variable().name().starts_with("MATCHED_VAR"))
+        });
         // The name of a match of `ARGS`, and which match is last, are as written only where `ARGS` is read whole.
         let args = |target: &VariableSpec| matches!(target.variable(), RuleVariable::Args | RuleVariable::ArgsNames);
         if takes_match(rule) && links().flat_map(Rule::variables).any(args) {
@@ -237,7 +248,17 @@ impl<'a> Order<'a> {
             let targets = link.variables().iter();
             for target in targets.filter(|target| target.variable() == RuleVariable::TX) {
                 match target.key() {
-                    Some(VariableKey::String(key)) => order.uses.push((Use::Tests, key.clone())),
+                    Some(VariableKey::String(key)) => {
+                        let name = key.clone();
+                        let larger = !retested
+                            && link.metadata().transformations.keeps_numbers()
+                            && link
+                                .operator
+                                .as_ref()
+                                .is_some_and(RuleOperator::matches_more_when_larger);
+                        order.strict.extend((!larger).then(|| name.clone()));
+                        order.uses.push((Use::Tests, name));
+                    },
                     Some(VariableKey::Regex(keys)) => order.keys.push(Some(keys)),
                     None => order.keys.push(None),
                 }
@@ -275,6 +296,11 @@ impl<'a> Order<'a> {
         if order.follows || links().any(Rule::may_write_path_arguments) {
             order.uses.push((Use::Removes, String::new()));
         }
+        // What a rule does beyond blocking, logging and adding may be what a larger number lets through.
+        let adds = |(used, _): &(Use, String)| matches!(used, Use::Texts | Use::Adds | Use::Sums | Use::Tests);
+        if !order.uses.iter().all(adds) {
+            order.strict = order.reads().map(str::to_owned).collect();
+        }
         // Run early, a target of the rule's own matches or captures sees less of them than as written.
         let own = |target: &VariableSpec| match target.variable() {
             RuleVariable::MatchedVars | RuleVariable::MatchedVarsNames => true,
@@ -296,6 +322,15 @@ impl<'a> Order<'a> {
                 order.keys.fill(None);
             }
         }
+    }
+
+    /// The `TX` names it reads.
+    fn reads(&self) -> impl Iterator<Item = &str> {
+        let reads = self
+            .uses
+            .iter()
+            .filter(|(used, _)| matches!(used, Use::Sums | Use::Tests));
+        reads.map(|(_, name)| name.as_str())
     }
 
     /// Record what the macros of `text` read, the `TX` names as `used`.
@@ -358,13 +393,11 @@ pub(crate) fn waits(rules: &[Rule]) -> Vec<RulePhase> {
     Order::bound_key_matches(&mut orders);
     // Where each thing is done: the phase and the place in the list of each rule that does it, in that order.
     let mut index = HashMap::<_, Vec<_>, RandomState>::default();
-    let mut keys = Vec::new();
     for (at, (order, rule)) in orders.iter().zip(rules).enumerate() {
         let place = (rule.metadata().phase.max(RulePhase::RequestHeaders), at);
         for (used, name) in &order.uses {
             index.entry((*used, name.as_str())).or_default().push(place);
         }
-        keys.extend(order.keys.iter().map(|keys| (*keys, place)));
     }
     for places in index.values_mut() {
         places.sort_unstable();
@@ -389,6 +422,7 @@ pub(crate) fn waits(rules: &[Rule]) -> Vec<RulePhase> {
         .filter(|(used, _)| *used == Use::Opens)
         .map(|(_, name)| name.len());
     let lengths: BTreeSet<usize> = lengths.collect();
+    let strict = strict_names(&orders, rules, &index);
     let wait = |(at, (order, rule)): (usize, (&Order<'_>, &Rule))| {
         let (meta, id) = (rule.metadata(), rule.metadata().id.to_string());
         // A rule that ran with the headers would pass the rules that run before it as written, and after it then.
@@ -425,12 +459,11 @@ pub(crate) fn waits(rules: &[Rule]) -> Vec<RulePhase> {
             // What can hold a text: a capture, and a name that any rule writes a text to or with a macro.
             let capture = matches!(name.as_bytes(), [b'0'..=b'9']);
             let text = || capture || index.contains_key(&(Use::Texts, name.as_str())) || opens(name, true);
-            let tests = |keys: Option<&KeyRegex>| keys.is_none_or(|keys| matches_key(keys, name));
-            let mut keys = keys.iter().filter(|(_, place)| from < *place && *place < to);
             match used {
                 Use::Texts => false,
                 Use::Sums | Use::Tests => (*used == Use::Sums && text()) || set() || passes(Use::Adds, name),
-                Use::Adds => set() || passes(Use::Tests, name) || keys.any(|(keys, _)| tests(*keys)),
+                // Run early, it can differ from as written, which a strict reader must not see.
+                Use::Adds => set() || passes(Use::Tests, name) || strict.contains(name.as_str()),
                 _ => true,
             }
         };
@@ -443,6 +476,43 @@ pub(crate) fn waits(rules: &[Rule]) -> Vec<RulePhase> {
         if held { meta.phase } else { ready }
     };
     orders.iter().zip(rules).enumerate().map(wait).collect()
+}
+
+/// The phase and the place in the list of each rule that does a thing to a name.
+type Index<'a> = HashMap<(Use, &'a str), Vec<(RulePhase, usize)>, RandomState>;
+
+/// The names whose larger number can let a request through, itself or through what is summed from it.
+fn strict_names<'a>(orders: &'a [Order<'_>], rules: &[Rule], index: &Index<'a>) -> HashSet<&'a str, RandomState> {
+    let mut strict = HashSet::default();
+    // The names added to that no key regex has matched yet, so that equal targets are not compared with all of them.
+    let added = index.keys().filter(|(used, _)| *used == Use::Adds);
+    let mut rest: Vec<&str> = added.map(|(_, name)| *name).collect();
+    // A rule of the logging phase decides nothing.
+    let deciding = orders.iter().zip(rules);
+    for (order, _) in deciding.filter(|(_, rule)| rule.metadata().phase < RulePhase::Logging) {
+        strict.extend(order.strict.iter().map(String::as_str));
+        // A target with a key regex or without a key is strict about every name it can match.
+        for keys in &order.keys {
+            rest.retain(|name| {
+                let matched = keys.is_none_or(|keys| matches_key(keys, name));
+                if matched {
+                    strict.insert(*name);
+                }
+                !matched
+            });
+        }
+    }
+    // What decides an addition to a strict name is strict too. A rule is read once, however many names it adds to.
+    let mut seen = HashSet::<usize, RandomState>::default();
+    let mut todo: Vec<&str> = strict.iter().copied().collect();
+    while let Some(name) = todo.pop() {
+        let adders = index.get(&(Use::Adds, name)).into_iter().flatten();
+        for (_, at) in adders.filter(|(phase, at)| *phase < RulePhase::Logging && seen.insert(*at)) {
+            let reads = orders.get(*at).into_iter().flat_map(Order::reads);
+            todo.extend(reads.filter(|read| strict.insert(*read)));
+        }
+    }
+    strict
 }
 
 /// Whether a `TX` target with the key regex `keys` reads `name`.
@@ -1264,6 +1334,24 @@ mod tests {
     }
 
     #[test]
+    fn loading_matches_key_regex_targets_with_names_only_within_its_budget() {
+        let matches = |rules: usize| {
+            let rule = |id| format!("SecRule TX:/^k/ \"@eq 1\" \"id:{id},phase:2,pass,setvar:tx.n{id}=+1\"\n");
+            let mut parser = Parser::new();
+            parser.config_mut().multiphase_evaluation = true;
+            parser
+                .from_string(&(1..=rules).map(rule).collect::<String>())
+                .expect("test rules are valid");
+            CHECK_WORK.with(|work| work.set(0));
+            parser.into_waf().expect("test WAF compiles");
+            CHECK_WORK.with(std::cell::Cell::get)
+        };
+        assert!(matches(100) > 0);
+        // 1,100 targets and as many uses of names are past the budget, so none is matched with any.
+        assert_eq!(matches(1_100), 0);
+    }
+
+    #[test]
     fn multiphase_path_arguments_and_exclusions_decide_as_without_it() {
         let restpath = |phase: u8| format!("SecRule REQUEST_URI \"@restpath /u/{{user}}\" \"id:2,phase:{phase},pass\"");
         // Behind a body argument, so that it runs in phase 2 with multiphase on too.
@@ -1731,6 +1819,172 @@ mod tests {
     }
 
     #[test]
+    fn multiphase_holds_a_sum_that_a_strict_reader_must_not_see_early() {
+        assert_decisions(&[
+            (
+                "skip on a body argument over a sum",
+                "SecRule ARGS_POST:p \"@streq attack\" \"id:3,phase:2,pass,skip:1\"\n\
+                 SecRule REQUEST_METHOD \"@streq POST\" \"id:4,phase:2,pass,setvar:tx.ok=+1\"\n\
+                 SecRule TX:ok \"@ge 1\" \"id:5,phase:2,allow\"\n\
+                 SecRule ARGS \"@streq attack\" \"id:1,phase:2,deny\""
+                    .to_owned(),
+                "/",
+                "p=attack",
+                0,
+                DENY,
+                DENY,
+            ),
+            (
+                "skipAfter on TX over a sum",
+                "SecAction \"id:2,phase:1,pass,setvar:tx.bad=1\"\n\
+                 SecRule TX:bad \"@eq 1\" \"id:3,phase:2,pass,skipAfter:E\"\n\
+                 SecRule REQUEST_METHOD \"@streq POST\" \"id:4,phase:2,pass,setvar:tx.ok=+1\"\n\
+                 SecMarker E\n\
+                 SecRule TX:ok \"@ge 1\" \"id:5,phase:2,allow\"\n\
+                 SecRule ARGS \"@streq attack\" \"id:1,phase:2,deny\""
+                    .to_owned(),
+                "/",
+                "p=attack",
+                0,
+                DENY,
+                DENY,
+            ),
+            (
+                "skipped sum read by an allow",
+                "SecAction \"id:3,phase:2,pass,skip:1\"\n\
+                 SecRule REQUEST_METHOD \"@streq POST\" \"id:4,phase:2,pass,setvar:tx.ok=+1\"\n\
+                 SecRule TX:ok \"@ge 1\" \"id:5,phase:2,allow\"\n\
+                 SecRule REQUEST_METHOD \"@streq POST\" \"id:1,phase:2,deny\""
+                    .to_owned(),
+                "/",
+                "a=1",
+                0,
+                DENY,
+                DENY,
+            ),
+            (
+                "sum that a transformation turns into a smaller number",
+                "SecRule &ARGS \"@ge 1\" \"id:3,phase:3,pass,setvar:tx.s=+33\"\n\
+                 SecRule TX:s \"@gt 2\" \"id:1,phase:3,deny,t:hexDecode\""
+                    .to_owned(),
+                "/?a=1",
+                "",
+                0,
+                DENY,
+                DENY,
+            ),
+            (
+                "sum taken before an addition, read by an allow",
+                "SecRule REQUEST_HEADERS:x-n|ARGS_POST \"@streq 1\" \"id:3,phase:2,pass,setvar:tx.a=+%{tx.b}\"\n\
+                 SecRule REQUEST_METHOD \"@streq POST\" \"id:4,phase:2,pass,setvar:tx.b=+1\"\n\
+                 SecRule TX:a \"@ge 1\" \"id:5,phase:2,allow\"\n\
+                 SecRule REQUEST_METHOD \"@streq POST\" \"id:1,phase:2,deny\""
+                    .to_owned(),
+                "/",
+                "a=1",
+                0,
+                DENY,
+                DENY,
+            ),
+        ]);
+    }
+
+    #[test]
+    fn multiphase_holds_what_a_later_rule_would_see_differently() {
+        assert_decisions(&[
+            (
+                "a later link tests the match of a list read in part",
+                "SecRule ARGS_GET:a|ARGS_POST:b \"@rx .\" \"id:2,phase:2,pass,chain\"\n\
+                 SecRule MATCHED_VAR \"@streq 1\" \"setvar:tx.ok=+1\"\n\
+                 SecRule TX:ok \"@eq 1\" \"id:5,phase:2,allow\"\n\
+                 SecRule REQUEST_METHOD \"@streq POST\" \"id:1,phase:2,deny\""
+                    .to_owned(),
+                "/?a=1",
+                "b=2",
+                0,
+                DENY,
+                DENY,
+            ),
+            (
+                "a later link counts the matches of a list read in part",
+                "SecRule ARGS_GET:a|ARGS_POST:b \"@rx .\" \"id:2,phase:2,pass,chain\"\n\
+                 SecRule &MATCHED_VARS \"@eq 1\" \"setvar:tx.ok=+1\"\n\
+                 SecRule TX:ok \"@eq 1\" \"id:5,phase:2,allow\"\n\
+                 SecRule REQUEST_METHOD \"@streq POST\" \"id:1,phase:2,deny\""
+                    .to_owned(),
+                "/?a=1",
+                "b=2",
+                0,
+                DENY,
+                DENY,
+            ),
+            (
+                "a rule reads the name it adds to",
+                "SecRule TX:s|ARGS_GET:a \"@rx .\" \"id:3,phase:2,pass,setvar:tx.s=+1\"\n\
+                 SecRule ARGS_GET:a \"@streq %{tx.s}\" \"id:1,phase:2,deny\""
+                    .to_owned(),
+                "/?a=1",
+                "b=2",
+                0,
+                DENY,
+                DENY,
+            ),
+            (
+                "a chain counts a body name of a JSON processor",
+                "SecAction \"id:2,phase:1,pass,ctl:requestBodyProcessor=JSON\"\n\
+                 SecRule REQUEST_METHOD \"@streq POST\" \"id:3,phase:2,pass,chain\"\n\
+                 SecRule &TX:json_request_body \"@eq 0\" \"setvar:tx.ok=+1\"\n\
+                 SecRule TX:ok \"@eq 1\" \"id:5,phase:2,allow\"\n\
+                 SecRule REQUEST_METHOD \"@streq POST\" \"id:1,phase:2,deny\""
+                    .to_owned(),
+                "/",
+                "{\"a\":1}",
+                0,
+                DENY,
+                DENY,
+            ),
+            (
+                "a body name of a JSON processor that a rule writes",
+                "SecRule REQUEST_METHOD \"@streq POST\" \"id:2,phase:3,pass,setvar:tx.json_request_body=POST\"\n\
+                 SecRule REQUEST_METHOD \"@streq %{TX.json_request_body}\" \"id:1,phase:3,deny\""
+                    .to_owned(),
+                "/",
+                "",
+                0,
+                DENY,
+                DENY,
+            ),
+            (
+                "ARGS of a rule that waits, beside path arguments",
+                "SecRule REQUEST_URI \"@restpath /x/{id}\" \"id:4,phase:2,pass\"\n\
+                 SecRule ARGS \"@rx .\" \"id:3,phase:2,pass\"\n\
+                 SecRule MATCHED_VAR \"@streq 2\" \"id:5,phase:2,allow\"\n\
+                 SecRule REQUEST_METHOD \"@streq POST\" \"id:1,phase:2,deny\""
+                    .to_owned(),
+                "/x/u1?g=1",
+                "p=1&q=2",
+                0,
+                DENY,
+                DENY,
+            ),
+            (
+                "a later link tests a sum through its match",
+                "SecAction \"id:2,phase:2,pass,skip:1\"\n\
+                 SecRule REQUEST_METHOD \"@streq POST\" \"id:3,phase:2,pass,setvar:tx.score=+1\"\n\
+                 SecRule REQUEST_METHOD \"@streq POST\" \"id:4,phase:2,pass,setvar:tx.score=+1\"\n\
+                 SecRule TX:score \"@gt 0\" \"id:1,phase:2,deny,chain\"\n\
+                 SecRule MATCHED_VAR \"@lt 2\""
+                    .to_owned(),
+                "/",
+                "a=1",
+                0,
+                DENY,
+                DENY,
+            ),
+        ]);
+    }
+
+    #[test]
     fn multiphase_counts_and_late_variables() {
         const MORE: &str = "d=4&e=5&f=6";
         // Counts how often the targets of rule 4 match, and denies on a second time.
@@ -1869,24 +2123,6 @@ mod tests {
     }
 
     #[test]
-    fn loading_matches_key_regex_targets_with_names_only_within_its_budget() {
-        let matches = |rules: usize| {
-            let rule = |id| format!("SecRule TX:/^k/ \"@eq 1\" \"id:{id},phase:2,pass,setvar:tx.n{id}=+1\"\n");
-            let mut parser = Parser::new();
-            parser.config_mut().multiphase_evaluation = true;
-            parser
-                .from_string(&(1..=rules).map(rule).collect::<String>())
-                .expect("test rules are valid");
-            CHECK_WORK.with(|work| work.set(0));
-            parser.into_waf().expect("test WAF compiles");
-            CHECK_WORK.with(std::cell::Cell::get)
-        };
-        assert!(matches(100) > 0);
-        // 1,100 targets and as many uses of names are past the budget, so none is matched with any.
-        assert_eq!(matches(1_100), 0);
-    }
-
-    #[test]
     fn multiphase_reads_path_arguments_of_phase_1_in_the_order_of_arrival() {
         let added = "SecRule ARGS \"@restpath /u/{id}\" \"id:1,phase:1,pass,setvar:tx.hits=+1\"";
         let last = "SecRule ARGS \"@rx .\" \"id:1,phase:1,pass,setvar:tx.last=%{MATCHED_VAR}\"";
@@ -1915,6 +2151,33 @@ mod tests {
             tx.process_request_headers();
             let value = tx.get_variable(RuleVariable::TX, Some(variable));
             assert_eq!(value.as_deref(), Some(expected), "{variable}, multiphase={multiphase}");
+        }
+    }
+
+    #[test]
+    fn multiphase_lets_the_logging_phase_hold_no_rule_back() {
+        for rules in [
+            "SecRule HIGHEST_SEVERITY \"@lt 3\" \"id:2,phase:5,pass\"",
+            "SecRule TX:t \"@eq 1\" \"id:3,phase:2,deny\"\n\
+             SecRule REQUEST_METHOD \"@streq NOPE\" \"id:2,phase:5,pass,setvar:tx.t=+%{tx.score}\"",
+        ] {
+            let mut parser = Parser::new();
+            parser.config_mut().multiphase_evaluation = true;
+            let rules = format!(
+                "SecRule ARGS_POST:q \"@streq 1\" \"id:4,phase:2,pass,skip:1\"\n\
+                 SecRule REQUEST_METHOD \"@streq XXX\" \"id:5,phase:2,pass\"\n\
+                 SecRule REQUEST_METHOD \"@streq POST\" \"id:1,phase:2,deny,setvar:tx.score=+1\"\n\
+                 {rules}"
+            );
+            parser.from_string(&rules).expect("test rules are valid");
+            let waf = parser.into_waf().expect("test WAF compiles");
+            let mut tx = waf.new_transaction_with_id("multiphase-logging-reader");
+            tx.process_uri("/", "POST", "HTTP/1.1");
+            assert_eq!(
+                tx.process_request_headers().map(|interruption| interruption.rule_id),
+                DENY,
+                "{rules}"
+            );
         }
     }
 

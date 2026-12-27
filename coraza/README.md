@@ -163,11 +163,22 @@ runs before it as written would then run after it, and that rule:
 - reads a `TX` name that the rule adds to, other than as the whole operand of a
   sum (`setvar:tx.a=+%{tx.b}`).
 
+Nor does a rule run early that adds to a `TX` name whose larger number can let a
+request through. That is a name that a rule of phases 1 to 4 tests with another
+operator than `@gt` or `@ge` (a negated one included), after a transformation
+other than `lowercase`, `uppercase` or a trim, or in a chain with a later link
+that reads `MATCHED_VAR` or `MATCHED_VARS`, reads with a key regex or without a
+key, expands in an operator argument, or reads while it can also do more than
+block, log and add; what such a name is summed from, or what decides an addition
+to it, counts too. In a rule set with over a million pairs of a `TX` key regex
+target and a use of a name, such a target counts as reading every name, so that
+loading stays fast.
+
 Rules share more than `TX`: no rule runs early past one with `@restpath`, a
-custom operator, `setenv` or a host action, nor past or before one that reads
-`HIGHEST_SEVERITY`, or `MATCHED_VAR` or `MATCHED_VAR_NAME` in its first link, so
-with such a rule in phase 2 the rules after it block in their own phase instead
-of early.
+custom operator, `setenv` or a host action, nor past or before one of phases 1
+to 4 that reads `HIGHEST_SEVERITY`, or `MATCHED_VAR` or `MATCHED_VAR_NAME` in its
+first link, so with such a rule in phase 2 the rules after it block in their own
+phase instead of early.
 
 A phase 5 rule that reads `MATCHED_VAR` or `MATCHED_VAR_NAME` may see another
 match than without multiphase evaluation; phase 5 cannot stop a request.
@@ -197,7 +208,8 @@ own, and `skip` counts the rules of its own phase.
 A phase 1 rule on body data, or a phase 2 rule on response data, reads it late
 and still blocks before an `allow`, a rule removal, a body `ctl` or its own
 `ctl:ruleEngine=Off` that waits or is inert then. Multiphase off passes such a
-request, so blocking is the safe side. The `msg` and `logdata` macros of a rule
+request, so blocking is the safe side. A chain is not read again after its phase,
+so write one on body data in phase 2. The `msg` and `logdata` macros of a rule
 that runs early show what is set at that moment; no rule waits for log text.
 
 A `ctl` for the logs holds no rule back. Neither does a `skip` or `skipAfter`
