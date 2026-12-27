@@ -170,6 +170,11 @@ impl VariableSpec {
         self.count = count;
     }
 
+    /// Whether this gives the number of the selected values.
+    pub(crate) fn is_count(&self) -> bool {
+        self.count
+    }
+
     /// Exclude a key without regard to case.
     pub(crate) fn add_exception_string(&mut self, key: &str) {
         self.exceptions.push(VariableException::new_string(key));

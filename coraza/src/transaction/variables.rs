@@ -564,21 +564,22 @@ impl Transaction {
         // Consecutive matches of one name share its text: `MATCHED_VAR_NAME` holds the name already, and `MATCHED_VARS`
         // an entry for it. A long name is then not copied, folded and looked up for each of any number of values.
         let again = previous
-            .filter(|previous| previous.variable == matched.variable && Arc::ptr_eq(&previous.key, &matched.key))
+            .filter(|previous| {
+                (previous.variable, previous.count) == (matched.variable, matched.count)
+                    && Arc::ptr_eq(&previous.key, &matched.key)
+            })
             .and(inner.matched_vars_entry);
         let armed = inner.computed.rule_budget.is_armed();
         if again.is_none() {
             let variable = matched.variable.name().as_bytes();
-            if armed && !charge_matched_var_name(inner, variable, &matched.key) {
+            let key = matched.key.as_bytes();
+            // As in Go 3.9.0: the element of `ARGS` with an empty name is `ARGS:`, and `ARGS` is the count of them all.
+            let element = matched.variable.can_be_selected() && !matched.count;
+            let colon: &[u8] = if element || !key.is_empty() { b":" } else { b"" };
+            if armed && !charge_matched_var_name(inner, variable.len() + colon.len() + key.len()) {
                 return;
             }
-            if matched.key.is_empty() {
-                inner.matched_var_name.set(variable);
-            } else {
-                inner
-                    .matched_var_name
-                    .set_joined(variable, b":", matched.key.as_bytes());
-            }
+            inner.matched_var_name.set_joined(variable, colon, key);
         }
         inner.matched_vars_entry = if armed {
             record_matched_value_within_budget(inner, again, &matched.value)
@@ -661,12 +662,11 @@ fn buffer_growth(held: usize, needed: usize) -> usize {
     }
 }
 
-/// Reserves what `MATCHED_VAR_NAME` grows by for the name of `variable` and `key`: one buffer that keeps the capacity
-/// of the longest key, like `MATCHED_VAR`'s, so it stays charged as `MATCHED_VAR`'s does: it is not one of the entries
+/// Reserves what `MATCHED_VAR_NAME` grows by for a name of `needed` bytes: one buffer that keeps the capacity of the
+/// longest key, like `MATCHED_VAR`'s, so it stays charged as `MATCHED_VAR`'s does: it is not one of the entries
 /// of `MATCHED_VARS` that the next rule's clearing frees. Kept out of line, as the charges of a matched value are.
 #[inline(never)]
-fn charge_matched_var_name(inner: &TransactionInner, variable: &[u8], key: &str) -> bool {
-    let needed = variable.len() + if key.is_empty() { 0 } else { 1 + key.len() };
+fn charge_matched_var_name(inner: &TransactionInner, needed: usize) -> bool {
     let growth = buffer_growth(inner.matched_var_name.allocated_bytes(), needed);
     growth == 0 || inner.computed.rule_budget.charge(growth)
 }
@@ -712,7 +712,7 @@ fn record_matched_value_within_budget(
 mod tests {
     use std::sync::Arc;
 
-    use super::{BodyProcessor, MatchData, RuleVariable, allocation_bytes, buffer_growth};
+    use super::{BodyProcessor, MatchData, RuleVariable, allocation_bytes};
     use crate::transaction::Transaction;
 
     /// `MATCHED_VAR_NAME` is charged for what it grows by, to the byte: a name longer than the buffer that holds the
@@ -720,7 +720,8 @@ mod tests {
     #[test]
     fn the_matched_variable_name_buffer_grows_by_what_it_is_charged() {
         let (forty, two_hundred, long) = ("k".repeat(40), "k".repeat(200), "k".repeat(5_000));
-        let sequences: [&[(RuleVariable, &str)]; 4] = [
+        let sixteen = "k".repeat(16);
+        let sequences: [&[(RuleVariable, &str)]; 5] = [
             &[(RuleVariable::RequestHeaders, "a")],
             &[
                 (RuleVariable::Args, "a"),
@@ -734,15 +735,23 @@ mod tests {
                 (RuleVariable::Args, &long),
             ],
             &[(RuleVariable::RequestHeaders, ""), (RuleVariable::Args, "a")],
+            // The first name takes 21 bytes, as `REQUEST_HEADERS_NAMES` does: only the colon does not fit.
+            &[(RuleVariable::Args, &sixteen), (RuleVariable::RequestHeadersNames, "")],
         ];
         for sequence in sequences {
             let mut tx = Transaction::new("matched-var-name-growth");
             tx.computed.rule_budget.arm(1 << 30, 0);
+            // Has room for every name, so it is charged for all but the names.
+            let mut roomy = Transaction::new("matched-var-name-room");
+            roomy.matched_var_name.set(vec![0; 10_000]);
+            roomy.computed.rule_budget.arm(1 << 30, 0);
             for (variable, key) in sequence {
                 let held = tx.matched_var_name.allocated_bytes();
-                let needed = variable.name().len() + if key.is_empty() { 0 } else { 1 + key.len() };
-                let charged = buffer_growth(held, needed);
-                tx.record_matched_variable(&MatchData::new(*variable, *key, b"v".to_vec()));
+                let before = roomy.computed.rule_budget.remaining() - tx.computed.rule_budget.remaining();
+                let matched = MatchData::new(*variable, *key, b"v".to_vec());
+                tx.record_matched_variable(&matched);
+                roomy.record_matched_variable(&matched);
+                let charged = roomy.computed.rule_budget.remaining() - tx.computed.rule_budget.remaining() - before;
                 let grown = allocation_bytes(tx.matched_var_name.allocated_bytes()) - allocation_bytes(held);
                 assert_eq!(grown, charged, "{}:{} after {held} bytes", variable.name(), key.len());
             }

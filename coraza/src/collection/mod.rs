@@ -63,6 +63,8 @@ pub struct MatchData {
     pub data: String,
     /// Chain depth for this match (parent is 0), matching Go's `int` depth.
     pub chain_level: usize,
+    /// Whether the value is a count, such as `&ARGS`, and not an element of the collection
+    pub(crate) count: bool,
 }
 
 /// What a match takes in the list that holds it, which a list that doubles holds twice over at most.
@@ -200,6 +202,7 @@ impl MatchData {
             message: String::new(),
             data: String::new(),
             chain_level: 0,
+            count: false,
         }
     }
 

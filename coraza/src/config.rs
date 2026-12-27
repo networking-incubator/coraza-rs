@@ -221,9 +221,10 @@ pub struct WafConfig {
     /// Debug log verbosity, 0 to 9 inclusive (`SecDebugLogLevel`).
     pub debug_log_level: u8,
 
-    /// Maximum number of values each argument collection, and `REQUEST_COOKIES`, holds per
-    /// transaction (`SecArgumentsLimit`); one more is dropped and sets `ARGUMENTS_LIMIT_REACHED`.
-    /// Go applies the limit to arguments only.
+    /// Maximum number of values each argument collection, and of cookies `REQUEST_COOKIES`, holds
+    /// per transaction (`SecArgumentsLimit`); one more is dropped and sets `ARGUMENTS_LIMIT_REACHED`.
+    /// The other readings of a cookie are dropped, and set it, once `REQUEST_COOKIES` holds as many
+    /// values. Go applies the limit to arguments only.
     pub argument_limit: usize,
 
     /// Whether argument collection keys are matched case-sensitively.

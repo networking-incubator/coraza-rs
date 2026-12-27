@@ -338,6 +338,8 @@ pub struct TransactionInner {
     request_headers: Map,
     /// Request cookies supplied by a connector that parsed them.
     request_cookies: Map,
+    /// The cookies in `request_cookies`, each counted once however many readings it has there.
+    cookie_count: usize,
     /// Response headers supplied by the connector.
     response_headers: Map,
     /// Transaction variables set by rule actions or the caller.
@@ -621,7 +623,9 @@ impl TransactionInner {
         for key in TX_CAPTURE_KEYS {
             self.tx.set_index(key, 0, "");
         }
+        self.cookie_count = 0;
         self.matched_vars_dirty = false;
+        self.matched_vars_entry = None;
         let dynamic_pm_matcher = self
             .dynamic_pm_matcher
             .get_mut()
@@ -1062,6 +1066,7 @@ impl Transaction {
             args_path: map(RuleVariable::ArgsPath),
             request_headers: map(RuleVariable::RequestHeaders),
             request_cookies: map(RuleVariable::RequestCookies),
+            cookie_count: 0,
             response_headers: map(RuleVariable::ResponseHeaders),
             tx: map(RuleVariable::TX),
             env: map(RuleVariable::Env),
@@ -2715,40 +2720,56 @@ impl Transaction {
     /// [`Transaction::add_request_cookie`]: the first cookie past it stops the parse of this
     /// header and sets `ARGUMENTS_LIMIT_REACHED`, so a flood of `a;a;a;...` cannot multiply the
     /// work of every rule over `REQUEST_COOKIES`. This is a deviation: Go stores every cookie.
+    ///
+    /// The other readings of a cookie, see [`other_cookie_readings`], are stored while all values are
+    /// fewer than the limit. They never take the place of a cookie, so there are fewer than twice the
+    /// limit of values. One that has no room sets the flag too: padding would hide it otherwise.
     fn parse_request_cookies(&mut self, value: &[u8]) {
         for part in value.split(|&byte| byte == b';') {
             let part = trim_cookie(part);
             if part.is_empty() {
                 continue;
             }
-            let (name, value) = match part.iter().position(|&byte| byte == b'=') {
+            let (name, sent_value) = match part.iter().position(|&byte| byte == b'=') {
                 Some(index) => (
                     part.get(..index).unwrap_or_default(),
-                    part.get(index.saturating_add(1)..).unwrap_or_default(),
+                    part.get(index.saturating_add(1)..),
                 ),
-                None => (part, &b""[..]),
+                None => (part, None),
             };
             let name = trim_cookie(name);
-            let value = trim_cookie(value);
+            let value = trim_cookie(sent_value.unwrap_or_default());
             // Go keeps a pair with an empty name but a non-empty value, such as "=payload".
             if name.is_empty() && value.is_empty() {
                 continue;
             }
-            if !self.within_argument_limit(self.request_cookies.value_count()) {
+            if !self.store_cookie(&text_of(name), value) {
                 break;
             }
-            self.request_cookies.add(&text_of(name), value);
+            for (name, value) in other_cookie_readings(name, value, sent_value) {
+                if self.within_argument_limit(self.request_cookies.value_count()) {
+                    self.request_cookies.add(&text_of(name), value);
+                }
+            }
         }
+    }
+
+    /// Store a cookie unless `SecArgumentsLimit` cookies are. Returns whether it was.
+    fn store_cookie(&mut self, name: &str, value: &[u8]) -> bool {
+        let fits = self.within_argument_limit(self.cookie_count);
+        if fits {
+            self.cookie_count = self.cookie_count.saturating_add(1);
+            self.request_cookies.add(name, value);
+        }
+        fits
     }
 
     /// Store a request cookie supplied by a connector that already parsed cookies.
     ///
     /// The cookie is dropped, and `ARGUMENTS_LIMIT_REACHED` set, once `REQUEST_COOKIES` holds
-    /// `SecArgumentsLimit` values, as for a `Cookie` header.
+    /// `SecArgumentsLimit` cookies, as for a `Cookie` header.
     pub fn add_request_cookie(&mut self, key: &str, value: impl AsRef<[u8]>) {
-        if self.within_argument_limit(self.request_cookies.value_count()) {
-            self.request_cookies.add(key, value);
-        }
+        self.store_cookie(key, value.as_ref());
     }
 
     /// Store a response header value, without the spaces and tabs at its ends.
@@ -2884,6 +2905,52 @@ fn trim_cookie(bytes: &[u8]) -> &[u8] {
         .rposition(kept)
         .map_or(start, |index| index.saturating_add(1));
     bytes.get(start..end).unwrap_or_default()
+}
+
+/// The names and values that some backends read in a cookie other than its trimmed `name` and `value`, as Go Coraza
+/// 3.9.0 stores them. `sent_value` is the value before it was trimmed, or `None` for a cookie without `=`.
+fn other_cookie_readings<'a>(
+    name: &'a [u8],
+    value: &'a [u8],
+    sent_value: Option<&'a [u8]>,
+) -> impl Iterator<Item = (&'a [u8], &'a [u8])> {
+    let no_name = &b""[..];
+    let nameless = sent_value.is_none().then_some((no_name, name));
+    // Go's `net/http` keeps the spaces before a value, and refuses a value with a control byte.
+    let spaced = sent_value
+        .filter(|sent| sent.starts_with(b" ") && !sent.iter().any(u8::is_ascii_control))
+        .map(|sent| (name, sent));
+    let (bare_name, bare_value) = (trim_unicode_blanks(name), trim_unicode_blanks(value));
+    let bare = (bare_name.len(), bare_value.len());
+    let trimmed = (bare != (name.len(), value.len()) && bare != (0, 0)).then_some((bare_name, bare_value));
+    let trimmed_nameless = trimmed.and(nameless).map(|_| (no_name, bare_name));
+    [nameless, spaced, trimmed, trimmed_nameless].into_iter().flatten()
+}
+
+/// Trim the blanks that Python's `str.strip` removes from `bytes`, which [`trim_cookie`] trimmed: Unicode white space
+/// and ASCII control bytes, and the bytes 0x85 and 0xA0 that are not part of a UTF-8 character. One pass over `bytes`.
+fn trim_unicode_blanks(bytes: &[u8]) -> &[u8] {
+    if [bytes.first(), bytes.last()].into_iter().flatten().all(u8::is_ascii) {
+        return bytes;
+    }
+    let characters = bytes.utf8_chunks().flat_map(|chunk| {
+        let valid = chunk
+            .valid()
+            .chars()
+            .map(|c| (c.len_utf8(), c.is_whitespace() || c.is_ascii_control()));
+        let invalid = chunk.invalid().iter().map(|byte| (1, matches!(byte, 0x85 | 0xA0)));
+        valid.chain(invalid)
+    });
+    let (mut start, mut end, mut position) = (None, 0, 0_usize);
+    for (len, blank) in characters {
+        let next = position.saturating_add(len);
+        if !blank {
+            start.get_or_insert(position);
+            end = next;
+        }
+        position = next;
+    }
+    start.and_then(|start| bytes.get(start..end)).unwrap_or_default()
 }
 
 /// A request target split as Go Coraza 3.9.0's `ProcessURI` splits it. Nothing is decoded yet.
@@ -3089,6 +3156,7 @@ mod tests {
         out.insert("@engine_events", format!("{}", tx.engine_events().len()));
         out.insert("@engine_events_omitted", format!("{}", tx.engine_events_omitted()));
         out.insert("@limit_reached", format!("{}", tx.arguments_limit_reached()));
+        out.insert("@cookie_count", format!("{}", tx.cookie_count));
         out.insert("@budget", format!("{:?}", tx.body_memory_budget()));
         out.insert("@req_copy", format!("{:?}", tx.request_body_copy()));
         out.insert("@resp_copy", format!("{:?}", tx.response_body_copy()));
@@ -8531,10 +8599,102 @@ content\r\n\
             Some(VariableCollection::Map(_))
         ));
         if let Some(VariableCollection::Map(cookies)) = tx.collection(RuleVariable::RequestCookies) {
-            assert_eq!(cookies.get(""), ["payload", "trimmed"]);
+            assert_eq!(cookies.get(""), ["payload", "trimmed", "flag"]);
             assert_eq!(cookies.get("flag"), [""]);
             assert_eq!(cookies.get("b"), ["1", "2"]);
             assert_eq!(cookies.get("c"), [""]);
+        }
+    }
+
+    #[test]
+    fn a_cookie_is_also_stored_as_other_backends_read_it() {
+        type Pairs<'a> = &'a [(&'a str, &'a [u8])];
+        let cases: &[(&[u8], Pairs<'_>)] = &[
+            (b"a=v; b=v ;c=\"v\"", &[("a", b"v"), ("b", b"v"), ("c", b"\"v\"")]),
+            // Without `=`, a name or a value.
+            (b"flag", &[("flag", b""), ("", b"flag")]),
+            // Go's `net/http` keeps a leading space, and refuses a control byte.
+            (b"a= v", &[("a", b"v"), ("a", b" v")]),
+            (b"a =  v w", &[("a", b"v w"), ("a", b"  v w")]),
+            (b"= v", &[("", b"v"), ("", b" v")]),
+            (b"a=\tv; b= v\tw; c= \x7fv", &[("a", b"v"), ("b", b"v\tw"), ("c", b"v")]),
+            // Python trims Unicode white space.
+            (
+                "a=\u{a0}v\u{3000}".as_bytes(),
+                &[("a", "\u{a0}v\u{3000}".as_bytes()), ("a", b"v")],
+            ),
+            (
+                "\u{85} \u{2003}a=v".as_bytes(),
+                &[("\u{85} \u{2003}a", b"v"), ("a", b"v")],
+            ),
+            (
+                "a\u{3000}\x01\u{85}= v".as_bytes(),
+                &[
+                    ("a\u{3000}\x01\u{85}", b"v"),
+                    ("a\u{3000}\x01\u{85}", b" v"),
+                    ("a", b"v"),
+                ],
+            ),
+            (b"\xa0a=\x85v", &[("\u{fffd}a", b"\x85v"), ("a", b"v")]),
+            (
+                "\u{a0}flag".as_bytes(),
+                &[
+                    ("\u{a0}flag", b""),
+                    ("", "\u{a0}flag".as_bytes()),
+                    ("flag", b""),
+                    ("", b"flag"),
+                ],
+            ),
+            // Nothing is left of these.
+            ("\u{a0}".as_bytes(), &[("\u{a0}", b""), ("", "\u{a0}".as_bytes())]),
+            // The last byte is 0x85 or 0xA0 in U+00E0 and U+1F605, and a cut character is no white space.
+            (
+                "a=\u{e0}; b=\u{1f605}".as_bytes(),
+                &[("a", "\u{e0}".as_bytes()), ("b", "\u{1f605}".as_bytes())],
+            ),
+            (b"a=\xe3\x80; b=\x80v\xe3", &[("a", b"\xe3\x80"), ("b", b"\x80v\xe3")]),
+            (b"a=v\xe3\x85", &[("a", b"v\xe3\x85"), ("a", b"v\xe3")]),
+            // Inner white space stays.
+            ("a=v\u{a0}w".as_bytes(), &[("a", "v\u{a0}w".as_bytes())]),
+        ];
+        for (header, expected) in cases {
+            let mut tx = Transaction::new("cookie-readings");
+            tx.add_request_header("Cookie", header);
+            let mut stored: Vec<_> = tx.request_cookies.iter().collect();
+            let mut expected: Vec<_> = expected.iter().map(|&(name, value)| (name, value)).collect();
+            stored.sort_unstable();
+            expected.sort_unstable();
+            assert_eq!(stored, expected, "{}", header.escape_ascii());
+        }
+    }
+
+    #[test]
+    fn other_readings_of_cookies_never_take_the_place_of_a_cookie() {
+        // The headers under a limit of 4, the names stored for them, and whether something was dropped.
+        type Names<'a> = &'a [&'a str];
+        let cases: [(Names<'_>, Names<'_>, bool); 5] = [
+            (&["a;b"], &["a", "", "b", ""], false),
+            (&["a;b", "c=1;d=1"], &["a", "", "b", "", "c", "d"], false),
+            (&["a;b", "c=1;d=1;e=1"], &["a", "", "b", "", "c", "d"], true),
+            (&["a;b;c;d"], &["a", "", "b", "", "c", "d"], true),
+            // Padding does not hide the other reading of the last cookie: it is reported as dropped.
+            (&["a=1;b=1;c=1;\u{a0}d=1"], &["a", "b", "c", "\u{a0}d"], true),
+        ];
+        for (headers, expected, dropped) in cases {
+            let config = WafConfig {
+                argument_limit: 4,
+                ..WafConfig::default()
+            };
+            let mut tx = Transaction::with_config("cookie-reading-limit", Arc::new(config));
+            for header in headers {
+                tx.add_request_header("Cookie", header);
+            }
+            let mut stored: Vec<_> = tx.request_cookies.iter().map(|(name, _)| name).collect();
+            let mut expected = expected.to_vec();
+            stored.sort_unstable();
+            expected.sort_unstable();
+            assert_eq!(stored, expected, "{headers:?}");
+            assert_eq!(tx.arguments_limit_reached(), dropped, "{headers:?}");
         }
     }
 
@@ -8582,15 +8742,16 @@ content\r\n\
             ..WafConfig::default()
         };
         let mut tx = Transaction::with_config("cookie-limit", Arc::new(config.clone()));
-        tx.add_request_header("Cookie", "a=1; b=2");
+        // The other reading of `a` takes no room from the cookies after it, whichever way they come.
+        tx.add_request_header("Cookie", "a= 1; b=2");
         // Empty parts are skipped before they are counted, as empty query pairs are.
         tx.add_request_header("cookie", "c=3; ; d=4;");
         tx.add_request_cookie("e", "5");
-        assert_eq!(tx.request_cookies.value_count(), 5, "five cookies fit a limit of five");
+        assert_eq!(tx.request_cookies.value_count(), 6, "five cookies fit a limit of five");
         assert!(!tx.arguments_limit_reached(), "the exact limit fits");
         tx.add_request_header("Cookie", "f=6; g=7");
         tx.add_request_cookie("h", "8");
-        assert_eq!(tx.request_cookies.value_count(), 5, "nothing is stored past the limit");
+        assert_eq!(tx.request_cookies.value_count(), 6, "nothing is stored past the limit");
         assert!(tx.arguments_limit_reached(), "a dropped cookie sets the flag");
         assert!(
             tx.request_cookies.get("f").is_empty(),
@@ -8617,10 +8778,10 @@ content\r\n\
              SecRule ARGUMENTS_LIMIT_REACHED \"@eq 1\" \"id:1,phase:1,deny,status:400\"",
         );
         let mut fits = waf.new_transaction_with_id("cookie-directive-fits");
-        fits.add_request_header("Cookie", "a;a;a;a;a");
+        fits.add_request_header("Cookie", "a=;a=;a=;a=;a=");
         assert!(fits.process_request_headers().is_none(), "five cookies fit");
         let mut over = waf.new_transaction_with_id("cookie-directive-over");
-        over.add_request_header("Cookie", "a;a;a;a;a;a");
+        over.add_request_header("Cookie", "a=;a=;a=;a=;a=;a=");
         assert_eq!(
             over.process_request_headers().map(|interruption| interruption.status),
             Some(400)
@@ -8629,7 +8790,7 @@ content\r\n\
     }
 
     #[test]
-    fn a_cookie_flood_is_evaluated_at_most_argument_limit_times() {
+    fn a_cookie_flood_is_evaluated_less_than_twice_the_argument_limit_times() {
         struct Counting(Arc<AtomicUsize>);
         impl crate::operators::Operator for Counting {
             fn evaluate(&self, _tx: &Transaction, _input: &[u8], _out: &mut Outputs) -> bool {
@@ -8658,8 +8819,8 @@ content\r\n\
         assert!(tx.arguments_limit_reached(), "the flood sets the flag");
         assert_eq!(
             calls.load(Ordering::Relaxed),
-            1000,
-            "every stored cookie is evaluated once, and no more"
+            1500,
+            "1000 cookies, and the value that 500 of them are without a name while there was room"
         );
     }
 
