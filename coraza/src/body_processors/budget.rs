@@ -201,6 +201,12 @@ impl RuleBudget {
         true
     }
 
+    /// Whether `bytes` fit, for a copy that rule evaluation can do without: none are reserved, so it must be gone
+    /// before the next charge, and a no does not stop the evaluation.
+    pub(crate) fn fits(&self, bytes: usize) -> bool {
+        !self.armed || bytes <= self.remaining.load(Relaxed)
+    }
+
     /// Gives `bytes` back.
     pub(crate) fn refund(&self, bytes: usize) {
         if self.armed && bytes > 0 {

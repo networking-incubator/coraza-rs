@@ -243,7 +243,7 @@ impl VariableSpec {
         let count_mode = self.count;
         let armed = budget.is_armed();
         {
-            let mut record = |variable: RuleVariable, key: &'a str, value: &'a [u8], location: MatchLocation| {
+            let mut record = |variable, key: &'a str, value: &'a [u8], plain_name, location| {
                 if count_mode {
                     count = count.saturating_add(1);
                 } else {
@@ -261,6 +261,7 @@ impl VariableSpec {
                         variable,
                         key,
                         value: Cow::Borrowed(value),
+                        plain_name,
                         location: Some(location),
                     });
                 }
@@ -286,6 +287,7 @@ impl VariableSpec {
                             self.variable,
                             selected.key_text,
                             selected.value,
+                            false,
                             MatchLocation::of(&selected, map, false),
                         );
                     }
@@ -297,6 +299,7 @@ impl VariableSpec {
                             variable,
                             selected.key_text,
                             selected.key,
+                            selected.plain_key(),
                             MatchLocation::of(&selected, map, true),
                         );
                     }
@@ -307,6 +310,7 @@ impl VariableSpec {
                             single.variable(),
                             "",
                             single.get_bytes(),
+                            false,
                             MatchLocation::Single {
                                 variable: single.variable(),
                             },
@@ -322,6 +326,7 @@ impl VariableSpec {
                 variable: self.variable,
                 key: &self.count_key,
                 value: Cow::Owned(count.to_string().into_bytes()),
+                plain_name: false,
                 location: None,
             }]
         } else {

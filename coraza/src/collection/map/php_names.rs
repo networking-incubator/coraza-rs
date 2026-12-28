@@ -63,6 +63,7 @@ impl Map {
             value_index,
             php_name: true,
             key: named.spelling.as_bytes(name),
+            map_key: name,
             key_text: named.spelling.text(name),
             value: values.get(named.value_index)?.value(),
         })

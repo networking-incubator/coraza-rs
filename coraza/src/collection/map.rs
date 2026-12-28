@@ -31,13 +31,21 @@
 
 mod php_names;
 
-use std::{borrow::Cow, hash::Hash, mem::size_of, sync::Arc};
+use std::{
+    borrow::Cow,
+    hash::Hash,
+    mem::size_of,
+    sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering::Relaxed},
+    },
+};
 
 use indexmap::IndexMap;
 pub(crate) use php_names::PHP_NAMED_BYTES;
 use php_names::PhpNames;
 
-use crate::{transformations::text_of, types::RuleVariable};
+use crate::{transformations::text_of, types::RuleVariable, utils::strings::is_plain_name};
 
 /// A key-value collection that supports multiple values per key.
 ///
@@ -143,10 +151,11 @@ impl ByteKey {
 /// Keys that arrived as text stay `Text`, so the common path keeps a single allocation and a
 /// borrowed text view. Raw byte keys keep their bytes authoritative; their lossy text is
 /// computed once for the text interfaces.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 enum Key {
-    /// A valid UTF-8 key, with its original casing.
-    Text(String),
+    /// A valid UTF-8 key, with its original casing, and what [`Key::is_plain`] has found: nothing yet (0), yes (1)
+    /// or no (2). A box rather than a `String`, so that the flag fits in the three words.
+    Text(Box<str>, AtomicU8),
     /// A byte key that is not valid UTF-8. Boxed so every key stays three words: this is rare.
     Bytes(Box<ByteKey>),
 }
@@ -155,7 +164,7 @@ impl Key {
     /// Stores `bytes`, keeping their exact spelling.
     fn from_slice(bytes: &[u8]) -> Self {
         match std::str::from_utf8(bytes) {
-            Ok(text) => Self::Text(text.to_owned()),
+            Ok(text) => Self::Text(text.into(), AtomicU8::new(0)),
             Err(_) => Self::Bytes(Box::new(ByteKey::new(bytes))),
         }
     }
@@ -163,7 +172,7 @@ impl Key {
     /// The key bytes.
     fn as_bytes(&self) -> &[u8] {
         match self {
-            Self::Text(text) => text.as_bytes(),
+            Self::Text(text, _) => text.as_bytes(),
             Self::Bytes(key) => &key.bytes,
         }
     }
@@ -171,15 +180,31 @@ impl Key {
     /// The text view, invalid UTF-8 replaced with U+FFFD.
     fn text(&self) -> &str {
         match self {
-            Self::Text(text) => text,
+            Self::Text(text, _) => text,
             Self::Bytes(key) => &key.lossy,
+        }
+    }
+
+    /// [`is_plain_name`] of the key, worked out when first asked and then kept: the key never changes, so the answer
+    /// cannot go stale.
+    fn is_plain(&self) -> bool {
+        let Self::Text(text, found) = self else {
+            return false;
+        };
+        match found.load(Relaxed) {
+            0 => {
+                let plain = is_plain_name(text.as_bytes());
+                found.store(if plain { 1 } else { 2 }, Relaxed);
+                plain
+            },
+            known => known == 1,
         }
     }
 
     /// Bytes held by this key's string or byte backing allocations.
     fn allocated_bytes(&self) -> usize {
         match self {
-            Self::Text(text) => allocation_bytes(text.capacity()),
+            Self::Text(text, _) => allocation_bytes(text.len()),
             Self::Bytes(key) => key.allocated_bytes(0),
         }
     }
@@ -388,6 +413,8 @@ pub(crate) struct IndexedValue<'a> {
     pub(crate) php_name: bool,
     /// The key bytes, exactly as stored.
     pub(crate) key: &'a [u8],
+    /// The key that `key` is filed under, for [`IndexedValue::plain_key`].
+    map_key: &'a Key,
     /// The key as text, invalid UTF-8 replaced with U+FFFD: the view the map computed once when it stored the key.
     pub(crate) key_text: &'a str,
     /// The value bytes.
@@ -395,6 +422,13 @@ pub(crate) struct IndexedValue<'a> {
 }
 
 impl<'a> IndexedValue<'a> {
+    /// [`is_plain_name`] of `key`, from what is known of the map key. `key` is the map key or lowers to it, see
+    /// [`Map::lookup_key`], which keeps the bytes that are not UTF-8 and makes a character outside ASCII shorter if it
+    /// makes it ASCII (U+212A gives `k`): a spelling as long as a plain map key is all ASCII, and plain too.
+    pub(crate) fn plain_key(&self) -> bool {
+        self.key.len() == self.map_key.as_bytes().len() && self.map_key.is_plain()
+    }
+
     /// The value `kv`, which is the `value_index`th under the `entry_index`th key of its map.
     fn new(entry_index: usize, value_index: usize, map_key: &'a Key, kv: &'a KeyValue) -> Self {
         Self {
@@ -402,6 +436,7 @@ impl<'a> IndexedValue<'a> {
             value_index,
             php_name: false,
             key: kv.key_bytes(map_key),
+            map_key,
             key_text: kv.key_text(map_key),
             value: kv.value(),
         }

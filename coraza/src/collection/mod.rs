@@ -135,6 +135,8 @@ pub(crate) struct MatchRef<'a> {
     pub(crate) key: &'a str,
     /// The original selected bytes.
     pub(crate) value: Cow<'a, [u8]>,
+    /// Whether the value is a name of a collection and a plain one, see [`IndexedValue::plain_key`].
+    pub(crate) plain_name: bool,
     /// The source position, if this match can be fetched again after releasing its borrow.
     pub(crate) location: Option<MatchLocation>,
 }
@@ -244,6 +246,7 @@ mod tests {
             variable: RuleVariable::Args,
             key,
             value: Cow::Borrowed(b"v"),
+            plain_name: false,
             location: None,
         };
         let source = value(&name);

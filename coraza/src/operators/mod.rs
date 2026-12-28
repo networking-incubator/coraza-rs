@@ -454,6 +454,16 @@ impl OperatorEnum {
         }
     }
 
+    /// Whether a value that is a line of an input this operator misses is missed on its own too.
+    pub(crate) fn miss_covers_lines(&self) -> bool {
+        match self {
+            Self::Rx(operator) => operator.miss_covers_lines(),
+            Self::Pm(operator) => operator.miss_covers_lines(),
+            Self::PmFromFile(_) | Self::PmFromDataset(_) | Self::ValidateByteRange(_) => true,
+            _ => false,
+        }
+    }
+
     /// Whether this operator can add path arguments to the transaction.
     pub(crate) fn may_write_path_arguments(&self) -> bool {
         matches!(self, Self::RestPath(_) | Self::Custom(_))

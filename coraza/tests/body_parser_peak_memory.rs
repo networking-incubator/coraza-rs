@@ -922,6 +922,48 @@ fn the_smallest_budget_that_admits_a_body_covers_its_peak() {
     }
 }
 
+/// The copy that a rule on names evaluates them in takes only what the budget has left, and is no reason to stop: with
+/// `\A` in its pattern the same rule evaluates each name on its own, and every budget has to give the same.
+#[test]
+fn the_names_a_rule_evaluates_together_take_only_what_the_budget_has_left() {
+    let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+    // No name matches, or the first does and the list of its rule holds those after it.
+    for first in ["a", "<"] {
+        let [together, alone] = ["<", r"(?:<|\Azz)"].map(|pattern| {
+            let mut parser = Parser::new();
+            let rule = format!("SecRequestBodyAccess On\nSecRule ARGS_NAMES \"@rx {pattern}\" \"id:1,phase:2,pass\"");
+            parser.from_string(&rule).unwrap();
+            let waf = parser.into_waf().unwrap();
+            move |budget| {
+                let mut tx = waf.new_transaction_with_id("measured");
+                tx.set_body_memory_budget(Some(budget));
+                tx.add_get_argument(first, "");
+                for index in 0..200 {
+                    tx.add_get_argument(format!("{index:0>128}"), "");
+                }
+                tx.process_request_headers();
+                let measured = measure_body(&mut tx, b"", false);
+                let stopped = tx.rule_evaluation_stopped_by_memory_budget();
+                (stopped, tx.matched_rules().len(), measured.peak_chunks)
+            }
+        });
+        let smallest = smallest_budget(1 << 30, |budget| !alone(budget).0);
+        assert_eq!(
+            smallest_budget(1 << 30, |budget| !together(budget).0),
+            smallest,
+            "{first}"
+        );
+        for budget in (smallest..4 * smallest).step_by(smallest / 8) {
+            let (stopped, matched, peak) = together(budget);
+            assert_eq!((stopped, matched), (false, alone(budget).1), "{first} at {budget}");
+            assert!(
+                peak <= budget + ACCOUNTING_SLACK,
+                "{first}: a peak of {peak} at {budget}"
+            );
+        }
+    }
+}
+
 /// A multipart body whose one part has `kib` header lines of 1024 bytes, each too short to be a strict error.
 fn multipart_with_headers(kib: usize) -> Vec<u8> {
     let line = format!("X: {}\r\n", "f".repeat(1019));

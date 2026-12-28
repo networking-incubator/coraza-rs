@@ -1600,7 +1600,8 @@ impl Transaction {
     /// event and, as for any interruption, rule id 0 for this one. A parse that the budget stopped leaves the rules
     /// 65,536 bytes at least, so that the rule that denies on the body error can record its match and answer. What a
     /// rule needs for one value while it evaluates it is not charged: it is gone when the value is done, and bounded by
-    /// the policy and the largest value, never by the number of values or rules. A `capture` rule takes up to
+    /// the policy and the largest value, never by the number of values or rules. A rule on names first evaluates the
+    /// short ones together, in a copy made only if the budget has room for it. A `capture` rule takes up to
     /// `G + min(G, 10)` copies of the value, one per group of its pattern (`G` counts the whole match) and the first
     /// ten again in the operator's outputs; a `multiMatch` rule one per transformation that changes the value. `setvar`
     /// expands its key and value and `setenv` expands its value before checking the write budget, even if the write is
@@ -1698,6 +1699,11 @@ impl Transaction {
     /// Reserves `bytes` for a copy or a list that is gone when the rule being evaluated is done.
     pub(crate) fn charge_rule_scratch(&self, bytes: usize) -> bool {
         self.computed.rule_budget.charge_scratch(bytes)
+    }
+
+    /// Whether `bytes` are left for a copy that is gone before the next charge, see [`RuleBudget::fits`].
+    pub(crate) fn rule_memory_fits(&self, bytes: usize) -> bool {
+        self.computed.rule_budget.fits(bytes)
     }
 
     /// Gives back what was charged for a match the rule being evaluated dropped.

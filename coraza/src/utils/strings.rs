@@ -63,6 +63,16 @@ pub(crate) fn trim_space_tab(bytes: &[u8]) -> &[u8] {
     rest.get(..end).unwrap_or_default()
 }
 
+/// The longest plain name, which bounds the copy a rule on names makes of them.
+const MAX_PLAIN_NAME_BYTES: usize = 128;
+
+/// Whether `name` is short and only of the bytes that ordinary names have, none of which a transformation that
+/// `PlainNames::after` lists would decode or remove.
+pub(crate) fn is_plain_name(name: &[u8]) -> bool {
+    let is_plain = |byte: &u8| matches!(*byte, b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z' | b'_' | b'-' | b'.' | b'[' | b']' | b'$' | b':');
+    name.len() <= MAX_PLAIN_NAME_BYTES && name.iter().all(is_plain)
+}
+
 /// The name PHP files a parameter under when it is not the name that was sent, as Go Coraza 3.9.0's `PHPName`.
 #[derive(Clone, Copy)]
 pub(crate) struct PhpName<'a> {
