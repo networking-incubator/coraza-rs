@@ -624,11 +624,17 @@ Coraza.
 - `REQUEST_COOKIES` also holds what other servers read in a `Cookie` header, as in
   Go Coraza 3.9.0: the value with its leading spaces (`a= x`), a pair without `=`
   as a value without a name, and the name and value without the Unicode white
-  space around them. `&REQUEST_COOKIES` counts these readings. They are stored
-  while there are fewer than `SecArgumentsLimit` values, never in place of a
-  cookie; one that is dropped sets `ARGUMENTS_LIMIT_REACHED` too. These readings
-  come after the cookie, and `MATCHED_VAR` holds the last match only, so a chained
-  rule must read `MATCHED_VARS` to see every reading that matched.
+  space around them. Stricter than Go, it also holds a value in double quotes as
+  Python backends read it, without the quotes and with `\ooo` (three octal digits)
+  and `\x` decoded, so `a="\145vil"` is also `evil`, and it finds such a value
+  with a `;` inside the quotes, or after a blank (`a=1 b="x"`).
+  `&REQUEST_COOKIES` counts these readings. Go's are stored while they and the
+  cookies are fewer than `SecArgumentsLimit`, the unquoted ones while all values
+  are, so these never take the place of another value; there are fewer than three
+  times the limit of values. A reading that is dropped sets
+  `ARGUMENTS_LIMIT_REACHED` too. These readings come after the cookie, and
+  `MATCHED_VAR` holds the last match only, so a chained rule must read
+  `MATCHED_VARS` to see every reading that matched.
   `Transaction::add_request_cookie` stores the cookie as given only.
 - A `redirect` target has every ASCII control byte, below 0x20 and 0x7f,
   percent-encoded in upper case in `Interruption::data`, so a target that a

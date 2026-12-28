@@ -451,9 +451,16 @@ adding them requires a shared-corpus fixture first.
   the limit: at a limit of two, a text value and then a start tag with two
   attributes leave just the text value (`coraza/src/body_processors/xml/mod.rs`).
 - Cookie limit. Go stores every cookie. This engine stores `SecArgumentsLimit`
-  cookies, and the other readings Go 3.9.0 has of a cookie (GHSA-3vxq-gfx4-w82x)
-  while there are fewer values than that. A cookie or a reading that is dropped
-  sets `ARGUMENTS_LIMIT_REACHED` (`coraza/src/transaction.rs`).
+  cookies. It stores the other readings Go 3.9.0 has (GHSA-3vxq-gfx4-w82x) while
+  they and the cookies are fewer than that, and those of quoted values while all
+  values are, so there are fewer than three times the limit of values. A cookie or
+  a reading that is dropped sets `ARGUMENTS_LIMIT_REACHED`
+  (`coraza/src/transaction.rs`).
+- Quoted cookie values. Go Coraza 3.9.0 stores a value in double quotes as sent.
+  Django, Python's `http.cookies` and Werkzeug read it without the quotes and with
+  `\ooo` and `\x` decoded, so `a="\145vil"` reaches the application as `evil`.
+  This engine stores that reading too, and also what Python and Werkzeug read with
+  a `;` inside the quotes, and Python after a blank (`coraza/src/transaction.rs`).
 - JSON members with an empty container. A member whose value is `{}` or `[]` is
   published with an empty value, so rules on argument names see its name, and it
   counts against `SecArgumentsLimit`. Go v3.8.1 publishes nothing for it; Go

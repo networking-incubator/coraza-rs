@@ -223,8 +223,8 @@ pub struct WafConfig {
 
     /// Maximum number of values each argument collection, and of cookies `REQUEST_COOKIES`, holds
     /// per transaction (`SecArgumentsLimit`); one more is dropped and sets `ARGUMENTS_LIMIT_REACHED`.
-    /// The other readings of a cookie are dropped, and set it, once `REQUEST_COOKIES` holds as many
-    /// values. Go applies the limit to arguments only.
+    /// Other readings of a cookie are dropped too, and set it: Go's once they and the cookies reach
+    /// the limit, unquoted values once all values do. Go applies the limit to arguments only.
     pub argument_limit: usize,
 
     /// Whether argument collection keys are matched case-sensitively.

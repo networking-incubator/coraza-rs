@@ -340,6 +340,8 @@ pub struct TransactionInner {
     request_cookies: Map,
     /// The cookies in `request_cookies`, each counted once however many readings it has there.
     cookie_count: usize,
+    /// The values in `request_cookies` that only unquoting gives. They take no room from the others.
+    unquoted_count: usize,
     /// Response headers supplied by the connector.
     response_headers: Map,
     /// Transaction variables set by rule actions or the caller.
@@ -624,6 +626,7 @@ impl TransactionInner {
             self.tx.set_index(key, 0, "");
         }
         self.cookie_count = 0;
+        self.unquoted_count = 0;
         self.matched_vars_dirty = false;
         self.matched_vars_entry = None;
         let dynamic_pm_matcher = self
@@ -1067,6 +1070,7 @@ impl Transaction {
             request_headers: map(RuleVariable::RequestHeaders),
             request_cookies: map(RuleVariable::RequestCookies),
             cookie_count: 0,
+            unquoted_count: 0,
             response_headers: map(RuleVariable::ResponseHeaders),
             tx: map(RuleVariable::TX),
             env: map(RuleVariable::Env),
@@ -2727,9 +2731,9 @@ impl Transaction {
     /// header and sets `ARGUMENTS_LIMIT_REACHED`, so a flood of `a;a;a;...` cannot multiply the
     /// work of every rule over `REQUEST_COOKIES`. This is a deviation: Go stores every cookie.
     ///
-    /// The other readings of a cookie, see [`other_cookie_readings`], are stored while all values are
-    /// fewer than the limit. They never take the place of a cookie, so there are fewer than twice the
-    /// limit of values. One that has no room sets the flag too: padding would hide it otherwise.
+    /// Go's other readings of a cookie, see [`other_cookie_readings`], are stored while they and the cookies are fewer
+    /// than the limit, unquoted values (see also [`quoted_cookies`]) while all values are, so they push nothing out:
+    /// fewer than three times the limit in all. A reading with no room sets the flag too: padding would hide it.
     fn parse_request_cookies(&mut self, value: &[u8]) {
         for part in value.split(|&byte| byte == b';') {
             let part = trim_cookie(part);
@@ -2753,11 +2757,33 @@ impl Transaction {
                 break;
             }
             for (name, value) in other_cookie_readings(name, value, sent_value) {
-                if self.within_argument_limit(self.request_cookies.value_count()) {
+                let others = self.request_cookies.value_count().saturating_sub(self.unquoted_count);
+                if self.within_argument_limit(others) {
                     self.request_cookies.add(&text_of(name), value);
                 }
             }
+            // Django's `parse_cookie` unquotes each stripped piece; without `=`, the piece is the value.
+            let (name, value) = sent_value.map_or((&b""[..], name), |_| (name, value));
+            if let [b'"', quoted @ .., b'"'] = trim_unicode_blanks(value) {
+                self.store_unquoted(trim_unicode_blanks(name), quoted);
+            }
         }
+        // Read on the whole header: a `;` in quotes cuts a value apart, and a blank can start a cookie.
+        for (name, quoted) in quoted_cookies(value) {
+            if !self.store_unquoted(name, quoted) {
+                break;
+            }
+        }
+    }
+
+    /// Store an unquoted value while all values are fewer than the limit. Returns whether it was.
+    fn store_unquoted(&mut self, name: &[u8], quoted: &[u8]) -> bool {
+        let fits = self.within_argument_limit(self.request_cookies.value_count());
+        if fits {
+            self.unquoted_count = self.unquoted_count.saturating_add(1);
+            self.request_cookies.add(&text_of(name), unquote(quoted));
+        }
+        fits
     }
 
     /// Store a cookie unless `SecArgumentsLimit` cookies are. Returns whether it was.
@@ -2902,15 +2928,27 @@ fn without_port(value: &[u8]) -> Option<&[u8]> {
     Some(if ipv6 { host } else { name })
 }
 
+/// An ASCII control byte or space, which Go trims around a cookie name or value.
+const fn is_cookie_blank(byte: u8) -> bool {
+    byte <= 0x20 || byte == 0x7F
+}
+
 /// Trim the ASCII control bytes and spaces Go trims around a cookie name or value.
 fn trim_cookie(bytes: &[u8]) -> &[u8] {
-    let kept = |byte: &u8| *byte > 0x20 && *byte != 0x7F;
-    let start = bytes.iter().position(kept).unwrap_or(bytes.len());
-    let end = bytes
+    let bytes = trim_cookie_end(bytes);
+    let start = bytes
         .iter()
-        .rposition(kept)
-        .map_or(start, |index| index.saturating_add(1));
-    bytes.get(start..end).unwrap_or_default()
+        .position(|&byte| !is_cookie_blank(byte))
+        .unwrap_or(bytes.len());
+    bytes.get(start..).unwrap_or_default()
+}
+
+/// Trim the blanks at the end only, reading nothing before them.
+fn trim_cookie_end(bytes: &[u8]) -> &[u8] {
+    let last = bytes.iter().rposition(|&byte| !is_cookie_blank(byte));
+    bytes
+        .get(..last.map_or(0, |index| index.saturating_add(1)))
+        .unwrap_or_default()
 }
 
 /// The names and values that some backends read in a cookie other than its trimmed `name` and `value`, as Go Coraza
@@ -2931,6 +2969,74 @@ fn other_cookie_readings<'a>(
     let trimmed = (bare != (name.len(), value.len()) && bare != (0, 0)).then_some((bare_name, bare_value));
     let trimmed_nameless = trimmed.and(nameless).map(|_| (no_name, bare_name));
     [nameless, spaced, trimmed, trimmed_nameless].into_iter().flatten()
+}
+
+/// The names and quoted values of a `Cookie` header that other parsers find and the split at `;` does not: Python's
+/// `http.cookies` and Werkzeug keep a `;` inside the quotes, and Python also starts a cookie after a blank, with a name
+/// that may hold `=`. A value opens at each `"` after a `=` and ends at the next `"` that no `\` escapes. This is
+/// linear: an escaped quote follows a `\`, never a `=` or a blank, so no value opens inside another.
+fn quoted_cookies(header: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
+    // The closing quote of the last pair that every parser reads as one piece. No value opens there, which keeps
+    // `a="x=="; b="y"` from reading `; b=`.
+    let mut closed = None;
+    memchr::memchr_iter(b'"', header).filter_map(move |open| {
+        if closed == Some(open) {
+            return None;
+        }
+        let (before, from_quote) = header.split_at_checked(open)?;
+        let before = trim_cookie_end(trim_cookie_end(before).strip_suffix(b"=")?);
+        // A `"` ends a name too, so no byte is read for two names.
+        let delimiter = before
+            .iter()
+            .rposition(|&byte| is_cookie_blank(byte) || byte == b';' || byte == b'"');
+        let (lead, name) = before.split_at_checked(delimiter.map_or(0, |index| index.saturating_add(1)))?;
+        let quoted = from_quote.get(1..)?;
+        let mut escaped = false;
+        let close = quoted.iter().position(|&byte| {
+            let closes = byte == b'"' && !escaped;
+            escaped = byte == b'\\' && !escaped;
+            closes
+        })?;
+        let (inner, closing) = quoted.split_at_checked(close)?;
+        // Django's reading, in `parse_request_cookies`, is the same for a whole piece with no other `=` or `;`. The
+        // rest of the piece is read only after the test of `lead`, which holds once in a piece.
+        let same = !name.contains(&b'=')
+            && !inner.contains(&b';')
+            && trim_cookie_end(lead).last().is_none_or(|&byte| byte == b';')
+            && trim_unicode_blanks(trim_cookie(
+                closing.get(1..memchr::memchr(b';', closing).unwrap_or(closing.len()))?,
+            ))
+            .is_empty();
+        if same {
+            // But Python may have closed an earlier value at `open`, if a blank follows, and read on from there.
+            let earlier = inner.first().is_some_and(|&byte| is_cookie_blank(byte));
+            closed = (!earlier).then_some(open.saturating_add(close).saturating_add(1));
+            return None;
+        }
+        Some((trim_unicode_blanks(name), inner))
+    })
+}
+
+/// The bytes that the text between double quotes stands for to Python, Django and Werkzeug: `\` and three octal digits
+/// up to 377 are that byte, and `\` before another byte than a line feed is that byte.
+fn unquote(quoted: &[u8]) -> Cow<'_, [u8]> {
+    if !quoted.contains(&b'\\') {
+        return Cow::Borrowed(quoted);
+    }
+    let mut bytes = Vec::with_capacity(quoted.len());
+    let mut rest = quoted;
+    while let [first, after @ ..] = rest {
+        let (byte, next) = match (first, after) {
+            (b'\\', [a @ b'0'..=b'3', b @ b'0'..=b'7', c @ b'0'..=b'7', next @ ..]) => {
+                ((a - b'0') * 64 + (b - b'0') * 8 + (c - b'0'), next)
+            },
+            (b'\\', [escaped, next @ ..]) if *escaped != b'\n' => (*escaped, next),
+            _ => (*first, after),
+        };
+        bytes.push(byte);
+        rest = next;
+    }
+    Cow::Owned(bytes)
 }
 
 /// Trim the blanks that Python's `str.strip` removes from `bytes`, which [`trim_cookie`] trimmed: Unicode white space
@@ -3163,6 +3269,7 @@ mod tests {
         out.insert("@engine_events_omitted", format!("{}", tx.engine_events_omitted()));
         out.insert("@limit_reached", format!("{}", tx.arguments_limit_reached()));
         out.insert("@cookie_count", format!("{}", tx.cookie_count));
+        out.insert("@unquoted_count", format!("{}", tx.unquoted_count));
         out.insert("@budget", format!("{:?}", tx.body_memory_budget()));
         out.insert("@req_copy", format!("{:?}", tx.request_body_copy()));
         out.insert("@resp_copy", format!("{:?}", tx.response_body_copy()));
@@ -3204,7 +3311,7 @@ mod tests {
         dirty.set_server_name("example");
         dirty.add_path_argument("p", "x");
         dirty.add_request_header("X-Dirty", "dirty");
-        dirty.add_request_header("Cookie", "a=b; c=d");
+        dirty.add_request_header("Cookie", r#"a=b; c="d""#);
         dirty.add_request_header("Content-Type", "application/json");
         dirty.process_request_headers();
         dirty.process_request_body(br#"{"k":"x","z":{"q":"x"}}"#);
@@ -8612,11 +8719,81 @@ content\r\n\
         }
     }
 
+    type Pairs<'a> = &'a [(&'a str, &'a [u8])];
+
+    /// Cookies with quotes, and the names and values stored for them, in any order.
+    const QUOTED_VALUES: &[(&[u8], Pairs<'_>)] = &[
+        // Django also reads a piece without `=` as a value.
+        (b"\"v\"", &[("\"v\"", b""), ("", b"\"v\""), ("", b"v")]),
+        // Nothing is read from a quote that does not close.
+        (b"a=\"; b=\\\"", &[("a", b"\""), ("b", b"\\\"")]),
+        // Three octal digits up to 377 are a byte, `\` before anything else but a line feed is that byte.
+        (
+            b"a=\"\\\"\\\\\\400\\12\\\n\\377x\\\"",
+            &[
+                ("a", b"\"\\\"\\\\\\400\\12\\\n\\377x\\\""),
+                ("a", b"\"\\40012\\\n\xffx\\"),
+            ],
+        ),
+        // Python keeps a `;` inside the quotes, where the split cuts the value apart.
+        (
+            b"a=\"\\145v;\\\"il\\\\\"",
+            &[
+                ("a", b"\"\\145v"),
+                ("\\\"il\\\\\"", b""),
+                ("", b"\\\"il\\\\\""),
+                ("a", b"ev;\"il\\"),
+            ],
+        ),
+        // Nothing opens at the quote that closes a whole piece: not `x=`, `; b=` from the `=` before it.
+        (
+            b"a=\"x==\"; b=\"y\"",
+            &[("a", b"\"x==\""), ("a", b"x=="), ("b", b"\"y\""), ("b", b"y")],
+        ),
+        // Unless a blank starts the value: Python closes `x` at that quote, and reads `c` after it.
+        (
+            b"x=\"q; a=\" c=\"; y\"",
+            &[
+                ("x", b"\"q"),
+                ("a", b"\" c=\""),
+                ("a", b" c="),
+                ("y\"", b""),
+                ("", b"y\""),
+                ("x", b"q; a="),
+                ("c", b"; y"),
+            ],
+        ),
+        // Python's name may hold `=`. A `"` ends a name.
+        (
+            b"a=b=\"v\"; c=\"x\"d=\"y\"",
+            &[
+                ("a", b"b=\"v\""),
+                ("a=b", b"v"),
+                ("c", b"\"x\"d=\"y\""),
+                ("c", b"x\"d=\"y"),
+                ("c", b"x"),
+                ("d", b"y"),
+            ],
+        ),
+        // Python starts a cookie after a blank.
+        (
+            "a=1 \u{a0}b = \"\\145vil\"".as_bytes(),
+            &[("a", "1 \u{a0}b = \"\\145vil\"".as_bytes()), ("b", b"evil")],
+        ),
+        // Unicode blanks around a piece are trimmed, and its value is still read once.
+        (
+            "\u{a0}a=\"v\"\u{a0}".as_bytes(),
+            &[("\u{a0}a", "\"v\"\u{a0}".as_bytes()), ("a", b"\"v\""), ("a", b"v")],
+        ),
+    ];
+
     #[test]
     fn a_cookie_is_also_stored_as_other_backends_read_it() {
-        type Pairs<'a> = &'a [(&'a str, &'a [u8])];
         let cases: &[(&[u8], Pairs<'_>)] = &[
-            (b"a=v; b=v ;c=\"v\"", &[("a", b"v"), ("b", b"v"), ("c", b"\"v\"")]),
+            (
+                b"a=v; b=v ;c=\"v\"",
+                &[("a", b"v"), ("b", b"v"), ("c", b"\"v\""), ("c", b"v")],
+            ),
             // Without `=`, a name or a value.
             (b"flag", &[("flag", b""), ("", b"flag")]),
             // Go's `net/http` keeps a leading space, and refuses a control byte.
@@ -8663,7 +8840,7 @@ content\r\n\
             // Inner white space stays.
             ("a=v\u{a0}w".as_bytes(), &[("a", "v\u{a0}w".as_bytes())]),
         ];
-        for (header, expected) in cases {
+        for (header, expected) in cases.iter().chain(QUOTED_VALUES) {
             let mut tx = Transaction::new("cookie-readings");
             tx.add_request_header("Cookie", header);
             let mut stored: Vec<_> = tx.request_cookies.iter().collect();
@@ -8678,7 +8855,16 @@ content\r\n\
     fn other_readings_of_cookies_never_take_the_place_of_a_cookie() {
         // The headers under a limit of 4, the names stored for them, and whether something was dropped.
         type Names<'a> = &'a [&'a str];
-        let cases: [(Names<'_>, Names<'_>, bool); 5] = [
+        let cases: [(Names<'_>, Names<'_>, bool); 7] = [
+            // A value read out of quotes takes no room from Go's readings, in its own header or a later one. It is
+            // dropped, which sets the flag, once all values reach the limit.
+            (&["a=\"1\"; b=1; c= 1"], &["a", "a", "b", "c", "c"], false),
+            // The most values there can be, and only a value read out of quotes finds no room.
+            (
+                &["x=1 a=\"1\" a=\"1\" a=\"1\" a=\"1\"", "\u{a0}k= v;m=1;n=1"],
+                &["x", "a", "a", "a", "\u{a0}k", "\u{a0}k", "k", "m", "n"],
+                true,
+            ),
             (&["a;b"], &["a", "", "b", ""], false),
             (&["a;b", "c=1;d=1"], &["a", "", "b", "", "c", "d"], false),
             (&["a;b", "c=1;d=1;e=1"], &["a", "", "b", "", "c", "d"], true),
@@ -8796,7 +8982,7 @@ content\r\n\
     }
 
     #[test]
-    fn a_cookie_flood_is_evaluated_less_than_twice_the_argument_limit_times() {
+    fn a_cookie_flood_is_evaluated_less_than_three_times_the_argument_limit_times() {
         struct Counting(Arc<AtomicUsize>);
         impl crate::operators::Operator for Counting {
             fn evaluate(&self, _tx: &Transaction, _input: &[u8], _out: &mut Outputs) -> bool {
