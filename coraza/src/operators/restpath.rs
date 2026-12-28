@@ -36,8 +36,10 @@ use crate::{
 ///
 /// The template is literal text apart from `{name}`, starts at the first byte of the value and leaves its end open. For
 /// `!@restpath`, stricter than Go, it also has to reach the end of the value, or the query if the template holds none,
-/// and a target with a raw `#` before its query never matches. A placeholder takes one or more bytes up to `/` or `?`,
-/// `..` included. An encoded `/`, `?` or `%` stays in it and is decoded in the captured value.
+/// and a target with a raw `#` before its query never matches. A rule that can let a request through is refused where
+/// the readings disagree; such a `!@restpath` that only skips rules reads as Go does.
+/// A placeholder takes one or more bytes up to `/` or `?`, `..` included. An encoded `/`, `?` or `%` stays in it and is
+/// decoded in the captured value.
 /// `REQUEST_URI` and `REQUEST_FILENAME` are decoded already, so that holds for them only while a rule leaves the value
 /// untransformed or only lowercases it; after another change, match `REQUEST_URI_RAW`. For those two variables, while
 /// that holds, the value as sent and the decoded one are both read, in a path also with a `?` from `%3F` as part of its
@@ -52,6 +54,8 @@ pub struct RestPath {
     decoded_target: Regex,
     /// The decoded template against a decoded path, where `?` does not end a placeholder.
     decoded_path: Regex,
+    /// Go's template against a transformed path, where `?` does not end a placeholder.
+    path: Regex,
     /// Whether the rule is `!@restpath`, where a match lets the request through.
     negated: bool,
     /// Whether the template holds a query, after which a `?` starts no new one.
@@ -83,13 +87,15 @@ impl RestPath {
         self.negated && if self.query { target } else { before(target, b'?') }.contains(&b'#')
     }
 
-    /// [`Operator::evaluate`] for a value read from `variable`, as Go's `EvaluateVariable`.
+    /// [`Operator::evaluate`] for a value read from `variable`, as Go's `EvaluateVariable`. With `as_go` it is read
+    /// as Go Coraza 3.9.0 reads it: the template leaves its end open, and `REQUEST_URI` and `REQUEST_FILENAME` are
+    /// read as sent only, or as they are once a transformation changed them.
     pub(crate) fn evaluate_variable(
         &self,
         tx: &Transaction,
-        variable: RuleVariable,
-        input: &[u8],
+        (variable, input): (RuleVariable, &[u8]),
         out: &mut Outputs,
+        as_go: bool,
     ) -> bool {
         match variable {
             RuleVariable::RequestURIRaw => {
@@ -97,28 +103,27 @@ impl RestPath {
                 let head = before(input, b'?');
                 let query = input.get(head.len()..).unwrap_or_default();
                 let cut = [origin_form(head).0, query].concat();
-                self.counts(capture(&self.target, &canonical_path(&cut), true, out)) && !self.fragment(input)
+                let canonical = canonical_path(&cut);
+                let rest = capture(&self.target, &canonical, true, out);
+                if as_go {
+                    rest.is_some()
+                } else {
+                    self.counts(rest) && !self.fragment(input)
+                }
             },
             RuleVariable::RequestURI | RuleVariable::RequestFilename => {
                 let filename = variable == RuleVariable::RequestFilename;
-                // The target as sent, cut as `process_uri` cuts it: encoded separators are still encoded there.
-                let connect = single(tx, RuleVariable::RequestMethod) == b"CONNECT";
+                let (cut, sent) = sent_target(tx, filename);
+                let as_sent = tied(&sent, input);
+                if as_go {
+                    let (regex, value) = match &as_sent {
+                        Some(as_sent) => (&self.target, &**as_sent),
+                        None if filename => (&self.path, input),
+                        None => (&self.target, input),
+                    };
+                    return capture(regex, value, as_sent.is_some(), out).is_some();
+                }
                 let raw = single(tx, RuleVariable::RequestURIRaw);
-                let cut = RequestTarget::split(raw, connect);
-                let sent = match cut.query {
-                    Some(query) if !filename => Cow::Owned([cut.path, b"?", query].concat()),
-                    _ => Cow::Borrowed(cut.path),
-                };
-                let decoded = percent_decode_lenient(&sent).0;
-                let as_sent = if input == decoded {
-                    Some(canonical_path(&sent))
-                } else if input == lowercase(&decoded).0 {
-                    Some(Cow::Owned(lowercase_keeping_escapes(
-                        canonical_path(&sent).into_owned(),
-                    )))
-                } else {
-                    None
-                };
                 let matched = as_sent
                     .as_ref()
                     .map(|as_sent| self.counts(capture(&self.target, as_sent, true, out)));
@@ -150,8 +155,72 @@ impl RestPath {
                     matched == Some(true) || wide.is_some() || decoded
                 }
             },
+            _ if as_go => capture(&self.any, &canonical_path(input), true, out).is_some(),
             _ => self.evaluate(tx, input, out),
         }
+    }
+
+    /// Whether the request has a reading Go does not make: its path as sent holds an escape, or its query does for a
+    /// template that holds one.
+    pub(crate) fn has_escape(&self, tx: &Transaction) -> bool {
+        sent_target(tx, !self.query).1.contains(&b'%')
+    }
+
+    /// Whether the template holds an encoded `/`, `?` or `%`, which the decoded reading takes as the byte.
+    pub(crate) fn template_escapes(&self) -> bool {
+        self.target.as_str() != self.decoded_target.as_str()
+    }
+
+    /// Whether a path `value` reads otherwise than Go's `go` in a way our answer does not show: decoded, with the end
+    /// left open as Go leaves it, for `!@restpath`; or, for a path with an escape, where a transformation changed what
+    /// Go reads in `untransformed`.
+    pub(crate) fn disagrees(
+        &self,
+        tx: &Transaction,
+        variable: RuleVariable,
+        (value, untransformed): (&[u8], &[u8]),
+        go: bool,
+    ) -> bool {
+        if !matches!(variable, RuleVariable::RequestURI | RuleVariable::RequestFilename) {
+            return false;
+        }
+        let decoded = || {
+            let wide = variable == RuleVariable::RequestFilename && self.decoded_path.is_match(value);
+            self.decoded_target.is_match(value) || wide
+        };
+        self.negated && decoded() != go
+            || value != untransformed
+                && sent_target(tx, true).1.contains(&b'%')
+                && self.evaluate_variable(tx, (variable, untransformed), &mut Outputs::default(), true) != go
+    }
+
+    /// Whether the rule is `!@restpath`.
+    pub(crate) fn negated(&self) -> bool {
+        self.negated
+    }
+}
+
+/// The target as sent, cut as `process_uri` cuts it: encoded separators are still encoded there. Without its query
+/// for `REQUEST_FILENAME`.
+fn sent_target(tx: &Transaction, filename: bool) -> (RequestTarget<'_>, Cow<'_, [u8]>) {
+    let connect = single(tx, RuleVariable::RequestMethod) == b"CONNECT";
+    let cut = RequestTarget::split(single(tx, RuleVariable::RequestURIRaw), connect);
+    let sent = match cut.query {
+        Some(query) if !filename => Cow::Owned([cut.path, b"?", query].concat()),
+        _ => Cow::Borrowed(cut.path),
+    };
+    (cut, sent)
+}
+
+/// `sent`, ready to match, if `value` is what it decodes to, or that lowercased.
+fn tied<'s>(sent: &'s [u8], value: &[u8]) -> Option<Cow<'s, [u8]>> {
+    let decoded = percent_decode_lenient(sent).0;
+    if value == decoded {
+        Some(canonical_path(sent))
+    } else if value == lowercase(&decoded).0 {
+        Some(Cow::Owned(lowercase_keeping_escapes(canonical_path(sent).into_owned())))
+    } else {
+        None
     }
 }
 
@@ -171,6 +240,7 @@ pub(crate) fn rest_path(template: &str) -> Result<RestPath, String> {
         target: compile("", "[^?/]", false)?,
         decoded_target: compile("", "[^?/]", true)?,
         decoded_path: compile("", "[^/]", true)?,
+        path: compile("", "[^/]", false)?,
         negated: false,
         query: canonical.contains(&b'?'),
     })
@@ -318,12 +388,13 @@ fn restore_separators(value: &[u8]) -> Cow<'_, [u8]> {
 
 #[cfg(test)]
 mod tests {
-    use std::error::Error;
+    use std::{error::Error, sync::Arc};
 
     use super::{Operator as _, Outputs, rest_path};
     use crate::{
+        actions::{ActionType, CustomAction, RuleMetadata},
         seclang::Parser,
-        transaction::{Transaction, VariableCollection},
+        transaction::{AllowScope, Transaction, VariableCollection},
         types::RuleVariable::{
             self, Args, ArgsPath, RequestBasename, RequestFilename, RequestLine, RequestURI, RequestURIRaw,
         },
@@ -431,11 +502,23 @@ mod tests {
         tx.set_request_uri("/users/7");
         let mut failures = Vec::new();
         for (template, variable, value, want) in cases {
-            let mut out = Outputs::default();
-            let matched = rest_path(template)?.evaluate_variable(&tx, variable, value.as_bytes(), &mut out);
-            let got = captured(matched, &mut out);
-            if got.as_deref() != want {
-                failures.push(format!("{variable:?} {value}: {got:?}"));
+            let operator = rest_path(template)?;
+            // A rule that can let a request through reads these as Go does.
+            for as_go in [false, true] {
+                let mut out = Outputs::default();
+                let matched = operator.evaluate_variable(&tx, (variable, value.as_bytes()), &mut out, as_go);
+                let got = captured(matched, &mut out);
+                // Go publishes one reading, the first of these.
+                let want = want.map(|want| {
+                    if as_go {
+                        want.split(',').next().unwrap_or(want)
+                    } else {
+                        want
+                    }
+                });
+                if got.as_deref() != want {
+                    failures.push(format!("{variable:?} {value} as Go {as_go}: {got:?}"));
+                }
             }
         }
         assert!(failures.is_empty(), "{failures:#?}");
@@ -868,5 +951,751 @@ SecRule REQUEST_URI "@restpath /p/{Id}" "id:2,phase:1,pass""#;
         for template in ["/users/{user-id}", "/url-{id/{name}", "/{a>b}", "/{id}/{id}", "/{1}"] {
             assert!(rest_path(template).is_err(), "{template}");
         }
+    }
+
+    /// What refuses the request: `-` for nothing, the id of the rule that denied, `R` after it for a refusal.
+    fn verdict(rules: &str, engine: &str, multiphase: bool, uri: &str) -> Result<String, Box<dyn Error>> {
+        let mut parser = Parser::new();
+        parser.config_mut().multiphase_evaluation = multiphase;
+        parser.register_action(
+            "host",
+            Arc::new(|_| {
+                let host: Box<dyn CustomAction> = Box::new(Host);
+                Ok(host)
+            }),
+        )?;
+        // A host action that lets nothing through by itself.
+        parser.register_action(
+            "note",
+            Arc::new(|_| {
+                let note: Box<dyn CustomAction> = Box::new(Note);
+                Ok(note)
+            }),
+        )?;
+        parser.from_string(&format!("SecRuleEngine {engine}\nSecRequestBodyAccess On\n{rules}"))?;
+        let mut tx = parser.compile()?.new_transaction();
+        tx.process_uri(uri, "POST", "HTTP/1.1");
+        tx.add_request_header("content-type", "application/x-www-form-urlencoded");
+        tx.add_request_header("X-Original-URL", "/users/1");
+        tx.process_request_headers();
+        if tx.interruption().is_none() {
+            tx.process_request_body(b"p=a");
+        }
+        let refused = match tx.engine_events().len() {
+            0 => "",
+            1 => "R",
+            _ => "RR",
+        };
+        let stop = tx.interruption().or_else(|| tx.would_be_interruption());
+        Ok(stop.map_or_else(|| "-".to_owned(), |stop| format!("{}{refused}", stop.rule_id)))
+    }
+
+    struct Note;
+
+    impl CustomAction for Note {
+        fn action_type(&self) -> ActionType {
+            ActionType::Nondisruptive
+        }
+
+        fn evaluate(&self, _rule: &RuleMetadata, _tx: &mut Transaction) {}
+    }
+
+    struct Host;
+
+    impl CustomAction for Host {
+        fn action_type(&self) -> ActionType {
+            ActionType::Disruptive
+        }
+
+        fn evaluate(&self, _rule: &RuleMetadata, tx: &mut Transaction) {
+            tx.allow(AllowScope::All);
+        }
+    }
+
+    /// Rules, and for each target what [`verdict`] gives.
+    type Decisions<'a> = (String, &'a [(&'a str, &'a str)]);
+
+    fn check_decisions(cases: &[Decisions<'_>]) -> Result<(), Box<dyn Error>> {
+        let mut failures = Vec::new();
+        for (rules, targets) in cases {
+            for &(uri, want) in *targets {
+                for multiphase in [false, true] {
+                    let got = verdict(rules, "On", multiphase, uri)?;
+                    if got != want {
+                        failures.push(format!("{rules}\n  {uri} multiphase {multiphase}: {got}, not {want}"));
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+        Ok(())
+    }
+
+    const ID: &str = r#"SecRule REQUEST_FILENAME "@restpath /users/{id}""#;
+    const X: &str = r#"SecRule ARGS_GET:x "@streq a" "id:2,phase:1,deny""#;
+    const SCORE: &str = r#"SecRule TX:s "@ge 5" "id:2,phase:1,deny""#;
+    const PLAIN: (&str, &str) = ("/users/1?x=a", "2");
+    const REFUSED: (&str, &str) = ("/users%2F1?x=a", "1R");
+
+    #[test]
+    fn a_rule_that_can_let_a_request_through_is_refused_where_only_the_decoded_path_matches()
+    -> Result<(), Box<dyn Error>> {
+        const API: &str = r#"SecRule REQUEST_URI "@restpath /api/public/{id}""#;
+        const BODY: &str = r#"SecRule ARGS "@contains attack" "id:2,phase:2,deny""#;
+        let api: &[_] = &[("/api/public/1?q=attack", "-"), ("/api%2Fpublic%2F1?q=attack", "1R")];
+        let mut cases: Vec<Decisions<'_>> = [
+            "allow",
+            "pass,ctl:ruleEngine=Off",
+            "pass,ctl:ruleRemoveById=2",
+            "pass,host",
+            "host",
+        ]
+        .iter()
+        .map(|actions| (format!("{API} \"id:1,phase:1,{actions}\"\n{BODY}"), api))
+        .collect();
+        cases.push((format!("{API} \"id:1,phase:2,pass,skip:1\"\n{BODY}"), api));
+        let users: &[_] = &[PLAIN, REFUSED, ("/x%2F1?x=a", "-")];
+        let allowed: &[_] = &[("/users/1?x=a", "-"), REFUSED, ("/x%2F1?x=a", "2")];
+        for (actions, rest) in [
+            ("pass,setvar:tx.s=+5,ctl:ruleRemoveById=99", SCORE.to_owned()),
+            (
+                "pass,setvar:tx.s=+5,skip:1",
+                format!("SecAction \"id:3,phase:1,pass\"\n{SCORE}"),
+            ),
+            (
+                "pass,ctl:ruleRemoveTargetById=99;ARGS",
+                r#"SecRule ARGS_PATH:id "@streq 1" "id:2,phase:1,deny""#.to_owned(),
+            ),
+            (
+                "allow:phase",
+                r#"SecRule ARGS_PATH:id "@streq 1" "id:2,phase:2,deny""#.to_owned(),
+            ),
+            (
+                "pass,ctl:ruleRemoveById=99,chain",
+                format!("SecRule ARGS_PATH:id \"@rx .\" \"setvar:tx.s=+5\"\n{SCORE}"),
+            ),
+            (
+                "pass,ctl:ruleRemoveById=3",
+                format!("SecAction \"id:3,phase:1,allow\"\n{X}"),
+            ),
+        ] {
+            cases.push((format!("{ID} \"id:1,phase:1,{actions}\"\n{rest}"), users));
+        }
+        // A flag, set in any way that is not adding to a score.
+        for (action, flag) in [
+            ("setvar:tx.public=1", "TX:public"),
+            ("setvar:tx.public", "TX:public"),
+            ("setenv:public=1", "ENV:public"),
+        ] {
+            let rules = format!(
+                "{ID} \"id:1,phase:1,pass,{action}\"\n\
+                 SecRule {flag} \"@eq 1\" \"id:3,phase:1,allow\"\n{X}"
+            );
+            cases.push((rules, allowed));
+        }
+        cases.push((
+            format!(
+                "SecAction \"id:10,phase:1,pass,setvar:tx.block=1\"\n{ID} \"id:1,phase:1,pass,setvar:!tx.block\"\n\
+                 SecRule TX:block \"@eq 1\" \"id:3,phase:1,deny\""
+            ),
+            &[("/users%2F1", "1R"), ("/users/1", "-"), ("/x%2F1", "3")],
+        ));
+        // A skip past the reset of a flag.
+        cases.push((
+            format!(
+                "SecAction \"id:10,phase:1,pass,setvar:tx.block=1\"\n{ID} \"id:1,phase:1,pass,skip:1\"\n\
+                 SecAction \"id:4,phase:1,pass,setvar:tx.block=0\"\nSecRule TX:block \"@eq 1\" \"id:3,phase:1,deny\""
+            ),
+            &[("/users%2F1", "1R"), ("/users/1", "3"), ("/x%2F1", "-")],
+        ));
+        // What makes a rule decide may come from elsewhere.
+        for rules in [
+            format!("{ID} \"id:1,phase:1,pass\"\nSecRuleUpdateActionById 1 \"allow\"\n{X}"),
+            format!("SecDefaultAction \"phase:1,allow\"\n{ID} \"id:1,phase:1,block\"\n{X}"),
+            format!("SecRule REQUEST_URI|REQUEST_FILENAME \"@restpath /users/{{id}}\" \"id:1,phase:1,allow\"\n{X}"),
+            format!("{ID} \"id:1,phase:1,allow,multiMatch,t:lowercase,t:normalizePath\"\n{X}"),
+        ] {
+            cases.push((rules, allowed));
+        }
+        check_decisions(&cases)
+    }
+
+    #[test]
+    fn every_link_of_a_chain_that_lets_through_reads_the_path_as_sent() -> Result<(), Box<dyn Error>> {
+        let post =
+            |first: &str| format!("SecRule REQUEST_METHOD \"@streq POST\" \"id:1,phase:1,{first},chain\"\n{ID}\n{X}");
+        check_decisions(&[
+            (post("allow"), &[("/users%2F1?x=a", "1R"), ("/x%2F1?x=a", "2")]),
+            (
+                format!(
+                    "{ID} \"id:1,phase:1,pass,chain\"\nSecRule REQUEST_METHOD \"@streq POST\" \"ctl:ruleEngine=Off\"\n{X}"
+                ),
+                &[("/users%2F1?x=a", "1R"), ("/x%2F1?x=a", "2")],
+            ),
+            // Refused at the link, before the links after it are read.
+            (
+                format!(
+                    "{ID} \"id:1,phase:1,pass,setvar:tx.a=1,chain\"\nSecRule ARGS_PATH:id \"@streq admin\"\n\
+                     SecRule TX:a \"@eq 1\" \"id:2,phase:1,deny\""
+                ),
+                &[("/users/admin", "2"), ("/users%2Fadmin", "1R")],
+            ),
+            (
+                format!("{ID} \"id:1,phase:1,deny,ctl:ruleRemoveById=99,chain\"\nSecRule ARGS_PATH:id \"@streq 1\""),
+                &[("/users/1", "1"), ("/users%2F1", "1R"), ("/x%2F1", "-")],
+            ),
+        ])
+    }
+
+    #[test]
+    fn a_rule_that_can_let_a_request_through_reads_a_template_as_go_does() -> Result<(), Box<dyn Error>> {
+        const NOT_ID: &str = r#"SecRule REQUEST_FILENAME "!@restpath /users/{id}""#;
+        check_decisions(&[
+            // The end of the template is open again.
+            (
+                format!("{NOT_ID} \"id:1,phase:1,allow\"\n{X}"),
+                &[PLAIN, ("/users/1/y?x=a", "2")],
+            ),
+            (
+                format!("{NOT_ID} \"id:1,phase:1,pass,skipAfter:E\"\n{X}\nSecMarker E"),
+                &[PLAIN, ("/users/1/y?x=a", "2")],
+            ),
+            (
+                format!("{NOT_ID} \"id:1,phase:1,pass,setvar:tx.x=1\"\nSecRule TX:x \"@eq 1\" \"id:2,phase:1,deny\""),
+                &[("/users/1", "-"), ("/users/1/y", "1R"), ("/other", "2")],
+            ),
+            (
+                format!("SecRule REQUEST_FILENAME \"!@restpath /users/{{id}}/profile\" \"id:1,phase:1,allow\"\n{X}"),
+                &[("/users/1/profile?x=a", "2"), ("/users/a%2Fb/profile?x=a", "1R")],
+            ),
+            // `!@restpath` is refused where it fires as sent too and the decoded path matches.
+            (
+                format!("SecRule REQUEST_FILENAME \"!@restpath /admin/{{x}}\" \"id:1,phase:1,allow\"\n{X}"),
+                &[
+                    ("/admin%2Fusers?x=a", "1R"),
+                    ("/other%2Fusers?x=a", "-"),
+                    ("/admin/users?x=a", "2"),
+                ],
+            ),
+            // In a deny chain, what a link before the last sets stays when a later one fails.
+            // Here that is only a flag, so where our strict end and Go's open one disagree the request is refused.
+            (
+                "SecRule REQUEST_FILENAME \"!@restpath /users/{id}\" \"id:1,phase:1,deny,chain\"\n\
+                 SecRule REQUEST_METHOD \"@streq POST\" \"setvar:tx.x=1\""
+                    .to_owned(),
+                &[("/users/1", "-"), ("/users/1/y", "1")],
+            ),
+            (
+                "SecRule REQUEST_FILENAME \"!@restpath /users/{id}\" \"id:1,phase:1,deny,setvar:tx.x=1,chain\"\n\
+                 SecRule REQUEST_METHOD \"@streq POST\""
+                    .to_owned(),
+                &[("/users/1/y", "1R"), ("/users/1", "-")],
+            ),
+            // Go matches a template with `%2F` as sent only, ours also the plain path.
+            (
+                format!("SecRule REQUEST_URI \"@restpath /projects/group%2F{{name}}\" \"id:1,phase:1,allow\"\n{X}"),
+                &[
+                    ("/projects/group%2Fname?x=a", "-"),
+                    ("/projects/group/name?x=a", "1R"),
+                    ("/projects%2Fgroup%2Fname?x=a", "1R"),
+                ],
+            ),
+            (
+                format!("SecRule REQUEST_URI \"@restpath /projects/{{id}}\" \"id:1,phase:1,allow\"\n{X}"),
+                &[
+                    ("/projects/group%2Fname?x=a", "-"),
+                    ("/projects%2Fgroup%2Fname?x=a", "1R"),
+                ],
+            ),
+            (
+                format!("SecRule REQUEST_URI \"@restpath /projects/{{g}}/{{n}}\" \"id:1,phase:1,allow\"\n{X}"),
+                &[("/projects/group/name?x=a", "-"), ("/projects/group%2Fname?x=a", "1R")],
+            ),
+            // A target that matches as sent lifts no refusal of another, also where the rule fires anyway.
+            (
+                format!(
+                    "SecRule REQUEST_HEADERS:X-Original-URL|REQUEST_URI \"@restpath /users/{{id}}\" \"id:1,phase:1,allow\"\n{X}"
+                ),
+                &[("/users%2F1?x=a", "1R")],
+            ),
+            (
+                format!(
+                    "SecRule REQUEST_HEADERS:X-Original-URL|REQUEST_FILENAME \"!@restpath /admin/{{x}}\" \
+                     \"id:1,phase:1,allow\"\n{X}"
+                ),
+                &[("/admin%2Fusers?x=a", "1R")],
+            ),
+            // A rule that only denies lets nothing through: `!@restpath` still needs the end.
+            (
+                "SecRule REQUEST_FILENAME \"!@restpath /users/{id}\" \"id:1,phase:1,deny,setvar:tx.x=1\"".to_owned(),
+                &[("/users/1", "-"), ("/users/1/y", "1")],
+            ),
+            // Nor does a score or an audit setting make a rule decide.
+            (
+                format!("{ID} \"id:1,phase:1,pass,setvar:tx.s=+5,ctl:auditEngine=Off,ctl:auditLogParts=+E\"\n{SCORE}"),
+                &[("/users%2F1", "2")],
+            ),
+            // A removed rule refuses nothing.
+            (
+                format!("SecAction \"id:3,phase:1,pass,ctl:ruleRemoveById=1\"\n{ID} \"id:1,phase:1,allow\"\n{X}"),
+                &[("/users%2F1?x=a", "2")],
+            ),
+        ])
+    }
+
+    /// Neither a decoded value nor its absence may decide what a chain does.
+    #[test]
+    fn a_chain_that_reads_path_arguments_is_refused_where_the_readings_capture_differently()
+    -> Result<(), Box<dyn Error>> {
+        let chain = |first: &str, link: &str, rest: &str| {
+            format!("SecRule REQUEST_URI \"@restpath /users/{{a}}\" \"id:1,{first},chain\"\nSecRule {link}\n{rest}")
+        };
+        let targets: &[(&str, &str)] = &[("/users/admin?x=a", "-"), ("/users/admin%2Fx?x=a", "1R")];
+        let mut cases: Vec<Decisions<'_>> = [
+            "ARGS_PATH:a \"@streq admin\"",
+            "ARGS:a \"@streq admin\"",
+            "&ARGS_PATH:a \"@eq 1\"",
+            "&ARGS \"@ge 1\"",
+            "ARGS_NAMES \"@streq a\"",
+        ]
+        .iter()
+        .map(|link| (chain("phase:1,allow", link, X), targets))
+        .collect();
+        // An escape both readings decode alike changes nothing.
+        cases.push((
+            chain("phase:1,allow", "ARGS_PATH:a \"@streq a b\"", X),
+            &[("/users/a%20b?x=a", "-"), ("/users/a%20c?x=a", "2")],
+        ));
+        // A flag set by the link: the decoded value would raise it for a later rule.
+        cases.push((
+            chain(
+                "phase:1,pass",
+                "ARGS_PATH:a \"@streq evil\" \"setvar:tx.block=1\"",
+                "SecRule TX:block \"@eq 1\" \"id:2,phase:2,deny\"",
+            ),
+            &[
+                ("/users/evil", "2"),
+                ("/users/evil%2Fprofile", "1R"),
+                ("/users/good", "-"),
+            ],
+        ));
+        cases.push((
+            chain("phase:1,allow", "ARGS_COMBINED_SIZE \"@gt 100\"", X),
+            &[("/users/admin?x=a", "2"), ("/users/admin%2Fx?x=a", "1R")],
+        ));
+        // Without a chain, or with one that reads nothing captured, one `%2F` segment stays usable.
+        let allowed: &[(&str, &str)] = &[("/projects/group%2Fname?x=a", "-")];
+        let projects = "SecRule REQUEST_FILENAME \"@restpath /projects/{id}\" \"id:1,phase:1,allow";
+        cases.push((format!("{projects}\"\n{X}"), allowed));
+        cases.push((
+            format!("{projects},chain\"\nSecRule REQUEST_METHOD \"@streq POST\"\n{X}"),
+            allowed,
+        ));
+        check_decisions(&cases)
+    }
+
+    /// Whatever else a rule does, what it would block without its relaxing action stays blocked.
+    #[test]
+    fn a_rule_that_can_let_a_request_through_loses_no_block() -> Result<(), Box<dyn Error>> {
+        let evil = r#"SecRule ARGS_PATH:id "@streq evil" "id:2,phase:2,deny""#;
+        let two = r#"SecRule REQUEST_FILENAME|REQUEST_HEADERS:X-Original-URL "@restpath /users/{id}""#;
+        let not_id = r#"SecRule REQUEST_FILENAME "!@restpath /users/{id}""#;
+        let reading = |link: &str| {
+            format!(
+                "SecRule REQUEST_HEADERS:X-Original-URL|REQUEST_FILENAME \"!@restpath /admin/{{id}}\" \
+                 \"id:1,phase:1,allow,chain\"\nSecRule {link}\n{X}"
+            )
+        };
+        let longer: &[(&str, &str)] = &[("/admin/evil/x?x=a", "1R")];
+        check_decisions(&[
+            // The header matches as sent, the path only decoded.
+            (
+                format!("{two} \"id:1,phase:1,pass,skip:1\"\nSecAction \"id:4,phase:1,pass\"\n{evil}"),
+                &[("/users%2Fevil", "1R")],
+            ),
+            (
+                format!("{two} \"id:1,phase:1,pass,setvar:tx.f=1\"\n{evil}"),
+                &[("/users%2Fevil", "1R")],
+            ),
+            // Only our reading takes `%3F` as part of a segment.
+            (
+                "SecRule REQUEST_URI \"@restpath /users/{id}/profile\" \"id:1,phase:1,pass,setvar:tx.f=1\"\n\
+                 SecRule TX:f \"@eq 1\" \"id:2,phase:2,deny\""
+                    .to_owned(),
+                &[("/users%2F1%3Fx/profile", "1R"), ("/users/1/profile", "2")],
+            ),
+            // A `ctl` that adds inspection keeps our reading.
+            (
+                format!(
+                    "{not_id} \"id:1,phase:1,pass,ctl:requestBodyProcessor=JSON\"\n\
+                     SecRule REQBODY_ERROR \"@eq 1\" \"id:2,phase:2,deny\""
+                ),
+                &[("/users/1", "-"), ("/users/1/x", "2")],
+            ),
+            // A rule that denies never takes Go's open end.
+            (
+                format!(
+                    "{not_id} \"id:1,phase:1,deny,ctl:ruleRemoveById=99,chain\"\nSecRule REQUEST_METHOD \"@streq POST\""
+                ),
+                &[("/users/1", "-"), ("/users/1/x", "1R")],
+            ),
+            // An escape in the query is none of a template without one.
+            (
+                format!("SecRule REQUEST_URI \"!@restpath /users%2F{{id}}\" \"id:1,phase:1,allow\"\n{X}"),
+                &[("/users/1?x=a&y=%2F", "-")],
+            ),
+            // The values that matched reach later rules, whatever else did.
+            (
+                "SecRule REQUEST_HEADERS:X-Original-URL|REQUEST_FILENAME \"@restpath /users/{id}\" \
+                 \"id:1,phase:1,pass,ctl:ruleRemoveById=99\"\nSecRule MATCHED_VAR \"@contains evil\" \"id:2,phase:1,deny\""
+                    .to_owned(),
+                &[("/users%2Fevil", "1R")],
+            ),
+            (
+                format!(
+                    "SecRule REQUEST_HEADERS:X-Original-URL|REQUEST_FILENAME \"@restpath /users/{{id}}\" \
+                     \"id:1,phase:1,allow,chain\"\nSecRule MATCHED_VAR \"!@contains evil\"\n{X}"
+                ),
+                &[("/users%2Fevil?x=a", "1R")],
+            ),
+            // A severity is a score: the strict end of `!@restpath` holds.
+            (
+                format!(
+                    "{not_id} \"id:1,phase:1,pass,severity:CRITICAL,ctl:ruleRemoveById=99\"\n\
+                     SecRule HIGHEST_SEVERITY \"@le 2\" \"id:2,phase:2,deny\""
+                ),
+                &[("/users/1", "-"), ("/users/1/x", "1R")],
+            ),
+            // A template that holds an escape, read by Go as written and by ours decoded.
+            (
+                format!("SecRule REQUEST_URI \"@restpath /a%2Fb/{{id}}\" \"id:1,phase:1,allow,t:jsDecode\"\n{X}"),
+                &[("/a\\x252Fb/1?x=a", "1R")],
+            ),
+            (
+                format!(
+                    "SecRule REQUEST_URI \"@restpath /a%3Fb/{{id}}\" \"id:1,phase:1,pass,skip:1\"\n\
+                     SecAction \"id:3,phase:1,allow\"\n{X}"
+                ),
+                &[("/a?b/1&x=a", "1R")],
+            ),
+            (
+                format!(
+                    "SecRule REQUEST_URI \"@restpath /users%2F{{id}}\" \"id:1,phase:1,pass,skip:1\"\n\
+                     SecAction \"id:3,phase:1,allow\"\n{X}"
+                ),
+                &[("/users/1?x=a", "1R")],
+            ),
+            (
+                format!(
+                    "SecRule REQUEST_FILENAME \"!@restpath /a%2Fb/{{id}}\" \
+                     \"id:1,phase:1,allow,setvar:tx.f=1,t:normalizePath\"\n{X}"
+                ),
+                &[("/x/../a/b/1?x=a", "1R")],
+            ),
+            // With a template that holds an escape, Go may match more than our reading does.
+            (
+                format!("SecRule REQUEST_FILENAME \"!@restpath /users%2F{{id}}\" \"id:1,phase:1,allow,t:normalizePath\"\n{X}"),
+                &[("/users/x/../1?x=a", "1R")],
+            ),
+            // A chain that reads what matched, as a variable or by a macro, sees what Go's reading leaves out.
+            (reading("&MATCHED_VARS \"@eq 1\""), longer),
+            (reading("MATCHED_VAR \"!@contains evil\""), longer),
+            (reading("REQUEST_HEADERS:X-Original-URL \"@streq %{matched_var}\""), longer),
+        ])
+    }
+
+    #[test]
+    fn a_transformed_value_that_the_path_as_sent_does_not_give_is_refused() -> Result<(), Box<dyn Error>> {
+        let allow = |transformations: &str| format!("{ID} \"id:1,phase:1,allow,{transformations}\"\n{X}");
+        // A transformation can make an escape of a plain URL, which only the reading as written then matches.
+        let deny = r#"SecAction "id:2,phase:1,deny""#;
+        let encoded = |template: &str, actions: &str| {
+            format!(
+                "SecRule REQUEST_URI \"@restpath {template}\" \"id:1,phase:1,{actions},t:urlEncode,t:uppercase\"\n{deny}"
+            )
+        };
+        let chained = format!(
+            "SecRule REQUEST_URI \"@restpath %2FABC\" \"id:1,phase:1,allow,t:urlEncode,t:uppercase,chain\"\n\
+             SecRule REQUEST_METHOD \"@streq POST\"\n{deny}"
+        );
+        check_decisions(&[
+            (encoded("%2FABC", "allow"), &[("/ABC", "1R")]),
+            (encoded("{x}%2F{y}", "pass,skip:1"), &[("/ABC/def", "1R")]),
+            (encoded("{x}%3F{y}", "pass,ctl:ruleRemoveById=2"), &[("/ABC?x", "1R")]),
+            (encoded("%2FABC", "pass,ctl:ruleEngine=Off"), &[("/ABC", "1R")]),
+            (chained, &[("/ABC", "1R")]),
+            (
+                allow("t:normalizePath"),
+                &[
+                    ("/./users/1?x=a", "-"),
+                    ("/./users%2F1?x=a", "1R"),
+                    ("/x/../users/1?x=a", "-"),
+                    ("/a%252F..%252Fusers/1?x=a", "2"),
+                    ("/a%2F%2e%2e%2Fusers/1?x=a", "1R"),
+                    ("/x/..%5C..%2Fusers/1?x=a", "2"),
+                ],
+            ),
+            (allow("t:lowercase"), &[("/USERS/1?x=a", "-"), ("/USERS%2F1?x=a", "1R")]),
+            // A transformation that decodes does not reach the separators of the path as sent, however they are
+            // nested.
+            (
+                allow("t:urlDecodeUni"),
+                &[
+                    ("/users%2F1?x=a", "1R"),
+                    ("/users%2F1%2541?x=a", "1R"),
+                    ("/users%%32%46x%2541?x=a", "1R"),
+                    ("/users%u002F1?x=a", "1R"),
+                    ("/users/1%2541?x=a", "-"),
+                ],
+            ),
+            (
+                format!(
+                    "SecRule REQUEST_FILENAME \"!@restpath /api/users/{{id}}\" \"id:1,phase:1,allow,t:normalizePath\"\n{X}"
+                ),
+                &[("/api/users/1?x=a", "2"), ("/api/users/1%2F..?x=a", "1R")],
+            ),
+            // A rule that only denies reads a transformed value against the decoded template, and is not refused.
+            (
+                "SecRule REQUEST_FILENAME \"!@restpath /a%2Fb/{id}\" \"id:1,phase:1,deny,t:normalizePath\"".to_owned(),
+                &[("/x/../a/b/1", "-"), ("/a%2Fb/1", "-"), ("/a%2Fc/1", "1")],
+            ),
+        ])
+    }
+
+    #[test]
+    fn no_transformation_reads_a_separator_that_was_sent_encoded() -> Result<(), Box<dyn Error>> {
+        let cases: Vec<Decisions<'_>> = [
+            "normalizePath",
+            "normalizePathWin",
+            "urlDecode",
+            "urlDecodeUni",
+            "lowercase",
+            "removeNulls",
+            "replaceNulls",
+            "cmdLine",
+        ]
+        .iter()
+        .map(|name| {
+            (
+                format!("{ID} \"id:1,phase:1,allow,t:urlDecodeUni,t:{name}\"\n{X}"),
+                &[("/users%2F1%2541?x=a", "1R"), ("/users/1%2541?x=a", "-")][..],
+            )
+        })
+        .collect();
+        check_decisions(&cases)
+    }
+
+    #[test]
+    fn a_strict_reading_is_kept_where_dropping_it_could_let_a_request_through() -> Result<(), Box<dyn Error>> {
+        let atk = r#"SecRule ARGS_GET:x "@streq a" "id:2,phase:2,deny""#;
+        let detection = "SecRuleEngine DetectionOnly";
+        let score =
+            "SecAction \"id:9,phase:1,pass,setvar:tx.crit=5\"\nSecRule REQUEST_FILENAME \"!@restpath /users/{id}\"";
+        let admin = r#"SecRule REQUEST_URI "@contains admin" "id:2,phase:1,deny""#;
+        check_decisions(&[
+            // Switching enforcement on lets nothing through: these read as they would without the `ctl`.
+            (
+                format!(
+                    "{detection}\nSecRule REQUEST_FILENAME \"!@restpath /public/{{x}}\" \
+                     \"id:1,phase:1,pass,ctl:ruleEngine=On\"\n{atk}"
+                ),
+                &[("/public%2F..%2Fadmin?x=a", "2"), ("/admin?x=a", "2")],
+            ),
+            (
+                format!(
+                    "{detection}\nSecRule REQUEST_FILENAME \"@restpath /admin/{{x}}\" \
+                     \"id:1,phase:1,pass,t:normalizePath,ctl:ruleEngine=on\"\n{atk}"
+                ),
+                &[("/a%2F..%2Fadmin/x?x=a", "2")],
+            ),
+            // A macro adds to a score as a number does.
+            (
+                format!("{score} \"id:1,phase:1,pass,setvar:tx.s=+%{{tx.crit}}\"\n{SCORE}"),
+                &[("/users/1", "-"), ("/users/1/admin", "2"), ("/users/1%2Fadmin", "2")],
+            ),
+            // A flag may mean block or let through, so neither end is safe.
+            (
+                "SecRule REQUEST_FILENAME \"!@restpath /users/{id}\" \"id:1,phase:1,pass,setvar:tx.block=1\"\n\
+                 SecRule TX:block \"@eq 1\" \"id:2,phase:1,deny\""
+                    .to_owned(),
+                &[("/users/1", "-"), ("/users/1/admin", "1R"), ("/other", "2")],
+            ),
+            (
+                format!(
+                    "SecRule REQUEST_FILENAME \"!@restpath /users/{{id}}\" \"id:1,phase:1,pass,setenv:public=1\"\n\
+                     SecRule ENV:public \"@eq 1\" \"id:3,phase:1,allow\"\n{admin}"
+                ),
+                &[("/users/1", "-"), ("/users/1/admin", "1R"), ("/other", "-")],
+            ),
+            // The value splits at the first `=`, as `setvar` does: this writes a flag.
+            (
+                format!(
+                    "{ID} \"id:1,phase:1,pass,setvar:tx.public=yes=+1\"\n\
+                     SecRule TX:public \"@streq yes=+1\" \"id:3,phase:1,allow\"\n{X}"
+                ),
+                &[("/users%2F1?x=a", "1R")],
+            ),
+        ])
+    }
+
+    #[test]
+    fn a_negated_rule_that_sets_something_is_refused_where_the_ends_disagree() -> Result<(), Box<dyn Error>> {
+        let not_id = r#"SecRule REQUEST_FILENAME "!@restpath /users/{id}""#;
+        let flag = r#"SecRule TX:f "@eq 1" "id:2,phase:1,deny""#;
+        let mut cases = Vec::new();
+        for actions in [
+            "setvar:tx.s=+5,note",
+            "setvar:tx.s=+5,skip:1",
+            "setvar:tx.s=+5,ctl:ruleRemoveById=99",
+        ] {
+            cases.push((
+                format!("{not_id} \"id:1,phase:1,pass,{actions}\"\nSecAction \"id:4,phase:1,pass\"\n{SCORE}"),
+                &[("/users/1", "-"), ("/users/1/x", "1R"), ("/other", "2")][..],
+            ));
+        }
+        for actions in [
+            "note",
+            "setvar:tx.f=1,note",
+            "setvar:tx.f=1,skip:1",
+            "setvar:tx.f=1,ctl:ruleRemoveById=99",
+        ] {
+            cases.push((
+                format!("{not_id} \"id:1,phase:1,pass,{actions}\"\nSecAction \"id:4,phase:1,pass\"\n{flag}"),
+                &[("/users/1", "-"), ("/users/1/x", "1R")][..],
+            ));
+        }
+        check_decisions(&cases)
+    }
+
+    #[test]
+    fn the_rules_after_one_that_lets_through_read_the_path_arguments_of_both_readings() -> Result<(), Box<dyn Error>> {
+        let evil = r#"SecRule ARGS_PATH:id "@streq evil" "id:2,phase:2,deny""#;
+        let both = r#"SecRule &ARGS_PATH:id "@eq 2" "id:2,phase:2,deny""#;
+        let targets: &[(&str, &str)] = &[("/users/evil%2F1", "2"), ("/users/evil", "2"), ("/users/good%2F1", "-")];
+        check_decisions(&[
+            (format!("{ID} \"id:1,phase:1,pass,setvar:tx.f=1\"\n{evil}"), targets),
+            (format!("{ID} \"id:1,phase:1,allow:phase\"\n{evil}"), targets),
+            (format!("{ID} \"id:1,phase:2,pass,setvar:tx.f=1\"\n{evil}"), targets),
+            // A chain that matches only in part leaves them too, as one that only blocks does.
+            (
+                format!("{ID} \"id:1,phase:1,allow,chain\"\nSecRule REQUEST_METHOD \"@streq PUT\"\n{evil}"),
+                targets,
+            ),
+            (
+                format!("{ID} \"id:1,phase:1,pass,setvar:tx.f=1\"\n{both}"),
+                &[("/users/evil%2F1", "2"), ("/users/evil", "-")],
+            ),
+        ])
+    }
+
+    #[test]
+    fn every_value_the_operator_reads_is_checked() -> Result<(), Box<dyn Error>> {
+        let allow = |transformations: &str| format!("{ID} \"id:1,phase:1,allow,{transformations}\"\n{X}");
+        check_decisions(&[
+            // An intermediate `multiMatch` step is neither the value as received nor the last one.
+            (
+                allow("multiMatch,t:normalizePath,t:hexEncode"),
+                &[("/x/..%2Fusers/1?x=a", "1R"), ("/x/../users/1?x=a", "-")],
+            ),
+            // Another reading of `t:cmdLine`, which keeps the backtick the first one removes.
+            (
+                format!(
+                    "SecRule REQUEST_FILENAME \"@restpath /us%60ers/{{id}}\" \
+                     \"id:1,phase:1,allow,t:cmdLine,t:normalizePath\"\n{X}"
+                ),
+                &[("/x/..%2Fus%60ers/1?x=a", "1R"), ("/users/1?x=a", "2")],
+            ),
+            (
+                format!(
+                    "SecRule REQUEST_FILENAME \"@restpath /us%60ers/{{id}}\" \
+                     \"id:1,phase:1,allow,multiMatch,t:cmdLine,t:normalizePath\"\n{X}"
+                ),
+                &[("/x/..%2Fus%60ers/1?x=a", "1R")],
+            ),
+        ])
+    }
+
+    #[test]
+    fn a_refusal_is_recorded_once_and_only_recorded_in_detection_only() -> Result<(), Box<dyn Error>> {
+        let rules = format!("{ID} \"id:1,phase:1,allow\"");
+        for multiphase in [false, true] {
+            assert_eq!(verdict(&rules, "On", multiphase, "/users%2F1")?, "1R");
+            assert_eq!(verdict(&rules, "DetectionOnly", multiphase, "/users%2F1")?, "1R");
+            let mut parser = Parser::new();
+            parser.config_mut().multiphase_evaluation = multiphase;
+            parser.from_string(&format!("SecRuleEngine DetectionOnly\n{rules}"))?;
+            let mut tx = parser.compile()?.new_transaction();
+            tx.process_uri("/users%2F1", "GET", "HTTP/1.1");
+            assert!(tx.process_request_headers().is_none());
+            tx.process_request_body(b"");
+            assert_eq!(tx.engine_events().len(), 1);
+            assert_eq!(tx.matched_rules().len(), 1, "the rule did what it would");
+            let Some(VariableCollection::Map(map)) = tx.collection(ArgsPath) else {
+                return Err("not a map".into());
+            };
+            assert_eq!(map.get("id"), ["1"]);
+        }
+        Ok(())
+    }
+
+    /// What `DetectionOnly` only records must not change what an engine switched on later finds.
+    #[test]
+    fn a_refused_rule_does_all_it_would_where_nothing_is_stopped() -> Result<(), Box<dyn Error>> {
+        let detection = "SecRuleEngine DetectionOnly";
+        let on = "SecAction \"id:7,phase:1,pass,ctl:ruleEngine=On\"";
+        let atk = r#"SecRule ARGS_GET:x "@streq a" "id:2,phase:2,deny""#;
+        let evil = r#"SecRule ARGS_PATH:id "@streq evil" "id:2,phase:2,deny""#;
+        let public = r#"SecRule REQUEST_FILENAME "!@restpath /public/{x}""#;
+        let not_id = r#"SecRule REQUEST_FILENAME "!@restpath /users/{id}""#;
+        let targets: &[(&str, &str)] = &[("/public%2Fadmin?x=a", "2R")];
+        check_decisions(&[
+            // The rule switches the engine on itself, with another action beside the `ctl`.
+            (
+                format!("{detection}\n{public} \"id:1,phase:1,pass,ctl:ruleEngine=On,setvar:tx.a=1\"\n{atk}"),
+                targets,
+            ),
+            (
+                format!(
+                    "{detection}\n{public} \"id:1,phase:1,pass,ctl:ruleEngine=On,skip:1\"\n\
+                     SecAction \"id:4,phase:1,pass\"\n{atk}"
+                ),
+                targets,
+            ),
+            // A later rule switches it on: the score, the flag and the path arguments are there.
+            (
+                format!("{detection}\n{public} \"id:1,phase:1,pass,setvar:tx.s=+5,setvar:tx.a=1\"\n{on}\n{SCORE}"),
+                targets,
+            ),
+            (
+                format!("{detection}\n{ID} \"id:1,phase:1,allow\"\n{on}\n{evil}"),
+                &[("/users%2Fevil", "2R")],
+            ),
+            (
+                format!("{detection}\n{not_id} \"id:1,phase:1,pass,setvar:tx.other=1\"\n{on}\n{evil}"),
+                &[("/users/evil/x", "2R")],
+            ),
+            // One that only skips or removes rules answers as main does too.
+            (
+                format!(
+                    "{detection}\n{not_id} \"id:1,phase:1,pass,ctl:ruleRemoveById=5\"\n\
+                     SecAction \"id:5,phase:1,pass,setvar:tx.trusted=1\"\n{on}\n\
+                     SecRule TX:trusted \"@eq 1\" \"id:6,phase:1,allow\"\n{atk}"
+                ),
+                &[("/users/1/x?x=a", "2")],
+            ),
+        ])
+    }
+
+    /// The rule waits for its phase, where the engine is on: the refusal stops the request.
+    #[test]
+    fn a_refusal_stops_the_request_once_the_engine_is_on() -> Result<(), Box<dyn Error>> {
+        let rules = format!(
+            "{ID} \"id:1,phase:2,pass,ctl:ruleRemoveById=99,chain\"\nSecRule ARGS \"@streq a\"\n\
+             SecAction \"id:7,phase:1,pass,ctl:ruleEngine=On\""
+        );
+        for multiphase in [false, true] {
+            assert_eq!(verdict(&rules, "DetectionOnly", multiphase, "/users%2F1")?, "1R");
+        }
+        Ok(())
     }
 }

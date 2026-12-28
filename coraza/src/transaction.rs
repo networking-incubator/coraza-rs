@@ -1425,6 +1425,31 @@ impl Transaction {
         }
     }
 
+    /// Deny a request that the `@restpath` of rule `id`, which can let requests through, reads two ways. Whether that
+    /// stops the request: with `DetectionOnly` it is only recorded, and the rule does what it would.
+    #[cold]
+    pub(crate) fn refuse_restpath(&mut self, id: i32) -> bool {
+        // Multiphase evaluates a rule again in later phases; with `DetectionOnly` it would be recorded again. An
+        // engine switched on in between has to stop the request, though.
+        let data = format!("rule {id}");
+        let tag = "coraza-rs/engine/RestPathAmbiguous";
+        if self.rule_engine != RuleEngineStatus::On
+            && self.engine_events.iter().any(|event| {
+                event.rule.tags.iter().any(|item| item == tag)
+                    && event.matches.first().is_some_and(|matched| matched.data == data)
+            })
+        {
+            return self.interruption.is_some();
+        }
+        self.engine_stop(
+            id,
+            "RestPathAmbiguous",
+            403,
+            "@restpath of a rule that can let requests through has two answers for this request",
+        );
+        self.interruption.is_some()
+    }
+
     /// Reserves what recording `matched` takes beyond its matches, which the rule charged as it found them: its
     /// slot in the list of matched rules, and what `matched_rules_memory_bytes` counts of the copies it holds.
     #[inline(never)]

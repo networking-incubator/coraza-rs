@@ -21,9 +21,9 @@
 //! Operator evaluation and SecLang negation.
 
 use crate::{
-    operators::{OperatorEnum, OperatorOutcome, Outputs},
+    operators::{OperatorEnum, OperatorOutcome, Outputs, RestPath},
     transaction::Transaction,
-    types::RuleVariable,
+    types::{RuleEngineStatus, RuleVariable},
 };
 
 /// An operator and whether SecLang negates its result.
@@ -33,12 +33,22 @@ pub(crate) struct RuleOperator {
     operator: OperatorEnum,
     /// Whether to invert the operator result.
     negated: bool,
+    /// For the `@restpath` of a rule that can let a request through, whether it answers as Go does. Such a rule is
+    /// refused where Go Coraza reads the request differently.
+    deciding: Option<bool>,
+    /// Whether a later link of the chain reads path arguments.
+    reads_path_arguments: bool,
 }
 
 impl RuleOperator {
     /// Create an operator, optionally negated by a leading `!`.
     pub(crate) fn new(operator: OperatorEnum, negated: bool) -> Self {
-        Self { operator, negated }
+        Self {
+            operator,
+            negated,
+            deciding: None,
+            reads_path_arguments: false,
+        }
     }
 
     /// Whether it is `@gt` or `@ge`, not negated.
@@ -68,7 +78,13 @@ impl RuleOperator {
         let outcome = match &self.operator {
             // The one operator whose match depends on the variable the value came from.
             OperatorEnum::RestPath(operator) => {
-                if operator.evaluate_variable(tx, variable, input, out) {
+                // The path arguments are those of both readings, whoever answers.
+                let mut matched = operator.evaluate_variable(tx, (variable, input), out, false);
+                // With `DetectionOnly` nothing is stopped, so no rule takes Go's answer.
+                if self.deciding == Some(true) && tx.rule_engine() == RuleEngineStatus::On {
+                    matched = operator.evaluate_variable(tx, (variable, input), &mut Outputs::default(), true);
+                }
+                if matched {
                     OperatorOutcome::Matched
                 } else {
                     OperatorOutcome::NotMatched
@@ -96,6 +112,25 @@ impl RuleOperator {
     /// The macros of what the operator reads that its rule does not name.
     pub(crate) fn unnamed_reads(&self) -> &'static str {
         self.operator.unnamed_reads()
+    }
+
+    /// Mark the `@restpath` of a rule that can let a request through. `only_skips` says that it does so by ending or
+    /// skipping rules alone, and `reads_path_arguments` that a later link reads them.
+    pub(crate) fn set_deciding(&mut self, only_skips: bool, reads_path_arguments: bool) {
+        let escapes = matches!(&self.operator, OperatorEnum::RestPath(operator) if operator.template_escapes());
+        // Only `!@restpath` answers as Go does: without negation there is one answer, and with an escape in the
+        // template Go can match where we do not. Those are refused where Go's answer differs.
+        self.deciding = Some(only_skips && self.negated && !escapes);
+        self.reads_path_arguments = reads_path_arguments;
+    }
+
+    /// The `@restpath` of a rule that can let a request through, whether it answers as Go does, and whether a later
+    /// link reads its path arguments.
+    pub(crate) fn deciding_rest_path(&self) -> Option<(&RestPath, bool, bool)> {
+        match (&self.operator, self.deciding) {
+            (OperatorEnum::RestPath(operator), Some(as_go)) => Some((operator, as_go, self.reads_path_arguments)),
+            _ => None,
+        }
     }
 
     /// Whether this operator can mutate the transaction's selected argument maps.

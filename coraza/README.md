@@ -659,19 +659,65 @@ Coraza.
 - A `@restpath` template is literal text with `{name}` placeholders, not a
   regular expression, and matches from the start of the value, as in Go Coraza
   3.9.0. Stricter than Go, `REQUEST_URI` and `REQUEST_FILENAME` match as sent or
-  decoded, so `/users%2F1` matches `/users/{id}`, and `!@restpath` lets a
-  request through only when both match and the template reaches the end of the
-  path. A query may follow a template without one; a template that holds a query
-  has to match to the very end. A target with a raw `#` before its query never
-  passes. So `/users/1/x` does not pass `!@restpath /users/{id}`: a rule that
-  relied on the open end needs a template for each longer path. A placeholder
-  also takes `..`, so add `t:normalizePath` to a `!@restpath` rule on
-  `REQUEST_FILENAME`. `ARGS_PATH` gets the values of both readings while the
+  decoded, so `/users%2F1` matches `/users/{id}`, and, for a rule that blocks or
+  scores, `!@restpath` lets a request through only when both match and the
+  template reaches the end of the path. So `/users/1/x` does not pass
+  `!@restpath /users/{id}`: a rule that relied on the open end needs a template
+  for each longer path. A query may follow a template without one; a template
+  that holds a query has to match to the very end. For such a rule, a target
+  with a raw `#` before its query never passes. A transformed value is matched
+  against the decoded template only: with `t:normalizePath`,
+  `!@restpath /a%2Fb/{id}` lets `/x/../a/b/1` pass, which Go Coraza does not. A
+  placeholder also takes `..`, so add `t:normalizePath` to a `!@restpath` rule
+  on `REQUEST_FILENAME`. `ARGS_PATH` gets the values of both readings while the
   variable is untransformed or only lowercased, so `/users/admin%2Fx` gives
   `admin/x` and `admin`. One value of a name is enough for a rule to match: to
   let a request through by an `ARGS_PATH` value, do not use `allow` on a match,
   but deny unless every value passes, as in
   `SecRule ARGS_PATH:name "!@rx ^[a-z.]+$" "id:1,phase:1,deny"`.
+- Those `@restpath` rules only block, log or add to a score. A rule that can let
+  a request through (`allow`, `skip`, `skipAfter`, `setenv`, a `setvar` other
+  than adding a number or one macro, a host action, or a `ctl` other than
+  logging, a body processor, or switching the engine, body access or a forced
+  body variable on) is also checked against Go's reading, the path as sent with
+  an open end. A rule that denies is not one, unless it switches the engine to
+  `Off` or `DetectionOnly`, as `deny,ctl:ruleEngine=Off` does, or a link before
+  the last of its chain has an action listed above. An addition such as
+  `setvar:tx.trusted=+1` makes none either, also where a later `allow` reads it.
+
+  A `!@restpath` whose actions only allow, skip, remove rules or their targets,
+  or turn the engine off, answers as Go does, unless the rule denies, uses
+  `block` in phase 1 without a `SecDefaultAction`, or has `severity`, its
+  template holds `%2F`, `%3F` or `%25`, or a later link reads `MATCHED_VAR`,
+  `MATCHED_VARS` or their names, as a variable or a macro. Any other answers as
+  above, and gets 403 (`coraza-rs/engine/RestPathAmbiguous`) where Go would
+  answer otherwise for a value of any target. All are refused where the path as
+  sent and the decoded one disagree, a transformation changes Go's answer for a
+  path with an escape, or a later link reads `ARGS`, `ARGS_NAMES`, `ARGS_PATH`
+  or `ARGS_COMBINED_SIZE` and the two readings capture different values. A
+  refused rule runs none of its actions, though earlier links of a chain have.
+  With `DetectionOnly` the refusal is only recorded, and no rule takes Go's
+  answer. A template that holds `%2F`, `%3F` or `%25` can refuse a URL without
+  escapes: `@restpath /users%2F{id}` with `skip` refuses `/users/1`.
+
+  The check covers a rule and its chain, not later rules: what a rule leaves in
+  `MATCHED_VAR` and `MATCHED_VARS` is not compared between the readings, so read
+  them in a link of the same chain. Where a rule takes Go's answer, a later rule
+  also misses the `ARGS_PATH` values of a chain link that did not run.
+
+  So `/projects/{group}/{name}` refuses `/projects/a%2Fb`, and a chain on
+  `/users/{id}` that reads `ARGS_PATH:id` refuses `/users/admin%2Fx`. With
+  `setvar:tx.x=1`, a chain that reads `MATCHED_VAR`, or a `severity` on a rule
+  that skips, `!@restpath /admin/{id}` refuses `/admin/1/settings`, and so an
+  `ARGS` or `REQUEST_URI_RAW` value that goes on after the template, as what is
+  set can mean to block or to trust: let the rule deny, or only add to a score.
+  A path that matches as sent is otherwise not refused by `@restpath`: `allow`
+  on `/api/{tenant}/status` takes `/api/admin%2Fjobs/status`, so check
+  `ARGS_PATH:tenant` in a chain. A `!@restpath` rule that can let a request
+  through is refused there. `t:normalizePath` on `REQUEST_URI` also folds the
+  query (`/admin?/../users/1`): use `REQUEST_FILENAME`. `REQUEST_URI_RAW` is
+  read as sent only, so `allow` on `!@restpath /admin/{id}` there takes
+  `/admin%2F1`.
 - `RESPONSE_CONTENT_TYPE` keeps the last `Content-Type` header, as Go does, and
   stores the bytes before the first `;` in the case sent and with any blank
   before that `;`. Response-body MIME selection, as in Go Coraza 3.9.0, ignores

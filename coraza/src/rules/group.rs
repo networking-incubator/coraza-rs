@@ -106,8 +106,9 @@ impl RuleGroup {
         self.multiphase_evaluation
     }
 
-    /// Finalize phase metadata once all chain links and target updates are present.
-    pub(crate) fn finalize_multiphase(&mut self, multiphase_evaluation: bool) {
+    /// Finalize rule and phase metadata once all chain links and target updates are present.
+    pub(crate) fn finalize(&mut self, multiphase_evaluation: bool) {
+        self.rules.iter_mut().for_each(Rule::finalize_restpath);
         if multiphase_evaluation {
             let waits = waits(&self.rules);
             for (rule, wait) in self.rules.iter_mut().zip(waits) {
@@ -829,7 +830,7 @@ mod tests {
 
         let last_link = Rule::new().add_variable(VariableSpec::new(RuleVariable::ResponseHeaders));
         group.add(last_link, true, None).unwrap();
-        group.finalize_multiphase(true);
+        group.finalize(true);
 
         let root = group.rules().first().expect("parent rule exists");
         // The last link fills in phase 3, after the phase of the rule, which is where the chain runs.
