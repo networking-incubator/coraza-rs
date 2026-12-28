@@ -31,8 +31,9 @@
 //!   updates, 30k-rule load, transaction reuse, and representative request workloads.
 //! - `crs`: a full phase-1+2 pass with the real CRS ruleset (aggregate gate for every per-rule multiplier), on a
 //!   10-argument form, the same form with a backtick in each value (which the `t:cmdLine` rules read again), and ten 2
-//!   `KiB` values with and without one. Skipped with a message when the CRS checkout is absent: fetch it with
-//!   `envoy-coraza/crs-fetch.sh` or pass `--crs DIR`.
+//!   `KiB` values with and without one, plus one-shot rows timing a whole CRS load: compiling from the disk source,
+//!   compiling from the memory source, and reading the checkout into it. Skipped with a message when the CRS checkout
+//!   is absent: fetch it with `envoy-coraza/crs-fetch.sh` or pass `--crs DIR`.
 //!
 //! Every benchmark reports ns/iteration as median/min/max over `--repetitions`
 //! timed runs of `--iterations` iterations after a warm-up, matching the paired
@@ -43,6 +44,10 @@
     clippy::print_stdout,
     clippy::print_stderr,
     reason = "the driver prints the timing table and errors to the console"
+)]
+#![expect(
+    clippy::panic,
+    reason = "a bench row that cannot load its workload fails the process"
 )]
 
 #[path = "../tests/common/rules_dir.rs"]
@@ -55,6 +60,7 @@ use std::{env, fmt::Write as _, fs, hint::black_box, path::PathBuf, process::Exi
 use coraza::{
     RuleVariable, TransformationChain, Waf,
     operators::{Operator as _, Outputs, contains, detect_sqli, pm, rx, streq, within},
+    rule_data::RuleData,
     seclang::Parser,
     transaction::Transaction,
     transformations::{Transformation, css_decode, html_entity_decode, js_decode, remove_nulls, url_decode_uni},
@@ -907,7 +913,8 @@ fn bench_crs(args: &Args, rows: &mut Vec<(&'static str, Timings)>) -> Result<(),
     }
     let sec_lang = "SecRuleEngine On\nSecRequestBodyAccess On\nSecRequestBodyLimit 13107200\n\
                     Include crs-setup.conf.example\nInclude rules/*.conf";
-    let parser = Parser::new().with_rule_data(Arc::new(rules_dir::load(crs)?));
+    let memory: Arc<dyn RuleData> = Arc::new(rules_dir::load(crs)?);
+    let parser = Parser::new().with_rule_data(Arc::clone(&memory));
     let waf = compile_with(parser, sec_lang, "crs")?;
     let body = crs_body();
     let uri = "/bench/form?page=3&lang=en-US";
@@ -966,6 +973,43 @@ fn bench_crs(args: &Args, rows: &mut Vec<(&'static str, Timings)>) -> Result<(),
             }),
         ));
     }
+
+    // Loading is one-shot work: one compile per timed repetition after one
+    // warm-up. The disk row is the baseline the `FileSystem` removal compares
+    // against; the memory rows are what remain afterwards.
+    let disk_lang = format!(
+        "SecRuleEngine On\nSecRequestBodyAccess On\nSecRequestBodyLimit 13107200\n\
+         Include {}/crs-setup.conf.example\nInclude {}/rules/*.conf",
+        crs.display(),
+        crs.display(),
+    );
+    rows.push((
+        "crs/load_compile_disk",
+        time_repetitions_with_warmup(1, args.repetitions, 1, || {
+            let loaded = compile_with(Parser::new(), &disk_lang, "crs-load-disk")
+                .unwrap_or_else(|error| panic!("crs/load_compile_disk: {error}"));
+            black_box(&loaded);
+        }),
+    ));
+    rows.push((
+        "crs/load_compile_memory",
+        time_repetitions_with_warmup(1, args.repetitions, 1, || {
+            let loaded = compile_with(
+                Parser::new().with_rule_data(Arc::clone(&memory)),
+                sec_lang,
+                "crs-load-memory",
+            )
+            .unwrap_or_else(|error| panic!("crs/load_compile_memory: {error}"));
+            black_box(&loaded);
+        }),
+    ));
+    rows.push((
+        "crs/load_read_files",
+        time_repetitions_with_warmup(1, args.repetitions, 1, || {
+            let files = rules_dir::load(crs).unwrap_or_else(|error| panic!("crs/load_read_files: {error}"));
+            black_box(files);
+        }),
+    ));
     Ok(())
 }
 
