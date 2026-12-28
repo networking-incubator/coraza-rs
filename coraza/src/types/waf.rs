@@ -176,10 +176,11 @@ impl FromStr for AuditLogType {
 /// Status of the rule processing engine.
 ///
 /// Controls whether rules are processed and whether they can generate disruptive actions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum RuleEngineStatus {
     /// Process each rule and may generate disruptive actions (block, deny, etc.)
+    #[default]
     On = 0,
     /// Process each rule but only log matches, no disruptive actions
     DetectionOnly = 1,
