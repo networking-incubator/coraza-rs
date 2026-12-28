@@ -26,7 +26,7 @@ use aho_corasick::{AhoCorasick, MatchKind};
 
 use super::{Datasets, Macro, MacroError, Operator, Outputs, simple::contains_bytes};
 use crate::{
-    rule_data::{FileSystem, RuleData},
+    rule_data::RuleData,
     transaction::Transaction,
     transformations::RegexText,
     utils::{lowercase::push_lowercase_like_go, lowercase_like_go, strings::x2c},
@@ -858,21 +858,12 @@ impl Phrases {
 }
 
 impl PmFromFile {
-    /// Read phrases from `file_path`, ignoring blank lines and comments.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the file cannot be read.
-    pub fn new(file_path: impl AsRef<Path>) -> Result<Self, String> {
-        Self::with_rule_data(file_path, &FileSystem)
-    }
-
     /// Read phrases from `file_path` through `rule_data`, ignoring blank lines and comments.
     ///
     /// # Errors
     ///
     /// Returns an error if the file cannot be read.
-    pub(crate) fn with_rule_data(file_path: impl AsRef<Path>, rule_data: &dyn RuleData) -> Result<Self, String> {
+    pub fn new(file_path: impl AsRef<Path>, rule_data: &dyn RuleData) -> Result<Self, String> {
         let file_path = file_path.as_ref();
         let content = rule_data
             .read(file_path)
@@ -975,7 +966,7 @@ pub(crate) fn strmatch(pattern: &str) -> Result<StrMatch, MacroError> {
 #[expect(clippy::unwrap_used, reason = "operator tests use fixed valid patterns")]
 mod tests {
     use super::{Operator as _, Outputs, Rx, pm, rx, rx_for_negated_rule, strmatch, within};
-    use crate::transaction::Transaction;
+    use crate::{rule_data::Memory, transaction::Transaction};
 
     #[test]
     fn regex_uses_multiline_and_dotall_defaults() {
@@ -1422,10 +1413,8 @@ mod tests {
         let mut tx = Transaction::new("operator-test");
         tx.set_tx_variable("phrases", b"ab abc");
 
-        let directory = tempfile::tempdir().unwrap();
-        let phrase_file = directory.path().join("phrases.data");
-        std::fs::write(&phrase_file, b"ab\nabc\n").unwrap();
-        let file_operator = super::PmFromFile::new(&phrase_file).unwrap();
+        let data = Memory::new([("phrases.data".to_owned(), b"ab\nabc\n".to_vec())]);
+        let file_operator = super::PmFromFile::new("phrases.data", &data).unwrap();
         let datasets = super::Datasets::from([("phrases".to_owned(), vec!["ab".to_owned(), "abc".to_owned()])]);
         let dataset_operator = super::pm_from_dataset("phrases", &datasets).unwrap();
 
@@ -1448,10 +1437,8 @@ mod tests {
         let mut tx = Transaction::new("operator-test");
         tx.set_tx_variable("phrases", b"abc bcd");
 
-        let directory = tempfile::tempdir().unwrap();
-        let phrase_file = directory.path().join("phrases.data");
-        std::fs::write(&phrase_file, b"abc\nbcd\n").unwrap();
-        let file_operator = super::PmFromFile::new(&phrase_file).unwrap();
+        let data = Memory::new([("phrases.data".to_owned(), b"abc\nbcd\n".to_vec())]);
+        let file_operator = super::PmFromFile::new("phrases.data", &data).unwrap();
         let datasets = super::Datasets::from([("phrases".to_owned(), vec!["abc".to_owned(), "bcd".to_owned()])]);
         let dataset_operator = super::pm_from_dataset("phrases", &datasets).unwrap();
 
@@ -1488,10 +1475,8 @@ mod tests {
             [(0, b"abc".to_vec()), (1, b"bc".to_vec())]
         );
 
-        let directory = tempfile::tempdir().unwrap();
-        let phrase_file = directory.path().join("phrases.data");
-        std::fs::write(&phrase_file, b"abc\nbc\n").unwrap();
-        let file_operator = super::PmFromFile::new(&phrase_file).unwrap();
+        let data = Memory::new([("phrases.data".to_owned(), b"abc\nbc\n".to_vec())]);
+        let file_operator = super::PmFromFile::new("phrases.data", &data).unwrap();
         let mut out = Outputs::new(true);
         assert!(file_operator.evaluate(&tx, b"abc", &mut out));
         assert_eq!(
@@ -1526,10 +1511,11 @@ mod tests {
     #[test]
     fn pm_from_file_reads_bytes_and_accepts_an_empty_file() {
         let tx = Transaction::new("operator-test");
-        let directory = tempfile::tempdir().unwrap();
-        let phrases = directory.path().join("phrases.data");
-        std::fs::write(&phrases, b"# comment\nBAD\xffWORD\nNeedle\n\xC3\x89T\xC3\xA9\n").unwrap();
-        let operator = super::PmFromFile::new(&phrases).unwrap();
+        let data = Memory::new([(
+            "phrases.data".to_owned(),
+            b"# comment\nBAD\xffWORD\nNeedle\n\xC3\x89T\xC3\xA9\n".to_vec(),
+        )]);
+        let operator = super::PmFromFile::new("phrases.data", &data).unwrap();
         assert!(operator.evaluate(&tx, b"a NEEDLE here", &mut Outputs::default()));
         // A phrase that is not ASCII matches as `t:lowercase` leaves it, and lower-cased.
         assert!(operator.evaluate(&tx, b"bad\xffword", &mut Outputs::default()));
@@ -1539,9 +1525,11 @@ mod tests {
             assert!(listed.evaluate(&tx, input.as_bytes(), &mut Outputs::default()));
         }
 
-        let empty = directory.path().join("empty.data");
-        std::fs::write(&empty, " \u{2003}# only comments\n\u{a0}\n").unwrap();
-        let operator = super::PmFromFile::new(&empty).unwrap();
+        let empty = Memory::new([(
+            "empty.data".to_owned(),
+            " \u{2003}# only comments\n\u{a0}\n".as_bytes().to_vec(),
+        )]);
+        let operator = super::PmFromFile::new("empty.data", &empty).unwrap();
         assert!(!operator.evaluate(
             &tx,
             " \u{2003}# only comments\n\u{a0}\n".as_bytes(),
@@ -1568,10 +1556,11 @@ mod tests {
             );
         }
 
-        let directory = tempfile::tempdir().unwrap();
-        let phrases = directory.path().join("phrases.data");
-        std::fs::write(&phrases, "\u{e9}t\u{e9}\nT\u{e9}\nAbc\n\u{c9}\n").unwrap();
-        let operator = super::PmFromFile::new(&phrases).unwrap();
+        let data = Memory::new([(
+            "phrases.data".to_owned(),
+            "\u{e9}t\u{e9}\nT\u{e9}\nAbc\n\u{c9}\n".as_bytes().to_vec(),
+        )]);
+        let operator = super::PmFromFile::new("phrases.data", &data).unwrap();
         assert_eq!(
             operator.phrases.matcher.patterns_len(),
             5,

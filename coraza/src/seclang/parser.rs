@@ -46,10 +46,7 @@ use std::{
     ops::RangeInclusive,
     path::Path,
     str::FromStr as _,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::Arc,
 };
 
 use winnow::{
@@ -68,7 +65,7 @@ use crate::{
     config::{UploadKeepFiles, WafConfig},
     debug_log::DebugLogger,
     operators::{CustomOperatorFactory, CustomOperators, Datasets, OperatorContext},
-    rule_data::{FileSystem, RuleData, read_to_string},
+    rule_data::{Memory, RuleData, read_to_string},
     rules::{Rule, RuleGroup, RuleObserver},
     seclang::{
         CompileError, parse_actions,
@@ -112,8 +109,6 @@ const RESERVED_CUSTOM_ACTION_NAMES: [&str; 19] = [
 const MAX_INCLUDE_RECURSION: usize = 100;
 /// Maximum files one top-level configuration parse may read, counting the entry file.
 const MAX_INCLUDED_FILES: usize = 1024;
-/// Unique suffix for temporary upload directory probes.
-static UPLOAD_PROBE_ID: AtomicU64 = AtomicU64::new(0);
 
 /// Error returned when a `SecLang` directive cannot be parsed or compiled.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -232,15 +227,17 @@ struct ParserState {
 ///
 /// Parses ModSecurity `SecLang` directives into a WAF configuration and compiled rules.
 ///
-/// # Filesystem access
+/// # Rule files
 ///
-/// `SecUploadDir` normally proves its directory writable by creating a probe
-/// file there. That probe is skipped when the rule data comes from a source
-/// other than the process filesystem, such as
-/// [`Memory`](crate::rule_data::Memory), because a non-filesystem source has no
-/// directory to probe; the embedder is then responsible for rejecting a
-/// directory its runtime cannot write. The default
-/// [`FileSystem`] source probes.
+/// The parser reads `Include` files and the data files of file-based operators
+/// from its [`RuleData`](crate::rule_data::RuleData) source, never from the
+/// process filesystem. [`Parser::new`] starts with an empty
+/// [`Memory`](crate::rule_data::Memory): a connector reads its rule files
+/// first and installs them with [`with_rule_data`](Parser::with_rule_data), so
+/// an `Include` or file-based operator fails with `NotFound` until it does.
+/// `SecUploadDir` no longer proves its directory writable by writing a probe
+/// file, because rules cannot create files: the embedder that stores uploads
+/// rejects a directory its runtime cannot write.
 ///
 /// # Example
 ///
@@ -363,7 +360,7 @@ impl Parser {
             error_log: None,
             debug_logger: None,
             audit_log: None,
-            rule_data: Arc::new(FileSystem),
+            rule_data: Arc::new(Memory::default()),
             rule_limit: None,
         }
     }
@@ -632,25 +629,39 @@ impl Parser {
 
     /// Parse directives from a file, or from each file a glob pattern matches.
     ///
+    /// The entry file and every include are read from the parser's
+    /// [`RuleData`](crate::rule_data::RuleData) source: a fresh
+    /// [`Parser::new`] holds an empty [`Memory`](crate::rule_data::Memory), so
+    /// a connector installs its rule files with
+    /// [`with_rule_data`](Parser::with_rule_data) first.
+    ///
     /// # Errors
     ///
     /// Returns an error with the file and directive location if reading, parsing, or
     /// compilation fails.
     ///
-    /// A top-level parse through a non-filesystem
-    /// [`RuleData`] source reads at most 1024
-    /// included files, including the entry file; files read by
+    /// A top-level parse reads at most 1024
+    /// files through the source, including the entry file; files read by
     /// `@pmFromFile`, `@ipMatchFromFile` and `@validateSchema` come on top of
-    /// that. The default filesystem source has no such limit.
+    /// that.
     ///
     /// # Example
     ///
-    /// ```no_run
-    /// use coraza::seclang::Parser;
+    /// ```
+    /// use std::sync::Arc;
     ///
-    /// let mut parser = Parser::new();
-    /// parser.from_file("/etc/coraza/rules.conf")?;
-    /// parser.from_file("./local_rules/*.conf")?;
+    /// use coraza::{rule_data::Memory, seclang::Parser};
+    ///
+    /// let data = Memory::new([
+    ///     ("rules.conf".to_owned(), b"SecRuleEngine On\n".to_vec()),
+    ///     (
+    ///         "rules/extra.conf".to_owned(),
+    ///         b"SecWebAppId from_extra\n".to_vec(),
+    ///     ),
+    /// ]);
+    /// let mut parser = Parser::new().with_rule_data(Arc::new(data));
+    /// parser.from_file("rules.conf")?;
+    /// parser.from_file("rules/*.conf")?;
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     #[expect(clippy::wrong_self_convention, reason = "Preserves the upstream Parser API name.")]
@@ -691,13 +702,10 @@ impl Parser {
             vec![pattern_path]
         };
 
-        // The budget bounds a memory-backed source; a filesystem source is not budgeted.
-        let budgeted = self.rule_data.as_file_system().is_none();
         for file in files {
-            if budgeted && self.included_files >= MAX_INCLUDED_FILES {
+            if self.included_files >= MAX_INCLUDED_FILES {
                 return Err(self.budget_error(format!(
-                    "cannot read more than {MAX_INCLUDED_FILES} files in one top-level parse through a \
-                     non-filesystem rule-data source"
+                    "cannot read more than {MAX_INCLUDED_FILES} files in one top-level parse"
                 )));
             }
             self.included_files += 1;
@@ -1555,27 +1563,10 @@ fn directive_sec_arguments_limit(options: &mut DirectiveOptions<'_>) -> Result<(
 
 /// `SecUploadDir directory`
 ///
-/// Sets the directory where uploaded files will be stored, which must be writable: as Go
-/// Coraza does, it checks by writing a file in it.
+/// Sets the directory where uploaded files will be stored. The engine writes
+/// no files, so it does not check the directory: the embedder that stores
+/// uploads rejects one its runtime cannot write.
 fn directive_sec_upload_dir(options: &mut DirectiveOptions<'_>) -> Result<(), String> {
-    // Without a process filesystem the embedder owns the storage: probing would
-    // create a file in a directory that does not exist here, and on
-    // wasm32-wasip1 `std::fs` and `std::process::id` trap the VM.
-    if options.rule_data.as_file_system().is_some() {
-        let probe = Path::new(&options.opts).join(format!(
-            "checkfsfile-{}-{}",
-            std::process::id(),
-            UPLOAD_PROBE_ID.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&probe)
-            .map_err(|e| format!("upload directory {} is not writable: {e}", options.opts))?;
-        // A probe that can't be removed is only left behind
-        drop(std::fs::remove_file(&probe));
-    }
-
     options.waf_config.upload_dir.clone_from(&options.opts);
     Ok(())
 }
@@ -1901,27 +1892,24 @@ mod tests {
 
     #[test]
     fn rule_observer_sees_included_rules_in_source_order() {
-        let dir = tempfile::tempdir().unwrap();
-        let included_file = dir.path().join("included.conf");
-        std::fs::write(
-            &included_file,
-            "SecRule ARGS \"@contains a\" \"id:2,phase:1,log,chain\"\n\
-             SecRule ARGS \"@contains b\" \"id:3,phase:1,log\"\n",
-        )
-        .unwrap();
-        let main_file = dir.path().join("main.conf");
-        std::fs::write(
-            &main_file,
-            "SecAction \"id:1,pass\"\nInclude included.conf\nSecAction \"id:4,pass\"",
-        )
-        .unwrap();
+        let data = Memory::new([
+            (
+                "included.conf".to_owned(),
+                b"SecRule ARGS \"@contains a\" \"id:2,phase:1,log,chain\"\n\
+                  SecRule ARGS \"@contains b\" \"id:3,phase:1,log\"\n"
+                    .to_vec(),
+            ),
+            (
+                "main.conf".to_owned(),
+                b"SecAction \"id:1,pass\"\nInclude included.conf\nSecAction \"id:4,pass\"".to_vec(),
+            ),
+        ]);
 
         let ids = Arc::new(Mutex::new(Vec::new()));
         let observed_ids = Arc::clone(&ids);
-        let mut parser = Parser::new();
-        parser.state.current_dir = dir.path().to_string_lossy().into_owned();
+        let mut parser = Parser::new().with_rule_data(Arc::new(data));
         parser.on_rule(move |metadata| observed_ids.lock().unwrap().push(metadata.id()));
-        parser.from_file(&main_file).unwrap();
+        parser.from_file("main.conf").unwrap();
 
         assert_eq!(*ids.lock().unwrap(), [1, 2, 4]);
     }
@@ -2649,24 +2637,26 @@ UnknownDirective
     }
 
     #[test]
-    fn test_sec_upload_dir_memory_source_skips_the_probe() {
-        // The parent does not exist, so the filesystem source would reject this.
-        let upload_dir = "/coraza-memory-source-has-no-directories/upload";
-        let mut parser = Parser::new().with_rule_data(Arc::new(Memory::default()));
+    fn sec_upload_dir_accepts_a_directory_the_engine_cannot_check() {
+        // The engine opens no files, so a directory that does not exist loads.
+        let upload_dir = "/coraza-has-no-directories/upload";
+        let mut parser = Parser::new();
         parser.from_string(&format!("SecUploadDir {upload_dir}")).unwrap();
         assert_eq!(parser.config().upload_dir, upload_dir);
     }
 
     #[test]
     fn from_file_applies_a_directive_and_the_file_it_includes() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("included.conf"), "SecWebAppId from_included\n").unwrap();
-        let main_file = dir.path().join("main.conf");
-        std::fs::write(&main_file, "SecRuleEngine DetectionOnly\nInclude included.conf\n").unwrap();
+        let data = Memory::new([
+            ("included.conf".to_owned(), b"SecWebAppId from_included\n".to_vec()),
+            (
+                "main.conf".to_owned(),
+                b"SecRuleEngine DetectionOnly\nInclude included.conf\n".to_vec(),
+            ),
+        ]);
 
-        let mut parser = Parser::new();
-        parser.state.current_dir = dir.path().to_string_lossy().into_owned();
-        assert!(parser.from_file(&main_file).is_ok());
+        let mut parser = Parser::new().with_rule_data(Arc::new(data));
+        assert!(parser.from_file("main.conf").is_ok());
 
         assert_eq!(parser.config().rule_engine, RuleEngineStatus::DetectionOnly);
         assert_eq!(parser.config().web_app_id, "from_included");
@@ -2683,30 +2673,8 @@ UnknownDirective
     }
 
     #[test]
-    fn test_include_glob_pattern() {
-        let dir = tempfile::tempdir().unwrap();
-        for i in 1..=3 {
-            std::fs::write(
-                dir.path().join(format!("rules{i}.conf")),
-                format!("SecComponentSignature \"Component{i}\"\n"),
-            )
-            .unwrap();
-        }
-
-        let mut parser = Parser::new();
-        let glob_pattern = dir.path().join("*.conf").to_string_lossy().into_owned();
-        assert!(parser.from_file(&glob_pattern).is_ok());
-
-        assert_eq!(parser.config().component_names.len(), 3);
-    }
-
-    #[test]
     fn test_include_glob_pattern_with_no_matches() {
-        let glob_pattern = std::env::temp_dir()
-            .join(format!("coraza_glob_no_match_{}", std::process::id()))
-            .join("*.conf")
-            .to_string_lossy()
-            .into_owned();
+        let glob_pattern = format!("coraza_glob_no_match_{}/*.conf", std::process::id());
         let mut parser = Parser::new();
 
         let error = parser.from_file(&glob_pattern).unwrap_err();
@@ -2716,13 +2684,10 @@ UnknownDirective
 
     #[test]
     fn test_include_recursion_limit() {
-        let dir = tempfile::tempdir().unwrap();
-        let self_include = dir.path().join("self_include.conf");
-        std::fs::write(&self_include, "Include self_include.conf\n").unwrap();
+        let data = Memory::new([("self_include.conf".to_owned(), b"Include self_include.conf\n".to_vec())]);
 
-        let mut parser = Parser::new();
-        parser.state.current_dir = dir.path().to_string_lossy().into_owned();
-        let error = parser.from_file(&self_include).unwrap_err();
+        let mut parser = Parser::new().with_rule_data(Arc::new(data));
+        let error = parser.from_file("self_include.conf").unwrap_err();
 
         assert_eq!(parser.include_count, 0);
         assert!(error.message.contains("include nesting exceeds"), "{error:?}");
@@ -2730,15 +2695,16 @@ UnknownDirective
 
     #[test]
     fn test_include_relative_path() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir(dir.path().join("subdir")).unwrap();
-        std::fs::write(dir.path().join("subdir/sub_rules.conf"), "SecWebAppId from_subdir\n").unwrap();
-        let main_file = dir.path().join("main.conf");
-        std::fs::write(&main_file, "Include subdir/*.conf\n").unwrap();
+        let data = Memory::new([
+            ("main.conf".to_owned(), b"Include subdir/*.conf\n".to_vec()),
+            (
+                "subdir/sub_rules.conf".to_owned(),
+                b"SecWebAppId from_subdir\n".to_vec(),
+            ),
+        ]);
 
-        let mut parser = Parser::new();
-        parser.state.current_dir = dir.path().to_string_lossy().into_owned();
-        assert!(parser.from_file(&main_file).is_ok());
+        let mut parser = Parser::new().with_rule_data(Arc::new(data));
+        assert!(parser.from_file("main.conf").is_ok());
 
         assert_eq!(parser.config().web_app_id, "from_subdir");
     }
@@ -2889,19 +2855,6 @@ UnknownDirective
         // A new top-level parse starts a new budget.
         parser.from_file("rules/10.conf").unwrap();
         assert_eq!(parser.config().web_app_id, "after_failure");
-    }
-
-    #[test]
-    fn the_filesystem_source_has_no_include_budget() {
-        let dir = tempfile::tempdir().unwrap();
-        // 2000 files: well past the 1024-file budget a memory source gets.
-        for index in 0..2000 {
-            std::fs::write(dir.path().join(format!("{index:05}.conf")), "SecRuleEngine On\n").unwrap();
-        }
-        let pattern = dir.path().join("*.conf").to_string_lossy().into_owned();
-
-        let mut parser = Parser::new();
-        parser.from_file(&pattern).unwrap();
     }
 
     #[test]

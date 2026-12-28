@@ -26,7 +26,7 @@ use ipnet::{IpNet, Ipv4Net};
 
 use crate::{
     operators::{Datasets, Operator, Outputs},
-    rule_data::{FileSystem, RuleData, read_to_string},
+    rule_data::{RuleData, read_to_string},
     transaction::Transaction,
 };
 
@@ -181,24 +181,15 @@ pub struct IpMatchFromFile {
 }
 
 impl IpMatchFromFile {
-    /// Creates a new `IpMatchFromFile` operator by loading IPs from a file.
+    /// Creates a new `IpMatchFromFile` operator from `file_path` through `rule_data`.
     ///
-    /// Relative paths use the working directory. An entry that does not parse is skipped, so a file that is read
+    /// An entry that does not parse is skipped, so a file that is read
     /// but holds no valid entry yields an operator that matches nothing, as in Go.
     ///
     /// # Errors
     ///
     /// Returns an error when the file cannot be read.
-    pub fn new(file_path: impl AsRef<Path>) -> Result<Self, String> {
-        Self::with_rule_data(file_path, &FileSystem)
-    }
-
-    /// Creates a new `IpMatchFromFile` operator from `file_path` through `rule_data`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the file cannot be read.
-    pub(crate) fn with_rule_data(file_path: impl AsRef<Path>, rule_data: &dyn RuleData) -> Result<Self, String> {
+    pub fn new(file_path: impl AsRef<Path>, rule_data: &dyn RuleData) -> Result<Self, String> {
         let file_path = file_path.as_ref();
         let content = read_to_string(rule_data, file_path)
             .map_err(|error| format!("failed to read file {}: {error}", file_path.display()))?;
@@ -237,7 +228,7 @@ impl Operator for IpMatchFromFile {
 #[expect(clippy::unwrap_used, reason = "operator tests use fixed valid inputs")]
 mod tests {
     use super::{Datasets, IpMatchFromFile, Operator as _, Outputs, ip_match, ip_match_from_dataset};
-    use crate::transaction::Transaction;
+    use crate::{rule_data::Memory, transaction::Transaction};
 
     #[test]
     fn matches_ipv4_and_ipv6_networks() {
@@ -267,39 +258,36 @@ mod tests {
     #[test]
     fn skips_unparsable_file_entries_like_go() {
         let tx = Transaction::new("operator-test");
-        let dir = tempfile::tempdir().unwrap();
-
-        let mixed = dir.path().join("mixed.dat");
-        std::fs::write(&mixed, "192.168.1.0/24\n10.0.0.0/100\nnot-an-ip\n").unwrap();
-        let operator = IpMatchFromFile::new(&mixed).unwrap();
+        let mixed = Memory::new([(
+            "mixed.dat".to_owned(),
+            b"192.168.1.0/24\n10.0.0.0/100\nnot-an-ip\n".to_vec(),
+        )]);
+        let operator = IpMatchFromFile::new("mixed.dat", &mixed).unwrap();
         assert!(operator.evaluate(&tx, b"192.168.1.10", &mut Outputs::default()));
         assert!(!operator.evaluate(&tx, b"10.10.10.11", &mut Outputs::default()));
 
-        let invalid = dir.path().join("invalid.dat");
-        std::fs::write(&invalid, "10.0.0.0/100\n").unwrap();
-        assert!(
-            !IpMatchFromFile::new(&invalid)
-                .unwrap()
-                .evaluate(&tx, b"10.10.10.11", &mut Outputs::default())
-        );
+        let invalid = Memory::new([("invalid.dat".to_owned(), b"10.0.0.0/100\n".to_vec())]);
+        assert!(!IpMatchFromFile::new("invalid.dat", &invalid).unwrap().evaluate(
+            &tx,
+            b"10.10.10.11",
+            &mut Outputs::default()
+        ));
 
-        assert!(IpMatchFromFile::new(dir.path().join("missing.dat")).is_err());
+        assert!(IpMatchFromFile::new("missing.dat", &Memory::default()).is_err());
     }
 
     #[test]
     fn matches_multiple_ip_entries_on_each_file_line() {
         let tx = Transaction::new("operator-test");
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("ips.dat");
-        std::fs::write(
-            &path,
-            "# list\n\
-             192.0.2.1, 198.51.100.7\n\
-             203.0.113.0/24,10.0.0.1\n\
-             2001:db8::1 , 2001:db8::2\n",
-        )
-        .unwrap();
-        let operator = IpMatchFromFile::new(&path).unwrap();
+        let data = Memory::new([(
+            "ips.dat".to_owned(),
+            b"# list\n\
+              192.0.2.1, 198.51.100.7\n\
+              203.0.113.0/24,10.0.0.1\n\
+              2001:db8::1 , 2001:db8::2\n"
+                .to_vec(),
+        )]);
+        let operator = IpMatchFromFile::new("ips.dat", &data).unwrap();
 
         for ip in [
             b"192.0.2.1".as_slice(),

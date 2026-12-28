@@ -69,7 +69,7 @@ pub(crate) use validation::{
 };
 
 use crate::{
-    rule_data::{FileSystem, RuleData},
+    rule_data::{Memory, RuleData},
     transaction::Transaction,
 };
 
@@ -188,12 +188,12 @@ impl std::fmt::Debug for OperatorContext<'_> {
 impl Default for OperatorContext<'_> {
     fn default() -> Self {
         static EMPTY_DATASETS: Datasets = BTreeMap::new();
-        static FILE_SYSTEM: FileSystem = FileSystem;
+        static EMPTY_MEMORY: Memory = Memory::EMPTY;
         Self {
             base_dir: Path::new(""),
             datasets: &EMPTY_DATASETS,
             custom: None,
-            rule_data: &FILE_SYSTEM,
+            rule_data: &EMPTY_MEMORY,
         }
     }
 }
@@ -376,7 +376,7 @@ impl OperatorEnum {
             "restpath" => rest_path(argument).map(Self::RestPath),
             "pm" => pm(argument).map(Self::Pm).map_err(|error| error.to_string()),
             "pmfromfile" | "pmf" => {
-                PmFromFile::with_rule_data(context.base_dir.join(argument), context.rule_data).map(Self::PmFromFile)
+                PmFromFile::new(context.base_dir.join(argument), context.rule_data).map(Self::PmFromFile)
             },
             "pmfromdataset" => pm_from_dataset(argument, context.datasets).map(Self::PmFromDataset),
             "strmatch" => strmatch(argument)
@@ -402,8 +402,7 @@ impl OperatorEnum {
             "detectxss" => Ok(Self::DetectXSS(detect_xss())),
             "ipmatch" => Ok(Self::IpMatch(ip_match(argument))),
             "ipmatchfromfile" | "ipmatchf" => {
-                IpMatchFromFile::with_rule_data(context.base_dir.join(argument), context.rule_data)
-                    .map(Self::IpMatchFromFile)
+                IpMatchFromFile::new(context.base_dir.join(argument), context.rule_data).map(Self::IpMatchFromFile)
             },
             "ipmatchfromdataset" => ip_match_from_dataset(argument, context.datasets).map(Self::IpMatchFromDataset),
             "validatebyterange" => validate_byte_range(argument).map(Self::ValidateByteRange),
@@ -418,7 +417,7 @@ impl OperatorEnum {
             "rbl" => rbl(argument).map(Self::Rbl),
             #[cfg(feature = "validate-schema")]
             "validateschema" => {
-                ValidateSchema::with_rule_data(context.base_dir, argument, context.rule_data).map(Self::ValidateSchema)
+                ValidateSchema::new(context.base_dir, argument, context.rule_data).map(Self::ValidateSchema)
             },
             _ => Err(format!("unknown operator: {name}")),
         }
@@ -618,28 +617,22 @@ mod tests {
 
     #[test]
     fn operator_context_resolves_phrase_and_ip_files() {
-        let temp_dir = std::env::temp_dir();
-        let suffix = std::process::id();
-        let phrase_path = temp_dir.join(format!("coraza-phrases-{suffix}.txt"));
-        let ip_path = temp_dir.join(format!("coraza-ips-{suffix}.txt"));
-        std::fs::write(&phrase_path, "# ignored\nblocked-agent\n").unwrap();
-        std::fs::write(&ip_path, "# ignored\n203.0.113.0/24\n").unwrap();
+        let data = crate::rule_data::Memory::new([
+            ("coraza-phrases.txt".to_owned(), b"# ignored\nblocked-agent\n".to_vec()),
+            ("coraza-ips.txt".to_owned(), b"# ignored\n203.0.113.0/24\n".to_vec()),
+        ]);
         let datasets = Datasets::new();
         let context = OperatorContext {
-            base_dir: &temp_dir,
+            base_dir: std::path::Path::new(""),
             datasets: &datasets,
             custom: None,
-            ..OperatorContext::default()
+            rule_data: &data,
         };
         let tx = Transaction::new("operator-test");
-        let phrase_name = phrase_path.file_name().unwrap().to_str().unwrap();
-        let phrase = OperatorEnum::with_context("pmf", phrase_name, &context).unwrap();
+        let phrase = OperatorEnum::with_context("pmf", "coraza-phrases.txt", &context).unwrap();
         assert!(phrase.evaluate(&tx, b"BLOCKED-AGENT", &mut Outputs::default()));
-        let ip_name = ip_path.file_name().unwrap().to_str().unwrap();
-        let ip = OperatorEnum::with_context("ipMatchF", ip_name, &context).unwrap();
+        let ip = OperatorEnum::with_context("ipMatchF", "coraza-ips.txt", &context).unwrap();
         assert!(ip.evaluate(&tx, b"203.0.113.7", &mut Outputs::default()));
-        std::fs::remove_file(phrase_path).unwrap();
-        std::fs::remove_file(ip_path).unwrap();
     }
 
     #[test]
