@@ -30,7 +30,8 @@ use crate::{
     rules::{
         CmdLineReading, RuleOperator, TransformationValue, VariableSpec,
         multiphase::{
-            CollectiveMatches, is_multiphase_double_evaluation, multiphase_skip_variable, starts_with_headers,
+            CollectiveMatches, is_multiphase_double_evaluation, multiphase_skip_variable, read_in_part,
+            starts_with_headers,
         },
         plain_names_missed,
     },
@@ -47,13 +48,15 @@ pub(crate) struct Rule {
     /// Variables inspected by this rule.
     variables: Vec<VariableSpec>,
     /// Operator that checks selected variable values.
-    operator: Option<RuleOperator>,
+    pub(crate) operator: Option<RuleOperator>,
     /// Actions retained for transaction evaluation.
     actions: Vec<CompiledAction>,
     /// Phases inferred from the declared phase and selected variables.
     pub(crate) inferred_phases: u8,
-    /// Earliest phase at which a complete chain can be evaluated.
+    /// Earliest phase at which a complete chain can be evaluated; a rule without a chain reads nothing before it.
     pub(crate) chain_min_phase: RulePhase,
+    /// The operator as written, for the macros in its argument, until the rules are finalized.
+    pub(crate) operator_text: String,
     /// Whether this rule's own variables include a phase-unknown variable.
     pub(crate) has_phase_unknown_variable: bool,
     /// Whether this rule explicitly declares a disruptive action, excluding inherited defaults.
@@ -117,6 +120,7 @@ impl Rule {
             actions: Vec::new(),
             inferred_phases: 0,
             chain_min_phase: RulePhase::Unknown,
+            operator_text: String::new(),
             has_phase_unknown_variable: false,
             explicit_disruptive: false,
             chain: Vec::new(),
@@ -165,6 +169,11 @@ impl Rule {
         &mut self.metadata
     }
 
+    /// Returns the variables in source order.
+    pub(crate) fn variables(&self) -> &[VariableSpec] {
+        &self.variables
+    }
+
     /// Returns the actions in source order.
     pub(crate) fn actions(&self) -> &[CompiledAction] {
         &self.actions
@@ -183,14 +192,21 @@ impl Rule {
         self.variables = variables;
     }
 
+    /// Read `ARGS` and `ARGS_NAMES` whole again, in the order they have without multiphase evaluation. With
+    /// `keep_body` their body parts stay as well, for a run after the rule's phase.
+    pub(crate) fn join_args_variables(&mut self, keep_body: bool) {
+        self.variables.retain_mut(|variable| variable.join_args(keep_body));
+        self.chain.iter_mut().for_each(|link| link.join_args_variables(false));
+    }
+
     /// Calculate per-rule inferred phases and return whether this rule has an
-    /// unknown-phase variable.
-    pub(crate) fn finalize_multiphase(&mut self) -> bool {
+    /// unknown-phase variable. Nothing is read before `wait`, see [`waits`](super::multiphase::waits).
+    pub(crate) fn finalize_multiphase(&mut self, wait: RulePhase) -> bool {
         self.inferred_phases = 1_u8 << self.metadata.phase.as_int();
         self.has_phase_unknown_variable = false;
         for variable in &self.variables {
             match variable.variable().min_phase() {
-                Some(phase) => self.inferred_phases |= 1_u8 << phase.as_int(),
+                Some(phase) => self.inferred_phases |= 1_u8 << phase.max(wait).as_int(),
                 None => self.has_phase_unknown_variable = true,
             }
             // A rule without a chain has nothing to read there: running it would use up a `skip`.
@@ -199,13 +215,17 @@ impl Rule {
             }
         }
 
-        let mut chain_min_phase = RulePhase::Unknown;
+        let mut chain_min_phase = wait;
         for link in &mut self.chain {
-            link.finalize_multiphase();
+            link.finalize_multiphase(RulePhase::Unknown);
+            // A link is not scheduled: this holds the phase of its rule.
+            link.chain_min_phase = self.metadata.phase;
             if let Some(minimum) = link
                 .variables
                 .iter()
                 .filter_map(|spec| match spec.variable() {
+                    // A count of the arguments is whole only with the body.
+                    _ if spec.counts_args() => Some(RulePhase::RequestBody),
                     variable if starts_with_headers(variable) => Some(RulePhase::RequestHeaders),
                     variable => variable.min_phase(),
                 })
@@ -214,17 +234,22 @@ impl Rule {
                 chain_min_phase = chain_min_phase.max(minimum);
             }
         }
-        if self.metadata.has_chain && self.chain_runs_once() {
+        // A chain does not run after its own phase, so a link that fills later is read there, as it is written.
+        let late = chain_min_phase > self.metadata.phase;
+        let once = self.metadata.has_chain && self.chain_runs_once();
+        if late || once {
             chain_min_phase = self.metadata.phase;
         }
         self.chain_min_phase = chain_min_phase;
+        self.operator_text = String::new();
         self.has_phase_unknown_variable
     }
 
     /// Whether evaluating the chain in more than one phase could change what it does: a link but
     /// the last would run its actions again, after what later rules set; a `SecAction` link, which
     /// has no targets, the same; and a chain without id is not recorded, so all of it would repeat.
-    /// A `ctl` does not hold the chain: rules that run early need it early, so it is repeated.
+    /// A `ctl` does not hold the chain: one about rules or bodies makes the rule wait for its phase
+    /// and does nothing after it, and one for the logs may run again.
     fn chain_runs_once(&self) -> bool {
         let mut all_but_last = std::iter::once(self).chain(&self.chain).take(self.chain.len());
         self.metadata.id == 0
@@ -321,7 +346,10 @@ impl Rule {
             if tx.rule_memory_stopped() {
                 return;
             }
-            if let Some(severity) = self.metadata.severity {
+            // A late match does not raise it for later rules; the audit entry takes it from the match.
+            if let Some(severity) = self.metadata.severity
+                && !tx.after_own_phase()
+            {
                 tx.raise_highest_severity(severity);
             }
         }
@@ -511,8 +539,16 @@ impl Rule {
 
         let mut matched_values = Vec::new();
         for variable in &self.variables {
-            if tx.multiphase_evaluation() && top_level && multiphase_skip_variable(self, variable, phase) {
+            if tx.multiphase_evaluation() && !top_level && read_in_part(variable, phase, self.chain_min_phase) {
                 continue;
+            }
+            if tx.multiphase_evaluation() && top_level && multiphase_skip_variable(self, variable, phase) {
+                // What the rule was passed over for in an earlier phase, it reads in its own.
+                let read_in = variable.multiphase_phase().map(|ready| ready.max(self.chain_min_phase));
+                let missed = |read_in: RulePhase| tx.passed_over() & (1_u8 << read_in.as_int()) != 0;
+                if phase != self.metadata.phase || !read_in.is_some_and(missed) {
+                    continue;
+                }
             }
             tx.debug_log(DebugLevel::Debug, "Selecting rule variable", || {
                 [DebugField::RuleId(id), DebugField::Variable(variable.variable().name())]
@@ -934,6 +970,13 @@ impl Rule {
         (expand(&self.metadata.msg), expand(&self.metadata.log_data))
     }
 
+    /// Whether the operator can add path arguments.
+    pub(crate) fn may_write_path_arguments(&self) -> bool {
+        self.operator
+            .as_ref()
+            .is_some_and(RuleOperator::may_write_path_arguments)
+    }
+
     /// Whether per-match actions can change the collection selected by this rule.
     fn must_snapshot_match_values(&self, variable: RuleVariable) -> bool {
         // Locators require immutable sources during per-match effects; add future ARGS/header writers here.
@@ -945,10 +988,7 @@ impl Rule {
                 | RuleVariable::MatchedVarName
                 | RuleVariable::MatchedVars
                 | RuleVariable::MatchedVarsNames
-        ) || self
-            .operator
-            .as_ref()
-            .is_some_and(RuleOperator::may_write_path_arguments)
+        ) || self.may_write_path_arguments()
             || self.actions.iter().any(|action| {
                 action.action_type() == ActionType::Nondisruptive
                     && !matches!(&action.implementation, ActionImplementation::Builtin)

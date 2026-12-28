@@ -596,7 +596,8 @@ impl Parser {
     /// `@endsWith` ends in a blank, which is compared too; that the argument of one of
     /// these names a host in a form that `SERVER_NAME` does not have, such as with capitals or
     /// a port; or that `@ipMatch` compares `SERVER_NAME` with an IPv6 address, which it holds
-    /// in brackets.
+    /// in brackets; or that a `ctl` about a request body is in phase 2 or later, or one about a
+    /// response body in phase 4 or later, where it has no effect.
     pub fn warnings(&self) -> &[String] {
         &self.warnings
     }
@@ -1097,7 +1098,29 @@ fn add_rule(options: &mut DirectiveOptions<'_>, rule: Result<Rule, CompileError>
     options.raw.clone_into(&mut metadata.raw);
     let multiphase_evaluation = options.waf_config.multiphase_evaluation;
     options.rules.record_multiphase_evaluation(multiphase_evaluation)?;
-    options.rules.add(rule, multiphase_evaluation, options.rule_observer)
+    options.rules.add(rule, multiphase_evaluation, options.rule_observer)?;
+    // Once the chain of the rule is whole.
+    let whole = |head: &&Rule| !head.chain.last().unwrap_or(head).metadata().has_chain;
+    let added = options.rules.iter().last().filter(whole);
+    options.warnings.extend(added.into_iter().flat_map(late_body_ctls));
+    Ok(())
+}
+
+/// The warnings of each body `ctl` of a chain that comes after its body.
+fn late_body_ctls(head: &Rule) -> impl Iterator<Item = String> {
+    #[cfg(test)]
+    LATE_CTL_SCANS.with(|scans| scans.set(scans.get().saturating_add(1)));
+    let (id, phase) = (head.metadata().id, head.metadata().phase);
+    let links = std::iter::once(head).chain(&head.chain);
+    links.flat_map(Rule::actions).filter_map(move |action| {
+        let late = action.body_ctl_too_late().filter(|late| phase >= *late)?;
+        Some(format!(
+            "rule {id}: ctl:{} has no effect in phase {}: the body is already read; write it before phase {}",
+            action.argument,
+            phase.as_int(),
+            late.as_int()
+        ))
+    })
 }
 
 /// `SecRule` VARIABLES "OPERATOR" "ACTIONS"
@@ -1228,9 +1251,11 @@ fn directive_sec_rule_update_action_by_id(options: &mut DirectiveOptions<'_>) ->
         let default_actions = &*options.default_actions;
         options.rules.update_by_id_ranges(&ranges, |rule| {
             let first_warning = rule.metadata().warnings.len();
+            let late: Vec<String> = late_body_ctls(rule).collect();
             apply_actions(rule, &actions, true, false, action_compile_context).map_err(|e| e.message)?;
             warn_block_without_default(rule, default_actions);
             added_warnings.extend(rule.metadata_mut().warnings.split_off(first_warning));
+            added_warnings.extend(late_body_ctls(rule).filter(|warning| !late.contains(warning)));
             Ok(())
         })?;
     } else {
@@ -1258,9 +1283,11 @@ fn directive_sec_rule_update_action_by_id(options: &mut DirectiveOptions<'_>) ->
                     continue;
                 };
                 let first_warning = rule.metadata().warnings.len();
+                let late: Vec<String> = late_body_ctls(rule).collect();
                 apply_actions(rule, &actions, true, false, options.action_compile_context).map_err(|e| e.message)?;
                 warn_block_without_default(rule, options.default_actions);
                 added_warnings.extend(rule.metadata_mut().warnings.split_off(first_warning));
+                added_warnings.extend(late_body_ctls(rule).filter(|warning| !late.contains(warning)));
             }
         }
         for (index, rule) in staged_rules {
@@ -1787,6 +1814,12 @@ fn directive_sec_collection_timeout(options: &mut DirectiveOptions<'_>) -> Resul
 
     options.waf_config.collection_timeout = timeout;
     Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Rules scanned for a late body `ctl` on this thread, which a test bounds.
+    static LATE_CTL_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -3253,6 +3286,80 @@ UnknownDirective
             "{:?}",
             parser.warnings()
         );
+    }
+
+    #[test]
+    fn loading_scans_each_added_rule_for_a_late_body_ctl_once() {
+        let mut parser = Parser::new();
+        LATE_CTL_SCANS.with(|scans| scans.set(0));
+        for id in 1..=100 {
+            parser
+                .from_string(&format!("SecAction \"id:{id},phase:2,pass\""))
+                .unwrap();
+        }
+        assert_eq!(LATE_CTL_SCANS.with(std::cell::Cell::get), 100);
+    }
+
+    #[test]
+    fn a_body_ctl_after_its_body_warns() {
+        for (directives, before) in [
+            ("SecAction \"id:1,pass,ctl:requestBodyProcessor=JSON\"", Some(2)),
+            ("SecAction \"id:1,phase:1,pass,ctl:requestBodyProcessor=JSON\"", None),
+            ("SecAction \"id:1,phase:2,pass,ctl:requestBodyLimit=8\"", Some(2)),
+            (
+                "SecAction \"id:1,phase:5,pass,ctl:forceRequestBodyVariable=On\"",
+                Some(2),
+            ),
+            ("SecAction \"id:1,phase:3,pass,ctl:responseBodyAccess=On\"", None),
+            ("SecAction \"id:1,phase:4,pass,ctl:responseBodyAccess=On\"", Some(4)),
+            ("SecAction \"id:1,phase:2,pass,ctl:ruleEngine=On\"", None),
+            (
+                "SecRule ARGS \"x\" \"id:1,phase:1,pass,chain\"\nSecRule ARGS \"x\" \"ctl:requestBodyAccess=On\"",
+                None,
+            ),
+            (
+                "SecRule ARGS \"x\" \"id:1,pass,chain\"\nSecRule ARGS \"x\" \"ctl:requestBodyAccess=On\"",
+                Some(2),
+            ),
+            (
+                "SecDefaultAction \"phase:2,pass,ctl:requestBodyAccess=On\"\nSecAction \"id:1,phase:2\"",
+                Some(2),
+            ),
+            (
+                "SecAction \"id:1,phase:2,pass\"\nSecRuleUpdateActionById 1 \"ctl:requestBodyAccess=On\"",
+                Some(2),
+            ),
+            (
+                "SecAction \"id:1,pass\"\nSecRuleUpdateActionById 1 \"id:1,ctl:requestBodyAccess=On\"",
+                Some(2),
+            ),
+            // An update says it once: when it makes a `ctl` late, and not again when it touches the rule.
+            (
+                "SecAction \"id:1,phase:1,pass,ctl:requestBodyAccess=On\"\nSecRuleUpdateActionById 1 \"phase:2\"",
+                Some(2),
+            ),
+            (
+                "SecAction \"id:1,pass,ctl:requestBodyAccess=On\"\nSecRuleUpdateActionById 1 \"t:none\"",
+                Some(2),
+            ),
+        ] {
+            let mut parser = Parser::new();
+            parser.from_string(directives).unwrap();
+            parser.from_string("SecRuleEngine On").unwrap();
+            let warnings = parser.warnings();
+            assert_eq!(
+                warnings.len(),
+                usize::from(before.is_some()),
+                "{directives}: {warnings:?}"
+            );
+            assert!(
+                warnings.iter().all(|warning| {
+                    let end = before.map(|phase: u8| format!("write it before phase {phase}"));
+                    warning.starts_with("rule 1: ctl:") && end.is_some_and(|end| warning.ends_with(&end))
+                }),
+                "{warnings:?}"
+            );
+        }
     }
 
     #[test]

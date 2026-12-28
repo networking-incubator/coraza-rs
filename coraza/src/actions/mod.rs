@@ -198,6 +198,21 @@ impl CompiledAction {
         matches!(self.implementation, ActionImplementation::Builtin) && self.name == name
     }
 
+    /// For a built-in `ctl` about a body, the first phase that runs after that body, where it has no effect.
+    pub(crate) fn body_ctl_too_late(&self) -> Option<RulePhase> {
+        let host = matches!(self.implementation, ActionImplementation::Custom(_));
+        let (command, _) = self.argument.split_once('=').filter(|_| self.name == "ctl" && !host)?;
+        match command {
+            "requestBodyAccess" | "requestBodyLimit" | "requestBodyProcessor" | "forceRequestBodyVariable" => {
+                Some(RulePhase::RequestBody)
+            },
+            "responseBodyAccess" | "responseBodyLimit" | "responseBodyProcessor" | "forceResponseBodyVariable" => {
+                Some(RulePhase::ResponseBody)
+            },
+            _ => None,
+        }
+    }
+
     /// Returns when the action runs.
     pub(crate) fn action_type(&self) -> ActionType {
         self.action_type
@@ -212,12 +227,25 @@ impl CompiledAction {
                 return;
             },
             ActionImplementation::BodyProcessor(factory) => {
-                tx.apply_ctl_with_body_processor(&self.argument, factory);
+                if !tx.after_own_phase() {
+                    tx.apply_ctl_with_body_processor(&self.argument, factory);
+                }
                 return;
             },
         }
 
+        // After its own phase, where a rule reads what was filled later, it must not act on the rules of that phase.
+        let late = tx.after_own_phase();
         match self.name.as_str() {
+            "allow" | "skip" | "skipafter" if late => {},
+            "ctl"
+                if late
+                    && (self.argument.starts_with("rule")
+                        || self
+                            .argument
+                            .split('=')
+                            .next()
+                            .is_some_and(|command| command.contains("Body"))) => {},
             "deny" | "drop" => {
                 let status = if rule.status == 0 { 403 } else { rule.status };
                 tx.interrupt(rule.id, self.name.as_str(), status, "");

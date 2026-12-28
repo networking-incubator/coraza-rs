@@ -379,6 +379,34 @@ impl VariableSpec {
         ])
     }
 
+    /// Undo [`VariableSpec::split_args`] in a list: the path part is the specification as written, and the others,
+    /// which this returns `false` for, go, but for the body part with `keep_body`.
+    pub(crate) fn join_args(&mut self, keep_body: bool) -> bool {
+        self.path_args = false;
+        !matches!(self.written, Some(RuleVariable::Args | RuleVariable::ArgsNames))
+            || keep_body && matches!(self.variable, RuleVariable::ArgsPost | RuleVariable::ArgsPostNames)
+    }
+
+    /// The key selector, if any.
+    pub(crate) fn key(&self) -> Option<&VariableKey> {
+        self.key.as_ref()
+    }
+
+    /// Whether it selects every value of its variable: no key, exclusion or count.
+    pub(crate) fn selects_every_value(&self) -> bool {
+        self.key.is_none() && !self.count && self.exceptions.is_empty()
+    }
+
+    /// Whether a `TX` target with this selector can read a capture.
+    pub(crate) fn selects_captures(&self) -> bool {
+        let mut captures = (0..10).map(|capture: u8| capture.to_string());
+        match &self.key {
+            Some(VariableKey::String(key)) => captures.any(|capture| capture == *key),
+            Some(VariableKey::Regex(keys)) => captures.any(|capture| keys.is_match(capture.as_bytes(), &capture)),
+            None => true,
+        }
+    }
+
     /// The variable an exclusion of this target names: the one the rule was written with.
     pub(crate) fn written(&self) -> RuleVariable {
         self.written.unwrap_or(self.variable)

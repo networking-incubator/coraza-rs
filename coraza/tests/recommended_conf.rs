@@ -46,6 +46,7 @@ fn waf(extra: &str) -> Waf {
     parser.from_string(RECOMMENDED_CONF).unwrap();
     parser.from_string(extra).unwrap();
     assert!(parser.skipped().is_empty(), "skipped: {:?}", parser.skipped());
+    assert!(parser.warnings().is_empty(), "warnings: {:?}", parser.warnings());
     parser.into_waf().unwrap()
 }
 

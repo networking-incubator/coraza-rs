@@ -222,6 +222,7 @@ impl BodyProcessor for ResponseOutputs {
 
 fn request_transaction(waf: &coraza::Waf, body: &[u8], content_type: &[u8]) -> Transaction {
     let mut tx = waf.new_transaction();
+    tx.process_uri("/", "POST", "HTTP/1.1");
     tx.add_request_header("Content-Type", content_type);
     tx.process_request_headers();
     tx.process_request_body(body);
@@ -238,7 +239,7 @@ fn read_map<T: Default>(tx: &Transaction, variable: RuleVariable, read: impl FnO
 }
 
 #[test]
-fn a_chain_selects_a_custom_processor_in_time_under_multiphase() {
+fn a_body_ctl_of_a_chain_waits_for_its_phase_under_multiphase() {
     for multiphase in [false, true] {
         let mut parser = Parser::new();
         parser.config_mut().request_body_access = true;
@@ -256,13 +257,38 @@ fn a_chain_selects_a_custom_processor_in_time_under_multiphase() {
         let waf = parser.compile().unwrap();
         let tx = request_transaction(&waf, b"body", b"application/x-custom");
 
-        // Without multiphase a phase 2 `ctl` comes after the body was read.
+        // The chain matches, and its phase 2 `ctl` comes after the body was read.
+        assert_eq!(tx.matched_rules().len(), 1, "multiphase={multiphase}");
         assert_eq!(
             tx.interruption().map(|found| found.rule_id),
-            multiphase.then_some(2),
+            None,
             "multiphase={multiphase}"
         );
     }
+}
+
+#[test]
+fn a_rule_reading_after_its_phase_selects_no_custom_processor() {
+    let mut parser = Parser::new();
+    parser.config_mut().multiphase_evaluation = true;
+    parser.register_body_processor("Emit", Arc::new(|| Box::new(Emit(literal("custom")))));
+    parser
+        .from_string(
+            "SecRule RESPONSE_HEADERS:x-late \"@streq 1\" \"id:1,phase:1,pass,ctl:responseBodyProcessor=EMIT\"",
+        )
+        .unwrap();
+
+    let mut tx = parser.compile().unwrap().new_transaction();
+    tx.process_request_headers();
+    tx.add_response_header("x-late", "1");
+    tx.process_response_headers(200, "HTTP/1.1");
+
+    assert_eq!(tx.matched_rules().len(), 1);
+    assert_eq!(
+        tx.get_variable(RuleVariable::ResBodyProcessor, None)
+            .filter(|name| !name.is_empty()),
+        None
+    );
 }
 
 #[test]

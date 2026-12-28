@@ -269,6 +269,18 @@ pub struct TransactionInner {
     would_be_interruption: Option<Interruption>,
     /// Number of following same-phase rules to skip.
     skip: i32,
+    /// Per rule, a bit for each phase before its own that multiphase evaluation passed it over in; empty until one is.
+    passed_over: Vec<u8>,
+    /// The entry of `passed_over` for the rule being evaluated.
+    passed_over_now: u8,
+    /// Whether the rule being evaluated reads, after its own phase, what multiphase evaluation found filled later.
+    after_own_phase: bool,
+    /// Whether that rule has recorded a match, which the spares then make room for.
+    late_match: bool,
+    /// What a late run's match is written into or, while it runs, the match before it.
+    spare_var: Single,
+    /// The name that goes with `spare_var`.
+    spare_var_name: Single,
     /// Rule IDs excluded for this transaction by `ctl`.
     removed_rule_ids: BTreeSet<i32>,
     /// Rule ID ranges excluded for this transaction by `ctl`.
@@ -524,6 +536,20 @@ impl DerefMut for Transaction {
 }
 
 impl TransactionInner {
+    /// Exchange `MATCHED_VAR` and its name with the spares.
+    fn swap_matched_var(&mut self) {
+        std::mem::swap(&mut self.matched_var, &mut self.spare_var);
+        std::mem::swap(&mut self.matched_var_name, &mut self.spare_var_name);
+    }
+
+    /// Before a late run records its first match, keep the earlier one aside, without a copy.
+    pub(crate) fn keep_match_for_late_run(&mut self) {
+        if self.after_own_phase && !self.late_match {
+            self.late_match = true;
+            self.swap_matched_var();
+        }
+    }
+
     /// Reset request-scoped state while keeping small collection buffers for reuse.
     #[expect(
         clippy::too_many_lines,
@@ -581,6 +607,7 @@ impl TransactionInner {
         self.interruption_after_release = false;
         self.would_be_interruption = None;
         self.skip = 0;
+        self.passed_over.clear();
         self.removed_rule_ids.clear();
         self.removed_rule_id_ranges.clear();
         if self.removed_rule_id_ranges.capacity() > 128 {
@@ -649,6 +676,8 @@ impl TransactionInner {
         reset_singles!(
             matched_var,
             matched_var_name,
+            spare_var,
+            spare_var_name,
             request_uri,
             request_method,
             request_protocol,
@@ -761,6 +790,8 @@ impl TransactionInner {
             self.multipart_invalid_quoting.allocated_bytes(),
             self.matched_var.allocated_bytes(),
             self.matched_var_name.allocated_bytes(),
+            self.spare_var.allocated_bytes(),
+            self.spare_var_name.allocated_bytes(),
             self.request_uri.allocated_bytes(),
             self.request_method.allocated_bytes(),
             self.request_protocol.allocated_bytes(),
@@ -1035,6 +1066,12 @@ impl Transaction {
             interruption_after_release: false,
             would_be_interruption: None,
             skip: 0,
+            passed_over: Vec::new(),
+            passed_over_now: 0,
+            after_own_phase: false,
+            late_match: false,
+            spare_var: Single::new(RuleVariable::MatchedVar),
+            spare_var_name: Single::new(RuleVariable::MatchedVarName),
             removed_rule_ids: BTreeSet::new(),
             removed_rule_id_ranges: Vec::new(),
             removed_rule_targets: BTreeMap::new(),
@@ -1489,6 +1526,8 @@ impl Transaction {
             self.matched_vars.allocated_bytes(),
             self.matched_var.allocated_bytes(),
             self.matched_var_name.allocated_bytes(),
+            self.spare_var.allocated_bytes(),
+            self.spare_var_name.allocated_bytes(),
             self.args_path.allocated_bytes(),
             self.request_body.allocated_bytes(),
             self.response_body.allocated_bytes(),
@@ -2155,12 +2194,11 @@ impl Transaction {
         let elapsed = self.started.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
         let at = LocalTime::from_unix(i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX));
         let has = |part| self.audit_log_parts.contains(&part);
-        let highest_severity = self.highest_severity.get().into_owned();
-        let highest_severity = if highest_severity == "255" {
-            String::new()
-        } else {
-            highest_severity
-        };
+        let severities = self.matched_rules.iter().filter_map(|matched| matched.rule.severity);
+        let highest_severity = severities
+            .map(RuleSeverity::as_int)
+            .min()
+            .map_or_else(String::new, |severity| severity.to_string());
         let mut transaction = AuditTransaction {
             timestamp: format!(
                 "{:04}/{:02}/{:02} {:02}:{:02}:{:02}",
@@ -2333,13 +2371,11 @@ impl Transaction {
             [DebugField::Phase(phase.as_int())]
         });
         let rules = Arc::clone(&self.rules);
+        // A custom action can run a phase inside a rule, which keeps what is said of it.
+        let outer = (self.after_own_phase, self.passed_over_now);
 
-        for rule in rules.iter() {
-            if self.rule_engine == RuleEngineStatus::Off
-                || (phase != RulePhase::Logging && self.interruption.is_some())
-                || self.is_allowed(phase)
-                || self.rule_memory_stopped()
-            {
+        for (index, rule) in rules.iter().enumerate() {
+            if self.rule_engine == RuleEngineStatus::Off || self.rule_memory_stopped() {
                 break;
             }
             if !rule.should_evaluate_in_phase(phase, self.config.multiphase_evaluation) {
@@ -2350,27 +2386,45 @@ impl Transaction {
             {
                 continue;
             }
-            if let Some(marker) = &self.skip_after {
-                let reached_marker = rule.metadata().sec_mark.as_deref() == Some(marker);
-                if reached_marker {
+            let ended = (phase != RulePhase::Logging && self.interruption.is_some()) || self.is_allowed(phase);
+            if ended || self.skip_after.is_some() {
+                if !ended && rule.metadata().sec_mark == self.skip_after {
                     self.skip_after = None;
+                }
+                // What ends or skips this phase was not written for a rule of a later one that runs early here:
+                // the rule reads in its own phase what it did not read now.
+                if rule.metadata().phase > phase {
+                    self.passed_over.resize(rules.iter().len(), 0);
+                    if let Some(phases) = self.passed_over.get_mut(index) {
+                        *phases |= 1_u8 << phase.as_int();
+                    }
                 }
                 continue;
             }
-            if self.skip > 0 {
+            // `skip` counts the rules of this phase, as without multiphase evaluation.
+            if self.skip > 0 && [phase, RulePhase::Unknown].contains(&rule.metadata().phase) {
                 self.skip -= 1;
                 continue;
             }
+            self.passed_over_now = self.passed_over.get(index).copied().unwrap_or(0);
+            self.after_own_phase = RulePhase::Unknown < rule.metadata().phase && rule.metadata().phase < phase;
 
             // A capture key the budget had no room to make again ends the phase before the rule runs.
             if self.reset_matched_vars() {
                 break;
             }
+            let kept = self.late_match;
             rule.evaluate(self, phase);
+            // Later rules do not see the match of a late run, which as written was not there.
+            if self.late_match != kept {
+                self.late_match = kept;
+                self.swap_matched_var();
+            }
             if self.interrupt_for_rule_memory() {
                 break;
             }
         }
+        (self.after_own_phase, self.passed_over_now) = outer;
         self.skip = 0;
         // A custom action can run a phase inside a rule, whose next match is then not in a row with its last.
         self.matched_vars_entry = None;
@@ -2384,6 +2438,16 @@ impl Transaction {
         self.debug_log(DebugLevel::Debug, "Processing phase finished", || {
             [DebugField::Phase(phase.as_int())]
         });
+    }
+
+    /// Whether the rule being evaluated reads, after its own phase, what was filled later.
+    pub(crate) fn after_own_phase(&self) -> bool {
+        self.after_own_phase
+    }
+
+    /// A bit for each phase before its own that the rule being evaluated was passed over in.
+    pub(crate) fn passed_over(&self) -> u8 {
+        self.passed_over_now
     }
 
     /// Whether an earlier allow action skips rules in `phase`.
@@ -2454,6 +2518,11 @@ impl Transaction {
 
     /// Apply the supported TX collection form of `setvar`.
     pub(crate) fn apply_setvar(&mut self, expression: &str) {
+        // After its own phase, where the rule read nothing as written, it writes nothing: a value would reach rules
+        // that were written to run before or without it.
+        if self.after_own_phase {
+            return;
+        }
         let (remove, expression) = expression
             .strip_prefix('!')
             .map_or((false, expression), |rest| (true, rest));
@@ -2526,7 +2595,7 @@ impl Transaction {
 
     /// Set a transaction-scoped `ENV` value without changing the process environment.
     pub(crate) fn apply_setenv(&mut self, expression: &str) {
-        let Some((key, value)) = expression.split_once('=') else {
+        let Some((key, value)) = expression.split_once('=').filter(|_| !self.after_own_phase) else {
             return;
         };
         let Ok(value) = Macro::new(value) else {
@@ -6485,6 +6554,23 @@ payload\r\n\
         let unset_ocsf: serde_json::Value =
             serde_json::from_str(&unset.format(crate::types::AuditLogFormat::Ocsf)).unwrap();
         assert!(unset_ocsf.get("severity").is_none());
+
+        // A match of a late run is in the entry too.
+        let mut parser = crate::seclang::Parser::new();
+        parser.config_mut().multiphase_evaluation = true;
+        parser
+            .from_string(
+                "SecRequestBodyAccess On\n\
+                 SecRule ARGS_POST:a \"@streq b\" \"id:81,phase:1,pass,severity:CRITICAL\"",
+            )
+            .unwrap();
+        let multiphase = parser.into_waf().unwrap();
+        let mut late = multiphase.new_transaction_with_id("audit-severity-late");
+        late.process_uri("/", "POST", "HTTP/1.1");
+        late.add_request_header("Content-Type", "application/x-www-form-urlencoded");
+        assert!(late.process_request_headers().is_none());
+        assert!(late.process_request_body(b"a=b").is_none());
+        assert_eq!(late.audit_log().transaction.highest_severity, "2");
 
         let mut matched = waf.new_transaction_with_id("audit-severity-set");
         matched.process_uri("/matched", "GET", "HTTP/1.1");

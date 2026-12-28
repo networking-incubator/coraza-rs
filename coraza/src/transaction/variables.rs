@@ -473,7 +473,8 @@ impl Transaction {
         // write after a path argument it refused, which would set `ARGUMENTS_LIMIT_REACHED` for an argument at the
         // limit.
         for (key, value) in outputs.take_path_arguments() {
-            if self.computed.rule_budget.is_stopped() {
+            // After its own phase a rule writes nothing a later rule could read, as with `setvar`.
+            if self.after_own_phase || self.computed.rule_budget.is_stopped() {
                 break;
             }
             self.store_path_argument(&key, &value);
@@ -562,6 +563,7 @@ impl Transaction {
         let Some(inner) = self.inner.as_deref_mut() else {
             return;
         };
+        inner.keep_match_for_late_run();
         inner.matched_vars_dirty = true;
         // Consecutive matches of one name share its text: `MATCHED_VAR_NAME` holds the name already, and `MATCHED_VARS`
         // an entry for it. A long name is then not copied, folded and looked up for each of any number of values.

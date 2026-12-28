@@ -134,6 +134,12 @@ impl Macro {
         Cow::Owned(result)
     }
 
+    /// The variables the parameter reads, each with its key.
+    pub(crate) fn variables(&self) -> impl Iterator<Item = (RuleVariable, Option<&str>)> {
+        let tokens = self.tokens.iter();
+        tokens.filter_map(|token| Some((token.variable?, token.key.as_deref())))
+    }
+
     /// Expand an operator parameter, borrowing an exact single-variable value where possible.
     pub(crate) fn expand_for_operator<'a>(&'a self, tx: &'a Transaction) -> Cow<'a, str> {
         if let [

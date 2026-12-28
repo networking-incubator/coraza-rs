@@ -469,6 +469,16 @@ impl OperatorEnum {
         matches!(self, Self::RestPath(_) | Self::Custom(_))
     }
 
+    /// The macros of what the operator reads that its rule does not name.
+    pub(crate) fn unnamed_reads(&self) -> &'static str {
+        match self {
+            // The documents that the JSON body processors keep.
+            #[cfg(feature = "validate-schema")]
+            Self::ValidateSchema(_) => "%{tx.json_request_body}%{tx.json_response_body}",
+            _ => "",
+        }
+    }
+
     /// Evaluate the selected operator.
     pub fn evaluate(&self, tx: &Transaction, input: &[u8], out: &mut Outputs) -> bool {
         self.evaluate_outcome(tx, input, out) == OperatorOutcome::Matched
