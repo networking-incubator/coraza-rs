@@ -34,7 +34,7 @@ use std::{
 
 use coraza::{
     config::{UploadKeepFiles, WafConfig},
-    rule_data::{FileSystem, Memory, RuleData},
+    rule_data::{Memory, RuleData},
     seclang::Parser,
     types::{AuditLogType, RuleEngineStatus},
     Waf,
@@ -214,10 +214,6 @@ impl RuleData for CountingRuleData {
         let mut paths = self.memory.glob(pattern)?;
         paths.retain(|path| !self.unlisted.iter().any(|name| path.as_path() == Path::new(name)));
         Ok(paths)
-    }
-
-    fn as_file_system(&self) -> Option<&FileSystem> {
-        self.memory.as_file_system()
     }
 }
 
