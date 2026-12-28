@@ -56,7 +56,7 @@ pub use rbl::Rbl;
 #[cfg(feature = "rbl")]
 pub(crate) use rbl::rbl;
 pub use restpath::RestPath;
-pub(crate) use restpath::rest_path;
+pub(crate) use restpath::{SentTarget, rest_path};
 pub use simple::{BeginsWith, Contains, EndsWith, Eq, Ge, Gt, Le, Lt, StrEq, contains, streq};
 pub(crate) use simple::{begins_with, ends_with, eq, ge, gt, le, lt};
 #[cfg(feature = "validate-schema")]

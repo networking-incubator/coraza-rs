@@ -37,7 +37,7 @@ use std::{
     mem::size_of,
     ops::{Deref, DerefMut, RangeInclusive},
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::SystemTime,
 };
 
@@ -61,7 +61,7 @@ use crate::{
     collection::{MATCH_SLOT_BYTES, Map, MatchData, Single, allocation_bytes, map_capacity_bytes, match_key_bytes},
     config::{UploadKeepFiles, WafConfig},
     debug_log::{DebugEvent, DebugField, DebugLevel, DebugLogger, noop_logger},
-    operators::{DynamicPmMatcher, Macro, Outputs},
+    operators::{DynamicPmMatcher, Macro, Outputs, SentTarget},
     rules::{RuleGroup, VariableException},
     transformations::text_of,
     types::{AuditEngineStatus, AuditLogPart, AuditLogParts, RuleEngineStatus, RulePhase, RuleSeverity, RuleVariable},
@@ -132,6 +132,8 @@ struct ComputedVariables {
     time_year: Single,
     /// Custom processors are boxed here so built-in transactions do not grow.
     custom_body_processors: Option<Box<CustomBodyProcessors>>,
+    /// What `@restpath` derives from the target, until the target or the method changes.
+    sent_target: OnceLock<SentTarget>,
     /// The memory a body processor may retain, set by a connector; here for the same reason.
     body_memory_budget: Option<usize>,
     /// Whether a request and a response body processor stopped on that budget.
@@ -740,6 +742,7 @@ impl TransactionInner {
         self.computed.duration.set("0");
         self.computed.uri_parse_error.set("0");
         self.computed.custom_body_processors = None;
+        self.computed.sent_target = OnceLock::new();
         self.computed.body_memory_budget = None;
         self.computed.body_budget_stopped = [false; 2];
         self.computed.response_arguments_dropped = false;
@@ -1143,6 +1146,7 @@ impl Transaction {
                 time_wday: text(RuleVariable::TimeWday, at.weekday.to_string()),
                 time_year: text(RuleVariable::TimeYear, at.year.to_string()),
                 custom_body_processors: None,
+                sent_target: OnceLock::new(),
                 body_memory_budget: None,
                 body_budget_stopped: [false; 2],
                 response_arguments_dropped: false,
@@ -2628,6 +2632,14 @@ impl Transaction {
         };
         let value = value.expand_cow(self);
         self.set_env_variable_in_rule(key.trim(), value.as_bytes());
+    }
+
+    /// The readings of the target as sent, derived when first asked for.
+    pub(crate) fn sent_target(&self) -> &SentTarget {
+        self.computed.sent_target.get_or_init(|| {
+            let connect = self.request_method.get_bytes() == b"CONNECT";
+            SentTarget::new(self.computed.request_uri_raw.get_bytes(), connect)
+        })
     }
 
     /// Set the request URI supplied by the connector.

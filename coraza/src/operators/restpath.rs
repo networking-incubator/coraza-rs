@@ -20,7 +20,7 @@
 
 //! `@restpath`: match a path template and publish its placeholders as `ARGS_PATH`.
 
-use std::borrow::Cow;
+use std::{borrow::Cow, sync::OnceLock};
 
 use regex::bytes::{Regex, RegexBuilder};
 
@@ -60,6 +60,92 @@ pub struct RestPath {
     negated: bool,
     /// Whether the template holds a query, after which a `?` starts no new one.
     query: bool,
+    /// The literal start of the template, which every value that can match starts with.
+    prefix: Box<[u8]>,
+}
+
+/// A reading of a target, path first.
+#[derive(Debug)]
+struct PathAndQuery {
+    /// The path and, after a `?`, the query.
+    full: Vec<u8>,
+    /// Where the path ends.
+    path_len: usize,
+}
+
+impl PathAndQuery {
+    /// What `REQUEST_FILENAME` (`filename`) or `REQUEST_URI` holds of it.
+    fn get(&self, filename: bool) -> &[u8] {
+        let path = filename.then(|| self.full.get(..self.path_len)).flatten();
+        path.unwrap_or(&self.full)
+    }
+}
+
+/// The readings of the target as sent, derived once for all rules of a transaction. They take a few times the length of
+/// the target and are not charged to the rule memory budget: only the connector's limit on the target bounds them.
+#[derive(Debug)]
+pub(crate) struct SentTarget {
+    /// Cut as `process_uri` cuts it: encoded separators are still encoded here.
+    sent: PathAndQuery,
+    /// Decoded as `process_uri` decodes it.
+    decoded: PathAndQuery,
+    /// With the path as [`canonical_path`] gives it.
+    canonical: PathAndQuery,
+    /// The two above, lowercased, for a rule with `t:lowercase`.
+    lowercased: OnceLock<(PathAndQuery, PathAndQuery)>,
+}
+
+impl SentTarget {
+    /// Read the target `raw`, of a `CONNECT` request with `connect`.
+    pub(crate) fn new(raw: &[u8], connect: bool) -> Self {
+        let cut = RequestTarget::split(raw, connect);
+        let mut sent = cut.path.to_vec();
+        let mut decoded = percent_decode_lenient(cut.path).0;
+        let path_len = decoded.len();
+        if let Some(query) = cut.query {
+            sent.push(b'?');
+            sent.extend_from_slice(query);
+            decoded.push(b'?');
+            decoded.extend_from_slice(&percent_decode_lenient(query).0);
+        }
+        let canonical = canonical_path(&sent).into_owned();
+        Self {
+            sent: PathAndQuery {
+                path_len: cut.path.len(),
+                full: sent,
+            },
+            decoded: PathAndQuery {
+                full: decoded,
+                path_len,
+            },
+            canonical: PathAndQuery {
+                path_len: before(&canonical, b'?').len(),
+                full: canonical,
+            },
+            lowercased: OnceLock::new(),
+        }
+    }
+
+    /// The target ready to match, if `value` is what it decodes to, or that lowercased.
+    fn tied(&self, filename: bool, value: &[u8]) -> Option<&[u8]> {
+        if value == self.decoded.get(filename) {
+            return Some(self.canonical.get(filename));
+        }
+        let (decoded, canonical) = self.lowercased.get_or_init(|| {
+            (
+                PathAndQuery {
+                    full: lowercase(&self.decoded.full).0,
+                    // Lowercasing is ASCII only.
+                    path_len: self.decoded.path_len,
+                },
+                PathAndQuery {
+                    full: lowercase_keeping_escapes(self.canonical.full.clone()),
+                    path_len: self.canonical.path_len,
+                },
+            )
+        });
+        (value == decoded.get(filename)).then(|| canonical.get(filename))
+    }
 }
 
 impl Operator for RestPath {
@@ -112,23 +198,25 @@ impl RestPath {
                 }
             },
             RuleVariable::RequestURI | RuleVariable::RequestFilename => {
+                // No path that does not start as the template does matches it: nothing is derived for it.
+                if !input.starts_with(&self.prefix) {
+                    return false;
+                }
                 let filename = variable == RuleVariable::RequestFilename;
-                let (cut, sent) = sent_target(tx, filename);
-                let as_sent = tied(&sent, input);
+                let target = tx.sent_target();
+                let as_sent = target.tied(filename, input);
                 if as_go {
-                    let (regex, value) = match &as_sent {
-                        Some(as_sent) => (&self.target, &**as_sent),
+                    let (regex, value) = match as_sent {
+                        Some(as_sent) => (&self.target, as_sent),
                         None if filename => (&self.path, input),
                         None => (&self.target, input),
                     };
                     return capture(regex, value, as_sent.is_some(), out).is_some();
                 }
                 let raw = single(tx, RuleVariable::RequestURIRaw);
-                let matched = as_sent
-                    .as_ref()
-                    .map(|as_sent| self.counts(capture(&self.target, as_sent, true, out)));
+                let matched = as_sent.map(|as_sent| self.counts(capture(&self.target, as_sent, true, out)));
                 // Without an escape there is only one reading.
-                if matched == Some(true) && !sent.contains(&b'%') {
+                if matched == Some(true) && !target.sent.get(filename).contains(&b'%') {
                     return !self.fragment(raw);
                 }
                 // A path holds `?` only from `%3F`: a server takes it as a byte of the segment or as the start of a
@@ -136,8 +224,8 @@ impl RestPath {
                 // unknown.
                 let path = if filename {
                     Some(input)
-                } else if as_sent.is_some() && cut.path.contains(&b'%') {
-                    input.get(..percent_decode_lenient(cut.path).0.len())
+                } else if as_sent.is_some() && target.sent.get(true).contains(&b'%') {
+                    input.get(..target.decoded.path_len)
                 } else {
                     None
                 };
@@ -163,7 +251,7 @@ impl RestPath {
     /// Whether the request has a reading Go does not make: its path as sent holds an escape, or its query does for a
     /// template that holds one.
     pub(crate) fn has_escape(&self, tx: &Transaction) -> bool {
-        sent_target(tx, !self.query).1.contains(&b'%')
+        tx.sent_target().sent.get(!self.query).contains(&b'%')
     }
 
     /// Whether the template holds an encoded `/`, `?` or `%`, which the decoded reading takes as the byte.
@@ -190,37 +278,13 @@ impl RestPath {
         };
         self.negated && decoded() != go
             || value != untransformed
-                && sent_target(tx, true).1.contains(&b'%')
+                && tx.sent_target().sent.get(true).contains(&b'%')
                 && self.evaluate_variable(tx, (variable, untransformed), &mut Outputs::default(), true) != go
     }
 
     /// Whether the rule is `!@restpath`.
     pub(crate) fn negated(&self) -> bool {
         self.negated
-    }
-}
-
-/// The target as sent, cut as `process_uri` cuts it: encoded separators are still encoded there. Without its query
-/// for `REQUEST_FILENAME`.
-fn sent_target(tx: &Transaction, filename: bool) -> (RequestTarget<'_>, Cow<'_, [u8]>) {
-    let connect = single(tx, RuleVariable::RequestMethod) == b"CONNECT";
-    let cut = RequestTarget::split(single(tx, RuleVariable::RequestURIRaw), connect);
-    let sent = match cut.query {
-        Some(query) if !filename => Cow::Owned([cut.path, b"?", query].concat()),
-        _ => Cow::Borrowed(cut.path),
-    };
-    (cut, sent)
-}
-
-/// `sent`, ready to match, if `value` is what it decodes to, or that lowercased.
-fn tied<'s>(sent: &'s [u8], value: &[u8]) -> Option<Cow<'s, [u8]>> {
-    let decoded = percent_decode_lenient(sent).0;
-    if value == decoded {
-        Some(canonical_path(sent))
-    } else if value == lowercase(&decoded).0 {
-        Some(Cow::Owned(lowercase_keeping_escapes(canonical_path(sent).into_owned())))
-    } else {
-        None
     }
 }
 
@@ -243,6 +307,11 @@ pub(crate) fn rest_path(template: &str) -> Result<RestPath, String> {
         path: compile("", "[^/]", false)?,
         negated: false,
         query: canonical.contains(&b'?'),
+        prefix: canonical
+            .iter()
+            .copied()
+            .take_while(|&byte| byte.is_ascii() && !matches!(byte, b'{' | b'?' | b'%'))
+            .collect(),
     })
 }
 
@@ -288,6 +357,10 @@ fn compile_template(template: &[u8], prefix: &str, class: &str, decoded: bool) -
 /// The match returned is the longest one up to a `/` or `?`: a template fixes how many of each it spans, and the last
 /// placeholder is greedy.
 fn capture<'v>(regex: &Regex, value: &'v [u8], canonical: bool, out: &mut Outputs) -> Option<&'v [u8]> {
+    // A miss costs much less to find without the groups, and most rules of a route list miss.
+    if !regex.is_match(value) {
+        return None;
+    }
     let captures = regex.captures(value)?;
     for name in regex.capture_names().flatten() {
         if let Some(segment) = captures.name(name) {
@@ -1696,6 +1769,26 @@ SecRule REQUEST_URI "@restpath /p/{Id}" "id:2,phase:1,pass""#;
         for multiphase in [false, true] {
             assert_eq!(verdict(&rules, "DetectionOnly", multiphase, "/users%2F1")?, "1R");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn the_readings_of_the_target_follow_the_target_and_the_method() -> Result<(), Box<dyn Error>> {
+        let decoded = |tx: &Transaction| tx.sent_target().decoded.full.clone();
+        let mut tx = Transaction::new("restpath");
+        tx.process_uri("/users/1", "GET", "HTTP/1.1");
+        assert_eq!(decoded(&tx), b"/users/1");
+        tx.process_uri("host/users%2F1", "GET", "HTTP/1.1");
+        assert!(!decoded(&tx).starts_with(b"/users"));
+        tx.set_request_method("CONNECT");
+        assert_eq!(decoded(&tx), b"/users/1");
+
+        let waf = Parser::new().compile()?;
+        let mut pooled = waf.new_transaction();
+        pooled.process_uri("/users/1", "GET", "HTTP/1.1");
+        assert_eq!(decoded(&pooled), b"/users/1");
+        drop(pooled);
+        assert_eq!(decoded(&waf.new_transaction()), b"");
         Ok(())
     }
 }
