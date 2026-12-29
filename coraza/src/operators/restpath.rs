@@ -1159,10 +1159,15 @@ SecRule REQUEST_URI "@restpath /p/{Id}" "id:2,phase:1,pass""#;
             ("setvar:tx.public=1", "TX:public"),
             ("setvar:tx.public", "TX:public"),
             ("setenv:public=1", "ENV:public"),
+            // Past `i64`, the runtime stores the text.
+            ("setvar:tx.public=+9223372036854775808", "TX:public"),
+            ("setvar:tx.public=+18446744073709551615", "TX:public"),
+            // `+-0` sets the name too, and is not counted as a score.
+            ("setvar:tx.public=+-0", "TX:public"),
         ] {
             let rules = format!(
                 "{ID} \"id:1,phase:1,pass,{action}\"\n\
-                 SecRule {flag} \"@eq 1\" \"id:3,phase:1,allow\"\n{X}"
+                 SecRule {flag} \"@rx .\" \"id:3,phase:1,allow\"\n{X}"
             );
             cases.push((rules, allowed));
         }
@@ -1308,12 +1313,47 @@ SecRule REQUEST_URI "@restpath /p/{Id}" "id:2,phase:1,pass""#;
                 format!("{ID} \"id:1,phase:1,pass,setvar:tx.s=+5,ctl:auditEngine=Off,ctl:auditLogParts=+E\"\n{SCORE}"),
                 &[("/users%2F1", "2")],
             ),
+            // The largest `i64` is still added to a score.
+            (
+                format!("{ID} \"id:1,phase:1,pass,setvar:tx.s=+9223372036854775807\"\n{SCORE}"),
+                &[("/users%2F1", "2")],
+            ),
             // A removed rule refuses nothing.
             (
                 format!("SecAction \"id:3,phase:1,pass,ctl:ruleRemoveById=1\"\n{ID} \"id:1,phase:1,allow\"\n{X}"),
                 &[("/users%2F1?x=a", "2")],
             ),
         ])
+    }
+
+    /// The head reads what an earlier rule captured, by a target or its operator.
+    #[test]
+    fn a_head_that_reads_path_arguments_is_refused_where_the_readings_capture_differently() -> Result<(), Box<dyn Error>>
+    {
+        // Rule 9 captures `/users/admin%2Fx` both ways, so with `x=a` there are 3 arguments of 16 bytes in all. The
+        // plain path gives 2 of 8 bytes: there the rows that test for 16 or 3 miss, and rule 2 denies.
+        let allowed: &[(&str, &str)] = &[("/users/admin?x=a", "-"), ("/users/admin%2Fx?x=a", "1R")];
+        let denied: &[(&str, &str)] = &[("/users/admin?x=a", "2"), ("/users/admin%2Fx?x=a", "1R")];
+        let cases: Vec<Decisions<'_>> = [
+            ("TX:c \"@streq %{ARGS_COMBINED_SIZE}\"", "", denied),
+            ("ARGS_COMBINED_SIZE \"@eq 16\"", "", denied),
+            ("&ARGS \"@eq 3\"", "", denied),
+            ("ARGS_PATH:a \"@streq admin\"", "", allowed),
+            ("ARGS:a \"@streq admin\"", "", allowed),
+            ("RULE:msg \"@streq 16\"", ",msg:'%{ARGS_COMBINED_SIZE}'", denied),
+        ]
+        .into_iter()
+        .map(|(head, actions, decisions)| {
+            let rules = format!(
+                "SecRule REQUEST_URI \"@restpath /users/{{a}}\" \"id:9,phase:1,pass\"\n\
+                 SecAction \"id:8,phase:1,pass,setvar:tx.c=16\"\n\
+                 SecRule {head} \"id:1,phase:1,allow{actions},chain\"\n\
+                 SecRule REQUEST_URI \"@restpath /users/{{a}}\"\n{X}"
+            );
+            (rules, decisions)
+        })
+        .collect();
+        check_decisions(&cases)
     }
 
     /// Neither a decoded value nor its absence may decide what a chain does.
@@ -1356,6 +1396,48 @@ SecRule REQUEST_URI "@restpath /p/{Id}" "id:2,phase:1,pass""#;
             chain("phase:1,allow", "ARGS_COMBINED_SIZE \"@gt 100\"", X),
             &[("/users/admin?x=a", "2"), ("/users/admin%2Fx?x=a", "1R")],
         ));
+        // A macro reads them too, in any case: in a later link's operator, or in any link's actions.
+        for (first, link) in [
+            ("phase:1,allow", "REQUEST_METHOD \"!@streq %{ARGS_COMBINED_SIZE}\""),
+            (
+                "phase:1,allow",
+                "REQUEST_METHOD \"@streq POST\" \"setvar:tx.f=%{args_path.a}\"",
+            ),
+            (
+                "phase:1,allow",
+                "REQUEST_METHOD \"@streq POST\" \"setenv:f=%{Args_Names}\"",
+            ),
+            ("phase:1,allow,setvar:tx.%{ARGS.a}=1", "REQUEST_METHOD \"@streq POST\""),
+            // `msg` and `logdata` name them, and `RULE` reads them back.
+            (
+                "phase:1,allow",
+                "REQUEST_METHOD \"!@streq %{RULE.msg}\" \"msg:'%{ARGS_COMBINED_SIZE}'\"",
+            ),
+            (
+                "phase:1,allow,logdata:'%{args.a}'",
+                "REQUEST_METHOD \"!@streq %{rule.LogData}\"",
+            ),
+            ("phase:1,allow", "RULE:msg \"!@streq x\" \"msg:'%{ARGS_PATH.a}'\""),
+            (
+                "phase:1,allow",
+                "REQUEST_METHOD \"@streq POST\" \"msg:'%{ARGS_PATH.a}',setvar:tx.f=%{RULE.msg}\"",
+            ),
+            // The key does not parse with the rest, and only the value is expanded.
+            (
+                "phase:1,allow",
+                "REQUEST_METHOD \"@streq POST\" \"setenv:f%{=%{ARGS_PATH.a}\"",
+            ),
+        ] {
+            cases.push((chain(first, link, X), targets));
+        }
+        // An action a default adds is not in the rule's text.
+        cases.push((
+            format!(
+                "SecDefaultAction \"phase:1,allow,setvar:tx.f=%{{ARGS_COMBINED_SIZE}}\"\n\
+                 SecRule REQUEST_URI \"@restpath /users/{{a}}\" \"id:1,phase:1,block\"\n{X}"
+            ),
+            targets,
+        ));
         // Without a chain, or with one that reads nothing captured, one `%2F` segment stays usable.
         let allowed: &[(&str, &str)] = &[("/projects/group%2Fname?x=a", "-")];
         let projects = "SecRule REQUEST_FILENAME \"@restpath /projects/{id}\" \"id:1,phase:1,allow";
@@ -1364,6 +1446,17 @@ SecRule REQUEST_URI "@restpath /p/{Id}" "id:2,phase:1,pass""#;
             format!("{projects},chain\"\nSecRule REQUEST_METHOD \"@streq POST\"\n{X}"),
             allowed,
         ));
+        // So does one that only logs them, or that reads back a `msg` naming none.
+        for (first, link) in [
+            ("msg:'%{ARGS_COMBINED_SIZE}'", "REQUEST_METHOD \"@streq POST\""),
+            (
+                "msg:'%{ARGS_COMBINED_SIZE}',logdata:'%{ARGS_PATH.id}'",
+                "REQUEST_METHOD \"!@streq %{RULE.id}\"",
+            ),
+            ("msg:'%{REQUEST_METHOD}'", "REQUEST_METHOD \"@streq %{RULE.msg}\""),
+        ] {
+            cases.push((format!("{projects},{first},chain\"\nSecRule {link}\n{X}"), allowed));
+        }
         check_decisions(&cases)
     }
 

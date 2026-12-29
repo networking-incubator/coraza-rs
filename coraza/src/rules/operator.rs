@@ -36,7 +36,7 @@ pub(crate) struct RuleOperator {
     /// For the `@restpath` of a rule that can let a request through, whether it answers as Go does. Such a rule is
     /// refused where Go Coraza reads the request differently.
     deciding: Option<bool>,
-    /// Whether a later link of the chain reads path arguments.
+    /// Whether a target or a macro of the rule reads path arguments.
     reads_path_arguments: bool,
 }
 
@@ -115,7 +115,7 @@ impl RuleOperator {
     }
 
     /// Mark the `@restpath` of a rule that can let a request through. `only_skips` says that it does so by ending or
-    /// skipping rules alone, and `reads_path_arguments` that a later link reads them.
+    /// skipping rules alone, and `reads_path_arguments` that a target or a macro reads them.
     pub(crate) fn set_deciding(&mut self, only_skips: bool, reads_path_arguments: bool) {
         let escapes = matches!(&self.operator, OperatorEnum::RestPath(operator) if operator.template_escapes());
         // Only `!@restpath` answers as Go does: without negation there is one answer, and with an escape in the
@@ -124,8 +124,8 @@ impl RuleOperator {
         self.reads_path_arguments = reads_path_arguments;
     }
 
-    /// The `@restpath` of a rule that can let a request through, whether it answers as Go does, and whether a later
-    /// link reads its path arguments.
+    /// The `@restpath` of a rule that can let a request through, whether it answers as Go does, and whether a target
+    /// or a macro reads its path arguments.
     pub(crate) fn deciding_rest_path(&self) -> Option<(&RestPath, bool, bool)> {
         match (&self.operator, self.deciding) {
             (OperatorEnum::RestPath(operator), Some(as_go)) => Some((operator, as_go, self.reads_path_arguments)),

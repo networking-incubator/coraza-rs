@@ -673,12 +673,18 @@ Coraza.
   above, and gets 403 (`coraza-rs/engine/RestPathAmbiguous`) where Go would
   answer otherwise for a value of any target. All are refused where the path as
   sent and the decoded one disagree, a transformation changes Go's answer for a
-  path with an escape, or a later link reads `ARGS`, `ARGS_NAMES`, `ARGS_PATH`
-  or `ARGS_COMBINED_SIZE` and the two readings capture different values. A
-  refused rule runs none of its actions, though earlier links of a chain have.
+  path with an escape, or a target of any link, or a macro in any link's
+  operator or actions, reads `ARGS`, `ARGS_NAMES`, `ARGS_PATH` or
+  `ARGS_COMBINED_SIZE`, directly or back through `RULE` from a `msg` or
+  `logdata`, and the two readings capture different values. A `%{` that does not
+  parse counts as such a macro. A refused rule runs none of its actions, though
+  earlier links of a chain have.
   With `DetectionOnly` the refusal is only recorded, and no rule takes Go's
   answer. A template that holds `%2F`, `%3F` or `%25` can refuse a URL without
-  escapes: `@restpath /users%2F{id}` with `skip` refuses `/users/1`.
+  escapes: `@restpath /users%2F{id}` with `skip` refuses `/users/1`. A number
+  past `i64`, as in `setvar:tx.x=+9223372036854775808`, is stored as text, not
+  added, so its rule counts as one that can let a request through, and can
+  refuse a request that Go Coraza serves.
 
   The check covers a rule and its chain, not later rules: what a rule leaves in
   `MATCHED_VAR` and `MATCHED_VARS` is not compared between the readings, so read
