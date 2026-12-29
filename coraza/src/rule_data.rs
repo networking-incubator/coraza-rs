@@ -59,6 +59,10 @@ const MATCH_OPTIONS: glob::MatchOptions = glob::MatchOptions {
 pub trait RuleData: Send + Sync {
     /// Read the file at `path`.
     ///
+    /// Implementations that serve storage of their own MUST bound what one read
+    /// returns: a caller applies its own size cap only after `read` returns, so
+    /// an unbounded read puts the whole file in memory first.
+    ///
     /// # Errors
     ///
     /// Returns the error that prevented reading; [`io::ErrorKind::NotFound`]

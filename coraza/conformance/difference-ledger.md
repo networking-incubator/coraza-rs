@@ -927,7 +927,9 @@ The code is `joined.rs` and `mod.rs` in `coraza/src/body_processors/xml/`.
 Go Coraza has `SecUploadDir` and `SecUploadKeepFiles`; this engine has neither, so a
 policy naming either fails to load. A policy cannot confine or check an upload
 directory: uploads are written to the process' temporary directory and removed when
-the transaction ends, and an embedder that needs another directory sets
+the transaction ends. An embedder can keep them only by setting both
+`WafConfig::upload_keep_files` and `WafConfig::upload_dir` together, as validation
+refuses retention without a directory; an embedder that needs another directory sets
 `WafConfig::upload_dir` itself.
 
 ## Recommended configuration

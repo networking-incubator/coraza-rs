@@ -240,7 +240,7 @@ struct ParserState {
 /// to the process' temporary directory at request time; the built-in
 /// multipart processor turns a write failure there into a multipart strict
 /// error, which the recommended configuration blocks, while a custom body
-/// processor only reports the body error.
+/// processor sets the body error, which rule 200002 blocks on requests.
 ///
 /// # Example
 ///

@@ -31,7 +31,8 @@ pub const DEFAULT_ARGUMENT_LIMIT: usize = 1000;
 /// `SecResponseBodyJsonDepthLimit`) and of an XML request body, as in Go Coraza.
 pub const DEFAULT_JSON_DEPTH_LIMIT: usize = 1024;
 
-/// Whether uploaded files are kept after the transaction ends (`SecUploadKeepFiles`).
+/// Whether uploaded files are kept after the transaction ends; only an embedder
+/// can set it, as no SecLang directive does.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum UploadKeepFiles {
     /// Delete temporary files, the default.

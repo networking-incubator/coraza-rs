@@ -280,8 +280,8 @@ discarded safely. `SecUploadDir` and `SecUploadKeepFiles` do not exist in this
 engine: a policy cannot confine or check an upload directory, so uploads are
 written to the process' temporary directory at request time. The built-in
 multipart processor makes a write failure there a strict error that the
-recommended configuration blocks; a custom body processor only reports the
-body error.
+recommended configuration blocks; a custom body processor sets the body error,
+which rule 200002 blocks on requests.
 `Waf::activate` opens the writer explicitly, retries a failed activation
 immediately, and is idempotent. The first `Transaction::finish` that writes an
 entry also activates it. A failed activation is memoised: `finish` reports it,
@@ -362,7 +362,9 @@ the `log` action and for engine stops (see [Engine events](#engine-events)); use
 
 `finish` also removes temporary upload files unless `WafConfig::upload_keep_files`
 keeps them: `On` keeps all files and `RelevantOnly` keeps them only when a matched
-rule has the `log` action enabled, excluding `nolog`. A removal failure is
+rule has the `log` action enabled, excluding `nolog`. An embedder keeping files must
+also set `WafConfig::upload_dir`, as validation refuses retention without a
+directory. A removal failure is
 returned from `finish`, as Go Coraza's `Close` does, and cleanup is not retried
 on a later call. The default, `Off`, deletes every temporary file.
 

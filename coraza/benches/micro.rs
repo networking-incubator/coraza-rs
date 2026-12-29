@@ -973,7 +973,8 @@ fn bench_crs(args: &Args, rows: &mut Vec<(&'static str, Timings)>) -> Result<(),
     // Loading is one-shot work: one compile per timed repetition after one
     // warm-up. Each load is verified once before timing, so the timed body can
     // drop its result; the pre-change disk-source baseline this row was
-    // compared against lives in the pull request description, not the tree.
+    // compared against is recorded under "Memory-only rule loading" in
+    // docs/performance.md.
     black_box(&compile_with(
         Parser::new().with_rule_data(Arc::clone(&memory)),
         sec_lang,

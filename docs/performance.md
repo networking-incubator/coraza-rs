@@ -294,7 +294,7 @@ Before/after gate for removing the `FileSystem` rule-data source, so `Include` a
 
 ### Identity and method
 
-- Base: the branch state that still reads rules from the process filesystem; candidate: the same branch with `FileSystem` removed. Measured on the pre-rebase revisions of #342, then re-confirmed on the tree rebased onto `main`.
+- Base: the branch state that still reads rules from the process filesystem; candidate: the same branch with `FileSystem` removed. Measured on the pre-rebase revisions of #342 (`a23eb5f` → `68e84a2`, superseded by later rebases), then re-confirmed on the candidate rebased onto `main` (`fc4977b` at review time).
 - Same tools (`rustc 1.99.1`), host (AMD Ryzen 7 PRO 7840HS), pinned CPU 3 and CRS checkout (4.31.0, `70e8c32e`) for every run. Command per tree: `cargo bench -p coraza --bench micro -- --repetitions 7`, three paired rounds alternating which tree ran first; each row is the median of 7 timed one-shot loads.
 
 ### Timing
@@ -308,4 +308,4 @@ Memory plus the read is not slower than the disk compile, and both sit inside th
 
 ### Verdict
 
-Accepted. The removal costs no load time; the difference between the sources is smaller than the host's run-to-run spread. `make lint`, `make test` (62 suites), `make build-envoy-wasm` and `examples/envoy-coraza/test-envoy.sh` passed on the candidate tree. No detector or parser input path changed, so `make parity-differential` and the fuzz campaign do not apply.
+Accepted. The removal costs no load time; the difference between the sources is smaller than the host's run-to-run spread. `make lint`, `make test` (62 suites), `make build-envoy-wasm` and `examples/envoy-coraza/test-envoy.sh` passed on the candidate tree. The `FileSystem` removal itself touches no input path. The multipart fix in the same change alters the multipart error path, so a focused fuzz campaign ran on the `coraza_multipart_body` target: 861,115 runs in 91 seconds (nightly rustc 1.102.0), no crashes. `make parity-differential` was not run: it covers the libinjection detector, which this change does not touch, and its pinned C and Go oracle checkouts were not at hand.
