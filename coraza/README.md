@@ -276,10 +276,12 @@ path, for example `SecAuditLog https://collector.example/audit`.
 Parsing and compiling a policy does not activate its audit resources:
 `Parser::compile` validates the configuration and returns a `Waf` without
 creating or connecting audit files or sockets, so a candidate policy can be
-discarded safely. Parsing checks nothing about `SecUploadDir`: an unusable
-directory first shows up when a request saves an upload there. The built-in
-multipart processor makes it a strict error that the recommended
-configuration blocks; a custom body processor only reports the body error.
+discarded safely. `SecUploadDir` and `SecUploadKeepFiles` do not exist in this
+engine: a policy cannot confine or check an upload directory, so uploads are
+written to the process' temporary directory at request time. The built-in
+multipart processor makes a write failure there a strict error that the
+recommended configuration blocks; a custom body processor only reports the
+body error.
 `Waf::activate` opens the writer explicitly, retries a failed activation
 immediately, and is idempotent. The first `Transaction::finish` that writes an
 entry also activates it. A failed activation is memoised: `finish` reports it,
@@ -358,8 +360,8 @@ Dropping a transaction calls `finish` and ignores its error.
 the `log` action and for engine stops (see [Engine events](#engine-events)); use
 `MatchedRule::error_log` to format the Coraza-compatible line.
 
-`finish` also removes temporary upload files unless `SecUploadKeepFiles` keeps
-them: `On` keeps all files and `RelevantOnly` keeps them only when a matched
+`finish` also removes temporary upload files unless `WafConfig::upload_keep_files`
+keeps them: `On` keeps all files and `RelevantOnly` keeps them only when a matched
 rule has the `log` action enabled, excluding `nolog`. A removal failure is
 returned from `finish`, as Go Coraza's `Close` does, and cleanup is not retried
 on a later call. The default, `Off`, deletes every temporary file.

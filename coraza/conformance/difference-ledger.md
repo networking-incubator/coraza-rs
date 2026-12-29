@@ -882,8 +882,9 @@ from quoted-printable counts as it was sent, which is Go's number for the body
 with the header renamed. It is `0` when no part was read, where Go leaves it empty.
 
 If writing a temporary file fails, this engine includes the file in
-`FILES_COMBINED_SIZE` because it has already published it in `FILES`. Go
-returns before adding the file or updating the total (`internal/bodyprocessors/multipart.go`).
+`FILES_COMBINED_SIZE` because it has already published it in `FILES`, and it keeps
+reading and publishing the parts after the failed one. Go returns before adding the
+file or updating the total (`internal/bodyprocessors/multipart.go`).
 
 ## Escapes in the error log line
 
@@ -921,6 +922,14 @@ last two on a body that is not valid XML:
 
 The code is `joined.rs` and `mod.rs` in `coraza/src/body_processors/xml/`.
 
+## Removed upload directives
+
+Go Coraza has `SecUploadDir` and `SecUploadKeepFiles`; this engine has neither, so a
+policy naming either fails to load. A policy cannot confine or check an upload
+directory: uploads are written to the process' temporary directory and removed when
+the transaction ends, and an embedder that needs another directory sets
+`WafConfig::upload_dir` itself.
+
 ## Recommended configuration
 
 `coraza/coraza.conf-recommended` has the rules, ids and order of the file Go Coraza
@@ -930,6 +939,8 @@ not select the multipart processor for `multipart/mixed` either; this engine doe
 
 - Rule 200003 does not log `MULTIPART_FILE_LIMIT_EXCEEDED`, which this engine never sets.
   Past `SecUploadFileLimit` it sets `MULTIPART_STRICT_ERROR`, so the rule denies as in Go.
+- The upload-handling block: `SecUploadDir` and `SecUploadKeepFiles` do not exist here,
+  and the comments say uploads go to the process' temporary directory instead.
 - Comments: a limit of 0 there allows no file, where Go has no limit; an XML body
   over `SecArgumentsLimit` and a multipart body of more than 1000 parts, whatever the
   limits, set `REQBODY_ERROR`, where Go sets it for every body over `SecArgumentsLimit`

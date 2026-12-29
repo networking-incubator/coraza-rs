@@ -33,7 +33,7 @@ use std::{
 };
 
 use coraza::{
-    config::{UploadKeepFiles, WafConfig},
+    config::WafConfig,
     rule_data::{Memory, RuleData},
     seclang::Parser,
     types::{AuditLogType, RuleEngineStatus},
@@ -803,12 +803,8 @@ pub(crate) fn split_port(authority: &str) -> Option<(&str, &str)> {
 /// opened there. Selected audit entries use the bounded Proxy-Wasm log callback.
 /// Body buffers also have to stay within the memory a filtered stream can afford.
 fn check_wasm_safety(config: &WafConfig) -> Result<(), String> {
-    if config.upload_keep_files != UploadKeepFiles::Off {
-        return Err("SecUploadKeepFiles stores uploaded files, which needs a filesystem".to_owned());
-    }
-    if !config.upload_dir.is_empty() {
-        return Err("SecUploadDir names a directory, which needs a filesystem".to_owned());
-    }
+    // `SecUploadDir` and `SecUploadKeepFiles` do not exist in this engine, so no policy can
+    // configure upload storage and this check sees none of it.
     // Audit output is sent through the connector callback; native transports remain unavailable.
     if !config.audit_log.is_empty() {
         return Err("SecAuditLog names a sink, which this build does not provide".to_owned());
@@ -2260,9 +2256,9 @@ mod tests {
     fn directives_the_host_cannot_provide_are_rejected_by_name() {
         type Row<'a> = (&'a [&'a str], &'a [&'a str]);
         // The directives, and what the error names. An audit sink is rejected whether or not the engine is on.
-        let rows: [Row<'_>; 8] = [
-            (&["SecUploadDir /tmp"], &["SecUploadDir"]),
-            (&["SecUploadDir /tmp", "SecUploadKeepFiles On"], &["SecUploadKeepFiles"]),
+        // The upload directives are absent: `SecUploadDir` and `SecUploadKeepFiles` do not
+        // exist in this engine, so no policy can configure upload storage.
+        let rows: [Row<'_>; 6] = [
             (
                 &[
                     "SecAuditEngine On",

@@ -2262,19 +2262,6 @@
       },
       {
         "names": [
-          "SecUploadDir"
-        ],
-        "state": "implemented",
-        "requires_features": [],
-        "reference_revision": "d9cc9befc2721fd217ce1660a0e91aca1157221d",
-        "producer": "coraza/src/seclang/parser.rs:directive_handler",
-        "evaluator": "coraza/src/seclang/parser.rs:directive_sec_upload_dir",
-        "go_reference": null,
-        "fixtures": [],
-        "differences": []
-      },
-      {
-        "names": [
           "SecUploadFileLimit"
         ],
         "state": "implemented",
@@ -2300,19 +2287,6 @@
         "differences": [
           "Parsed and validated, but upload storage uses private generated tempfile paths and does not apply the mode."
         ]
-      },
-      {
-        "names": [
-          "SecUploadKeepFiles"
-        ],
-        "state": "implemented",
-        "requires_features": [],
-        "reference_revision": "d9cc9befc2721fd217ce1660a0e91aca1157221d",
-        "producer": "coraza/src/seclang/parser.rs:directive_handler",
-        "evaluator": "coraza/src/seclang/parser.rs:directive_sec_upload_keep_files",
-        "go_reference": "internal/seclang/directives.go; internal/corazawaf/transaction.go:1712-1732",
-        "fixtures": [],
-        "differences": []
       },
       {
         "names": [

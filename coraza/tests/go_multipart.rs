@@ -151,12 +151,12 @@ fn process(upload_dir: &Path, body: &[u8], cut: bool) -> Transaction {
     parser
         .from_string(&format!(
             "SecRequestBodyAccess On\nSecRequestBodyLimit {limit}\nSecRequestBodyInMemoryLimit {limit}\n\
-             SecRequestBodyLimitAction ProcessPartial\nSecUploadDir {}\nSecUploadFileLimit 1000\n\
+             SecRequestBodyLimitAction ProcessPartial\nSecUploadFileLimit 1000\n\
              SecRule REQUEST_HEADERS:Content-Type \"^multipart/\" \
              \"id:1,phase:1,pass,nolog,ctl:requestBodyProcessor=MULTIPART\"\n",
-            upload_dir.display()
         ))
         .unwrap();
+    parser.config_mut().upload_dir = upload_dir.display().to_string();
     let waf = parser.into_waf().unwrap();
     let mut tx = waf.new_transaction();
     tx.add_request_header("Content-Type", "multipart/form-data; boundary=b");

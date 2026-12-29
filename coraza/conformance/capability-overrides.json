@@ -1250,13 +1250,6 @@
           "Registered as an ignored directive. The inspected Go handler is also inactive or an explicit compatibility no-op."
         ]
       },
-      "SecUploadDir": {
-        "state": "implemented",
-        "evaluator": "coraza/src/seclang/parser.rs:directive_sec_upload_dir",
-        "go_reference": null,
-        "fixtures": [],
-        "differences": []
-      },
       "SecUploadFileLimit": {
         "state": "implemented",
         "evaluator": "coraza/src/seclang/parser.rs:directive_sec_upload_file_limit",
@@ -1271,13 +1264,6 @@
         "differences": [
           "Parsed and validated, but upload storage uses private generated tempfile paths and does not apply the mode."
         ]
-      },
-      "SecUploadKeepFiles": {
-        "state": "implemented",
-        "evaluator": "coraza/src/seclang/parser.rs:directive_sec_upload_keep_files",
-        "go_reference": "internal/seclang/directives.go; internal/corazawaf/transaction.go:1712-1732",
-        "fixtures": [],
-        "differences": []
       },
       "SecWebAppId": {
         "state": "accepted_without_effect",

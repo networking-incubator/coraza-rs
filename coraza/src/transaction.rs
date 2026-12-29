@@ -3319,6 +3319,14 @@ mod tests {
         parser.into_waf().unwrap()
     }
 
+    /// [`build_waf`](Self::build_waf) with the upload directory set programmatically, as `SecUploadDir` is refused.
+    fn build_waf_with_upload_dir(rules: &str, upload_dir: &std::path::Path) -> Waf {
+        let mut parser = crate::seclang::Parser::new();
+        parser.from_string(rules).unwrap();
+        parser.config_mut().upload_dir = upload_dir.display().to_string();
+        parser.into_waf().unwrap()
+    }
+
     /// Public variables compared between a fresh and a pooled transaction.
     const POOL_RESET_VARIABLES: &str = "\
         RESPONSE_CONTENT_TYPE ARGS_COMBINED_SIZE FILES_COMBINED_SIZE FULL_REQUEST_LENGTH INBOUND_DATA_ERROR
@@ -3954,8 +3962,7 @@ mod tests {
     #[test]
     fn multipart_names_and_file_sizes_fold_case() {
         let upload_dir = tempfile::tempdir().unwrap();
-        let rules = format!("SecRequestBodyAccess On\nSecUploadDir {}", upload_dir.path().display());
-        let waf = build_waf(&rules);
+        let waf = build_waf_with_upload_dir("SecRequestBodyAccess On", upload_dir.path());
         let mut tx = waf.new_transaction_with_id("multipart-case");
         tx.add_request_header("Content-Type", b"multipart/form-data; boundary=boundary");
         tx.process_request_headers();
@@ -4592,11 +4599,10 @@ Content-Disposition: form-data; name=\"text\"; filename=\"ok.txt\"\r\n\
     #[test]
     fn multipart_body_populates_fields_metadata_and_temporary_uploads() {
         let upload_dir = tempfile::tempdir().unwrap();
-        let rules = format!(
-            "SecRequestBodyAccess On\nSecUploadDir {}\nSecRule ARGS_POST \"@contains hello\" \"id:77,phase:2,deny,status:403\"",
-            upload_dir.path().display()
+        let waf = build_waf_with_upload_dir(
+            "SecRequestBodyAccess On\nSecRule ARGS_POST \"@contains hello\" \"id:77,phase:2,deny,status:403\"",
+            upload_dir.path(),
         );
-        let waf = build_waf(&rules);
         let mut tx = waf.new_transaction_with_id("multipart-body");
         tx.add_request_header("Content-Type", b"multipart/form-data; boundary=boundary");
         tx.process_request_headers();

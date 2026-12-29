@@ -2404,6 +2404,16 @@ mod multipart_tests {
         tx
     }
 
+    /// [`process_with_rules`](Self::process_with_rules) with the upload directory set
+    /// programmatically, as `SecUploadDir` is refused.
+    fn process_with_upload_dir(body: &[u8], upload_dir: &std::path::Path) -> Transaction {
+        let mut tx = multipart_tx("SecRequestBodyAccess On", "b", |config| {
+            config.upload_dir = upload_dir.display().to_string();
+        });
+        tx.process_request_body(body);
+        tx
+    }
+
     /// Process `body` under the profile's `ProcessPartial` limit and return the transaction.
     fn process_partial(body: &[u8]) -> Transaction {
         let mut tx = multipart_tx(
@@ -2598,10 +2608,9 @@ mod multipart_tests {
     #[test]
     fn a_quoted_printable_file_is_uploaded_decoded_and_as_sent() {
         let upload_dir = tempfile::tempdir().unwrap();
-        let rules = format!("SecRequestBodyAccess On\nSecUploadDir {}", upload_dir.path().display());
-        let tx = process_with_rules(
+        let tx = process_with_upload_dir(
             &part_body(r#"name="u"; filename="a.txt""#, &[QP], b"<?php =65cho 1; ?>=0D=0Aline2"),
-            &rules,
+            upload_dir.path(),
         );
 
         // The decoded upload is first, as in Go, and the file as sent is a second upload with its own path and size.
@@ -2630,17 +2639,16 @@ mod multipart_tests {
     #[test]
     fn a_quoted_printable_part_that_decoding_does_not_change_is_published_once() {
         let upload_dir = tempfile::tempdir().unwrap();
-        let rules = format!("SecRequestBodyAccess On\nSecUploadDir {}", upload_dir.path().display());
-        let tx = process_with_rules(
+        let tx = process_with_upload_dir(
             &part_body(r#"name="f""#, &[QP], b"plain text, nothing to decode"),
-            &rules,
+            upload_dir.path(),
         );
         assert_eq!(values(&tx.args_post, "f"), [b"plain text, nothing to decode".to_vec()]);
         assert_eq!(tx.args_combined_size, 30);
 
-        let tx = process_with_rules(
+        let tx = process_with_upload_dir(
             &part_body(r#"name="u"; filename="a.txt""#, &[QP], b"plain text, nothing to decode"),
-            &rules,
+            upload_dir.path(),
         );
         assert_eq!(tx.files_tmp_names.value_count(), 1);
         assert_eq!(values(&tx.files_sizes, "u"), [b"29".to_vec()]);
@@ -2843,10 +2851,11 @@ mod multipart_tests {
         // inspection: without them a rule on ARGS_POST would see nothing.
         let mut tx = multipart_tx(
             "SecRequestBodyAccess On\n\
-             SecUploadDir /coraza-upload-dir-does-not-exist\n\
              SecRule ARGS_POST \"@contains attack\" \"id:1,phase:2,deny\"",
             "b",
-            |_config| {},
+            |config| {
+                config.upload_dir = "/coraza-upload-dir-does-not-exist".to_owned();
+            },
         );
         let mut body = part_body("name=f; filename=report.txt", &[], b"data");
         body.truncate(body.len() - CLOSE.len());
@@ -2978,14 +2987,13 @@ mod multipart_tests {
     #[test]
     fn a_quoted_printable_part_with_an_extended_filename_is_decoded() {
         let upload_dir = tempfile::tempdir().unwrap();
-        let rules = format!("SecRequestBodyAccess On\nSecUploadDir {}", upload_dir.path().display());
-        let tx = process_with_rules(
+        let tx = process_with_upload_dir(
             &part_body(
                 r#"name="u"; filename="d.txt"; filename*=UTF-8''r%2Ephp"#,
                 &[QP],
                 b"x=3Dy",
             ),
-            &rules,
+            upload_dir.path(),
         );
 
         assert_eq!(

@@ -267,7 +267,7 @@ pub struct WafConfig {
     /// collections are unsupported.
     pub data_dir: String,
 
-    /// Directory where uploaded files are stored (`SecUploadDir`); empty for the system's
+    /// Directory where uploaded files are stored; empty for the system's
     /// temporary directory (`std::env::temp_dir`), as in Go Coraza.
     pub upload_dir: String,
 
@@ -285,8 +285,9 @@ pub struct WafConfig {
     /// parts.
     pub reject_multipart_file_uploads: bool,
 
-    /// Whether uploaded files are kept after the transaction ends
-    /// (`SecUploadKeepFiles`).
+    /// Whether uploaded files are kept after the transaction ends. No SecLang
+    /// directive sets it: a policy cannot confine or check an upload directory,
+    /// so only an embedder can turn it on.
     pub upload_keep_files: UploadKeepFiles,
 }
 

@@ -62,7 +62,7 @@ use crate::{
         AuditLog, AuditLogCallback, AuditLogFormatter, AuditLogRegistry, AuditLogWriterFactory, ErrorLog, MatchedRule,
     },
     body_processors::BodyProcessorFactory,
-    config::{UploadKeepFiles, WafConfig},
+    config::WafConfig,
     debug_log::DebugLogger,
     operators::{CustomOperatorFactory, CustomOperators, Datasets, OperatorContext},
     rule_data::{Memory, RuleData, read_to_string},
@@ -235,11 +235,12 @@ struct ParserState {
 /// [`Memory`](crate::rule_data::Memory): a connector reads its rule files
 /// first and installs them with [`with_rule_data`](Parser::with_rule_data), so
 /// an `Include` or file-based operator fails with `NotFound` until it does.
-/// `SecUploadDir` is stored but not checked while loading: multipart uploads
-/// are still written there at request time. The built-in multipart processor
-/// turns an unwritable directory into a multipart strict error, which the
-/// recommended configuration blocks; a custom body processor only reports
-/// the body error.
+/// `SecUploadDir` and `SecUploadKeepFiles` are not directives of this engine:
+/// a policy cannot confine or check an upload directory. Uploads are written
+/// to the process' temporary directory at request time; the built-in
+/// multipart processor turns a write failure there into a multipart strict
+/// error, which the recommended configuration blocks, while a custom body
+/// processor only reports the body error.
 ///
 /// # Example
 ///
@@ -1040,10 +1041,8 @@ fn directive_handler(name: &str) -> Option<Directive> {
         "secrequestbodyinmemorylimit" => WithArgument(directive_sec_request_body_in_memory_limit),
         "secrequestbodynofileslimit" => WithArgument(directive_sec_request_body_no_files_limit),
         "secargumentslimit" => WithArgument(directive_sec_arguments_limit),
-        "secuploaddir" => WithArgument(directive_sec_upload_dir),
         "secuploadfilelimit" => WithArgument(directive_sec_upload_file_limit),
         "secuploadfilemode" => WithArgument(directive_sec_upload_file_mode),
-        "secuploadkeepfiles" => WithArgument(directive_sec_upload_keep_files),
         "secauditengine" => WithArgument(directive_sec_audit_engine),
         "secauditlog" => WithArgument(directive_sec_audit_log),
         "secauditlogformat" => WithArgument(directive_sec_audit_log_format),
@@ -1563,17 +1562,6 @@ fn directive_sec_arguments_limit(options: &mut DirectiveOptions<'_>) -> Result<(
     Ok(())
 }
 
-/// `SecUploadDir directory`
-///
-/// Sets the directory where multipart uploads are stored at request time.
-/// Loading checks nothing: the built-in multipart processor turns an
-/// unwritable directory into a multipart strict error, which the recommended
-/// configuration blocks; a custom body processor only reports the body error.
-fn directive_sec_upload_dir(options: &mut DirectiveOptions<'_>) -> Result<(), String> {
-    options.waf_config.upload_dir.clone_from(&options.opts);
-    Ok(())
-}
-
 /// `SecUploadFileLimit limit`
 ///
 /// Sets the maximum number of files that will be processed in a multipart request.
@@ -1594,19 +1582,6 @@ fn directive_sec_upload_file_mode(options: &mut DirectiveOptions<'_>) -> Result<
     let mode = u32::from_str_radix(&options.opts, 8).map_err(|e| format!("invalid file mode (expected octal): {e}"))?;
 
     options.waf_config.upload_file_mode = mode;
-    Ok(())
-}
-
-/// `SecUploadKeepFiles` [On|Off|RelevantOnly]
-///
-/// Controls whether uploaded files are kept after transaction.
-fn directive_sec_upload_keep_files(options: &mut DirectiveOptions<'_>) -> Result<(), String> {
-    options.waf_config.upload_keep_files = match options.opts.to_ascii_lowercase().as_str() {
-        "on" => UploadKeepFiles::On,
-        "off" => UploadKeepFiles::Off,
-        "relevantonly" => UploadKeepFiles::RelevantOnly,
-        _ => return Err(format!("expected On, Off, or RelevantOnly, got: {}", options.opts)),
-    };
     Ok(())
 }
 
@@ -2446,7 +2421,6 @@ UnknownDirective
         /// Whether a configuration holds what the directive sets.
         type Updated = fn(&WafConfig) -> bool;
 
-        let upload_directive = format!("SecUploadDir {}", std::env::temp_dir().display());
         let accepted: &[(&str, Updated)] = &[
             ("", |c| c.rule_engine == RuleEngineStatus::On),
             ("  # Indented comment\nSecRuleEngine Off", |c| {
@@ -2502,18 +2476,8 @@ UnknownDirective
                 c.request_body_no_files_limit == 65536
             }),
             ("SecArgumentsLimit 500", |c| c.argument_limit == 500),
-            (&upload_directive, |c| {
-                c.upload_dir == std::env::temp_dir().to_string_lossy()
-            }),
             ("SecUploadFileLimit 50", |c| c.upload_file_limit == 50),
             ("SecUploadFileMode 0644", |c| c.upload_file_mode == 0o644),
-            ("SecUploadKeepFiles On", |c| c.upload_keep_files == UploadKeepFiles::On),
-            ("SecUploadKeepFiles off", |c| {
-                c.upload_keep_files == UploadKeepFiles::Off
-            }),
-            ("SecUploadKeepFiles RelevantOnly", |c| {
-                c.upload_keep_files == UploadKeepFiles::RelevantOnly
-            }),
             ("SecAuditEngine On", |c| c.audit_engine == AuditEngineStatus::On),
             ("SecAuditEngine Off", |c| c.audit_engine == AuditEngineStatus::Off),
             ("SecAuditEngine RelevantOnly", |c| {
@@ -2561,7 +2525,8 @@ UnknownDirective
             ("SecDebugLogLevel abc", "invalid debug log level"),
             ("SecWebAppId", "requires an argument"),
             ("SecComponentSignature", "requires an argument"),
-            ("SecUploadKeepFiles Always", "expected On, Off, or RelevantOnly"),
+            ("SecUploadDir /var/uploads", "unknown directive"),
+            ("SecUploadKeepFiles On", "unknown directive"),
             ("SecResponseBodyMimeType \" \"", "expected a content type"),
             ("SecResponseBodyMimeType \"", "expected a content type"),
             ("SecResponseBodyMimeType ''", "expected a content type"),
@@ -2640,12 +2605,14 @@ UnknownDirective
     }
 
     #[test]
-    fn sec_upload_dir_accepts_a_directory_the_engine_cannot_check() {
-        // Loading checks no directory, so one that does not exist loads.
-        let upload_dir = "/coraza-has-no-directories/upload";
-        let mut parser = Parser::new();
-        parser.from_string(&format!("SecUploadDir {upload_dir}")).unwrap();
-        assert_eq!(parser.config().upload_dir, upload_dir);
+    fn upload_directory_directives_do_not_exist() {
+        // A policy cannot confine or check an upload directory, so the directives
+        // are unknown and uploads go to the process' temporary directory.
+        for directive in ["SecUploadDir /var/uploads", "SecUploadKeepFiles On"] {
+            let mut parser = Parser::new();
+            let error = parser.from_string(directive).unwrap_err();
+            assert!(error.message.contains("unknown directive"), "{directive}: {error:?}");
+        }
     }
 
     #[test]
