@@ -931,6 +931,18 @@ Coraza.
   matches a 4,096-byte value and misses a 4,097-byte one, where Go matches both.
   CRS has no rule that reads `RULE:msg` or `RULE:logdata`, so the cut does not
   change its verdicts.
+- A multipart part whose `Content-Type` holds `multipart/`, in any case, sets
+  `MULTIPART_STRICT_ERROR`, so rule 200003 of the recommended configuration denies
+  the request. A backend may read such a part as a body of its own and save a file
+  from it, while here the inner body is one value: its parts are not read into
+  `FILES`, `ARGS_POST` or the other collections. A host that refuses file uploads
+  refuses such a request too. Go Coraza 3.9.0 flags the part only when the value
+  also holds `boundary`, but Netty takes the value of the next parameter as the
+  inner boundary, whatever its name, as in `multipart/mixed; x=zz`. Legitimate
+  nested bodies are denied as well, such as OData `$batch` change sets, and so is a
+  part that only declares `multipart/...`. So is `curl -F "f=@a.txt,b.txt"`, which
+  sends one nested `multipart/mixed` part: send `-F "f=@a.txt" -F "f=@b.txt"`
+  instead.
 - A multipart part with `Content-Transfer-Encoding: quoted-printable` is
   decoded as Go's `mime/multipart` does, and published twice when decoding
   changes it: the decoded body first, as Go publishes it, then the body as it

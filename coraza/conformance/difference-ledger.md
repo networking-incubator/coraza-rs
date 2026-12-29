@@ -767,6 +767,15 @@ Two forms are flagged here only:
 - A space or tab at the end of a `Content-Disposition` line. formidable 1 reads
   `filename=f0 ` as a field, whose value `ARGS_POST` does not hold as it is a file here.
 
+## Nested multipart parts
+
+A part whose `Content-Type` holds `multipart/`, in any case, sets `MULTIPART_STRICT_ERROR`:
+a backend may read parts and files in what this engine reads as one value, and neither engine
+reads the inner parts. Go Coraza 3.9.0 sets it only when the value also holds `boundary`.
+Netty's multipart decoder takes the value of the next parameter as the inner boundary, whatever
+its name, so `multipart/mixed; x=zz`, and `multipart/mixed` with no parameter, are flagged here
+only.
+
 ## Multipart quoted-printable parts
 
 A part that declares `Content-Transfer-Encoding: quoted-printable` is decoded as

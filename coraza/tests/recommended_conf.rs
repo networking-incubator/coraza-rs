@@ -360,14 +360,6 @@ fn multipart_bodies_of_ordinary_clients_are_allowed() {
              name=\"f\"; filename=\"it's {odd};name.txt\"\r\n\r\nhello\r\nworld\n\r\n--@--\r\n",
         ),
         (
-            "curl with two files in one field",
-            "------------------------YEfvAXrn9HBjv3XCnELdbY",
-            "--@\r\nContent-Disposition: form-data; name=\"f\"\r\nContent-Type: multipart/mixed; \
-             boundary=------------------------PuBao6BMLoIUzojRcGlVid\r\n\r\n\
-             --------------------------PuBao6BMLoIUzojRcGlVid\r\nContent-Disposition: attachment; filename=\"a.txt\"\r\n\
-             Content-Type: text/plain\r\n\r\nx\r\n--------------------------PuBao6BMLoIUzojRcGlVid--\r\n\r\n--@--\r\n",
-        ),
-        (
             "Go with a transfer encoding",
             "ff29701ad8b84b401c145897625bfe3b309fdec95d92981287b341818f77",
             "--@\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\n\
@@ -378,6 +370,36 @@ fn multipart_bodies_of_ordinary_clients_are_allowed() {
         let body = body.replace('@', boundary);
         let denied = interruption(&enforcing(), "/", Some(&content_type), body.as_bytes());
         assert_eq!(denied, None, "{client}");
+    }
+}
+
+#[test]
+fn a_multipart_part_that_holds_another_multipart_body_is_denied() {
+    let waf = enforcing();
+    for (what, body) in [
+        (
+            "an upload a backend may save",
+            "--b\r\nContent-Disposition: form-data; name=\"a\"\r\nContent-Type: multipart/mixed; boundary=zz\r\n\r\n\
+             --zz\r\nContent-Disposition: form-data; name=\"g\"; filename=\"shell.jsp\"\r\n\r\np\r\n--zz--\r\n--b--\r\n",
+        ),
+        (
+            "an upload under another parameter, which Netty takes as the boundary",
+            "--b\r\nContent-Disposition: form-data; name=\"a\"\r\nContent-Type: multipart/mixed; x=zz\r\n\r\n\
+             --zz\r\nContent-Disposition: form-data; name=\"g\"; filename=\"shell.jsp\"\r\n\r\np\r\n--zz--\r\n--b--\r\n",
+        ),
+        // As the client sends it, with the outer boundary replaced. Go Coraza 3.9.0 denies it too.
+        (
+            "curl -F 'f=@a.txt,b.txt'",
+            "--b\r\nContent-Disposition: form-data; name=\"f\"\r\nContent-Type: multipart/mixed; \
+             boundary=------------------------KJwhf3QlohmKBQPnN32j4Z\r\n\r\n\
+             --------------------------KJwhf3QlohmKBQPnN32j4Z\r\nContent-Disposition: attachment; filename=\"a.txt\"\r\n\
+             Content-Type: text/plain\r\n\r\nx\n\r\n\
+             --------------------------KJwhf3QlohmKBQPnN32j4Z\r\nContent-Disposition: attachment; filename=\"b.txt\"\r\n\
+             Content-Type: text/plain\r\n\r\ny\n\r\n--------------------------KJwhf3QlohmKBQPnN32j4Z--\r\n\r\n--b--\r\n",
+        ),
+    ] {
+        let denied = interruption(&waf, "/", Some("multipart/form-data; boundary=b"), body.as_bytes());
+        assert_eq!(denied, Some((200_003, 400)), "{what}");
     }
 }
 
