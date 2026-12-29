@@ -66,7 +66,7 @@ which PHP reads as `user_id`:
 
 A file, an included file or a configuration string that ends while a directive is still
 continued with `\` is a load error that names the file and the continued line, also under
-`SecIgnoreRuleCompilationErrors On`. Go Coraza 3.9.0 evaluates what was read
+`Parser::skip_failed_directives`. Go Coraza 3.9.0 evaluates what was read
 (GHSA-wxqm-h544-5x9f), so a file cut inside a rule can load there with that rule changed.
 A comment after the `\` does not end the directive, and neither does blank space that the
 input ends in without a newline, such as a cut indentation, which does in 3.9.0. A blank line
@@ -617,7 +617,7 @@ and is not split off as an action: 3.9.0 loads `msg:'a' log deny` and `msg:'a';d
 `deny`. This also refuses `msg:'don't log it',deny`, until its apostrophe is escaped. In an
 unquoted value, an action name after a blank (`tag:foo deny`) is a load warning, because it
 may be prose (`msg:Please log in,deny`); 3.9.0 says nothing. With
-`SecIgnoreRuleCompilationErrors On` a `SecRule` refused for its quotes is skipped, not
+`Parser::skip_failed_directives` a `SecRule` refused for its quotes is skipped, not
 loaded without its actions; `msg:'don't log it',deny`, which 3.9.0 keeps, then no longer
 denies. An escaped quote keeps its backslash in the value, which 3.9.0 removes.
 
@@ -655,8 +655,8 @@ not parity claims; no shared-corpus case IDs exist yet.
 The action list of a `SecRule` ends at its closing quote and only blanks may follow it,
 as in Go Coraza 3.9.0 and not in 3.8.1. Stricter than 3.9.0, this also holds for a
 `SecAction` list in double quotes: after a stray `\` Go loads the `SecAction` and loses
-the rule on the next line. With `SecIgnoreRuleCompilationErrors On`, Go looks for the
-`chain` of a refused `SecRule` only in its last quoted text; here all text from the
+the rule on the next line. When a refused `SecRule` is skipped, Go looks for its
+`chain` only in its last quoted text; here (`Parser::skip_failed_directives`) all text from the
 opening quote of the list to the last quote counts, a joined rule included. So the links
 of `"id:1,chain,msg:'a "b" c'"` are dropped with it, where Go loads them as rules of
 their own. One exception: a `SecAction` link with a blank between its double and single quotes
@@ -943,6 +943,17 @@ on every reading, as before.
 
 `SecRemoteRules` stays refused (`not supported`), as in Go Coraza: a control plane
 delivers the rules.
+
+## Removed rule compilation error directive
+
+Go Coraza has `SecIgnoreRuleCompilationErrors`; this engine does not, so a policy naming it
+fails to load. With it `On`, Go 3.9.0 skips a `SecRule` that fails to compile, so a rule that
+only this engine refuses would be gone and its requests would pass. An embedder that wants
+rules skipped calls `Parser::skip_failed_directives`.
+
+A `from_string` or `from_file` call that fails, with skipping or without, poisons the parser:
+every later parse or `compile` returns an error, so nothing is built on a partly read
+configuration. Go 3.9.0's parser stays usable after an error.
 
 ## Recommended configuration
 
