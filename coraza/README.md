@@ -272,7 +272,8 @@ SecAuditLogParts ABFHKZ
 This build has no built-in audit writers: `SecAuditLogType` accepts only
 `Serial`, which writes nowhere, so a policy with a `SecAuditLog` target is
 refused when the WAF is built unless a registered custom
-`SecAuditLogType` writer consumes it. Audit entries reach embedder code
+`SecAuditLogType` writer is selected; the writer decides how it uses the
+target. Audit entries reach embedder code
 through the `Parser::on_audit_log` callback or a registered custom writer.
 
 Parsing and compiling a policy does not activate its audit resources:

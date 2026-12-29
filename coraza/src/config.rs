@@ -148,7 +148,8 @@ pub struct WafConfig {
 
     /// Target of the audit log, empty when unset (`SecAuditLog`). This build has no
     /// built-in audit writers: a non-empty target is refused at compile unless a
-    /// registered custom `SecAuditLogType` writer consumes it.
+    /// registered custom `SecAuditLogType` writer is selected; the writer decides
+    /// how it uses the target.
     pub audit_log: String,
 
     /// Format of audit log entries (`SecAuditLogFormat`).
