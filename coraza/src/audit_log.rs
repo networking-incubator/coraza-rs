@@ -1979,7 +1979,7 @@ impl Failure {
 #[derive(Debug)]
 struct ActivationState {
     /// The opened writer, shared so a write never holds an activation lock.
-    writer: Option<Arc<Writer>>,
+    writer: Option<Arc<OpenedWriter>>,
     /// The last activation failure, cleared by a successful attempt.
     failure: Option<Failure>,
     /// Earliest time an internal caller may retry after `failure`; `None` when any
@@ -2027,52 +2027,36 @@ impl fmt::Debug for CustomWriterPlan {
 
 impl CustomWriterPlan {
     /// Construct the custom sink only when the audit logger activates it.
-    fn open(&self, activation_mime: &'static str) -> io::Result<Writer> {
-        (self.factory)(self.config.as_ref()).map(|writer| Writer::Custom {
+    fn open(&self, activation_mime: &'static str) -> io::Result<OpenedWriter> {
+        (self.factory)(self.config.as_ref()).map(|writer| OpenedWriter {
             writer,
             activation_mime,
         })
     }
 }
 
-/// Where audit log entries go.
-enum Writer {
-    /// Nowhere: the default, as without `SecAuditLog` in Go Coraza
-    Discard,
-    /// An embedder-provided sink and the MIME captured when it was activated.
-    Custom {
-        /// The embedder's writer.
-        writer: Box<dyn AuditLogWriter>,
-        /// Formatter MIME declared when activation opened the writer.
-        activation_mime: &'static str,
-    },
+/// The opened custom writer and the MIME captured when activation opened it.
+struct OpenedWriter {
+    /// The embedder's writer.
+    writer: Box<dyn AuditLogWriter>,
+    /// Formatter MIME declared when activation opened the writer.
+    activation_mime: &'static str,
 }
 
-impl fmt::Debug for Writer {
+impl fmt::Debug for OpenedWriter {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Discard => f.write_str("Discard"),
-            Self::Custom { .. } => f.write_str("Custom"),
-        }
+        f.write_str("OpenedWriter")
     }
 }
 
-impl Writer {
+impl OpenedWriter {
     /// Write one formatted entry to this writer.
-    fn write(&self, formatted: &FormattedAudit, entry: &AuditLog, mime: &'static str) -> io::Result<()> {
-        match self {
-            Self::Discard => Ok(()),
-            Self::Custom {
-                writer,
-                activation_mime,
-            } => {
-                debug_assert_eq!(
-                    mime, *activation_mime,
-                    "AuditLogFormatter::mime() must remain stable for its lifetime"
-                );
-                writer.write(entry, formatted.as_bytes(), mime)
-            },
-        }
+    fn write(&self, entry: &AuditLog, formatted: &[u8], mime: &'static str) -> io::Result<()> {
+        debug_assert_eq!(
+            mime, self.activation_mime,
+            "AuditLogFormatter::mime() must remain stable for its lifetime"
+        );
+        self.writer.write(entry, formatted, mime)
     }
 }
 
@@ -2114,10 +2098,10 @@ impl AuditLogger {
         }
     }
 
-    /// Build the audit log `config` describes without opening or connecting its writer.
+    /// Build the audit log `config` describes without opening its writer.
     ///
-    /// The target syntax is validated here; files and sockets are only created or
-    /// connected by [`AuditLogger::activate`].
+    /// The custom writer factory is not called here; that happens only in
+    /// [`AuditLogger::activate`].
     ///
     /// # Errors
     ///
@@ -2232,11 +2216,11 @@ impl AuditLogger {
 
     /// Open the custom writer outside the state lock; the activation gate is held.
     fn install(&self) -> io::Result<()> {
-        let activation_mime = self.formatter.mime();
-        let opened = match &self.custom_writer {
-            Some(custom_writer) => custom_writer.open(activation_mime),
-            None => Ok(Writer::Discard),
+        let Some(custom_writer) = &self.custom_writer else {
+            // No custom writer is configured: there is nothing to open or activate.
+            return Ok(());
         };
+        let opened = custom_writer.open(self.formatter.mime());
         let mut state = self.state.write().unwrap_or_else(std::sync::PoisonError::into_inner);
         #[cfg(test)]
         {
@@ -2301,7 +2285,7 @@ impl AuditLogger {
     }
 
     /// The opened writer, if activation succeeded.
-    fn writer(&self) -> Option<Arc<Writer>> {
+    fn writer(&self) -> Option<Arc<OpenedWriter>> {
         self.state
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2331,6 +2315,11 @@ impl AuditLogger {
         }
     }
 
+    /// Whether a registered custom writer is configured to receive entries.
+    pub(crate) fn has_custom_writer(&self) -> bool {
+        self.custom_writer.is_some()
+    }
+
     /// Write `entry`, activating the writer first if it is not open.
     ///
     /// # Errors
@@ -2342,14 +2331,15 @@ impl AuditLogger {
             return Ok(());
         }
         let formatted = self.formatter.format(entry);
-        if formatted.as_bytes().is_empty() {
+        let bytes = formatted.as_bytes();
+        if bytes.is_empty() {
             return Ok(());
         }
         self.ensure_activated()?;
         let Some(writer) = self.writer() else {
             return Err(io::Error::other("audit log writer is not activated"));
         };
-        writer.write(&formatted, entry, self.formatter.mime())
+        writer.write(entry, bytes, self.formatter.mime())
     }
 }
 
@@ -2359,7 +2349,7 @@ impl AuditLogger {
 pub(crate) mod tests {
     use super::{
         ACTIVATION_RETRY_BACKOFF, ACTIVATION_RETRY_BACKOFF_MAX, AuditCopyBudget, AuditLog, AuditLogger, AuditMessage,
-        AuditMessageData, AuditRequest, AuditTransaction, FormattedAudit, MAX_LOG_URI, Writer, next_backoff,
+        AuditMessageData, AuditRequest, AuditTransaction, MAX_LOG_URI, OpenedWriter, next_backoff,
     };
     use crate::{
         actions::RuleMetadata,
@@ -2378,6 +2368,15 @@ pub(crate) mod tests {
         receiver.recv_timeout(timeout).ok()
     }
 
+    /// A custom audit writer that accepts every entry without storing it.
+    struct NoopWriter;
+
+    impl super::AuditLogWriter for NoopWriter {
+        fn write(&self, _entry: &AuditLog, _formatted: &[u8], _mime: &'static str) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
     /// A registry whose custom writer always fails to open.
     fn failing_writer_registry() -> super::AuditLogRegistry {
         let mut registry = super::AuditLogRegistry::default();
@@ -2390,9 +2389,27 @@ pub(crate) mod tests {
         registry
     }
 
+    /// A logger whose custom writer is `name` from `registry`, with the engine on.
+    fn custom_logger(name: &str, registry: &super::AuditLogRegistry) -> std::sync::Arc<AuditLogger> {
+        let config = WafConfig {
+            audit_engine: AuditEngineStatus::On,
+            audit_log_custom_type: Some(name.to_owned()),
+            ..WafConfig::default()
+        };
+        std::sync::Arc::new(AuditLogger::prepare(&config, registry).unwrap())
+    }
+
     #[test]
     fn a_held_gate_does_not_block_an_installed_writer() {
-        let logger = std::sync::Arc::new(AuditLogger::discard());
+        let mut registry = super::AuditLogRegistry::default();
+        registry.register_writer(
+            "noop",
+            std::sync::Arc::new(|_config: &WafConfig| {
+                let writer: Box<dyn super::AuditLogWriter> = Box::new(NoopWriter);
+                Ok(writer)
+            }),
+        );
+        let logger = custom_logger("noop", &registry);
         logger.ensure_activated().unwrap();
         let gate = logger.gate.lock().unwrap();
         let result = within(std::time::Duration::from_secs(1), {
@@ -2434,12 +2451,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_held_gate_reports_a_memoised_failure_instead_of_would_block() {
-        let config = WafConfig {
-            audit_engine: AuditEngineStatus::On,
-            audit_log_custom_type: Some("broken".to_owned()),
-            ..WafConfig::default()
-        };
-        let logger = std::sync::Arc::new(AuditLogger::prepare(&config, &failing_writer_registry()).unwrap());
+        let logger = custom_logger("broken", &failing_writer_registry());
         assert!(logger.ensure_activated().is_err());
         logger.expire_backoff();
         let gate = logger.gate.lock().unwrap();
@@ -2485,12 +2497,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_failed_activation_schedules_an_exponentially_longer_window() {
-        let config = WafConfig {
-            audit_engine: AuditEngineStatus::On,
-            audit_log_custom_type: Some("broken".to_owned()),
-            ..WafConfig::default()
-        };
-        let logger = AuditLogger::prepare(&config, &failing_writer_registry()).unwrap();
+        let logger = custom_logger("broken", &failing_writer_registry());
         assert_eq!(
             logger.next_backoff_window(),
             ACTIVATION_RETRY_BACKOFF,
@@ -3467,24 +3474,10 @@ pub(crate) mod tests {
     #[test]
     #[should_panic(expected = "AuditLogFormatter::mime() must remain stable for its lifetime")]
     fn custom_writer_checks_mime_stability() {
-        struct NoopWriter;
-
-        impl super::AuditLogWriter for NoopWriter {
-            fn write(&self, _entry: &AuditLog, _formatted: &[u8], _mime: &'static str) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-
-        let writer = Writer::Custom {
+        let writer = OpenedWriter {
             writer: Box::new(NoopWriter),
             activation_mime: "application/activation",
         };
-        writer
-            .write(
-                &FormattedAudit::Bytes(Vec::new()),
-                &AuditLog::default(),
-                "application/later",
-            )
-            .unwrap();
+        writer.write(&AuditLog::default(), &[], "application/later").unwrap();
     }
 }

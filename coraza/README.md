@@ -277,7 +277,7 @@ through the `Parser::on_audit_log` callback or a registered custom writer.
 
 Parsing and compiling a policy does not activate its audit resources:
 `Parser::compile` validates the configuration and returns a `Waf` without
-creating or connecting audit files or sockets, so a candidate policy can be
+calling the audit writer factory, so a candidate policy can be
 discarded safely. `SecUploadDir` and `SecUploadKeepFiles` do not exist in this
 engine: a policy cannot confine or check an upload directory. With the default
 `WafConfig`, a native build writes uploads to the process' temporary directory
@@ -294,9 +294,9 @@ later transactions keep reporting it while the retry window is open, and the
 next attempt after the window retries. The window starts at 30 seconds and
 doubles after every failure up to five minutes, so a sink that stays down costs
 at most one attempt per window. `Waf::new_transaction` never opens a sink, so a
-connector's request path does not pay for a dial. `Waf::activation_error()`
+connector's request path does not pay for the open. `Waf::activation_error()`
 returns the last failure with its `io::ErrorKind`, and `Waf::activate` returns
-the dial error itself with its kind: a writer that cannot be opened is not a
+the open error itself with its kind: a writer that cannot be opened is not a
 configuration error. `Parser::into_waf` is an alias for `Parser::compile`.
 
 The supported formats are `Native`, `JSON`, `JSONLegacy`, and `OCSF`. There is
@@ -331,8 +331,8 @@ The writer factory receives the resolved `WafConfig` and is called only on
 `Waf::activate` or the first audit write; it must not open a file or socket
 before then. Writers receive the `AuditLog`, its already-formatted bytes, and the
 MIME type declared by the formatter that produced those bytes.
-That MIME type must remain stable for the formatter's lifetime: built-in sinks
-capture it at activation and pair it with later bytes. A formatter that varies
+That MIME type must remain stable for the formatter's lifetime: the audit logger
+captures it at activation and pairs it with later bytes. A formatter that varies
 its MIME type violates the contract; debug builds check this for custom writers.
 The engine drops a writer with its audit logger and does not call fallible
 teardown; a host that needs fallible teardown must own the sink outside the

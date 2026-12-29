@@ -50,8 +50,6 @@ pub(crate) struct LocalTime {
     pub second: i64,
     /// 0 (Sunday) to 6
     pub weekday: i64,
-    /// Seconds east of UTC at this instant
-    pub offset: i64,
 }
 
 impl LocalTime {
@@ -61,7 +59,7 @@ impl LocalTime {
     }
 
     /// The time `seconds` after the Unix epoch in a zone `offset` seconds east of UTC.
-    pub(crate) fn at_offset(seconds: i64, offset: i64) -> Self {
+    fn at_offset(seconds: i64, offset: i64) -> Self {
         let local = seconds.saturating_add(offset);
         let days = local.div_euclid(86_400);
         let second_of_day = local.rem_euclid(86_400);
@@ -75,7 +73,6 @@ impl LocalTime {
             second: second_of_day % 60,
             // 1970-01-01 was a Thursday
             weekday: (days + 4).rem_euclid(7),
-            offset,
         }
     }
 }

@@ -327,12 +327,6 @@ SecAuditLogRelevantStatus "^(?:(5|4)(0|1)[0-9])$"
 #
 SecAuditLogParts ABIJDEFHZ
 
-# Configure the audit logging mechanism. Only Serial is accepted, and it
-# writes nowhere: without a built-in sink, entries reach embedder code only
-# (the on_audit_log callback or a registered custom writer).
-#
-SecAuditLogType Serial
-
 # Target of the audit log. This build provides no built-in audit writers,
 # so a target is refused unless a custom SecAuditLogType writer reads it.
 #

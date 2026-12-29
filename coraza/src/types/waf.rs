@@ -130,44 +130,6 @@ impl FromStr for AuditLogFormat {
     }
 }
 
-/// Where audit log entries are written (`SecAuditLogType`).
-///
-/// Only `Serial` exists: it keeps `SecAuditLogType Serial` parsing, and without a
-/// `SecAuditLog` target — a registered custom `SecAuditLogType` writer aside — entries
-/// go nowhere, as in Go Coraza without `SecAuditLog`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub enum AuditLogType {
-    /// All entries in one file, in Go Coraza; entries go nowhere in this build.
-    #[default]
-    Serial,
-}
-
-/// Error returned for an invalid audit log type.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ParseAuditLogTypeError {
-    /// Original value that failed to parse.
-    input: String,
-}
-
-impl fmt::Display for ParseAuditLogTypeError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "invalid audit log type: {}", self.input)
-    }
-}
-
-impl std::error::Error for ParseAuditLogTypeError {}
-
-impl FromStr for AuditLogType {
-    type Err = ParseAuditLogTypeError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.to_lowercase().as_str() {
-            "serial" => Ok(Self::Serial),
-            _ => Err(ParseAuditLogTypeError { input: s.to_owned() }),
-        }
-    }
-}
-
 /// Status of the rule processing engine.
 ///
 /// Controls whether rules are processed and whether they can generate disruptive actions.
@@ -531,22 +493,6 @@ mod tests {
         assert_eq!(
             "invalid".parse::<AuditLogFormat>().unwrap_err().to_string(),
             "invalid audit log format: invalid"
-        );
-    }
-
-    #[test]
-    fn audit_log_type_parsing_is_case_insensitive() {
-        assert_eq!("serial".parse::<AuditLogType>().unwrap(), AuditLogType::Serial);
-        assert_eq!("SERIAL".parse::<AuditLogType>().unwrap(), AuditLogType::Serial);
-        for removed in ["concurrent", "https", "syslog"] {
-            assert_eq!(
-                removed.parse::<AuditLogType>().unwrap_err().to_string(),
-                format!("invalid audit log type: {removed}")
-            );
-        }
-        assert_eq!(
-            "invalid".parse::<AuditLogType>().unwrap_err().to_string(),
-            "invalid audit log type: invalid"
         );
     }
 

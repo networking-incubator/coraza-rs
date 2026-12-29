@@ -19,9 +19,7 @@
 //!
 //! [`WafConfig`] holds settings for the separate Rust Coraza implementation.
 
-use crate::types::{
-    AuditEngineStatus, AuditLogFormat, AuditLogPart, AuditLogParts, AuditLogType, BodyLimitAction, RuleEngineStatus,
-};
+use crate::types::{AuditEngineStatus, AuditLogFormat, AuditLogPart, AuditLogParts, BodyLimitAction, RuleEngineStatus};
 
 /// Default maximum number of arguments per collection (`SecArgumentsLimit`), as in Go
 /// Coraza.
@@ -159,10 +157,7 @@ pub struct WafConfig {
     /// Parts each audit log entry holds, `A` and `Z` included (`SecAuditLogParts`).
     pub audit_log_parts: AuditLogParts,
 
-    /// Where audit log entries are written (`SecAuditLogType`).
-    pub audit_log_type: AuditLogType,
-
-    /// Registered `SecAuditLogType` name, selected before the built-in enum.
+    /// Registered `SecAuditLogType` name; the only audit sink this build has.
     #[doc(hidden)]
     pub audit_log_custom_type: Option<String>,
 
@@ -289,7 +284,6 @@ impl Default for WafConfig {
                 AuditLogPart::Trailer,
                 AuditLogPart::EndMarker,
             ],
-            audit_log_type: AuditLogType::Serial,
             audit_log_custom_type: None,
             audit_log_custom_format: None,
             audit_log_relevant_status: String::new(),
@@ -332,7 +326,6 @@ mod tests {
         assert!(!config.case_sensitive_args_keys);
         assert!(!config.multiphase_evaluation);
         assert_eq!(config.audit_log_format, AuditLogFormat::Native);
-        assert_eq!(config.audit_log_type, AuditLogType::Serial);
         assert!(!config.request_body_access);
         assert!(!config.response_body_access);
         assert_eq!(config.upload_file_mode, 0o600);

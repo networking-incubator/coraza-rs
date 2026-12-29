@@ -190,7 +190,7 @@ impl Waf {
     /// # Errors
     ///
     /// Returns the sink's own [`std::io::Error`], with its kind, when a configured debug
-    /// or audit sink cannot be opened or connected. A sink failure is not a configuration
+    /// or audit sink cannot be opened. A sink failure is not a configuration
     /// error: those are reported by [`Waf::new`] and [`Parser::compile`].
     ///
     /// [`Parser::compile`]: crate::seclang::Parser::compile
@@ -205,7 +205,7 @@ impl Waf {
             self.log_waf_event(DebugLevel::Error, "Debug log activation failed");
             return Err(error);
         }
-        if !self.config.audit_log.is_empty() {
+        if self.audit_logger.has_custom_writer() {
             self.log_waf_event(DebugLevel::Info, "Audit log activated");
         }
         self.log_waf_created_once();
@@ -239,7 +239,7 @@ impl Waf {
     /// Does not open the audit writer: [`Transaction::finish`] activates it on the first
     /// entry it writes, and [`Waf::activate`] opens it explicitly. A configured debug
     /// writer opens only if this transaction's first enabled event is logged. Creating a
-    /// transaction never blocks on an audit connection.
+    /// transaction never opens the audit writer.
     ///
     /// Audit activation failures surface from [`Transaction::finish`] or through
     /// [`Waf::activation_error`]. Debug sink failures are available through

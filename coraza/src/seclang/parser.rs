@@ -76,9 +76,7 @@ use crate::{
         variable_parser::VariableList,
     },
     transformations::CustomTransformation,
-    types::{
-        AuditEngineStatus, AuditLogFormat, AuditLogType, BodyLimitAction, RuleEngineStatus, parse_audit_log_parts,
-    },
+    types::{AuditEngineStatus, AuditLogFormat, BodyLimitAction, RuleEngineStatus, parse_audit_log_parts},
     waf::{ConfigError, Waf},
 };
 
@@ -567,7 +565,7 @@ impl Parser {
     /// Set a connector-owned sink for audit entries selected by `SecAuditEngine`.
     ///
     /// The callback receives the same parts, relevance decision, and phase-5 effects as
-    /// the configured native audit writer. Native sinks remain active when configured.
+    /// a registered custom audit writer.
     pub fn on_audit_log(&mut self, log: impl Fn(&AuditLog) + Send + Sync + 'static) {
         self.audit_log = Some(AuditLogCallback::new(log));
     }
@@ -1627,15 +1625,15 @@ fn directive_sec_audit_log_parts(options: &mut DirectiveOptions<'_>) -> Result<(
     Ok(())
 }
 
-/// `SecAuditLogType` Serial|Concurrent|HTTPS|Syslog
+/// `SecAuditLogType` serial or the name of a registered custom writer
 fn directive_sec_audit_log_type(options: &mut DirectiveOptions<'_>) -> Result<(), String> {
     if options.audit_log_registry.writer(&options.opts).is_some() {
         options.waf_config.audit_log_custom_type = Some(options.opts.to_ascii_lowercase());
-        options.waf_config.audit_log_type = AuditLogType::Serial;
-    } else {
-        let log_type = AuditLogType::from_str(&options.opts).map_err(|e| e.to_string())?;
+    } else if options.opts.eq_ignore_ascii_case("serial") {
+        // This build has no built-in writer, so the built-in name selects nothing.
         options.waf_config.audit_log_custom_type = None;
-        options.waf_config.audit_log_type = log_type;
+    } else {
+        return Err(format!("invalid audit log type: {}", options.opts));
     }
     Ok(())
 }
