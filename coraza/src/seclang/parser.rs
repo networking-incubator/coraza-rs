@@ -455,8 +455,7 @@ impl Parser {
 
     /// Register a custom audit writer factory under `name`, matched case-insensitively.
     ///
-    /// A custom name takes precedence over a built-in writer of the same name. The
-    /// factory is resolved while compiling this parser and called only by
+    /// The factory is resolved while compiling this parser and called only by
     /// [`Waf::activate`] or the first audit write, never while parsing.
     /// Register it before [`Parser::from_string`] parses a `SecAuditLogType` that selects
     /// it: selection is resolved while parsing. If parsing failed for an unknown name,

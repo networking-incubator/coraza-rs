@@ -19,8 +19,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Audit logging, as Go Coraza does it: what a transaction's entry holds ([`AuditLog`],
-//! built by [`crate::transaction::Transaction::audit_log`]), how it is written out
-//! ([`AuditLogFormat`]) and where to ([`AuditLogType`]).
+//! built by [`crate::transaction::Transaction::audit_log`]), and how it is written out
+//! ([`AuditLogFormat`]) for the embedder's callback or a registered custom writer.
 
 use std::{
     collections::BTreeMap,
@@ -79,8 +79,8 @@ pub trait AuditLogFormatter: Send + Sync {
 
     /// MIME type associated with the serialized entry.
     ///
-    /// This must remain stable for the formatter's lifetime: built-in sinks capture it
-    /// at activation and pair it with later bytes. Varying it violates the contract.
+    /// This must remain stable for the formatter's lifetime: the audit logger captures
+    /// it at activation and pairs it with later bytes. Varying it violates the contract.
     fn mime(&self) -> &'static str;
 }
 

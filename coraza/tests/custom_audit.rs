@@ -393,6 +393,25 @@ mod tests {
     }
 
     #[test]
+    fn a_later_builtin_type_clears_an_earlier_custom_selection() {
+        let entries = CapturedEntries::default();
+        let mut parser = Parser::new();
+        parser.register_audit_log_writer("capture", capture_factory(Arc::clone(&entries)));
+        parser
+            .from_string("SecAuditEngine On\nSecAuditLogType CAPTURE\nSecAuditLogType Serial\nSecAuditLog target")
+            .unwrap();
+
+        // The later `Serial` restored the built-in type, so the target is refused
+        // instead of reaching the earlier custom selection.
+        let error = parser.compile().unwrap_err().to_string();
+        assert!(
+            error.contains("no built-in audit writers"),
+            "the builtin selection was not restored: {error}"
+        );
+        assert!(entries.lock().unwrap().is_empty());
+    }
+
+    #[test]
     fn audit_directive_resolution_is_not_rewritten_by_later_registration() {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("builtin.log");

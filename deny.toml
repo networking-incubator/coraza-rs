@@ -9,9 +9,6 @@ allow = [
   "BSD-2-Clause",
   "BSD-3-Clause",
   "BSL-1.0",
-  "CC0-1.0",
-  "CDLA-Permissive-2.0",
-  "ISC",
   "MIT",
   # `borrow-or-share`, reached through `jsonschema`'s dependency tree, is
   # MIT-0. Only `cargo deny --all-features check` encounters it; the

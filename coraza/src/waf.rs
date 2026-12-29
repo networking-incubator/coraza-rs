@@ -481,6 +481,68 @@ mod tests {
     }
 
     #[test]
+    fn activation_opens_the_custom_writer_once() {
+        use std::sync::{
+            Barrier,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let sink = dir.path().join("once.log");
+        let opens = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&opens);
+        let waf = Arc::new(waf_with_writer_factory(
+            &sink.display().to_string(),
+            Arc::new(move |config: &WafConfig| {
+                counted.fetch_add(1, Ordering::Relaxed);
+                let file = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&config.audit_log)?;
+                let writer: Box<dyn AuditLogWriter> = Box::new(FileSink(std::sync::Mutex::new(file)));
+                Ok(writer)
+            }),
+        ));
+
+        // Explicit activation is idempotent: the second call opens nothing.
+        waf.activate().unwrap();
+        waf.activate().unwrap();
+
+        // Concurrent explicit activation also opens exactly one writer.
+        let barrier = Arc::new(Barrier::new(8));
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let waf = Arc::clone(&waf);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    waf.activate()
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap().unwrap();
+        }
+        assert_eq!(
+            opens.load(Ordering::Relaxed),
+            1,
+            "activation opened the writer more than once"
+        );
+    }
+
+    #[test]
+    fn a_custom_type_without_a_registered_writer_is_refused() {
+        // A host can set the hidden field directly, with no parser registry behind it.
+        let error = Waf::new(WafConfig {
+            audit_log_custom_type: Some("missing".to_owned()),
+            ..WafConfig::default()
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("invalid audit log type: missing"), "{error}");
+    }
+
+    #[test]
     fn pooled_transaction_reuse_clears_request_state() {
         let mut parser = Parser::new();
         parser

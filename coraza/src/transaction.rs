@@ -7301,9 +7301,9 @@ payload\r\n\
     }
 
     /// A Waf whose custom audit writer opens but fails every write with `StorageFull`,
-    /// as a full disk does.
-    fn waf_with_failing_write_sink() -> Waf {
-        struct FullSink;
+    /// as a full disk does, plus the count of writes the sink received.
+    fn waf_with_failing_write_sink() -> (Waf, Arc<AtomicUsize>) {
+        struct FullSink(Arc<AtomicUsize>);
 
         impl crate::audit_log::AuditLogWriter for FullSink {
             fn write(
@@ -7312,6 +7312,7 @@ payload\r\n\
                 _formatted: &[u8],
                 _mime: &'static str,
             ) -> std::io::Result<()> {
+                self.0.fetch_add(1, Ordering::Relaxed);
                 Err(std::io::Error::new(
                     std::io::ErrorKind::StorageFull,
                     "custom sink write failed",
@@ -7319,22 +7320,24 @@ payload\r\n\
             }
         }
 
+        let writes = Arc::new(AtomicUsize::new(0));
+        let sink_writes = Arc::clone(&writes);
         let mut parser = crate::seclang::Parser::new();
         parser.config_mut().audit_engine = AuditEngineStatus::On;
         parser.register_audit_log_writer(
             "full",
-            Arc::new(|_config: &WafConfig| {
-                let writer: Box<dyn crate::audit_log::AuditLogWriter> = Box::new(FullSink);
+            Arc::new(move |_config: &WafConfig| {
+                let writer: Box<dyn crate::audit_log::AuditLogWriter> = Box::new(FullSink(Arc::clone(&sink_writes)));
                 Ok(writer)
             }),
         );
         parser.from_string("SecAuditLogType full\nSecAuditLog sink").unwrap();
-        parser.into_waf().unwrap()
+        (parser.into_waf().unwrap(), writes)
     }
 
     #[test]
     fn finish_reports_a_failed_audit_write_and_does_not_retry_it() {
-        let waf = waf_with_failing_write_sink();
+        let (waf, writes) = waf_with_failing_write_sink();
         let mut tx = waf.new_transaction_with_id("finish-at-most-once");
 
         let first = tx.finish().unwrap_err();
@@ -7348,6 +7351,11 @@ payload\r\n\
             second.kind(),
             std::io::ErrorKind::StorageFull,
             "the stored write failure must stay observable: {second}"
+        );
+        assert_eq!(
+            writes.load(Ordering::Relaxed),
+            1,
+            "the failed audit write was attempted again"
         );
     }
 
@@ -7961,7 +7969,7 @@ payload\r\n\
 
     #[test]
     fn finish_reports_a_stored_audit_failure_before_the_finalization_failure() {
-        let waf = waf_with_failing_write_sink();
+        let (waf, _writes) = waf_with_failing_write_sink();
         let mut tx = waf.new_transaction_with_id("finish-audit-and-close");
         let dir = tempfile::tempdir().unwrap();
         tx.uploaded_paths.push(dir.path().join("missing"));
