@@ -277,9 +277,13 @@ SecDataDir /tmp/
 
 # -- File uploads handling configuration -------------------------------------
 
-# Uploaded files are stored in the process' temporary directory and removed
-# when the transaction ends. SecUploadDir and SecUploadKeepFiles do not
-# exist in this engine: a policy cannot confine or check an upload directory.
+# With the default configuration, a native build stores uploaded files in
+# the process' temporary directory and removes them when the transaction
+# ends, and a WASI build with an empty WafConfig.upload_dir stores no files
+# and flags every file part as a strict error; an embedder can set
+# WafConfig.upload_dir to use another directory.
+# SecUploadDir and SecUploadKeepFiles do not exist in this engine: a policy
+# cannot confine or check an upload directory.
 
 # Uploaded files are by default created with permissions that do not allow
 # any other user to access them. This may need to be relaxed to

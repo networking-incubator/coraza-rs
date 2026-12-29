@@ -277,11 +277,14 @@ Parsing and compiling a policy does not activate its audit resources:
 `Parser::compile` validates the configuration and returns a `Waf` without
 creating or connecting audit files or sockets, so a candidate policy can be
 discarded safely. `SecUploadDir` and `SecUploadKeepFiles` do not exist in this
-engine: a policy cannot confine or check an upload directory, so uploads are
-written to the process' temporary directory at request time. The built-in
-multipart processor makes a write failure there a strict error that the
-recommended configuration blocks; a custom body processor sets the body error,
-which rule 200002 blocks on requests.
+engine: a policy cannot confine or check an upload directory. With the default
+`WafConfig`, a native build writes uploads to the process' temporary directory
+at request time; a WASI build with an empty `upload_dir` stores no files and
+flags every file part as a strict error, and an embedder can set
+`WafConfig::upload_dir` to use another directory. The built-in multipart
+processor makes a write failure there a strict error that the recommended
+configuration blocks; a custom body processor sets the body error, which rule
+200002 blocks on requests.
 `Waf::activate` opens the writer explicitly, retries a failed activation
 immediately, and is idempotent. The first `Transaction::finish` that writes an
 entry also activates it. A failed activation is memoised: `finish` reports it,

@@ -236,11 +236,14 @@ struct ParserState {
 /// first and installs them with [`with_rule_data`](Parser::with_rule_data), so
 /// an `Include` or file-based operator fails with `NotFound` until it does.
 /// `SecUploadDir` and `SecUploadKeepFiles` are not directives of this engine:
-/// a policy cannot confine or check an upload directory. Uploads are written
-/// to the process' temporary directory at request time; the built-in
-/// multipart processor turns a write failure there into a multipart strict
-/// error, which the recommended configuration blocks, while a custom body
-/// processor sets the body error, which rule 200002 blocks on requests.
+/// a policy cannot confine or check an upload directory. With the default
+/// [`WafConfig`](crate::config::WafConfig), a native build writes uploads to
+/// the process' temporary directory at request time; a WASI build with an
+/// empty `upload_dir` stores no files and flags every file part as a strict
+/// error, and an embedder can set `upload_dir` to use another directory. The
+/// built-in multipart processor turns a write failure there into a multipart
+/// strict error, which the recommended configuration blocks, while a custom
+/// body processor sets the body error, which rule 200002 blocks on requests.
 ///
 /// # Example
 ///
@@ -2607,7 +2610,8 @@ UnknownDirective
     #[test]
     fn upload_directory_directives_do_not_exist() {
         // A policy cannot confine or check an upload directory, so the directives
-        // are unknown and uploads go to the process' temporary directory.
+        // are unknown; the default native configuration stores uploads in the
+        // process' temporary directory and WASI stores none.
         for directive in ["SecUploadDir /var/uploads", "SecUploadKeepFiles On"] {
             let mut parser = Parser::new();
             let error = parser.from_string(directive).unwrap_err();

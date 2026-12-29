@@ -926,8 +926,10 @@ The code is `joined.rs` and `mod.rs` in `coraza/src/body_processors/xml/`.
 
 Go Coraza has `SecUploadDir` and `SecUploadKeepFiles`; this engine has neither, so a
 policy naming either fails to load. A policy cannot confine or check an upload
-directory: uploads are written to the process' temporary directory and removed when
-the transaction ends. An embedder can keep them only by setting both
+directory: with the default `WafConfig`, a native build writes uploads to the
+process' temporary directory and removes them when the transaction ends, while a
+WASI build with an empty `upload_dir` stores no files and flags every file part as
+a strict error. An embedder can keep the files only by setting both
 `WafConfig::upload_keep_files` and `WafConfig::upload_dir` together, as validation
 refuses retention without a directory; an embedder that needs another directory sets
 `WafConfig::upload_dir` itself.
@@ -942,7 +944,8 @@ not select the multipart processor for `multipart/mixed` either; this engine doe
 - Rule 200003 does not log `MULTIPART_FILE_LIMIT_EXCEEDED`, which this engine never sets.
   Past `SecUploadFileLimit` it sets `MULTIPART_STRICT_ERROR`, so the rule denies as in Go.
 - The upload-handling block: `SecUploadDir` and `SecUploadKeepFiles` do not exist here,
-  and the comments say uploads go to the process' temporary directory instead.
+  and the comments describe the native temporary-directory default and the WASI
+  no-storage default instead.
 - Comments: a limit of 0 there allows no file, where Go has no limit; an XML body
   over `SecArgumentsLimit` and a multipart body of more than 1000 parts, whatever the
   limits, set `REQBODY_ERROR`, where Go sets it for every body over `SecArgumentsLimit`
