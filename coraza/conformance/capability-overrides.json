@@ -833,7 +833,7 @@
         "go_reference": null,
         "fixtures": [],
         "differences": [
-          "Only Serial parses, and it writes nowhere: without SecAuditLog, entries are discarded as in Go Coraza, and audit output reaches embedder code only (the on_audit_log callback or a registered custom writer). Concurrent, HTTPS and Syslog are invalid values, and SecAuditLogDirMode, SecAuditLogFileMode and SecAuditLogStorageDir do not exist."
+          "Only serial and the name of a registered custom writer parse; serial selects no writer, so without SecAuditLog entries are discarded as in Go Coraza, and audit output reaches embedder code only (the on_audit_log callback or a registered custom writer). Concurrent, HTTPS and Syslog are invalid values, and SecAuditLogDirMode, SecAuditLogFileMode and SecAuditLogStorageDir do not exist."
         ]
       },
       "SecCollectionTimeout": {

@@ -1597,9 +1597,10 @@ fn directive_sec_audit_engine(options: &mut DirectiveOptions<'_>) -> Result<(), 
     Ok(())
 }
 
-/// `SecAuditLog path`
+/// `SecAuditLog` target
 ///
-/// Sets the path to the audit log file.
+/// Sets the audit log target. This build has no built-in writers; a registered
+/// custom `SecAuditLogType` writer decides what the target means.
 fn directive_sec_audit_log(options: &mut DirectiveOptions<'_>) -> Result<(), String> {
     options.waf_config.audit_log.clone_from(&options.opts);
     Ok(())

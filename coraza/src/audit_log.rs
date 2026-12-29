@@ -19,8 +19,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Audit logging, as Go Coraza does it: what a transaction's entry holds ([`AuditLog`],
-//! built by [`crate::transaction::Transaction::audit_log`]), and how it is written out
-//! ([`AuditLogFormat`]) for the embedder's callback or a registered custom writer.
+//! built by [`crate::transaction::Transaction::audit_log`]), which reaches the embedder
+//! directly through [`crate::seclang::Parser::on_audit_log`], and how a registered custom
+//! writer receives it serialized ([`AuditLogFormat`]).
 
 use std::{
     collections::BTreeMap,
@@ -1935,8 +1936,8 @@ impl SelectedFormatter {
     }
 }
 
-/// Writes audit log entries in `SecAuditLogFormat` where `SecAuditLogType` says, and
-/// knows which transactions `SecAuditEngine RelevantOnly` keeps.
+/// Serializes audit log entries in `SecAuditLogFormat` for the registered custom
+/// writer, and knows which transactions `SecAuditEngine RelevantOnly` keeps.
 #[derive(Debug)]
 pub(crate) struct AuditLogger {
     /// Format used for each audit entry.

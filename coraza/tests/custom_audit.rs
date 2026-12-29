@@ -324,6 +324,65 @@ mod tests {
     }
 
     #[test]
+    fn builtin_formatters_declare_their_mime_to_a_custom_writer() {
+        for (format_name, expected) in [
+            ("Native", "application/x-coraza-auditlog-native"),
+            ("JSON", "application/json; charset=utf-8"),
+            ("JsonLegacy", "application/json; charset=utf-8"),
+            ("OCSF", "application/json"),
+        ] {
+            let entries = CapturedEntries::default();
+            let mut parser = Parser::new();
+            parser.register_audit_log_writer("capture", capture_factory(Arc::clone(&entries)));
+            parser
+                .from_string(&format!(
+                    "SecAuditEngine On\nSecAuditLogType CAPTURE\nSecAuditLogFormat {format_name}\nSecAuditLog target\n\
+                     SecRule ARGS:q \"@streq attack\" \"id:1,phase:1,pass,log,auditlog\""
+                ))
+                .unwrap();
+            let waf = parser.compile().unwrap();
+            let mut tx = waf.new_transaction_with_id("mime");
+            tx.add_get_argument("q", "attack");
+            tx.process_request_headers();
+            tx.finish().unwrap();
+
+            let captured = entries.lock().unwrap();
+            assert_eq!(captured.len(), 1, "{format_name}: nothing reached the writer");
+            assert_eq!(captured[0].2, expected, "{format_name}: the writer saw the wrong MIME");
+        }
+    }
+
+    #[test]
+    fn a_later_formatter_registration_does_not_rewrite_the_parsed_format() {
+        let entries = CapturedEntries::default();
+        let mut parser = Parser::new();
+        parser.register_audit_log_writer("capture", capture_factory(Arc::clone(&entries)));
+        parser
+            .from_string("SecAuditEngine On\nSecAuditLogType CAPTURE\nSecAuditLogFormat Native\nSecAuditLog target")
+            .unwrap();
+        // The format resolved to the built-in Native before this registration ran.
+        parser.register_audit_log_formatter("native", Arc::new(TextAuditFormatter));
+
+        let waf = parser.compile().unwrap();
+        let mut tx = waf.new_transaction_with_id("format-sticks");
+        tx.finish().unwrap();
+
+        let (len, bytes) = {
+            let captured = entries.lock().unwrap();
+            (captured.len(), captured[0].1.clone())
+        };
+        assert_eq!(len, 1);
+        assert!(
+            bytes.windows(4).any(|window| window == b"-A--"),
+            "the built-in Native format was not retained: {bytes:?}"
+        );
+        assert!(
+            !bytes.starts_with(b"audit:"),
+            "the later registration rewrote the parsed format: {bytes:?}"
+        );
+    }
+
+    #[test]
     fn custom_type_and_format_names_override_builtins() {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("must-not-be-created.log");
@@ -342,10 +401,7 @@ mod tests {
         let mut transaction = waf.new_transaction_with_id("collision");
         transaction.finish().unwrap();
 
-        assert!(
-            !target.exists(),
-            "the built-in serial writer overrode the custom writer"
-        );
+        assert!(!target.exists(), "the custom writer did not receive the entries");
         assert_eq!(entries.lock().unwrap()[0].1, b"audit:collision");
     }
 

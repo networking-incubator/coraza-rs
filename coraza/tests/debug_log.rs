@@ -359,6 +359,68 @@ fn audit_activation_failure_is_logged() {
 }
 
 #[test]
+fn audit_activation_is_logged_for_a_selected_writer_with_and_without_a_target() {
+    // The event's gate is the writer selection, so an empty SecAuditLog logs it too.
+    for directives in ["SecAuditLogType noop\nSecAuditLog sink", "SecAuditLogType noop"] {
+        let logger = Arc::new(CaptureLogger::default());
+        let mut parser = Parser::new().with_debug_logger(share_logger(&logger));
+        parser.config_mut().audit_engine = coraza::types::AuditEngineStatus::On;
+        parser.config_mut().debug_log_level = 3;
+        parser.register_audit_log_writer(
+            "noop",
+            Arc::new(|_config: &WafConfig| {
+                let writer: Box<dyn coraza::audit_log::AuditLogWriter> = Box::new(NoopSink);
+                Ok(writer)
+            }),
+        );
+        parser.from_string(directives).unwrap();
+        let waf = parser.compile().unwrap();
+
+        waf.activate().unwrap();
+        assert!(
+            logger
+                .events()
+                .iter()
+                .any(|event| { event.level == DebugLevel::Info && event.message == "Audit log activated" }),
+            "{directives:?}: the activation event is missing"
+        );
+    }
+}
+
+#[test]
+fn audit_activation_is_not_logged_without_a_custom_writer() {
+    let logger = Arc::new(CaptureLogger::default());
+    let mut parser = Parser::new().with_debug_logger(share_logger(&logger));
+    parser.config_mut().audit_engine = coraza::types::AuditEngineStatus::On;
+    parser.config_mut().debug_log_level = 3;
+    parser.from_string("SecAuditEngine On").unwrap();
+    let waf = parser.compile().unwrap();
+
+    waf.activate().unwrap();
+    assert!(
+        !logger
+            .events()
+            .iter()
+            .any(|event| event.message == "Audit log activated"),
+        "activation logged an event without a custom writer"
+    );
+}
+
+/// A custom audit writer that accepts every entry without storing it.
+struct NoopSink;
+
+impl coraza::audit_log::AuditLogWriter for NoopSink {
+    fn write(
+        &self,
+        _entry: &coraza::audit_log::AuditLog,
+        _formatted: &[u8],
+        _mime: &'static str,
+    ) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
 fn default_noop_and_waf_logger_override() {
     let waf = Waf::new(WafConfig::default()).unwrap();
     let mut transaction = waf.new_transaction_with_id("noop");

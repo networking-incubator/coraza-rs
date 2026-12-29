@@ -530,6 +530,75 @@ mod tests {
         );
     }
 
+    /// A Waf with a custom file writer that counts how many times it was opened.
+    fn counting_file_writer_waf(sink: &std::path::Path, opens: &Arc<std::sync::atomic::AtomicUsize>) -> Arc<Waf> {
+        let target = sink.display().to_string();
+        let counted = Arc::clone(opens);
+        Arc::new(waf_with_writer_factory(
+            &target,
+            Arc::new(move |config: &WafConfig| {
+                counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let file = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&config.audit_log)?;
+                let writer: Box<dyn AuditLogWriter> = Box::new(FileSink(std::sync::Mutex::new(file)));
+                Ok(writer)
+            }),
+        ))
+    }
+
+    #[test]
+    fn explicit_activation_is_idempotent_for_a_custom_writer() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let opens = Arc::new(AtomicUsize::new(0));
+        let waf = counting_file_writer_waf(&dir.path().join("once.log"), &opens);
+
+        waf.activate().unwrap();
+        waf.activate().unwrap();
+        assert_eq!(
+            opens.load(Ordering::Relaxed),
+            1,
+            "the second activation opened the writer again"
+        );
+    }
+
+    #[test]
+    fn concurrent_cold_activation_opens_one_custom_writer() {
+        use std::sync::{
+            Barrier,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let opens = Arc::new(AtomicUsize::new(0));
+        let waf = counting_file_writer_waf(&dir.path().join("cold.log"), &opens);
+
+        // No activate() before the barrier: every thread races the cold path, where
+        // the activation gate serialises them onto exactly one factory call.
+        let barrier = Arc::new(Barrier::new(8));
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let waf = Arc::clone(&waf);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    waf.activate()
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap().unwrap();
+        }
+        assert_eq!(
+            opens.load(Ordering::Relaxed),
+            1,
+            "concurrent cold activation opened the writer more than once"
+        );
+    }
+
     #[test]
     fn a_custom_type_without_a_registered_writer_is_refused() {
         // A host can set the hidden field directly, with no parser registry behind it.
