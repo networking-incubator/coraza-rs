@@ -287,3 +287,25 @@ A same-source ablation of the cache prototype measured cached 157.5 µs against 
 - `make parity-differential` passed: 869 pinned C results, 17,380 Go-oracle comparisons with zero oracle errors, and 770 generated differential cases. The one token-stream difference is diagnostic-only; 20 XSS differences are reviewed. The default-plus-strict SQLi union regression test passed.
 - Focused fuzz: `seclang_rule_compilation` completed 441,807 runs and `seclang_operator` 173,300 runs (60 seconds each; seed `20261007`, max length 4,096, timeout 5 seconds); no crashes were found.
 - `make build-envoy-wasm` passed using the candidate worktree's target directory.
+
+## Memory-only rule loading (2026-12-29)
+
+Before/after gate for removing the `FileSystem` rule-data source, so `Include` and the file-based operators read only from the connector-supplied `Memory` ([#342](https://github.com/networking-incubator/coraza-rs/pull/342); waf-planning#87). The `libperfusion` benches do not exercise rule loading, so the applicable gate is the `micro` bench's one-shot CRS load rows (`crs/load_compile_memory`, `crs/load_read_files`) beside the request rows.
+
+### Identity and method
+
+- Base: the branch state that still reads rules from the process filesystem; candidate: the same branch with `FileSystem` removed. Measured on the pre-rebase revisions of #342, then re-confirmed on the tree rebased onto `main`.
+- Same tools (`rustc 1.99.1`), host (AMD Ryzen 7 PRO 7840HS), pinned CPU 3 and CRS checkout (4.31.0, `70e8c32e`) for every run. Command per tree: `cargo bench -p coraza --bench micro -- --repetitions 7`, three paired rounds alternating which tree ran first; each row is the median of 7 timed one-shot loads.
+
+### Timing
+
+| row | from disk | from memory |
+|---|---|---|
+| Compile CRS 4.31 | 192.0 ms [177.8 · 202.9 · 192.0] | 189.8 ms [189.8 · 170.2 · 202.4] |
+| Read the checkout into `Memory` | — | 0.49 ms [0.49 · 0.44 · 0.64] |
+
+Memory plus the read is not slower than the disk compile, and both sit inside this host's ±12% round-to-round spread on the load rows themselves. No request-path row moved beyond that spread in either direction. On the rebased tree the memory compile measured 165.1 ms and every `crs/phase12_*` row stayed within −7.1% to +2.0% of the pre-rebase run.
+
+### Verdict
+
+Accepted. The removal costs no load time; the difference between the sources is smaller than the host's run-to-run spread. `make lint`, `make test` (62 suites), `make build-envoy-wasm` and `examples/envoy-coraza/test-envoy.sh` passed on the candidate tree. No detector or parser input path changed, so `make parity-differential` and the fuzz campaign do not apply.
