@@ -16,16 +16,16 @@
 //!
 //! Compiling `SecLang` can read files: `Include` follows a configuration file,
 //! `@pmFromFile`/`@pmf` and `@ipMatchFromFile`/`@ipMatchF` load data lists, and
-//! `@validateSchema` loads a JSON Schema. [`FileSystem`] reads those files from
-//! the process filesystem and is the default for a parser built with
-//! [`Parser::new`](crate::seclang::Parser::new).
+//! `@validateSchema` loads a JSON Schema. [`Memory`] reads those files from a
+//! map the embedder supplies, so includes and file-based operators compile
+//! without any filesystem access.
 //!
-//! An embedder without a usable filesystem, such as an Envoy Proxy-Wasm filter
-//! on WASI where `path_open` and `fd_read` return `ENOTSUP`, can implement
-//! [`RuleData`] over its own storage instead and install it with
-//! [`Parser::with_rule_data`](crate::seclang::Parser::with_rule_data). [`Memory`]
-//! is such a source: it serves a map supplied by the embedder, so includes and
-//! file-based operators compile without any filesystem access.
+//! Rule loading reads no files itself. A native connector reads its rule files
+//! before it creates the parser and installs them with
+//! [`Parser::with_rule_data`](crate::seclang::Parser::with_rule_data); a
+//! parser built with [`Parser::new`](crate::seclang::Parser::new) starts with
+//! an empty [`Memory`], so an `Include` or a file-based operator fails with
+//! [`io::ErrorKind::NotFound`] until data is supplied.
 
 use std::{
     collections::BTreeMap,
@@ -50,16 +50,18 @@ const MATCH_OPTIONS: glob::MatchOptions = glob::MatchOptions {
 /// Read-only access to the files a rule compilation needs.
 ///
 /// Paths passed to [`read`](RuleData::read) and
-/// [`glob`](RuleData::glob) are already resolved against the configuration
-/// directory, exactly as the filesystem source would open them. Callers do not
-/// otherwise confine them: a file-operator argument is joined onto the base
-/// directory with any `..` or absolute component intact, so an implementation
-/// that serves storage other than the process filesystem MUST reject `..`
-/// components and absolute paths itself. [`FileSystem`] performs no confinement
-/// of its own and leaves it to callers that need it; [`Memory`] reports such a
-/// name as [`io::ErrorKind::PermissionDenied`].
+/// [`glob`](RuleData::glob) are resolved against the configuration
+/// directory, with any `..` or absolute component intact: a file-operator
+/// argument is joined onto the base directory. The engine confines nothing
+/// itself, so EVERY implementation MUST reject `..` components and absolute
+/// paths itself, whatever storage it serves; [`Memory`] reports such a name
+/// as [`io::ErrorKind::PermissionDenied`].
 pub trait RuleData: Send + Sync {
     /// Read the file at `path`.
+    ///
+    /// Implementations that serve storage of their own MUST bound what one read
+    /// returns: a caller applies its own size cap only after `read` returns, so
+    /// an unbounded read puts the whole file in memory first.
     ///
     /// # Errors
     ///
@@ -79,47 +81,9 @@ pub trait RuleData: Send + Sync {
     /// Returns [`io::ErrorKind::InvalidInput`] when the pattern is malformed,
     /// and another error when it cannot be expanded.
     fn glob(&self, pattern: &str) -> io::Result<Vec<PathBuf>>;
-
-    /// The underlying [`FileSystem`], when this source is exactly it.
-    ///
-    /// A caller that needs the process filesystem's own confinement uses this
-    /// to select its filesystem path. `@validateSchema` branches on `Some` to
-    /// keep its descriptor-based, canonical-path-confined read, which never
-    /// calls [`read`](RuleData::read); every other source is read through
-    /// [`read`](RuleData::read), and a source that performs real filesystem
-    /// access must apply its own containment. It returns the source itself
-    /// rather than a boolean so that only the real [`FileSystem`] can be
-    /// returned: a wrapper cannot claim the disk confinement it does not
-    /// implement.
-    fn as_file_system(&self) -> Option<&FileSystem> {
-        None
-    }
 }
 
-/// The process filesystem, the default [`RuleData`] source.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct FileSystem;
-
-impl RuleData for FileSystem {
-    fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
-        std::fs::read(path)
-    }
-
-    fn glob(&self, pattern: &str) -> io::Result<Vec<PathBuf>> {
-        let paths =
-            glob::glob(pattern).map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
-        // Keep the glob error's own text, which names the directory it failed on.
-        paths
-            .map(|entry| entry.map_err(|error| io::Error::other(error.to_string())))
-            .collect()
-    }
-
-    fn as_file_system(&self) -> Option<&FileSystem> {
-        Some(self)
-    }
-}
-
-/// Rule data held in memory, for embedders without a filesystem.
+/// Rule data held in memory, the engine's only built-in source.
 ///
 /// Names are normalized relative paths, separated by `/` and without a leading
 /// `./` or a repeated separator. [`Memory::new`] normalizes each supplied name,
@@ -148,6 +112,11 @@ pub struct Memory {
 }
 
 impl Memory {
+    /// An empty source, with no files: what a fresh
+    /// [`Parser`](crate::seclang::Parser) reads until the embedder installs
+    /// data.
+    pub const EMPTY: Self = Self { files: BTreeMap::new() };
+
     /// Build a source from `name`/`contents` pairs.
     pub fn new(files: impl IntoIterator<Item = (String, Vec<u8>)>) -> Self {
         Self {
@@ -195,13 +164,13 @@ impl RuleData for Memory {
     ///
     /// A directory that matches is returned like any other entry, as the
     /// filesystem glob does; a later [`read`](RuleData::read) of it then fails,
-    /// so an `Include` of a directory is an error for both sources. A pattern
-    /// with a trailing separator, such as `rules/*/`, matches directories only
-    /// on both sources. An empty directory cannot be stored, so it is the one
-    /// directory the memory result omits. Unlike the disk source, `.` and `..`
-    /// entries are never returned: a pattern like `rules/.*` matches a stored
-    /// `rules/.hidden` but not the special directory entries `glob` emits,
-    /// because `Memory` never exposes traversable special entries.
+    /// so an `Include` of a directory is an error. A pattern with a trailing
+    /// separator, such as `rules/*/`, matches directories only. An empty
+    /// directory cannot be stored, so it is the one directory the result omits.
+    /// `.` and `..` entries are never returned: a pattern like `rules/.*`
+    /// matches a stored `rules/.hidden` but not the special directory entries
+    /// `glob` emits, because [`Memory`] never exposes traversable special
+    /// entries.
     fn glob(&self, pattern: &str) -> io::Result<Vec<PathBuf>> {
         if pattern.len() > MAX_PATH_BYTES {
             return Err(io::Error::new(
@@ -401,7 +370,7 @@ mod tests {
         path::{Path, PathBuf},
     };
 
-    use super::{FileSystem, MAX_PATH_BYTES, MAX_PATH_COMPONENTS, Memory, RuleData as _};
+    use super::{MAX_PATH_BYTES, MAX_PATH_COMPONENTS, Memory, RuleData as _};
 
     /// Names from a glob result, for readable assertions.
     fn names(paths: Vec<PathBuf>) -> Vec<String> {
@@ -547,14 +516,13 @@ mod tests {
         dir
     }
 
-    /// The disk source's sequence for `pattern`, relative to `dir`.
-    fn disk_glob(dir: &Path, pattern: &str) -> Vec<String> {
+    /// The [`glob::glob`] walk's sequence for `pattern`, relative to `dir`: the order
+    /// [`Memory::glob`] documents that it reproduces.
+    fn glob_walk(dir: &Path, pattern: &str) -> Vec<String> {
         let pattern = dir.join(pattern).to_string_lossy().into_owned();
-        FileSystem
-            .glob(&pattern)
+        glob::glob(&pattern)
             .unwrap()
-            .iter()
-            .map(|path| path.strip_prefix(dir).unwrap().to_string_lossy().into_owned())
+            .map(|entry| entry.unwrap().strip_prefix(dir).unwrap().to_string_lossy().into_owned())
             .collect()
     }
 
@@ -563,14 +531,14 @@ mod tests {
     }
 
     #[test]
-    fn glob_walk_order_matches_the_filesystem() {
+    fn glob_walk_order_matches_glob() {
         let dir = disk_tree();
         let data = memory_tree();
 
         for pattern in ["rules/**/*.conf", "rules/*.conf", "rules/*", "rules/**"] {
             assert_eq!(
                 names(data.glob(pattern).unwrap()),
-                disk_glob(dir.path(), pattern),
+                glob_walk(dir.path(), pattern),
                 "{pattern}"
             );
         }
@@ -592,16 +560,12 @@ mod tests {
             ("rules/**", &["rules/Z", "rules/a"]),
             ("rules/*/", &["rules/Z", "rules/a"]),
         ] {
-            let disk = disk_glob(dir.path(), pattern);
-            assert_eq!(disk, expected, "disk {pattern}");
-            assert_eq!(names(data.glob(pattern).unwrap()), disk, "memory {pattern}");
+            let walk = glob_walk(dir.path(), pattern);
+            assert_eq!(walk, expected, "glob {pattern}");
+            assert_eq!(names(data.glob(pattern).unwrap()), walk, "memory {pattern}");
         }
 
         for name in ["rules/Z", "rules/a"] {
-            assert!(
-                FileSystem.read(&dir.path().join(name)).is_err(),
-                "a directory must not read as a file on disk: {name}"
-            );
             assert!(
                 data.read(Path::new(name)).is_err(),
                 "a directory must not read as a file in memory: {name}"
@@ -673,26 +637,5 @@ mod tests {
                 "the error must name the budget: {error}"
             );
         }
-    }
-
-    #[test]
-    fn filesystem_reads_and_globs_the_disk() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("b.conf"), b"b").unwrap();
-        std::fs::write(dir.path().join("a.conf"), b"a").unwrap();
-        let pattern = dir.path().join("*.conf").to_string_lossy().into_owned();
-
-        let files = FileSystem.glob(&pattern).unwrap();
-        assert_eq!(files.len(), 2);
-        assert!(
-            files.first().unwrap().ends_with("a.conf"),
-            "glob must be sorted: {files:?}"
-        );
-        assert_eq!(FileSystem.read(&dir.path().join("a.conf")).unwrap(), b"a");
-        assert_eq!(
-            FileSystem.read(&dir.path().join("missing.conf")).unwrap_err().kind(),
-            io::ErrorKind::NotFound
-        );
-        assert!(FileSystem.as_file_system().is_some());
     }
 }

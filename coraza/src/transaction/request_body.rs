@@ -391,6 +391,8 @@ impl Transaction {
         let mut release_previous = 0_usize;
         // The bytes a temporary upload's path takes, worked out once and only when a file needs one.
         let mut upload_path_bytes = None;
+        // The first failure to store an upload, returned after the loop so parsing keeps going.
+        let mut save_error: Option<String> = None;
         while let Some(part) = parts.pop_front() {
             memory.refund(release_previous);
             // Past the limit, as when rejected, an upload is still recorded (as Go does) but not written.
@@ -468,23 +470,18 @@ impl Transaction {
                     self.multipart_strict_error.set("1");
                     continue;
                 };
-                for content in std::iter::once(first).chain(second) {
-                    let path = save_to_temp(&upload_dir, content).inspect_err(|_| {
-                        self.multipart_strict_error.set("1");
-                        self.files_combined_size.set(total_size.to_string());
-                    })?;
-                    self.files_tmp_names
-                        .add_named(&part.name, php_name, path.to_string_lossy().as_bytes());
-                    self.uploaded_paths.push(path);
-                }
+                self.store_upload(&part, php_name, &upload_dir, &mut save_error);
             }
         }
 
         self.files_combined_size.set(total_size.to_string());
-        match failure {
-            Some(failure) => Err(failure.message),
-            None if self.request_body_stopped_by_memory_budget() => Err(MULTIPART_MEMORY_BUDGET_ERROR.to_owned()),
-            None => Ok(()),
+        match (failure, save_error) {
+            (Some(failure), _) => Err(failure.message),
+            (None, Some(error)) => Err(error),
+            (None, None) if self.request_body_stopped_by_memory_budget() => {
+                Err(MULTIPART_MEMORY_BUDGET_ERROR.to_owned())
+            },
+            (None, None) => Ok(()),
         }
     }
 
@@ -533,6 +530,34 @@ impl Transaction {
             self.audit_file_sizes.push((position, size));
         }
         add(&mut self.files_names, field);
+    }
+
+    /// Saves one file part's contents as temporary uploads under `upload_dir`.
+    ///
+    /// A write failure is recorded in `save_error` instead of stopping the parse: the parts
+    /// after this one must still reach the rule variables. The strict error flag is set, and
+    /// the caller returns the recorded failure after the loop so the body error is reported.
+    fn store_upload(
+        &mut self,
+        part: &multipart::Part<'_>,
+        php_name: Option<&[u8]>,
+        upload_dir: &Path,
+        save_error: &mut Option<String>,
+    ) {
+        let (first, second) = published_values(part);
+        for content in std::iter::once(first).chain(second) {
+            let path = match save_to_temp(upload_dir, content) {
+                Ok(path) => path,
+                Err(error) => {
+                    save_error.get_or_insert(error);
+                    self.multipart_strict_error.set("1");
+                    break;
+                },
+            };
+            self.files_tmp_names
+                .add_named(&part.name, php_name, path.to_string_lossy().as_bytes());
+            self.uploaded_paths.push(path);
+        }
     }
 
     /// Sets the duplicate-header, quoting and strict errors that `part` carries.
@@ -2379,6 +2404,16 @@ mod multipart_tests {
         tx
     }
 
+    /// [`process_with_rules`](Self::process_with_rules) with the upload directory set
+    /// programmatically, as `SecUploadDir` is refused.
+    fn process_with_upload_dir(body: &[u8], upload_dir: &std::path::Path) -> Transaction {
+        let mut tx = multipart_tx("SecRequestBodyAccess On", "b", |config| {
+            config.upload_dir = upload_dir.display().to_string();
+        });
+        tx.process_request_body(body);
+        tx
+    }
+
     /// Process `body` under the profile's `ProcessPartial` limit and return the transaction.
     fn process_partial(body: &[u8]) -> Transaction {
         let mut tx = multipart_tx(
@@ -2573,10 +2608,9 @@ mod multipart_tests {
     #[test]
     fn a_quoted_printable_file_is_uploaded_decoded_and_as_sent() {
         let upload_dir = tempfile::tempdir().unwrap();
-        let rules = format!("SecRequestBodyAccess On\nSecUploadDir {}", upload_dir.path().display());
-        let tx = process_with_rules(
+        let tx = process_with_upload_dir(
             &part_body(r#"name="u"; filename="a.txt""#, &[QP], b"<?php =65cho 1; ?>=0D=0Aline2"),
-            &rules,
+            upload_dir.path(),
         );
 
         // The decoded upload is first, as in Go, and the file as sent is a second upload with its own path and size.
@@ -2605,17 +2639,16 @@ mod multipart_tests {
     #[test]
     fn a_quoted_printable_part_that_decoding_does_not_change_is_published_once() {
         let upload_dir = tempfile::tempdir().unwrap();
-        let rules = format!("SecRequestBodyAccess On\nSecUploadDir {}", upload_dir.path().display());
-        let tx = process_with_rules(
+        let tx = process_with_upload_dir(
             &part_body(r#"name="f""#, &[QP], b"plain text, nothing to decode"),
-            &rules,
+            upload_dir.path(),
         );
         assert_eq!(values(&tx.args_post, "f"), [b"plain text, nothing to decode".to_vec()]);
         assert_eq!(tx.args_combined_size, 30);
 
-        let tx = process_with_rules(
+        let tx = process_with_upload_dir(
             &part_body(r#"name="u"; filename="a.txt""#, &[QP], b"plain text, nothing to decode"),
-            &rules,
+            upload_dir.path(),
         );
         assert_eq!(tx.files_tmp_names.value_count(), 1);
         assert_eq!(values(&tx.files_sizes, "u"), [b"29".to_vec()]);
@@ -2812,6 +2845,34 @@ mod multipart_tests {
     }
 
     #[test]
+    fn a_field_after_an_unstorable_upload_is_still_inspected() {
+        // The save fails only at request time now that loading probes nothing,
+        // and the failure must not cost the fields after the file their
+        // inspection: without them a rule on ARGS_POST would see nothing.
+        let mut tx = multipart_tx(
+            "SecRequestBodyAccess On\n\
+             SecRule ARGS_POST \"@contains attack\" \"id:1,phase:2,deny\"",
+            "b",
+            |config| {
+                config.upload_dir = "/coraza-upload-dir-does-not-exist".to_owned();
+            },
+        );
+        let mut body = part_body("name=f; filename=report.txt", &[], b"data");
+        body.truncate(body.len() - CLOSE.len());
+        body.extend_from_slice(&part_body("name=q", &[], b"attack"));
+        tx.process_request_body(&body);
+
+        assert!(
+            tx.interruption().is_some(),
+            "the field after the file must be inspected: {:?}",
+            tx.interruption()
+        );
+        assert_eq!(tx.multipart_strict_error.get(), "1");
+        assert_eq!(tx.reqbody_error.get(), "1");
+        assert!(tx.uploaded_paths.is_empty());
+    }
+
+    #[test]
     fn every_upload_is_filed_under_its_field_with_sizes_of_its_own() {
         // The fields interleave, one of them in two cases, and every plain filename is the same.
         let upload = |params: &str, headers: &[&str], data: &str| {
@@ -2926,14 +2987,13 @@ mod multipart_tests {
     #[test]
     fn a_quoted_printable_part_with_an_extended_filename_is_decoded() {
         let upload_dir = tempfile::tempdir().unwrap();
-        let rules = format!("SecRequestBodyAccess On\nSecUploadDir {}", upload_dir.path().display());
-        let tx = process_with_rules(
+        let tx = process_with_upload_dir(
             &part_body(
                 r#"name="u"; filename="d.txt"; filename*=UTF-8''r%2Ephp"#,
                 &[QP],
                 b"x=3Dy",
             ),
-            &rules,
+            upload_dir.path(),
         );
 
         assert_eq!(

@@ -424,8 +424,8 @@
         "fixtures": [],
         "differences": [
           "Registered only with the validate-schema crate feature; the default build rejects the name.",
-          "The schema path must be relative, contain no .. component, name a .json file, and canonicalise under the configured base directory. Type and size are read from the opened descriptor, and on Linux the descriptor's own path is confined again, which catches a symlink swapped in before the open; a descriptor path that cannot be canonicalised, such as when /proc is unavailable, is refused. On other platforms the check and the open are two steps, so the schema directory must be writable only by the process' own configuration source. Go reads the path through whatever root filesystem the embedder passed.",
-          "A schema file larger than 1 MiB is rejected before it is read, and a non-regular file is rejected.",
+          "The schema path must be relative, contain no .. component and name a .json file, and the schema is read through the rule-data source, which rejects a name that leaves its root. Go reads the path through whatever root filesystem the embedder passed.",
+          "A schema larger than 1 MiB is rejected once read; the source's own read is not bounded, so an implementation over unbounded storage must bound what one read returns.",
           "A schema that fails to compile reports that step without quoting the schema, so a rejected schema cannot echo its contents into a log.",
           "Every schema is compiled as 2020-12, as Go's pinned kaptinlin/jsonschema compiler does: it parses $schema but never consults it. An unknown $schema still loads, and a draft-07-only keyword shape such as tuple items or a boolean exclusiveMinimum is a compile error. format is not asserted in either engine: Go's compiler keeps AssertFormat off (compiler.go:65) and 2020-12 makes format an annotation, so a format: email schema accepts not-an-email whatever $schema declares. This changes the pre-batch behavior for a schema that declares draft-04/6/7, whose formats this port used to assert because $schema selected the draft; the pin toward Go parity made it an annotation.",
           "The engine is this crate's jsonschema, not Go's kaptinlin/jsonschema. External $ref targets are disabled, so a reference to another document fails at compile time instead of reading an arbitrary path or URL.",
@@ -2262,19 +2262,6 @@
       },
       {
         "names": [
-          "SecUploadDir"
-        ],
-        "state": "implemented",
-        "requires_features": [],
-        "reference_revision": "d9cc9befc2721fd217ce1660a0e91aca1157221d",
-        "producer": "coraza/src/seclang/parser.rs:directive_handler",
-        "evaluator": "coraza/src/seclang/parser.rs:directive_sec_upload_dir",
-        "go_reference": null,
-        "fixtures": [],
-        "differences": []
-      },
-      {
-        "names": [
           "SecUploadFileLimit"
         ],
         "state": "implemented",
@@ -2300,19 +2287,6 @@
         "differences": [
           "Parsed and validated, but upload storage uses private generated tempfile paths and does not apply the mode."
         ]
-      },
-      {
-        "names": [
-          "SecUploadKeepFiles"
-        ],
-        "state": "implemented",
-        "requires_features": [],
-        "reference_revision": "d9cc9befc2721fd217ce1660a0e91aca1157221d",
-        "producer": "coraza/src/seclang/parser.rs:directive_handler",
-        "evaluator": "coraza/src/seclang/parser.rs:directive_sec_upload_keep_files",
-        "go_reference": "internal/seclang/directives.go; internal/corazawaf/transaction.go:1712-1732",
-        "fixtures": [],
-        "differences": []
       },
       {
         "names": [

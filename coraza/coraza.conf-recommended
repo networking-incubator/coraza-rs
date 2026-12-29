@@ -277,17 +277,13 @@ SecDataDir /tmp/
 
 # -- File uploads handling configuration -------------------------------------
 
-# The location where Coraza stores intercepted uploaded files. This
-# location must be private to Coraza. Other users on the server
-# should not be able to access the files.
-#
-#SecUploadDir /opt/coraza/var/upload/
-
-# Controls whether intercepted uploaded files will be kept after
-# transaction is processed. Possible values: On, Off, RelevantOnly.
-# RelevantOnly will keep files only when a matching rule is logged (rules with 'nolog' do not qualify).
-#
-#SecUploadKeepFiles RelevantOnly
+# With the default configuration, a native build stores uploaded files in
+# the process' temporary directory and removes them when the transaction
+# ends, and a WASI build with an empty WafConfig.upload_dir stores no files
+# and flags every file part as a strict error; an embedder can set
+# WafConfig.upload_dir to use another directory.
+# SecUploadDir and SecUploadKeepFiles do not exist in this engine: a policy
+# cannot confine or check an upload directory.
 
 # Uploaded files are by default created with permissions that do not allow
 # any other user to access them. This may need to be relaxed to

@@ -62,15 +62,17 @@ and the audit record, for a loopback `REMOTE_ADDR` and the request line `GET /`
 (905100) or, with a `User-Agent` ending in `(internal dummy connection)`,
 `GET /` or `OPTIONS *` (905110). Behind a proxy the client may choose that
 address, and no proxy sends such requests itself. An embedder that loads the
-CRS removes them after the rules:
+CRS reads its files into a `Memory` first — every file below the CRS root,
+named relative to it — installs it with `Parser::with_rule_data`, and the
+include names below resolve there:
 
 ```text
-Include /path/to/crs/crs-setup.conf
-Include /path/to/crs/rules/*.conf
+Include crs-setup.conf
+Include rules/*.conf
 SecRuleRemoveById 905100 905110
 ```
 
-The removal must come **after** `Include .../rules/*.conf`: placed before it,
+The removal must come **after** `Include rules/*.conf`: placed before it,
 for example in `crs-setup.conf`, it removes nothing, because the rules do not
 exist yet. The envoy-coraza build with the embedded CRS already replaces the
 file that holds them with a comment-only stub; a deployment that supplies the
@@ -274,9 +276,16 @@ path, for example `SecAuditLog https://collector.example/audit`.
 Parsing and compiling a policy does not activate its audit resources:
 `Parser::compile` validates the configuration and returns a `Waf` without
 creating or connecting audit files or sockets, so a candidate policy can be
-discarded safely. Parsing does still create and immediately remove one probe
-file in `SecUploadDir` to check that the directory is writable, as Go Coraza
-does. `Waf::activate` opens the writer explicitly, retries a failed activation
+discarded safely. `SecUploadDir` and `SecUploadKeepFiles` do not exist in this
+engine: a policy cannot confine or check an upload directory. With the default
+`WafConfig`, a native build writes uploads to the process' temporary directory
+at request time; a WASI build with an empty `upload_dir` stores no files and
+flags every file part as a strict error, and an embedder can set
+`WafConfig::upload_dir` to use another directory. The built-in multipart
+processor makes a write failure there a strict error that the recommended
+configuration blocks; a custom body processor sets the body error, which rule
+200002 blocks on requests.
+`Waf::activate` opens the writer explicitly, retries a failed activation
 immediately, and is idempotent. The first `Transaction::finish` that writes an
 entry also activates it. A failed activation is memoised: `finish` reports it,
 later transactions keep reporting it while the retry window is open, and the
@@ -354,9 +363,11 @@ Dropping a transaction calls `finish` and ignores its error.
 the `log` action and for engine stops (see [Engine events](#engine-events)); use
 `MatchedRule::error_log` to format the Coraza-compatible line.
 
-`finish` also removes temporary upload files unless `SecUploadKeepFiles` keeps
-them: `On` keeps all files and `RelevantOnly` keeps them only when a matched
-rule has the `log` action enabled, excluding `nolog`. A removal failure is
+`finish` also removes temporary upload files unless `WafConfig::upload_keep_files`
+keeps them: `On` keeps all files and `RelevantOnly` keeps them only when a matched
+rule has the `log` action enabled, excluding `nolog`. An embedder keeping files must
+also set `WafConfig::upload_dir`, as validation refuses retention without a
+directory. A removal failure is
 returned from `finish`, as Go Coraza's `Close` does, and cleanup is not retried
 on a later call. The default, `Off`, deletes every temporary file.
 
@@ -578,14 +589,10 @@ another operator:
   `"format": "email"` accepts `not-an-email` whatever `$schema` declares, a
   draft-04/6/7 schema included. A rule that needs `format` as a validator must
   check the value with another operator. The schema path must be relative,
-  contain no `..` component, name a `.json` file, and canonicalise under the
-  configured base directory. The type and size are read from the opened
-  descriptor, and on Linux the descriptor's own path is confined again, which
-  catches a symlink swapped in before the open. On other platforms the check and
-  the open are two steps, so a writer inside the configured root can win that
-  window: the schema directory must be writable only by the process' own
-  configuration source. Files over 1 MiB and non-regular files are rejected, a
-  compile error never quotes the schema, external `$ref` targets are disabled,
+  contain no `..` component and name a `.json` file, and the schema is read
+  through the rule-data source, which refuses a name that leaves its root. A
+  schema over 1 MiB is rejected, a compile error never quotes the schema,
+  external `$ref` targets are disabled,
   and each operator compiles its own schema instead of sharing Go's
   content-keyed memoizer. A `pattern` that cannot complete counts as a
   violation.

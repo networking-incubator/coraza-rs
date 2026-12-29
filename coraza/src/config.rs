@@ -31,7 +31,8 @@ pub const DEFAULT_ARGUMENT_LIMIT: usize = 1000;
 /// `SecResponseBodyJsonDepthLimit`) and of an XML request body, as in Go Coraza.
 pub const DEFAULT_JSON_DEPTH_LIMIT: usize = 1024;
 
-/// Whether uploaded files are kept after the transaction ends (`SecUploadKeepFiles`).
+/// Whether uploaded files are kept after the transaction ends; only an embedder
+/// can set it, as no SecLang directive does.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum UploadKeepFiles {
     /// Delete temporary files, the default.
@@ -267,7 +268,7 @@ pub struct WafConfig {
     /// collections are unsupported.
     pub data_dir: String,
 
-    /// Directory where uploaded files are stored (`SecUploadDir`); empty for the system's
+    /// Directory where uploaded files are stored; empty for the system's
     /// temporary directory (`std::env::temp_dir`), as in Go Coraza.
     pub upload_dir: String,
 
@@ -285,8 +286,9 @@ pub struct WafConfig {
     /// parts.
     pub reject_multipart_file_uploads: bool,
 
-    /// Whether uploaded files are kept after the transaction ends
-    /// (`SecUploadKeepFiles`).
+    /// Whether uploaded files are kept after the transaction ends. No SecLang
+    /// directive sets it: a policy cannot confine or check an upload directory,
+    /// so only an embedder can turn it on.
     pub upload_keep_files: UploadKeepFiles,
 }
 
