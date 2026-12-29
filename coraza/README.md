@@ -205,7 +205,10 @@ captures and the `ctl`s for the audit and debug logs still apply and a host
 action runs in full. Later rules do not see its `MATCHED_VAR` or severity in
 `HIGHEST_SEVERITY`, which the audit entry still has. What a `skipAfter`, an
 `allow` or an interruption passes over in an earlier phase, a rule reads in its
-own, and `skip` counts the rules of its own phase.
+own, and `skip` counts the rules of its own phase, including those excluded at
+runtime. `skipAfter` resumes after the named marker or rule ID. A rule removed
+at load time retains its position as a `skipAfter` target in directive order
+without counting toward `skip`. An unresolved skip ends with the phase.
 
 A phase 1 rule on body data, or a phase 2 rule on response data, reads it late
 and still blocks before an `allow`, a rule removal, a body `ctl` or its own
@@ -616,6 +619,11 @@ The rules below describe observable behavior of selectors, variables,
 interruptions, limits and body processors, including where it differs from Go
 Coraza.
 
+- Relative `setvar` clamps an expanded decimal operand to the signed 64-bit
+  range before adding or subtracting it. The result also saturates. As in
+  Go Coraza 3.9.0 on 64-bit systems, adding an oversized positive operand
+  to -5 gives the maximum value minus five. Rust retains its existing
+  handling of nonnumeric operands and current values.
 - The request target is published as Go Coraza 3.9.0 publishes it.
   `REQUEST_URI` is the path and query, without scheme and authority,
   percent-decoded once with `+` kept: `/a%2Fb?x=%2541` reads `/a/b?x=%41`.
@@ -730,11 +738,11 @@ Coraza.
   before that `;`. Response-body MIME selection, as in Go Coraza 3.9.0, ignores
   case and the whitespace around the media type, so `Text/HTML` and
   `text/html ; charset=utf-8` both select `text/html`.
-- `TX:0` through `TX:10` are always present and empty on a fresh transaction.
-  `TX:0` through `TX:9` are cleared before every rule, so `TX:10` persists.
-  This mirrors Go's seed of `TX:0` through `TX:10` and its reset of `TX:0`
-  through `TX:9`, which leaves `TX:10` alone. The clear itself is a deliberate
-  deviation: Go's `resetCaptures` exists but only its tests call it, so a Go
+- As in Go Coraza 3.9.0, fresh and reused transactions start without `TX:0` through `TX:10`.
+  A capture publishes only the slots it writes. An empty capture counts as one
+  value, while an absent slot counts as zero. Chain links can read those values.
+  Before each new rule or captured match, Rust removes `TX:0` through `TX:9`
+  and leaves `TX:10` alone. Go only calls `resetCaptures` in tests, so a Go
   rule can see the previous rule's captures.
 - `percent_decode_lenient` accepts only ASCII hexadecimal digits after a `%`, as
   Go's `fromHex` does, so `%+1` is not decoded.
@@ -993,8 +1001,8 @@ the match before has the same one, which the two then share), the entry
 it adds to `MATCHED_VARS` (held until the next rule clears it), the buffers
 `MATCHED_VAR` and `MATCHED_VAR_NAME` grow to, the `TX` entries `setvar` and
 `capture` write and the `ENV` entries `setenv` writes (each net of the value it
-replaces, or of the entry `setvar:!tx.key` removes; a removed capture key `TX:0`
-to `TX:9` is charged if a later capture or the next rule has to make it again),
+replaces, or of the entry a reset or `setvar:!tx.key` removes, with each
+recreated key charged again),
 the path arguments an operator adds to
 `ARGS_PATH` and `ARGS`, the matched rule's record (the rule's
 metadata the record copies, meaning its text, `msg` and `logdata` templates,

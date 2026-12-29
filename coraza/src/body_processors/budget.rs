@@ -128,10 +128,6 @@ pub(crate) struct RuleBudget {
     /// What is charged for the entries of `MATCHED_VARS`, given back when the next rule clears them, and the table
     /// that held them before the budget was armed, which a clear keeps.
     matched_vars: AtomicUsize,
-    /// The capture keys `TX:0` to `TX:9` that a rule removed since they were last made again, one bit for each. The
-    /// removal gave back what they held, so the next capture or the reset before the next rule charges them if it has
-    /// to make them again. It outlives the budget being armed, so later recreation is still accounted for.
-    removed_captures: u16,
 }
 
 impl RuleBudget {
@@ -143,19 +139,6 @@ impl RuleBudget {
         *self.pending.get_mut() = 0;
         *self.scratch.get_mut() = 0;
         *self.matched_vars.get_mut() = matched_vars_table;
-    }
-
-    /// Notes that a rule removed `TX:key`, which matters if a later capture or rule reset must remake that key.
-    pub(crate) fn note_removed(&mut self, key: &str) {
-        if let [digit @ b'0'..=b'9'] = key.as_bytes() {
-            self.removed_captures |= 1_u16.wrapping_shl(u32::from(digit.saturating_sub(b'0')));
-        }
-    }
-
-    /// The capture keys removed since the last call, one bit for each, lowest for `TX:0`: the next capture or rule
-    /// reset makes them again.
-    pub(crate) fn take_removed_captures(&mut self) -> u16 {
-        std::mem::take(&mut self.removed_captures)
     }
 
     /// Ends the budget of the rules of a phase; a stop stays reported.

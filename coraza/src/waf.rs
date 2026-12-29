@@ -503,15 +503,10 @@ mod tests {
             (crate::types::RuleVariable::RequestHeaders, Some("x-pool")),
             (crate::types::RuleVariable::ResponseHeaders, Some("x-pool")),
             (crate::types::RuleVariable::TX, Some("private")),
+            (crate::types::RuleVariable::TX, Some("0")),
         ] {
             assert_eq!(second.get_variable(variable, key), None, "{variable:?}");
         }
-        assert_eq!(
-            second
-                .get_variable(crate::types::RuleVariable::TX, Some("0"))
-                .as_deref(),
-            Some("")
-        );
         assert_eq!(
             second
                 .get_variable(crate::types::RuleVariable::MatchedVar, None)

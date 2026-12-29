@@ -41,6 +41,8 @@ pub(crate) struct RuleGroup {
     rules: Vec<Rule>,
     /// Indices of top-level rules by current id, in directive order.
     id_index: BTreeMap<i32, Vec<usize>>,
+    /// Next surviving index and ID of each removed `skipAfter` target.
+    removed_targets: Vec<(usize, i32)>,
     /// Every rule retained right now, chain members included.
     total: usize,
     /// Rule compilation attempts, including failed attempts and chain members.
@@ -108,6 +110,7 @@ impl RuleGroup {
 
     /// Finalize rule and phase metadata once all chain links and target updates are present.
     pub(crate) fn finalize(&mut self, multiphase_evaluation: bool) {
+        self.removed_targets.sort_unstable();
         self.rules.iter_mut().for_each(Rule::finalize_restpath);
         if multiphase_evaluation {
             let waits = waits(&self.rules);
@@ -406,6 +409,9 @@ impl RuleGroup {
             let index = position;
             position += 1;
             if matches(rule) {
+                if rule.metadata().id() > 0 {
+                    self.removed_targets.push((index, rule.metadata().id()));
+                }
                 removed.push(index);
                 removed_ids.push(rule.metadata().id());
                 removed_total = removed_total.saturating_add(1 + rule.chain.len());
@@ -431,12 +437,22 @@ impl RuleGroup {
         }
         // `removed` is ascending, so the number of removed positions below a survivor is how far
         // it moves down, and every id's list stays ascending.
-        for position in self.id_index.values_mut().flatten() {
+        for position in self
+            .id_index
+            .values_mut()
+            .flatten()
+            .chain(self.removed_targets.iter_mut().map(|target| &mut target.0))
+        {
             if *position > first_removed {
                 let shift = removed.partition_point(|&index| index < *position);
                 *position = position.saturating_sub(shift);
             }
         }
+    }
+
+    /// Whether a deleted rule ended a skip immediately before this surviving rule.
+    pub(crate) fn follows_removed_target(&self, index: usize, id: i32) -> bool {
+        self.removed_targets.binary_search(&(index, id)).is_ok()
     }
 
     /// Updates the variables of rules tagged with `tag`.
