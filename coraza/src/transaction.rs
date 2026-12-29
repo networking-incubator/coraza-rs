@@ -2537,7 +2537,7 @@ impl Transaction {
 
     /// Skip rules through the named marker or rule ID.
     pub fn set_skip_after(&mut self, marker: &str) {
-        let id = marker.parse::<i32>().ok().filter(|id| *id > 0);
+        let id = self.rules.skip_after_id(marker);
         self.skip_after = Some((marker.to_owned(), id));
     }
 
@@ -6568,6 +6568,11 @@ payload\r\n\
             ("skipAfter:5", "SecRuleRemoveById 3 5"),
             ("skipAfter:3", "SecRuleRemoveById 3\nSecRuleRemoveById 5"),
             ("skip:1", "SecRuleRemoveById 3"),
+            ("skipAfter:3", "SecAction \"id:6,phase:1,deny\"\nSecMarker 3"),
+            (
+                "skipAfter:3",
+                "SecRuleRemoveById 3\nSecAction \"id:6,phase:1,deny\"\nSecMarker 3",
+            ),
         ] {
             for multiphase in [false, true] {
                 let mut parser = crate::seclang::Parser::new();
@@ -6578,7 +6583,7 @@ payload\r\n\
                          SecAction \"id:2,phase:1,deny\"\n\
                          SecAction \"id:5,phase:2,pass\"\n\
                          SecAction \"id:3,phase:1,deny\"\n\
-                         SecAction \"id:4,phase:1,deny\"\n{removal}"
+                         {removal}\nSecAction \"id:4,phase:1,deny\""
                     ))
                     .unwrap();
                 let mut tx = parser.into_waf().unwrap().new_transaction_with_id("skip-boundary");

@@ -450,6 +450,19 @@ impl RuleGroup {
         }
     }
 
+    /// An exact marker label takes precedence over a rule ID, even for numeric labels.
+    pub(crate) fn skip_after_id(&self, label: &str) -> Option<i32> {
+        let id = label.parse::<i32>().ok().filter(|id| *id > 0)?;
+        let is_marker = self.id_index.get(&0).is_some_and(|indices| {
+            indices.iter().any(|&index| {
+                self.rules
+                    .get(index)
+                    .is_some_and(|rule| rule.metadata().sec_mark.as_deref() == Some(label))
+            })
+        });
+        (!is_marker).then_some(id)
+    }
+
     /// Whether a deleted rule ended a skip immediately before this surviving rule.
     pub(crate) fn follows_removed_target(&self, index: usize, id: i32) -> bool {
         self.removed_targets.binary_search(&(index, id)).is_ok()
