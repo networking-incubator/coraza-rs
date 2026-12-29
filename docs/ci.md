@@ -188,7 +188,7 @@ exporter is built on demand by the fixture regeneration command, and
   - region coverage >= 80%
 - The first report is the workspace run with default features. The second is
   `cargo llvm-cov nextest -p coraza --all-features`, which measures the
-  feature-gated operators and the optional host and HTTPS paths under the same
+  feature-gated operators and the optional host paths under the same
   floors; a high default-feature number does not cover them.
 
 ### `msrv`

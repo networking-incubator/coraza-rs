@@ -802,21 +802,9 @@
         "evaluator": "coraza/src/seclang/parser.rs:directive_sec_audit_log",
         "go_reference": null,
         "fixtures": [],
-        "differences": []
-      },
-      "SecAuditLogDirMode": {
-        "state": "implemented",
-        "evaluator": "coraza/src/seclang/parser.rs:directive_sec_audit_log_dir_mode",
-        "go_reference": null,
-        "fixtures": [],
-        "differences": []
-      },
-      "SecAuditLogFileMode": {
-        "state": "implemented",
-        "evaluator": "coraza/src/seclang/parser.rs:directive_sec_audit_log_file_mode",
-        "go_reference": null,
-        "fixtures": [],
-        "differences": []
+        "differences": [
+          "The target is stored, but this build has no built-in audit writers: without a registered custom SecAuditLogType writer, a non-empty target is refused when the WAF is built. Go Coraza writes to files, syslog and HTTP endpoints."
+        ]
       },
       "SecAuditLogFormat": {
         "state": "implemented",
@@ -839,20 +827,13 @@
         "fixtures": [],
         "differences": []
       },
-      "SecAuditLogStorageDir": {
-        "state": "implemented",
-        "evaluator": "coraza/src/seclang/parser.rs:directive_sec_audit_log_storage_dir",
-        "go_reference": null,
-        "fixtures": [],
-        "differences": []
-      },
       "SecAuditLogType": {
         "state": "implemented",
         "evaluator": "coraza/src/seclang/parser.rs:directive_sec_audit_log_type",
         "go_reference": null,
         "fixtures": [],
         "differences": [
-          "Serial, Concurrent and Syslog writers are implemented, and HTTPS is implemented behind the https-audit crate feature; without that feature an HTTPS writer is rejected when the WAF is built (coraza/src/audit_log.rs:1004-1013)."
+          "Only Serial parses, and it writes nowhere: without SecAuditLog, entries are discarded as in Go Coraza, and audit output reaches embedder code only (the on_audit_log callback or a registered custom writer). Concurrent, HTTPS and Syslog are invalid values, and SecAuditLogDirMode, SecAuditLogFileMode and SecAuditLogStorageDir do not exist."
         ]
       },
       "SecCollectionTimeout": {
@@ -2339,35 +2320,6 @@
       "ruleRemoveTargetByTag": {
         "state": "implemented",
         "evaluator": "coraza/src/transaction/ctl.rs:Transaction::apply_rule_target_removal",
-        "go_reference": null,
-        "fixtures": [],
-        "differences": []
-      }
-    },
-    "audit_writers": {
-      "concurrent": {
-        "state": "implemented",
-        "go_reference": null,
-        "fixtures": [],
-        "differences": []
-      },
-      "https": {
-        "state": "implemented",
-        "features": [
-          "https-audit"
-        ],
-        "go_reference": null,
-        "fixtures": [],
-        "differences": []
-      },
-      "serial": {
-        "state": "implemented",
-        "go_reference": null,
-        "fixtures": [],
-        "differences": []
-      },
-      "syslog": {
-        "state": "implemented",
         "go_reference": null,
         "fixtures": [],
         "differences": []

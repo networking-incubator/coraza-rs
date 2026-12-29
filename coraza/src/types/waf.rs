@@ -131,17 +131,15 @@ impl FromStr for AuditLogFormat {
 }
 
 /// Where audit log entries are written (`SecAuditLogType`).
+///
+/// Only `Serial` exists: it keeps `SecAuditLogType Serial` parsing, and without a
+/// `SecAuditLog` target — a registered custom `SecAuditLogType` writer aside — entries
+/// go nowhere, as in Go Coraza without `SecAuditLog`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum AuditLogType {
-    /// All entries in one file.
+    /// All entries in one file, in Go Coraza; entries go nowhere in this build.
     #[default]
     Serial,
-    /// One file per entry.
-    Concurrent,
-    /// Sent to an HTTP endpoint.
-    Https,
-    /// Sent to syslog.
-    Syslog,
 }
 
 /// Error returned for an invalid audit log type.
@@ -165,9 +163,6 @@ impl FromStr for AuditLogType {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.to_lowercase().as_str() {
             "serial" => Ok(Self::Serial),
-            "concurrent" => Ok(Self::Concurrent),
-            "https" => Ok(Self::Https),
-            "syslog" => Ok(Self::Syslog),
             _ => Err(ParseAuditLogTypeError { input: s.to_owned() }),
         }
     }
@@ -542,9 +537,13 @@ mod tests {
     #[test]
     fn audit_log_type_parsing_is_case_insensitive() {
         assert_eq!("serial".parse::<AuditLogType>().unwrap(), AuditLogType::Serial);
-        assert_eq!("CONCURRENT".parse::<AuditLogType>().unwrap(), AuditLogType::Concurrent);
-        assert_eq!("https".parse::<AuditLogType>().unwrap(), AuditLogType::Https);
-        assert_eq!("Syslog".parse::<AuditLogType>().unwrap(), AuditLogType::Syslog);
+        assert_eq!("SERIAL".parse::<AuditLogType>().unwrap(), AuditLogType::Serial);
+        for removed in ["concurrent", "https", "syslog"] {
+            assert_eq!(
+                removed.parse::<AuditLogType>().unwrap_err().to_string(),
+                format!("invalid audit log type: {removed}")
+            );
+        }
         assert_eq!(
             "invalid".parse::<AuditLogType>().unwrap_err().to_string(),
             "invalid audit log type: invalid"

@@ -327,14 +327,14 @@ SecAuditLogRelevantStatus "^(?:(5|4)(0|1)[0-9])$"
 #
 SecAuditLogParts ABIJDEFHZ
 
-# Configure the audit logging mechanism. Possible values:
-# Serial (single file), Concurrent (one file per transaction),
-# HTTPS (send to a URL), Syslog (send to a syslog server).
+# Configure the audit logging mechanism. Only Serial is accepted, and it
+# writes nowhere: without a built-in sink, entries reach embedder code only
+# (the on_audit_log callback or a registered custom writer).
 #
 SecAuditLogType Serial
 
-# Path to the audit log file (serial format) or the index file
-# (concurrent format). If not specified, no audit logs will be emitted.
+# Target of the audit log. This build provides no built-in audit writers,
+# so a target is refused unless a custom SecAuditLogType writer reads it.
 #
 #SecAuditLog /opt/coraza/var/log/audit.log
 
@@ -342,10 +342,6 @@ SecAuditLogType Serial
 # Possible values: JSON, JsonLegacy, Native, OCSF.
 #
 SecAuditLogFormat Native
-
-# Directory for concurrent audit logging, where individual transaction logs are stored.
-#
-#SecAuditLogStorageDir /opt/coraza/var/audit/
 
 # The following settings are not supported by Coraza
 # SecCookieFormat 0

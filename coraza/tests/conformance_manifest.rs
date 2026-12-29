@@ -252,7 +252,7 @@ fn manifest_is_pinned_and_classifies_capabilities() {
 }
 
 #[test]
-fn geo_lookup_and_audit_writer_names_are_pinned() {
+fn geo_lookup_is_pinned() {
     let manifest = parse_json("capability-manifest.json", MANIFEST);
     let geo_lookup = manifest_entry(&manifest, "operators", "geoLookup");
     assert_eq!(geo_lookup.get("state").and_then(Value::as_str), Some("implemented"));
@@ -263,16 +263,6 @@ fn geo_lookup_and_audit_writer_names_are_pinned() {
             .is_some_and(|items| items
                 .iter()
                 .any(|item| item.as_str() == Some("Unconditional-match stub, as in Go.")))
-    );
-
-    assert_eq!(
-        manifest_names(&manifest, "audit_writers"),
-        BTreeSet::from([
-            "concurrent".to_owned(),
-            "https".to_owned(),
-            "serial".to_owned(),
-            "syslog".to_owned(),
-        ])
     );
 }
 

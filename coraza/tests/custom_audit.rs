@@ -399,23 +399,21 @@ mod tests {
         let entries = CapturedEntries::default();
         let mut parser = Parser::new();
         parser
-        .from_string(&format!(
-            "SecAuditEngine On\nSecAuditLogType Serial\nSecAuditLogFormat Native\nSecAuditLog {}\nSecRule ARGS:q \"@contains x\" \"id:1,phase:1,pass\"",
-            target.display()
-        ))
-        .unwrap();
+            .from_string(&format!(
+                "SecAuditEngine On\nSecAuditLogType Serial\nSecAuditLog {}\nSecRule ARGS:q \"@contains x\" \"id:1,phase:1,pass\"",
+                target.display()
+            ))
+            .unwrap();
+        // The directive resolved to the built-in type before this registration ran.
         parser.register_audit_log_writer("serial", capture_factory(Arc::clone(&entries)));
-        parser.register_audit_log_formatter("native", Arc::new(TextAuditFormatter));
-        let waf = parser.compile().unwrap();
-        let mut transaction = waf.new_transaction_with_id("resolved-before-register");
-        transaction.finish().unwrap();
 
-        assert!(entries.lock().unwrap().is_empty());
-        let output = std::fs::read_to_string(target).unwrap();
+        let error = parser.compile().unwrap_err().to_string();
         assert!(
-            output.contains("-A--\n"),
-            "the built-in formatter was not retained: {output}"
+            error.contains("no built-in audit writers"),
+            "a later registration rewrote the parsed resolution: {error}"
         );
+        assert!(entries.lock().unwrap().is_empty());
+        assert!(!target.exists(), "nothing was written to the refused sink");
     }
 
     #[test]

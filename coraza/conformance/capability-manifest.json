@@ -1433,33 +1433,9 @@
         "evaluator": "coraza/src/seclang/parser.rs:directive_sec_audit_log",
         "go_reference": null,
         "fixtures": [],
-        "differences": []
-      },
-      {
-        "names": [
-          "SecAuditLogDirMode"
-        ],
-        "state": "implemented",
-        "requires_features": [],
-        "reference_revision": "d9cc9befc2721fd217ce1660a0e91aca1157221d",
-        "producer": "coraza/src/seclang/parser.rs:directive_handler",
-        "evaluator": "coraza/src/seclang/parser.rs:directive_sec_audit_log_dir_mode",
-        "go_reference": null,
-        "fixtures": [],
-        "differences": []
-      },
-      {
-        "names": [
-          "SecAuditLogFileMode"
-        ],
-        "state": "implemented",
-        "requires_features": [],
-        "reference_revision": "d9cc9befc2721fd217ce1660a0e91aca1157221d",
-        "producer": "coraza/src/seclang/parser.rs:directive_handler",
-        "evaluator": "coraza/src/seclang/parser.rs:directive_sec_audit_log_file_mode",
-        "go_reference": null,
-        "fixtures": [],
-        "differences": []
+        "differences": [
+          "The target is stored, but this build has no built-in audit writers: without a registered custom SecAuditLogType writer, a non-empty target is refused when the WAF is built. Go Coraza writes to files, syslog and HTTP endpoints."
+        ]
       },
       {
         "names": [
@@ -1502,19 +1478,6 @@
       },
       {
         "names": [
-          "SecAuditLogStorageDir"
-        ],
-        "state": "implemented",
-        "requires_features": [],
-        "reference_revision": "d9cc9befc2721fd217ce1660a0e91aca1157221d",
-        "producer": "coraza/src/seclang/parser.rs:directive_handler",
-        "evaluator": "coraza/src/seclang/parser.rs:directive_sec_audit_log_storage_dir",
-        "go_reference": null,
-        "fixtures": [],
-        "differences": []
-      },
-      {
-        "names": [
           "SecAuditLogType"
         ],
         "state": "implemented",
@@ -1525,7 +1488,7 @@
         "go_reference": null,
         "fixtures": [],
         "differences": [
-          "Serial, Concurrent and Syslog writers are implemented, and HTTPS is implemented behind the https-audit crate feature; without that feature an HTTPS writer is rejected when the WAF is built (coraza/src/audit_log.rs:1004-1013)."
+          "Only Serial parses, and it writes nowhere: without SecAuditLog, entries are discarded as in Go Coraza, and audit output reaches embedder code only (the on_audit_log callback or a registered custom writer). Concurrent, HTTPS and Syslog are invalid values, and SecAuditLogDirMode, SecAuditLogFileMode and SecAuditLogStorageDir do not exist."
         ]
       },
       {
@@ -4135,62 +4098,6 @@
         "reference_revision": "d9cc9befc2721fd217ce1660a0e91aca1157221d",
         "producer": "coraza/src/actions/mod.rs:validate_ctl",
         "evaluator": "coraza/src/transaction/ctl.rs:Transaction::apply_rule_target_removal",
-        "go_reference": null,
-        "fixtures": [],
-        "differences": []
-      }
-    ],
-    "audit_writers": [
-      {
-        "names": [
-          "concurrent"
-        ],
-        "state": "implemented",
-        "requires_features": [],
-        "reference_revision": "d9cc9befc2721fd217ce1660a0e91aca1157221d",
-        "producer": "coraza/src/audit_log.rs:AuditLogger::prepare",
-        "evaluator": "coraza/src/audit_log.rs:Writer::write",
-        "go_reference": null,
-        "fixtures": [],
-        "differences": []
-      },
-      {
-        "names": [
-          "https"
-        ],
-        "state": "implemented",
-        "requires_features": [
-          "https-audit"
-        ],
-        "reference_revision": "d9cc9befc2721fd217ce1660a0e91aca1157221d",
-        "producer": "coraza/src/audit_log.rs:AuditLogger::prepare",
-        "evaluator": "coraza/src/audit_log.rs:Writer::write",
-        "go_reference": null,
-        "fixtures": [],
-        "differences": []
-      },
-      {
-        "names": [
-          "serial"
-        ],
-        "state": "implemented",
-        "requires_features": [],
-        "reference_revision": "d9cc9befc2721fd217ce1660a0e91aca1157221d",
-        "producer": "coraza/src/audit_log.rs:AuditLogger::prepare",
-        "evaluator": "coraza/src/audit_log.rs:Writer::write",
-        "go_reference": null,
-        "fixtures": [],
-        "differences": []
-      },
-      {
-        "names": [
-          "syslog"
-        ],
-        "state": "implemented",
-        "requires_features": [],
-        "reference_revision": "d9cc9befc2721fd217ce1660a0e91aca1157221d",
-        "producer": "coraza/src/audit_log.rs:AuditLogger::prepare",
-        "evaluator": "coraza/src/audit_log.rs:Writer::write",
         "go_reference": null,
         "fixtures": [],
         "differences": []

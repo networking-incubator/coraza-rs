@@ -185,8 +185,7 @@ impl Waf {
     ///
     /// Idempotent and thread-safe. The debug file opens once; this explicit path retries a
     /// failed audit activation immediately, while internal callers wait for the audit
-    /// writer's backoff. A syslog dial the configuration leaves unbounded stays unbounded
-    /// here, unlike the internal path, which bounds it.
+    /// writer's backoff.
     ///
     /// # Errors
     ///
@@ -245,8 +244,7 @@ impl Waf {
     /// Audit activation failures surface from [`Transaction::finish`] or through
     /// [`Waf::activation_error`]. Debug sink failures are available through
     /// [`Waf::debug_log_error`]. The transaction layer does not retry audit activation:
-    /// internal callers wait for the writer's growing retry backoff, and the syslog
-    /// writer reconnects and re-sends a frame after a write failure.
+    /// internal callers wait for the writer's growing retry backoff.
     pub fn new_transaction_with_id(&self, id: impl Into<String>) -> Transaction {
         self.log_waf_created_once();
         let mut transaction = Transaction::with_pool(
@@ -389,17 +387,47 @@ mod tests {
 
     use super::Waf;
     use crate::{
+        audit_log::{AuditLog, AuditLogWriter},
         config::WafConfig,
         seclang::Parser,
-        types::{AuditEngineStatus, AuditLogType},
     };
 
-    fn audit_file_config(path: &std::path::Path) -> WafConfig {
-        WafConfig {
-            audit_engine: AuditEngineStatus::On,
-            audit_log: path.to_string_lossy().into_owned(),
-            ..WafConfig::default()
+    /// An append-only custom audit sink.
+    struct FileSink(std::sync::Mutex<std::fs::File>);
+
+    impl AuditLogWriter for FileSink {
+        fn write(&self, _entry: &AuditLog, formatted: &[u8], _mime: &'static str) -> std::io::Result<()> {
+            use std::io::Write as _;
+            self.0.lock().unwrap().write_all(formatted)
         }
+    }
+
+    /// Build a Waf whose custom audit writer appends to `path`, registering it the way
+    /// an embedder does. The factory defers opening the file until activation.
+    fn waf_with_file_writer(path: &std::path::Path) -> Waf {
+        waf_with_writer_factory(
+            &path.display().to_string(),
+            Arc::new(|config: &WafConfig| {
+                let file = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&config.audit_log)?;
+                let writer: Box<dyn AuditLogWriter> = Box::new(FileSink(std::sync::Mutex::new(file)));
+                Ok(writer)
+            }),
+        )
+    }
+
+    /// Build a Waf whose `file`-named custom writer comes from `factory`.
+    fn waf_with_writer_factory(target: &str, factory: crate::audit_log::AuditLogWriterFactory) -> Waf {
+        let mut parser = Parser::new();
+        parser.register_audit_log_writer("file", factory);
+        parser
+            .from_string(&format!(
+                "SecAuditEngine On\nSecAuditLogType file\nSecAuditLog {target}"
+            ))
+            .unwrap();
+        parser.into_waf().unwrap()
     }
 
     #[test]
@@ -426,9 +454,9 @@ mod tests {
     fn activation_is_explicit_and_idempotent() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("audit.log");
-        let waf = Waf::new(audit_file_config(&path)).unwrap();
+        let waf = waf_with_file_writer(&path);
 
-        // Construction validates the target without creating it.
+        // The writer factory runs only at activation, not at construction.
         assert!(!path.exists());
         waf.activate().unwrap();
         assert!(path.exists());
@@ -439,7 +467,7 @@ mod tests {
     fn new_transaction_does_not_open_the_audit_writer() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("audit.log");
-        let waf = Waf::new(audit_file_config(&path)).unwrap();
+        let waf = waf_with_file_writer(&path);
 
         let mut transaction = waf.new_transaction_with_id("opens-on-finish");
         assert!(!path.exists(), "creating a transaction opened the audit writer");
@@ -662,95 +690,44 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn creating_transactions_against_an_unreachable_sink_does_not_block() {
-        let dir = tempfile::tempdir().unwrap();
-        let socket = dir.path().join("syslog.sock");
-        let waf = Waf::new(WafConfig {
-            audit_engine: AuditEngineStatus::On,
-            audit_log_type: AuditLogType::Syslog,
-            audit_log: format!("unix://{}", socket.display()),
-            ..WafConfig::default()
-        })
-        .unwrap();
-
-        let mut transaction = waf.new_transaction_with_id("no-dial-on-create");
-        assert!(
-            waf.activation_error().is_none(),
-            "creating a transaction dialed the audit sink"
-        );
-
-        let error = transaction.finish().unwrap_err();
-        assert!(error.to_string().contains("syslog dial failure"), "{error}");
-        assert!(
-            waf.activation_error()
-                .is_some_and(|(_, error)| error.contains("syslog dial failure")),
-            "finish did not record the activation failure"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn activating_twice_connects_a_syslog_writer_once() {
-        use std::{io, os::unix::net::UnixListener};
-
-        let dir = tempfile::tempdir().unwrap();
-        let socket = dir.path().join("syslog.sock");
-        let listener = UnixListener::bind(&socket).unwrap();
-        let waf = Waf::new(WafConfig {
-            audit_log_type: AuditLogType::Syslog,
-            audit_log: format!("unix://{}", socket.display()),
-            ..WafConfig::default()
-        })
-        .unwrap();
-
-        listener.set_nonblocking(true).unwrap();
-        let waiting = listener.accept();
-        assert!(
-            matches!(&waiting, Err(error) if error.kind() == io::ErrorKind::WouldBlock),
-            "{waiting:?}"
-        );
-        drop(waiting);
-        listener.set_nonblocking(false).unwrap();
-
-        waf.activate().unwrap();
-        drop(listener.accept().unwrap());
-        waf.activate().unwrap();
-        listener.set_nonblocking(true).unwrap();
-        assert!(listener.accept().is_err(), "activation connected twice");
-    }
-
-    #[cfg(unix)]
     #[test]
     fn activation_failure_is_memoised_until_its_backoff_passes() {
-        use std::os::unix::net::UnixListener;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
 
         let dir = tempfile::tempdir().unwrap();
-        let socket = dir.path().join("syslog.sock");
-        let waf = Waf::new(WafConfig {
-            audit_engine: AuditEngineStatus::On,
-            audit_log_type: AuditLogType::Syslog,
-            audit_log: format!("unix://{}", socket.display()),
-            ..WafConfig::default()
-        })
-        .unwrap();
+        let recovered = dir.path().join("recovered.log").display().to_string();
+        let sink_is_up = Arc::new(AtomicBool::new(false));
+        let checked = Arc::clone(&sink_is_up);
+        let waf = waf_with_writer_factory(
+            "sink",
+            Arc::new(move |_config: &WafConfig| {
+                if checked.load(Ordering::Relaxed) {
+                    let file = std::fs::OpenOptions::new().create(true).append(true).open(&recovered)?;
+                    let writer: Box<dyn AuditLogWriter> = Box::new(FileSink(std::sync::Mutex::new(file)));
+                    Ok(writer)
+                } else {
+                    Err(std::io::Error::new(std::io::ErrorKind::NotFound, "the sink is down"))
+                }
+            }),
+        );
 
-        let mut before = waf.new_transaction_with_id("before-listener");
-        assert!(before.finish().is_err(), "activation has no socket to connect");
+        let mut before = waf.new_transaction_with_id("while-the-sink-is-down");
+        assert!(before.finish().is_err(), "the writer factory failed");
         let failure = waf.activation_error().unwrap();
 
-        let listener = UnixListener::bind(&socket).unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let mut memoised = waf.new_transaction_with_id("memoised-failure");
+        let mut memoised = waf.new_transaction_with_id("inside-the-window");
         assert!(
             memoised
                 .finish()
-                .is_err_and(|error| error.to_string().contains("syslog dial failure")),
+                .is_err_and(|error| error.to_string().contains("the sink is down")),
             "a transaction inside the backoff must reuse the memoised failure"
         );
-        assert!(
-            listener.accept().is_err(),
+        assert_eq!(
+            waf.audit_logger.attempts(),
+            1,
             "a transaction inside the backoff retried the activation"
         );
         assert_eq!(
@@ -759,88 +736,27 @@ mod tests {
             "an internal retry replaced the stored failure"
         );
 
+        sink_is_up.store(true, Ordering::Relaxed);
         waf.audit_logger.expire_backoff();
         let mut retried = waf.new_transaction_with_id("after-backoff");
         retried.finish().unwrap();
-        let (connection, _) = listener.accept().unwrap();
         assert!(
             waf.activation_error().is_none(),
             "a successful retry must clear the stored failure"
         );
-
-        waf.activate().unwrap();
-        drop(connection);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn concurrent_activation_opens_one_syslog_connection() {
-        use std::{
-            os::unix::net::UnixListener,
-            sync::{Arc, Barrier},
-        };
-
-        let dir = tempfile::tempdir().unwrap();
-        let socket = dir.path().join("syslog.sock");
-        let listener = UnixListener::bind(&socket).unwrap();
-        let waf = Arc::new(
-            Waf::new(WafConfig {
-                audit_log_type: AuditLogType::Syslog,
-                audit_log: format!("unix://{}", socket.display()),
-                ..WafConfig::default()
-            })
-            .unwrap(),
-        );
-
-        let barrier = Arc::new(Barrier::new(8));
-        let threads: Vec<_> = (0..8)
-            .map(|_| {
-                let waf = Arc::clone(&waf);
-                let barrier = Arc::clone(&barrier);
-                std::thread::spawn(move || {
-                    barrier.wait();
-                    waf.activate()
-                })
-            })
-            .collect();
-
-        drop(listener.accept().unwrap());
-        for thread in threads {
-            thread.join().unwrap().unwrap();
-        }
-
-        listener.set_nonblocking(true).unwrap();
-        assert!(
-            listener.accept().is_err(),
-            "concurrent activation opened more than one connection"
-        );
-    }
-
-    #[cfg(not(unix))]
-    #[test]
-    fn rejects_an_empty_syslog_target() {
-        // An empty target selects the local syslog, which only exists on Unix; accepting it
-        // here would build a WAF whose every audit write fails.
-        let config = WafConfig {
-            audit_log_type: AuditLogType::Syslog,
-            audit_log: String::new(),
-            ..WafConfig::default()
-        };
-        assert!(Waf::new(config).is_err());
     }
 
     #[test]
     fn an_activation_failure_keeps_its_error_kind() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("missing").join("audit.log");
-        let waf = Waf::new(audit_file_config(&path)).unwrap();
+        let waf = waf_with_file_writer(&path);
 
         let mut transaction = waf.new_transaction_with_id("missing-directory");
         let error = transaction.finish().unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::NotFound, "{error}");
-        assert!(error.to_string().contains("cannot open audit log"), "{error}");
 
-        // The explicit path reports the same dial failure as an I/O error, not as a
+        // The explicit path reports the same failure as an I/O error, not as a
         // configuration error, and the memoised copy keeps the kind.
         assert_eq!(waf.activate().unwrap_err().kind(), std::io::ErrorKind::NotFound);
         assert_eq!(
@@ -850,61 +766,13 @@ mod tests {
     }
 
     #[test]
-    fn a_failure_costs_one_bounded_attempt_per_window() {
-        use std::time::{Duration, Instant};
-
-        // TEST-NET-1 is not routable, so an unbounded dial would wait for the kernel's SYN
-        // timeout. A host without a default route fails at once, which is equally fine: the
-        // attempt must be bounded, not slow.
-        let waf = Waf::new(WafConfig {
-            audit_engine: AuditEngineStatus::On,
-            audit_log_type: AuditLogType::Syslog,
-            audit_log: "tcp://192.0.2.1:9".to_owned(),
-            ..WafConfig::default()
-        })
-        .unwrap();
-
-        let started = Instant::now();
-        let mut first = waf.new_transaction_with_id("bounded-dial");
-        assert!(first.finish().is_err(), "an unroutable peer cannot connect");
-        let elapsed = started.elapsed();
-        assert!(
-            elapsed < Duration::from_secs(7),
-            "the internal dial was not bounded: {elapsed:?}"
-        );
-        assert_eq!(waf.audit_logger.attempts(), 1);
-
-        let started = Instant::now();
-        let mut second = waf.new_transaction_with_id("inside-the-window");
-        assert!(second.finish().is_err());
-        assert!(
-            started.elapsed() < Duration::from_secs(1),
-            "an attempt inside the window waited: {:?}",
-            started.elapsed()
-        );
-        assert_eq!(
-            waf.audit_logger.attempts(),
-            1,
-            "an attempt inside the window dialed again"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
     fn concurrent_finish_calls_attempt_once_per_window() {
         use std::sync::{Arc, Barrier};
 
-        let dir = tempfile::tempdir().unwrap();
-        let socket = dir.path().join("syslog.sock");
-        let waf = Arc::new(
-            Waf::new(WafConfig {
-                audit_engine: AuditEngineStatus::On,
-                audit_log_type: AuditLogType::Syslog,
-                audit_log: format!("unix://{}", socket.display()),
-                ..WafConfig::default()
-            })
-            .unwrap(),
-        );
+        let waf = Arc::new(waf_with_writer_factory(
+            "sink",
+            Arc::new(|_config: &WafConfig| Err(std::io::Error::new(std::io::ErrorKind::NotFound, "the sink is down"))),
+        ));
 
         let barrier = Arc::new(Barrier::new(8));
         let threads: Vec<_> = (0..8)
@@ -919,12 +787,12 @@ mod tests {
             .collect();
 
         for thread in threads {
-            assert!(thread.join().unwrap().is_err(), "no listener is bound");
+            assert!(thread.join().unwrap().is_err(), "the factory always fails");
         }
         assert_eq!(
             waf.audit_logger.attempts(),
             1,
-            "concurrent finishes dialed more than once in one window"
+            "concurrent finishes attempted activation more than once in one window"
         );
     }
 

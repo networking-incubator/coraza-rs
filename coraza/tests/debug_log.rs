@@ -338,20 +338,16 @@ fn body_processor_errors_are_logged_without_body_bytes_below_trace() {
 
 #[test]
 fn audit_activation_failure_is_logged() {
-    let directory = tempfile::tempdir().unwrap();
     let logger = Arc::new(CaptureLogger::default());
-    let waf = Waf::new(WafConfig {
-        audit_engine: coraza::types::AuditEngineStatus::On,
-        audit_log: directory
-            .path()
-            .join("missing/audit.log")
-            .to_string_lossy()
-            .into_owned(),
-        debug_log_level: 1,
-        ..WafConfig::default()
-    })
-    .unwrap()
-    .with_debug_logger(share_logger(&logger));
+    let mut parser = Parser::new().with_debug_logger(share_logger(&logger));
+    parser.config_mut().audit_engine = coraza::types::AuditEngineStatus::On;
+    parser.config_mut().debug_log_level = 1;
+    parser.register_audit_log_writer(
+        "broken",
+        Arc::new(|_config: &WafConfig| Err(std::io::Error::new(std::io::ErrorKind::NotFound, "the sink is gone"))),
+    );
+    parser.from_string("SecAuditLogType broken\nSecAuditLog sink").unwrap();
+    let waf = parser.compile().unwrap();
 
     assert!(waf.activate().is_err());
     assert!(

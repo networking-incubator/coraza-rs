@@ -1059,9 +1059,6 @@ fn directive_handler(name: &str) -> Option<Directive> {
         "secdatadir" => WithArgument(directive_sec_data_dir),
         "seccollectiontimeout" => WithArgument(directive_sec_collection_timeout),
         "secdebuglog" => WithArgument(directive_sec_debug_log),
-        "secauditlogdirmode" => WithArgument(directive_sec_audit_log_dir_mode),
-        "secauditlogfilemode" => WithArgument(directive_sec_audit_log_file_mode),
-        "secauditlogstoragedir" => WithArgument(directive_sec_audit_log_storage_dir),
         "secignorerulecompilationerrors" => WithArgument(directive_sec_ignore_rule_compilation_errors),
         "secremoterulesfailaction" => WithArgument(directive_sec_remote_rules_fail_action),
         "secresponsebodymimetypesclear" => WithoutArgument(directive_sec_response_body_mime_types_clear),
@@ -1706,29 +1703,6 @@ fn directive_sec_debug_log(options: &mut DirectiveOptions<'_>) -> Result<(), Str
     Ok(())
 }
 
-/// An octal permission mode, e.g. `0640`.
-fn parse_mode(opts: &str) -> Result<u32, String> {
-    u32::from_str_radix(opts, 8).map_err(|e| format!("invalid file mode (expected octal): {e}"))
-}
-
-/// `SecAuditLogDirMode` MODE
-fn directive_sec_audit_log_dir_mode(options: &mut DirectiveOptions<'_>) -> Result<(), String> {
-    options.waf_config.audit_log_dir_mode = parse_mode(&options.opts)?;
-    Ok(())
-}
-
-/// `SecAuditLogFileMode` MODE
-fn directive_sec_audit_log_file_mode(options: &mut DirectiveOptions<'_>) -> Result<(), String> {
-    options.waf_config.audit_log_file_mode = parse_mode(&options.opts)?;
-    Ok(())
-}
-
-/// `SecAuditLogStorageDir` DIRECTORY
-fn directive_sec_audit_log_storage_dir(options: &mut DirectiveOptions<'_>) -> Result<(), String> {
-    options.waf_config.audit_log_storage_dir.clone_from(&options.opts);
-    Ok(())
-}
-
 /// `SecIgnoreRuleCompilationErrors` On|Off
 ///
 /// With `On`, later `SecRule` directives that fail are skipped, as with
@@ -2022,7 +1996,7 @@ mod tests {
     }
 
     #[test]
-    fn compile_does_not_open_audit_or_debug_log_files() {
+    fn compile_refuses_a_builtin_audit_sink_but_not_the_debug_sink() {
         let dir = tempfile::tempdir().unwrap();
         let audit_path = dir.path().join("audit.log");
         let debug_path = dir.path().join("debug.log");
@@ -2035,50 +2009,44 @@ mod tests {
             ))
             .unwrap();
 
-        let waf = parser.compile().unwrap();
+        let error = parser.compile().unwrap_err().to_string();
+        assert!(
+            error.contains("SecAuditLog names a sink, but this build provides no built-in audit writers"),
+            "{error}"
+        );
         assert!(!audit_path.exists(), "compiling activated the audit writer");
         assert!(!debug_path.exists(), "compiling opened the debug writer");
-        let _transaction = waf.new_transaction_with_id("debug-activation");
-        assert!(
-            !audit_path.exists(),
-            "creating a transaction activated the audit writer"
-        );
-        let debug_log = std::fs::read_to_string(&debug_path).unwrap();
-        assert!(debug_log.contains("A new WAF instance was created"));
-        waf.activate().unwrap();
-        assert!(audit_path.exists(), "activation did not open the audit writer");
     }
 
     #[test]
-    fn compile_rejects_a_bad_syslog_audit_target() {
-        let mut parser = Parser::new();
-        parser
-            .from_string("SecAuditEngine On\nSecAuditLogType Syslog\nSecAuditLog unix://")
-            .unwrap();
-
-        let error = parser.compile().unwrap_err();
-        assert!(error.to_string().contains("invalid syslog target"), "{error}");
-    }
-
-    #[cfg(feature = "https-audit")]
-    #[test]
-    fn compile_does_not_connect_an_https_audit_target() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
+    fn activate_opens_the_debug_sink_of_a_configuration_without_an_audit_sink() {
+        let dir = tempfile::tempdir().unwrap();
+        let debug_path = dir.path().join("debug.log");
         let mut parser = Parser::new();
         parser
             .from_string(&format!(
-                "SecAuditEngine On\nSecAuditLogType HTTPS\nSecAuditLog http://{}/audit",
-                listener.local_addr().unwrap()
+                "SecAuditEngine On\nSecDebugLog {}\nSecDebugLogLevel 4",
+                debug_path.display()
             ))
             .unwrap();
 
         let waf = parser.compile().unwrap();
-        assert!(
-            listener.accept().is_err(),
-            "compiling connected to the HTTPS audit target"
-        );
-        drop(waf);
+        assert!(!debug_path.exists(), "compiling opened the debug writer");
+        waf.activate().unwrap();
+        let debug_log = std::fs::read_to_string(&debug_path).unwrap();
+        assert!(debug_log.contains("A new WAF instance was created"));
+    }
+
+    #[test]
+    fn removed_audit_writer_directives_do_not_parse() {
+        for directive in ["SecAuditLogType Syslog", "SecAuditLogStorageDir /var/audit"] {
+            let mut parser = Parser::new();
+            let error = parser.from_string(directive).unwrap_err().to_string();
+            assert!(
+                error.contains(directive.split_whitespace().next().unwrap()),
+                "{directive}: {error}"
+            );
+        }
     }
 
     #[test]
