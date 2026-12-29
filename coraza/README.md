@@ -62,15 +62,17 @@ and the audit record, for a loopback `REMOTE_ADDR` and the request line `GET /`
 (905100) or, with a `User-Agent` ending in `(internal dummy connection)`,
 `GET /` or `OPTIONS *` (905110). Behind a proxy the client may choose that
 address, and no proxy sends such requests itself. An embedder that loads the
-CRS removes them after the rules:
+CRS reads its files into a `Memory` first — every file below the CRS root,
+named relative to it — installs it with `Parser::with_rule_data`, and the
+include names below resolve there:
 
 ```text
-Include /path/to/crs/crs-setup.conf
-Include /path/to/crs/rules/*.conf
+Include crs-setup.conf
+Include rules/*.conf
 SecRuleRemoveById 905100 905110
 ```
 
-The removal must come **after** `Include .../rules/*.conf`: placed before it,
+The removal must come **after** `Include rules/*.conf`: placed before it,
 for example in `crs-setup.conf`, it removes nothing, because the rules do not
 exist yet. The envoy-coraza build with the embedded CRS already replaces the
 file that holds them with a comment-only stub; a deployment that supplies the
@@ -274,9 +276,10 @@ path, for example `SecAuditLog https://collector.example/audit`.
 Parsing and compiling a policy does not activate its audit resources:
 `Parser::compile` validates the configuration and returns a `Waf` without
 creating or connecting audit files or sockets, so a candidate policy can be
-discarded safely. Parsing does still create and immediately remove one probe
-file in `SecUploadDir` to check that the directory is writable, as Go Coraza
-does. `Waf::activate` opens the writer explicitly, retries a failed activation
+discarded safely. Parsing checks nothing about `SecUploadDir`: an unusable
+directory first shows up when a request saves an upload there, as a multipart
+strict error that the recommended configuration blocks.
+`Waf::activate` opens the writer explicitly, retries a failed activation
 immediately, and is idempotent. The first `Transaction::finish` that writes an
 entry also activates it. A failed activation is memoised: `finish` reports it,
 later transactions keep reporting it while the retry window is open, and the
@@ -578,14 +581,10 @@ another operator:
   `"format": "email"` accepts `not-an-email` whatever `$schema` declares, a
   draft-04/6/7 schema included. A rule that needs `format` as a validator must
   check the value with another operator. The schema path must be relative,
-  contain no `..` component, name a `.json` file, and canonicalise under the
-  configured base directory. The type and size are read from the opened
-  descriptor, and on Linux the descriptor's own path is confined again, which
-  catches a symlink swapped in before the open. On other platforms the check and
-  the open are two steps, so a writer inside the configured root can win that
-  window: the schema directory must be writable only by the process' own
-  configuration source. Files over 1 MiB and non-regular files are rejected, a
-  compile error never quotes the schema, external `$ref` targets are disabled,
+  contain no `..` component and name a `.json` file, and the schema is read
+  through the rule-data source, which refuses a name that leaves its root. A
+  schema over 1 MiB is rejected, a compile error never quotes the schema,
+  external `$ref` targets are disabled,
   and each operator compiles its own schema instead of sharing Go's
   content-keyed memoizer. A `pattern` that cannot complete counts as a
   violation.

@@ -351,6 +351,10 @@ pub enum OperatorEnum {
 impl OperatorEnum {
     /// Create an operator by its case-insensitive SecLang name, without `@`.
     ///
+    /// The default context holds no rule data, so `pmFromFile`, `ipMatchFromFile`
+    /// and `validateSchema` fail here; build those with
+    /// [`with_context`](OperatorEnum::with_context) and a source that holds the files.
+    ///
     /// # Errors
     ///
     /// Returns an error for an unknown operator or invalid argument.

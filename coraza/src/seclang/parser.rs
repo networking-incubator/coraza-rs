@@ -235,9 +235,10 @@ struct ParserState {
 /// [`Memory`](crate::rule_data::Memory): a connector reads its rule files
 /// first and installs them with [`with_rule_data`](Parser::with_rule_data), so
 /// an `Include` or file-based operator fails with `NotFound` until it does.
-/// `SecUploadDir` no longer proves its directory writable by writing a probe
-/// file, because rules cannot create files: the embedder that stores uploads
-/// rejects a directory its runtime cannot write.
+/// `SecUploadDir` is stored but not checked while loading: multipart uploads
+/// are still written there at request time, and a directory that cannot be
+/// written becomes a multipart strict error, which the recommended
+/// configuration blocks.
 ///
 /// # Example
 ///
@@ -475,11 +476,11 @@ impl Parser {
         self.audit_log_registry.register_formatter(name, formatter);
     }
 
-    /// Read rule files and operator data from `data` instead of the filesystem.
+    /// Read rule files and operator data from `data`.
     ///
-    /// [`Parser::new`] reads from the process filesystem; use this with
-    /// [`Memory`](crate::rule_data::Memory) or another
-    /// [`RuleData`] when no filesystem is available.
+    /// [`Parser::new`] starts with an empty [`Memory`](crate::rule_data::Memory):
+    /// install the rule files a configuration needs here before parsing, or an
+    /// `Include` or file-based operator fails with `NotFound`.
     #[must_use]
     pub fn with_rule_data(mut self, data: Arc<dyn RuleData>) -> Self {
         self.rule_data = data;
@@ -1563,9 +1564,10 @@ fn directive_sec_arguments_limit(options: &mut DirectiveOptions<'_>) -> Result<(
 
 /// `SecUploadDir directory`
 ///
-/// Sets the directory where uploaded files will be stored. The engine writes
-/// no files, so it does not check the directory: the embedder that stores
-/// uploads rejects one its runtime cannot write.
+/// Sets the directory where multipart uploads are stored at request time.
+/// Loading checks nothing: a directory that cannot be written turns the
+/// upload into a multipart strict error, which the recommended configuration
+/// blocks.
 fn directive_sec_upload_dir(options: &mut DirectiveOptions<'_>) -> Result<(), String> {
     options.waf_config.upload_dir.clone_from(&options.opts);
     Ok(())
@@ -2904,20 +2906,17 @@ UnknownDirective
     }
 
     #[test]
-    fn a_missing_memory_include_has_the_disk_diagnostic_shape() {
+    fn a_missing_include_reports_the_file_and_line() {
         let name = format!("coraza-missing-include-{}.conf", std::process::id());
-        let mut memory = Parser::new().with_rule_data(Arc::new(Memory::default()));
-        let memory_error = memory.from_string(&format!("Include {name}")).unwrap_err();
-        let mut disk = Parser::new();
-        let disk_error = disk.from_string(&format!("Include {name}")).unwrap_err();
+        let mut parser = Parser::new();
+        let error = parser.from_string(&format!("Include {name}")).unwrap_err();
 
-        let shape = format!("failed to read file '{name}': ");
-        assert!(memory_error.message.starts_with(&shape), "{memory_error:?}");
-        assert!(disk_error.message.starts_with(&shape), "{disk_error:?}");
-        assert_eq!(memory_error.file, name);
-        assert_eq!(disk_error.file, name);
-        assert_eq!(memory_error.line, 1);
-        assert_eq!(disk_error.line, 1);
+        assert!(
+            error.message.starts_with(&format!("failed to read file '{name}': ")),
+            "{error:?}"
+        );
+        assert_eq!(error.file, name);
+        assert_eq!(error.line, 1);
     }
 
     #[test]

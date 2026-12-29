@@ -502,14 +502,43 @@ mod tests {
     /// A tree where `rules/a` (directory) shares a prefix with `rules/a.conf`.
     const PREFIX_TREE: [&str; 4] = ["rules/Z/z.conf", "rules/a/b.conf", "rules/a.conf", "rules/b.conf"];
 
+    /// Write [`PREFIX_TREE`] to a fresh temporary directory.
+    fn disk_tree() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        for name in PREFIX_TREE {
+            let path = dir.path().join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"").unwrap();
+        }
+        dir
+    }
+
+    /// The [`glob::glob`] walk's sequence for `pattern`, relative to `dir`: the order
+    /// [`Memory::glob`] documents that it reproduces.
+    fn glob_walk(dir: &Path, pattern: &str) -> Vec<String> {
+        let pattern = dir.join(pattern).to_string_lossy().into_owned();
+        glob::glob(&pattern)
+            .unwrap()
+            .map(|entry| entry.unwrap().strip_prefix(dir).unwrap().to_string_lossy().into_owned())
+            .collect()
+    }
+
     fn memory_tree() -> Memory {
         Memory::new(PREFIX_TREE.map(|name| (name.to_owned(), Vec::new())))
     }
 
     #[test]
-    fn glob_walk_enters_a_directory_before_the_next_sibling() {
+    fn glob_walk_order_matches_glob() {
+        let dir = disk_tree();
         let data = memory_tree();
 
+        for pattern in ["rules/**/*.conf", "rules/*.conf", "rules/*", "rules/**"] {
+            assert_eq!(
+                names(data.glob(pattern).unwrap()),
+                glob_walk(dir.path(), pattern),
+                "{pattern}"
+            );
+        }
         assert_eq!(
             names(data.glob("rules/**/*.conf").unwrap()),
             ["rules/Z/z.conf", "rules/a/b.conf", "rules/a.conf", "rules/b.conf"],
@@ -519,6 +548,7 @@ mod tests {
 
     #[test]
     fn glob_returns_matching_directories_that_read_rejects() {
+        let dir = disk_tree();
         let data = memory_tree();
 
         // Only `rules/*` also matches the files; a trailing `**` or `/` keeps the directories.
@@ -527,7 +557,9 @@ mod tests {
             ("rules/**", &["rules/Z", "rules/a"]),
             ("rules/*/", &["rules/Z", "rules/a"]),
         ] {
-            assert_eq!(names(data.glob(pattern).unwrap()), expected, "memory {pattern}");
+            let walk = glob_walk(dir.path(), pattern);
+            assert_eq!(walk, expected, "glob {pattern}");
+            assert_eq!(names(data.glob(pattern).unwrap()), walk, "memory {pattern}");
         }
 
         for name in ["rules/Z", "rules/a"] {

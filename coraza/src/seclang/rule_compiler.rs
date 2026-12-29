@@ -50,9 +50,9 @@ use crate::{
 /// Fallible result returned while compiling a rule.
 type CompileResult<T> = Result<T, CompileError>;
 
-/// [`compile_sec_rule_in`] in the default [`OperatorContext`], where a relative data file
-/// is relative to the working directory, and with the built-in default actions, as in a
-/// configuration without `SecDefaultAction`.
+/// [`compile_sec_rule_in`] in the default [`OperatorContext`], whose rule data is an empty
+/// [`Memory`](crate::rule_data::Memory) so a rule that reads a data file fails, and with the
+/// built-in default actions, as in a configuration without `SecDefaultAction`.
 #[cfg(test)]
 pub(crate) fn compile_sec_rule(input: &str) -> CompileResult<Rule> {
     compile_sec_rule_in(
