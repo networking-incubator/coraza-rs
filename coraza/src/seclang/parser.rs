@@ -236,9 +236,10 @@ struct ParserState {
 /// first and installs them with [`with_rule_data`](Parser::with_rule_data), so
 /// an `Include` or file-based operator fails with `NotFound` until it does.
 /// `SecUploadDir` is stored but not checked while loading: multipart uploads
-/// are still written there at request time, and a directory that cannot be
-/// written becomes a multipart strict error, which the recommended
-/// configuration blocks.
+/// are still written there at request time. The built-in multipart processor
+/// turns an unwritable directory into a multipart strict error, which the
+/// recommended configuration blocks; a custom body processor only reports
+/// the body error.
 ///
 /// # Example
 ///
@@ -1565,9 +1566,9 @@ fn directive_sec_arguments_limit(options: &mut DirectiveOptions<'_>) -> Result<(
 /// `SecUploadDir directory`
 ///
 /// Sets the directory where multipart uploads are stored at request time.
-/// Loading checks nothing: a directory that cannot be written turns the
-/// upload into a multipart strict error, which the recommended configuration
-/// blocks.
+/// Loading checks nothing: the built-in multipart processor turns an
+/// unwritable directory into a multipart strict error, which the recommended
+/// configuration blocks; a custom body processor only reports the body error.
 fn directive_sec_upload_dir(options: &mut DirectiveOptions<'_>) -> Result<(), String> {
     options.waf_config.upload_dir.clone_from(&options.opts);
     Ok(())

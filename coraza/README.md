@@ -277,8 +277,9 @@ Parsing and compiling a policy does not activate its audit resources:
 `Parser::compile` validates the configuration and returns a `Waf` without
 creating or connecting audit files or sockets, so a candidate policy can be
 discarded safely. Parsing checks nothing about `SecUploadDir`: an unusable
-directory first shows up when a request saves an upload there, as a multipart
-strict error that the recommended configuration blocks.
+directory first shows up when a request saves an upload there. The built-in
+multipart processor makes it a strict error that the recommended
+configuration blocks; a custom body processor only reports the body error.
 `Waf::activate` opens the writer explicitly, retries a failed activation
 immediately, and is idempotent. The first `Transaction::finish` that writes an
 entry also activates it. A failed activation is memoised: `finish` reports it,
