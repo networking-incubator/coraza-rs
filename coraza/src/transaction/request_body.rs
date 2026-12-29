@@ -3660,6 +3660,25 @@ DATA\r\n\
     }
 
     #[test]
+    fn a_part_that_holds_another_multipart_body_stays_a_field_and_counts_as_an_unchecked_upload() {
+        let inner = "--zz\r\nContent-Disposition: attachment; filename=\"shell.jsp\"\r\n\r\nx\r\n--zz--";
+        let body = format!(
+            "--b\r\nContent-Disposition: form-data; name=\"f\"\r\nContent-Type: multipart/mixed; boundary=zz\r\n\r\n\
+             {inner}\r\n{CLOSE}"
+        );
+        let tx = process(body.as_bytes());
+        assert_eq!(tx.multipart_strict_error.get(), "1");
+        assert_eq!(tx.args_post.first(b"f"), Some(inner.as_bytes()));
+        assert_eq!(tx.files.value_count(), 0);
+
+        let mut tx = multipart_tx("SecRequestBodyAccess On", "b", |config| {
+            config.reject_multipart_file_uploads = true;
+        });
+        let stop = tx.process_request_body(body.as_bytes());
+        assert_eq!(stop.map(|stop| stop.status), Some(413));
+    }
+
+    #[test]
     fn a_content_disposition_name_with_a_space_is_an_anonymous_field() {
         // Go's header map keeps this name raw (`noCanon`), so `Header.Get` finds no
         // Content-Disposition and the part is still published as an anonymous field

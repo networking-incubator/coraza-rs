@@ -317,7 +317,8 @@ pub(super) struct MultipartParser<'a> {
     decode_error: Cell<Option<String>>,
     /// Whether a body could not be decoded, kept after `parse` reports a budget stop over that error.
     decode_failed: Cell<bool>,
-    /// Set by text that another parser may read as a delimiter, as another part or as other headers.
+    /// Set by text that another parser may read as a delimiter, as another part or as other headers, and by a part
+    /// that declares another multipart body.
     ambiguous: Cell<bool>,
 }
 
@@ -432,6 +433,10 @@ impl<'a> MultipartParser<'a> {
             let Some(mut part) = part else {
                 return Ok(None);
             };
+            // Before any charge below can fail, so that a budget stop keeps the flag.
+            if !self.ambiguous.get() && declares_multipart(&part.headers) {
+                self.ambiguous.set(true);
+            }
             if let Some((dash_boundary, nl_boundary)) = truncated {
                 part.data = trim_truncated_part_data(part.data, dash_boundary, nl_boundary);
             }
@@ -883,6 +888,23 @@ fn header<'a>(headers: &'a Headers, name: &str) -> Option<&'a [u8]> {
         .iter()
         .find(|(header, _)| header.eq_ignore_ascii_case(name))
         .map(|(_, value)| value.as_slice())
+}
+
+/// Whether a `Content-Type` among `headers` declares another multipart body: a backend may read parts and files in
+/// what this parser reads as one value. A value that holds `multipart/`, in any case, does. Go Coraza's
+/// `isNestedMultipart` also wants `boundary`, but Netty takes the next parameter's value as the inner boundary,
+/// whatever its name.
+fn declares_multipart(headers: &Headers) -> bool {
+    headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+        .any(|(_, value)| {
+            value.split_inclusive(|&byte| byte == b'/').any(|run| {
+                run.last_chunk::<10>().is_some_and(|word| word.eq_ignore_ascii_case(b"multipart/"))
+                    // Go's `strings.ToLower` lowers U+0130 to `i`.
+                    || run.last_chunk::<11>().is_some_and(|word| word.eq_ignore_ascii_case("mult\u{130}part/".as_bytes()))
+            })
+        })
 }
 
 /// Parse headers from header data, in order, each name as sent.
@@ -3094,6 +3116,65 @@ more\r\n\
                 assert!(parser.ambiguous(), "{error:?}");
             }
         }
+    }
+
+    #[test]
+    fn a_part_that_declares_another_multipart_body_is_ambiguous() {
+        let inner = "--zz\r\nContent-Disposition: form-data; name=\"g\"; filename=\"shell.jsp\"\r\n\r\np\r\n--zz--";
+        for (headers, ambiguous) in [
+            ("Content-Type: multipart/mixed; boundary=zz", true),
+            ("CONTENT-TYPE: MULTIPART/MIXED; BOUNDARY=zz", true),
+            ("content-type: Multipart/Form-Data; Boundary=\"zz\"", true),
+            // No `boundary` is needed: Netty takes the next parameter's value, whatever its name.
+            ("Content-Type: multipart/mixed", true),
+            ("Content-Type: multipart/mixed; x=zz", true),
+            ("Content-Type: multipart/mixed; b=zz", true),
+            ("Content-Type: multipart/mixed; charset=zz", true),
+            ("Content-Type: multipart/mixed; bound%61ry=zz", true),
+            ("Content-Type: multipart/mixed, x=zz", true),
+            // Odd spellings, which backends read differently.
+            ("Content-Type: \"multipart/mixed\"; boundary=zz", true),
+            ("Content-Type: multipart/related; boundary*=utf-8''zz", true),
+            ("Content-Type: text/plain; a=multipart/; b=boundary", true),
+            ("Content-Type: mult\u{130}part/mixed; boundary=zz", true),
+            ("Content-Type: mul\u{130}ipart/mixed; boundary=zz", false),
+            // Every `Content-Type` counts, not only the first.
+            (
+                "Content-Type: text/plain\r\nContent-Type: multipart/mixed; boundary=zz",
+                true,
+            ),
+            ("Content-Type: multipart; boundary=zz", false),
+            ("Content-Type: application/octet-stream; boundary=zz", false),
+            ("X-Content-Type: multipart/mixed; boundary=zz", false),
+            ("Content-Type: text/plain", false),
+        ] {
+            let body =
+                format!("--b\r\nContent-Disposition: form-data; name=\"a\"\r\n{headers}\r\n\r\n{inner}\r\n--b--\r\n");
+            let parser = MultipartParser::new("b", body.as_bytes());
+            let parts = parser.parse_ok().unwrap();
+            assert_eq!(parser.ambiguous(), ambiguous, "{headers}");
+            // The inner parts are not read.
+            assert!(parts.iter().map(|part| part.data).eq([inner.as_bytes()]), "{headers}");
+        }
+    }
+
+    #[test]
+    fn a_nested_multipart_part_stays_ambiguous_when_the_limit_or_the_budget_stops_it() {
+        let block = "Content-Disposition: form-data; name=\"a\"\r\nContent-Type: multipart/mixed; boundary=zz";
+        let head = format!("--b\r\n{block}\r\n\r\n");
+        let body = format!("{head}--zz\r\n\r\np\r\n--zz--\r\n--b--\r\n");
+        for cut in 0..=body.len() {
+            let parser = MultipartParser::new("b", body.as_bytes().get(..cut).unwrap()).truncated(true);
+            assert!(parser.parse().1.is_none(), "{cut}");
+            // As in Go, a header block the limit cut is no part.
+            assert_eq!(parser.ambiguous(), cut >= head.len(), "{cut}");
+        }
+        // Room to read the headers, none to keep the part.
+        let budget = MemoryBudget::new(Some(header_parse_cost(block.as_bytes())));
+        let parser = MultipartParser::new("b", body.as_bytes()).with_memory_budget(budget);
+        let (parts, error) = parser.parse();
+        assert!(parts.is_empty() && error.is_some_and(|error| error.is_budget()));
+        assert!(parser.ambiguous());
     }
 
     #[test]
