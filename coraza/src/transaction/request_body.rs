@@ -2859,6 +2859,7 @@ mod multipart_tests {
             tx.interruption()
         );
         assert_eq!(tx.multipart_strict_error.get(), "1");
+        assert_eq!(tx.reqbody_error.get(), "1");
         assert!(tx.uploaded_paths.is_empty());
     }
 

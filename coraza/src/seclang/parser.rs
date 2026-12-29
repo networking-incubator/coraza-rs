@@ -2640,7 +2640,7 @@ UnknownDirective
 
     #[test]
     fn sec_upload_dir_accepts_a_directory_the_engine_cannot_check() {
-        // The engine opens no files, so a directory that does not exist loads.
+        // Loading checks no directory, so one that does not exist loads.
         let upload_dir = "/coraza-has-no-directories/upload";
         let mut parser = Parser::new();
         parser.from_string(&format!("SecUploadDir {upload_dir}")).unwrap();

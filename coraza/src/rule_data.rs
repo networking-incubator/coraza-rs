@@ -20,7 +20,7 @@
 //! map the embedder supplies, so includes and file-based operators compile
 //! without any filesystem access.
 //!
-//! The engine opens no files itself. A native connector reads its rule files
+//! Rule loading reads no files itself. A native connector reads its rule files
 //! before it creates the parser and installs them with
 //! [`Parser::with_rule_data`](crate::seclang::Parser::with_rule_data); a
 //! parser built with [`Parser::new`](crate::seclang::Parser::new) starts with
@@ -50,13 +50,12 @@ const MATCH_OPTIONS: glob::MatchOptions = glob::MatchOptions {
 /// Read-only access to the files a rule compilation needs.
 ///
 /// Paths passed to [`read`](RuleData::read) and
-/// [`glob`](RuleData::glob) are already resolved against the configuration
-/// directory, exactly as a filesystem source would open them. Callers do not
-/// otherwise confine them: a file-operator argument is joined onto the base
-/// directory with any `..` or absolute component intact, so an implementation
-/// that serves storage other than the process filesystem MUST reject `..`
-/// components and absolute paths itself. [`Memory`] reports such a name as
-/// [`io::ErrorKind::PermissionDenied`].
+/// [`glob`](RuleData::glob) are resolved against the configuration
+/// directory, with any `..` or absolute component intact: a file-operator
+/// argument is joined onto the base directory. The engine confines nothing
+/// itself, so EVERY implementation MUST reject `..` components and absolute
+/// paths itself, whatever storage it serves; [`Memory`] reports such a name
+/// as [`io::ErrorKind::PermissionDenied`].
 pub trait RuleData: Send + Sync {
     /// Read the file at `path`.
     ///

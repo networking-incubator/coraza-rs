@@ -45,10 +45,6 @@
     clippy::print_stderr,
     reason = "the driver prints the timing table and errors to the console"
 )]
-#![expect(
-    clippy::panic,
-    reason = "a bench row that cannot load its workload fails the process"
-)]
 
 #[path = "../tests/common/rules_dir.rs"]
 mod rules_dir;
@@ -975,25 +971,29 @@ fn bench_crs(args: &Args, rows: &mut Vec<(&'static str, Timings)>) -> Result<(),
     }
 
     // Loading is one-shot work: one compile per timed repetition after one
-    // warm-up. The disk row that this replaces lived in the tree before the
-    // `FileSystem` removal; its recorded baseline is in that commit.
+    // warm-up. Each load is verified once before timing, so the timed body can
+    // drop its result; the pre-change disk-source baseline this row was
+    // compared against lives in the pull request description, not the tree.
+    black_box(&compile_with(
+        Parser::new().with_rule_data(Arc::clone(&memory)),
+        sec_lang,
+        "crs-load-memory",
+    )?);
     rows.push((
         "crs/load_compile_memory",
         time_repetitions_with_warmup(1, args.repetitions, 1, || {
-            let loaded = compile_with(
+            drop(black_box(compile_with(
                 Parser::new().with_rule_data(Arc::clone(&memory)),
                 sec_lang,
                 "crs-load-memory",
-            )
-            .unwrap_or_else(|error| panic!("crs/load_compile_memory: {error}"));
-            black_box(&loaded);
+            )));
         }),
     ));
+    black_box(rules_dir::load(crs)?);
     rows.push((
         "crs/load_read_files",
         time_repetitions_with_warmup(1, args.repetitions, 1, || {
-            let files = rules_dir::load(crs).unwrap_or_else(|error| panic!("crs/load_read_files: {error}"));
-            black_box(files);
+            drop(black_box(rules_dir::load(crs)));
         }),
     ));
     Ok(())
