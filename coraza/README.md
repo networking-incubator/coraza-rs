@@ -300,8 +300,11 @@ the dial error itself with its kind: a writer that cannot be opened is not a
 configuration error. `Parser::into_waf` is an alias for `Parser::compile`.
 
 The supported formats are `Native`, `JSON`, `JSONLegacy`, and `OCSF`. There is
-no built-in writer: formatted entries reach embedder code through the
-`Parser::on_audit_log` callback or a registered custom `AuditLogWriter`. The
+no built-in writer. The `Parser::on_audit_log` callback receives the
+structured `AuditLog` entry, whatever the configured format; a registered
+custom `AuditLogWriter` receives the entry serialized by the selected
+format. Selecting `SecAuditLogFormat JSON` alone does not make the
+callback deliver JSON bytes. The
 formatted audit timestamps and the `TIME`, `TIME_DAY`, `TIME_HOUR`,
 `TIME_MIN`, `TIME_MON`, `TIME_SEC`, `TIME_WDAY` and `TIME_YEAR` variables use
 the process local time zone, as in Go Coraza: the zone named by `TZ` at
