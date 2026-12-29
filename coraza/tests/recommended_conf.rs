@@ -391,11 +391,11 @@ fn a_multipart_part_that_holds_another_multipart_body_is_denied() {
         (
             "curl -F 'f=@a.txt,b.txt'",
             "--b\r\nContent-Disposition: form-data; name=\"f\"\r\nContent-Type: multipart/mixed; \
-             boundary=------------------------KJwhf3QlohmKBQPnN32j4Z\r\n\r\n\
-             --------------------------KJwhf3QlohmKBQPnN32j4Z\r\nContent-Disposition: attachment; filename=\"a.txt\"\r\n\
+             boundary=------------------------PuBao6BMLoIUzojRcGlVid\r\n\r\n\
+             --------------------------PuBao6BMLoIUzojRcGlVid\r\nContent-Disposition: attachment; filename=\"a.txt\"\r\n\
              Content-Type: text/plain\r\n\r\nx\n\r\n\
-             --------------------------KJwhf3QlohmKBQPnN32j4Z\r\nContent-Disposition: attachment; filename=\"b.txt\"\r\n\
-             Content-Type: text/plain\r\n\r\ny\n\r\n--------------------------KJwhf3QlohmKBQPnN32j4Z--\r\n\r\n--b--\r\n",
+             --------------------------PuBao6BMLoIUzojRcGlVid\r\nContent-Disposition: attachment; filename=\"b.txt\"\r\n\
+             Content-Type: text/plain\r\n\r\ny\n\r\n--------------------------PuBao6BMLoIUzojRcGlVid--\r\n\r\n--b--\r\n",
         ),
     ] {
         let denied = interruption(&waf, "/", Some("multipart/form-data; boundary=b"), body.as_bytes());
