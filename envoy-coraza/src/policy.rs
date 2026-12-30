@@ -604,9 +604,8 @@ impl Generation {
     /// # Errors
     ///
     /// Returns [`CompileError`] when a generation bound is exceeded, a policy
-    /// fails to compile, a compiled policy needs a filesystem, audit target or
-    /// body size the host does not provide, or a policy reference does not
-    /// resolve.
+    /// fails to compile, a compiled policy sets a body size the host does not
+    /// provide, or a policy reference does not resolve.
     pub(crate) fn compile(config: Config) -> Result<Self, CompileError> {
         Self::compile_with_limits(config, COMPILE_LIMITS)
     }
@@ -1399,7 +1398,7 @@ mod tests {
         );
     }
 
-    /// The directives `build.rs` comments out of the built-in baseline: two need a filesystem, and the engine mode
+    /// The directives `build.rs` comments out of the built-in baseline: one needs a filesystem, and the engine mode
     /// is left to the engine default (On).
     const DISABLED_DIRECTIVES: [&str; 2] = ["SecDataDir", "SecRuleEngine"];
 

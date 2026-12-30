@@ -392,7 +392,7 @@ impl BodyProcessorOutput {
         }
         // The content is not retained, so only the names, the content type and the collection copies the engine
         // makes for the file are charged, against the separate metadata budget, so a file never reduces the
-        // largest content an argument can have. Both are reserved before any copy.
+        // largest content an argument can have. The metadata is reserved before any copy.
         let metadata = file_metadata_bytes(name.len(), filename.len(), content_type.len(), self.files.is_empty())
             .saturating_add(php_name_copy_bytes(name, 3));
         if !self.reserve(Some(0), metadata, METADATA_BYTE_LIMIT_ERROR) {

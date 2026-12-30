@@ -153,13 +153,6 @@ adding them requires a shared-corpus fixture first.
   the rest counted), sends it to the error-log callback and audit parts `H` and `K`, and, when
   `SecAuditLogRelevantStatus` is unset, lets it make a `RelevantOnly` audit relevant (a configured status filter
   alone decides otherwise).
-- Zero body limits. Go Coraza refuses `SecRequestBodyLimit 0`,
-  `SecRequestBodyInMemoryLimit 0` and `SecResponseBodyLimit 0` during configuration
-  validation; this port accepts zero, treats any non-empty body as over the limit while
-  an empty body bypasses the check, and uses `SecRequestBodyInMemoryLimit 0` as the
-  sentinel for "unset", where the effective memory limit follows `SecRequestBodyLimit`.
-  Go instead rejects an explicit zero and distinguishes unset only through its nullable
-  configuration value.
 - Empty types in `SecResponseBodyMimeType`. A directive that names no type, such as `" "`
   or `''`, is a load error, and an empty part next to a type is ignored. Go Coraza 3.9.0
   loads both and reads quotes alone as an empty type, so `text/html ""` also selects a
@@ -878,11 +871,6 @@ renamed (no part decoded), and nothing else.
 from quoted-printable counts as it was sent, which is Go's number for the body
 with the header renamed. It is `0` when no part was read, where Go leaves it empty.
 
-If writing a temporary file fails, this engine includes the file in
-`FILES_COMBINED_SIZE` because it has already published it in `FILES`, and it keeps
-reading and publishing the parts after the failed one. Go returns before adding the
-file or updating the total (`internal/bodyprocessors/multipart.go`).
-
 ## Escapes in the error log line
 
 The message and the quoted fields of an error log line have the escapes of Go's
@@ -938,6 +926,9 @@ connectors already refuse or lack the storage.
   request and response bodies stay in memory up to the body limit, and a `ctl` can no
   longer reintroduce spill. `SecRequestBodyInMemoryLimit` is an unknown directive.
 - `FILES_SIZES` keeps one size for each reading of a quoted-printable file, as before.
+- A WASI host without the upload ban no longer sets `MULTIPART_STRICT_ERROR` for a
+  multipart file part: the engine stores no file on any host, so the old
+  no-directory strict error is gone. Envoy is unaffected, because it sets the ban.
 
 ## Removed host operators
 

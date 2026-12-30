@@ -332,8 +332,8 @@ with the `inspection_reason` shown:
   `request_body_buffer_limit` (1 MiB by default);
 * 413 for every `multipart/form-data` or `multipart/mixed` request with a file part, a part with a
   non-empty `filename` or `filename*`, when the policy is in `SecRuleEngine On`:
-  the filter has no filesystem, so the engine refuses uploads instead of
-  storing them (`inspection_reason=denied`; the interruption properties carry
+  the engine stores no file content, so it refuses
+  file parts outright (`inspection_reason=denied`; the interruption properties carry
   `rule_id=0` and `status=413`). A multipart body the parser stopped in before
   its end, because a part is malformed or because it holds more than
   `SecArgumentsLimit` fields, or that `SecRequestBodyLimitAction ProcessPartial`

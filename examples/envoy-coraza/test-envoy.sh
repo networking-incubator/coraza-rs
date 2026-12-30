@@ -765,7 +765,7 @@ status=$(request "$temp_dir/response" --header 'Host: recommended.local' \
     --data-binary "@$temp_dir/multipart-field" http://127.0.0.1:10001/recommended-benign)
 check_status 200 "$status" 'recommended baseline passes a well-formed multipart body'
 
-# The host has no filesystem, so the engine refuses a file part with 413. A Go backend reads `multİpart/form-data`
+# The engine stores no file content, so it refuses a file part with 413. A Go backend reads `multİpart/form-data`
 # (U+0130) as multipart too, so the ban must see it; recommended.local's limit does not cut this body.
 printf '%b' '--X\r\nContent-Disposition: form-data; name="f"; filename="a.txt"\r\n\r\nhello\r\n--X--\r\n' \
     >"$temp_dir/multipart-file"

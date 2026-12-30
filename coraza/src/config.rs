@@ -209,12 +209,11 @@ pub struct WafConfig {
     /// Maximum number of uploaded files processed per transaction (`SecUploadFileLimit`).
     pub upload_file_limit: usize,
 
-    /// Host policy: reject multipart requests that contain file parts before any upload
-    /// is written to a temporary file. A body the multipart parser stopped in before its end, because the
-    /// body is malformed or a memory budget ran out, may hide a file part it did not read, and so may one
-    /// that other parsers read differently, so both are rejected too, after the rules of the request body phase had
-    /// the chance to deny the failure first. `false`, the default, does not reject a multipart request for its file
-    /// parts.
+    /// Host policy: reject multipart requests that contain file parts. A body the multipart parser stopped in before
+    /// its end, because the body is malformed or a memory budget ran out, may hide a file part it did not read, and so
+    /// may one that other parsers read differently, so both are rejected too, after the rules of the request body
+    /// phase had the chance to deny the failure first. `false`, the default, does not reject a multipart request for
+    /// its file parts.
     pub reject_multipart_file_uploads: bool,
 }
 
