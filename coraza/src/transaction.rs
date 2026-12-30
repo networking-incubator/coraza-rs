@@ -2937,12 +2937,9 @@ impl Transaction {
 
     /// Unlike Go, clear captures between rules and between captured matches, leaving `TX:10` alone.
     fn clear_captures(&mut self) {
-        for key in ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"] {
-            if self.tx.is_empty() {
-                break;
-            }
-            self.remove_tx_key(key);
-        }
+        let armed = self.computed.rule_budget.is_armed();
+        let freed = self.tx.remove_single_digit_keys(armed);
+        self.computed.rule_budget.refund(freed);
     }
 
     /// Clear the previous rule’s matches and captures before the next rule starts.
@@ -4462,15 +4459,16 @@ Content-Disposition: form-data; name=\"text\"; filename=\"ok.txt\"\r\n\
     #[test]
     fn capture_reset_removes_only_single_digit_tx_keys() {
         let mut tx = Transaction::new("tx-capture-reset");
-        for key in ["0", "1", "9", "10"] {
+        for key in ["0", "x", "1", "10", "9", "01"] {
             tx.set_tx_variable(key, "stale");
         }
 
         tx.reset_matched_vars();
 
+        assert_eq!(tx.tx.value_count(), 3);
         assert_eq!(
-            byte_entries(&tx, RuleVariable::TX),
-            [(b"10".to_vec(), b"stale".to_vec())]
+            tx.tx.iter().collect::<Vec<_>>(),
+            ["x", "10", "01"].map(|key| (key, b"stale".as_slice()))
         );
         assert!(!tx.matched_vars_dirty, "reset marks the per-rule state clean");
 

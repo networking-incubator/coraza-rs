@@ -942,11 +942,36 @@ impl Map {
     /// held them is kept, as it is by a removal.
     pub(crate) fn removal_frees(&self, key: &[u8]) -> usize {
         let lookup = self.lookup_key(key);
-        self.data.get_full(lookup.as_ref()).map_or(0, |(_, map_key, values)| {
-            map_key
-                .allocated_bytes()
-                .saturating_add(Self::list_frees(values.capacity(), values))
-        })
+        self.data
+            .get_full(lookup.as_ref())
+            .map_or(0, |(_, key, values)| Self::entry_frees(key, values))
+    }
+
+    /// Counts the full list capacity, excluding the table retained by the map.
+    fn entry_frees(key: &Key, values: &Vec<KeyValue>) -> usize {
+        key.allocated_bytes()
+            .saturating_add(Self::list_frees(values.capacity(), values))
+    }
+
+    /// Removes single ASCII digit keys in one pass, optionally counting the bytes freed.
+    pub(crate) fn remove_single_digit_keys(&mut self, count_freed: bool) -> usize {
+        self.assert_no_php_names();
+        // Avoid scanning the whole TX map when no capture is present.
+        if self.data.is_empty() || !(b'0'..=b'9').any(|digit| self.data.contains_key(&[digit][..])) {
+            return 0;
+        }
+        let mut freed = 0_usize;
+        self.data.retain(|key, values| {
+            if !matches!(key.as_bytes(), [b'0'..=b'9']) {
+                return true;
+            }
+            self.values = self.values.saturating_sub(count_of(values.len()));
+            if count_freed {
+                freed = freed.saturating_add(Self::entry_frees(key, values));
+            }
+            false
+        });
+        freed
     }
 
     /// Removes `key` and all its values, keeping the other keys in insertion order.
