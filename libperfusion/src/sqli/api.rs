@@ -233,5 +233,9 @@ mod tests {
         assert_eq!(tokenizer.stats().tokens, 2);
         assert_eq!(tokenizer.stats().folds, 0);
         assert_eq!(tokenizer.stats().comment_hash, 1);
+
+        let mut tokenizer = SqlTokenizer::new(b"--\x7f", Quote::None, Dialect::Ansi);
+        tokenizer.by_ref().count();
+        assert_eq!(tokenizer.stats().comment_ddx, 1);
     }
 }

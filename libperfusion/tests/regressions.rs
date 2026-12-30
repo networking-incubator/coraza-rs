@@ -403,8 +403,18 @@ fn sqli_dash_comment_opens_on_a_control_byte_as_in_mysql() {
         );
     }
     let del = b"admin\"--\x7f";
-    for result in [libperfusion::sqli(del), libperfusion::sqli_with_strict_fallback(del)] {
-        assert_eq!(result.unwrap().as_str(), "sc");
+    for (api, result) in [
+        ("sqli", libperfusion::sqli(del)),
+        (
+            "sqli_with_strict_fallback",
+            libperfusion::sqli_with_strict_fallback(del),
+        ),
+    ] {
+        assert_eq!(
+            result.as_ref().map(|fingerprint| fingerprint.as_str()),
+            Some("sc"),
+            "{api}"
+        );
     }
     assert_eq!(libperfusion::sqli(b"admin\"-- x").unwrap().as_str(), "sc");
 }
