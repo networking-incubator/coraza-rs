@@ -589,8 +589,18 @@ Coraza.
   lowered for variables outside the case-sensitive selector set.
 - A `@restpath` template is literal text with `{name}` placeholders, not a
   regular expression, and matches from the start of the value, as in Go Coraza
-  3.9.0. Stricter than Go, `REQUEST_URI` and `REQUEST_FILENAME` match as sent or
-  decoded, so `/users%2F1` matches `/users/{id}`, and, for a rule that blocks or
+  3.9.0. Go reads a template that looks like a regular expression literally, so
+  its rule does not match what it means; here it is a load error. Refused are
+  `\`, `^` and `|` anywhere; `(?`; a final `$`; `*` or `+` after `.`, `]` or
+  `)`; a final `?` after `/`, `]` or `)`; and a class that starts with a digit
+  range, `a-f`, `a-z`, `A-F` or `A-Z`, such as `[0-9]`. So `/files/*/{id}`,
+  `/a+b/{id}`, `/v1/[x]/{id}` and `/odata/Products({id})/$value` still load. To
+  match a refused byte in the path, percent-encode it: `%24` for `$`. Drop a
+  final `?` rather than encode it. A template query decodes no escapes: `%7C`
+  there matches a `%7C` in a value read as sent, such as `REQUEST_URI_RAW` or a
+  header, never a raw `|`. Stricter than Go, `REQUEST_URI` and
+  `REQUEST_FILENAME` match as sent or decoded, so `/users%2F1` matches
+  `/users/{id}`, and, for a rule that blocks or
   scores, `!@restpath` lets a request through only when both match and the
   template reaches the end of the path. So `/users/1/x` does not pass
   `!@restpath /users/{id}`: a rule that relied on the open end needs a template

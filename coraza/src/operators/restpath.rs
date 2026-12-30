@@ -34,10 +34,11 @@ use crate::{
 
 /// Match a path template such as `/users/{id}` and publish each placeholder in `ARGS_PATH`, as Go Coraza 3.9.0.
 ///
-/// The template is literal text apart from `{name}`, starts at the first byte of the value and leaves its end open. For
-/// `!@restpath`, stricter than Go, it also has to reach the end of the value, or the query if the template holds none,
-/// and a target with a raw `#` before its query never matches. A rule that can let a request through is refused where
-/// the readings disagree; such a `!@restpath` that only skips rules reads as Go does.
+/// The template is literal text apart from `{name}`, starts at the first byte of the value and leaves its end open; one
+/// that looks like a regular expression is a load error. For `!@restpath`, stricter than Go, it also has to reach the
+/// end of the value, or the query if the template holds none, and a target with a raw `#` before its query never
+/// matches. A rule that can let a request through is refused where the readings disagree; such a `!@restpath` that only
+/// skips rules reads as Go does.
 /// A placeholder takes one or more bytes up to `/` or `?`, `..` included. An encoded `/`, `?` or `%` stays in it and is
 /// decoded in the captured value.
 /// `REQUEST_URI` and `REQUEST_FILENAME` are decoded already, so that holds for them only while a rule leaves the value
@@ -288,12 +289,42 @@ impl RestPath {
     }
 }
 
+/// Whether `template` holds syntax that only a regular expression needs. A template reads it as literal text, so a rule
+/// written with it does not match the paths it means, and `!@restpath` denies them. Go's templates use `$`, `(`, `[`,
+/// `*` and `+` literally, so those count only where a regular expression would put them.
+fn written_as_regex(template: &[u8]) -> bool {
+    template.iter().any(|&byte| matches!(byte, b'\\' | b'^' | b'|'))
+        || template.ends_with(b"$")
+        || matches!(template, [.., b'/' | b']' | b')', b'?'])
+        || template
+            .windows(2)
+            .any(|pair| matches!(pair, b"(?" | [b'.' | b']' | b')', b'*' | b'+']))
+        || template.windows(4).any(|class| {
+            matches!(
+                class,
+                [b'[', b'0'..=b'9', b'-', b'0'..=b'9']
+                    | [b'[', b'a', b'-', b'f' | b'z']
+                    | [b'[', b'A', b'-', b'F' | b'Z']
+            )
+        })
+}
+
 /// Create a `restpath` operator from a template.
 ///
 /// # Errors
 ///
-/// Returns an error if a placeholder name is invalid or repeated, or the template is too large.
+/// Returns an error if the template looks like a regular expression, a placeholder name is invalid or repeated, or the
+/// template is too large.
 pub(crate) fn rest_path(template: &str) -> Result<RestPath, String> {
+    if written_as_regex(template.as_bytes()) {
+        return Err(format!(
+            "invalid @restpath template {template:?}: a template is literal text and `{{name}}`, not a regular \
+             expression. Refused: `\\`, `^`, `|`, `(?`, a final `$`, `*` or `+` after `.`, `]` or `)`, a final `?` \
+             after `/`, `]` or `)`, and a class that starts with a digit range, `a-f`, `a-z`, `A-F` or `A-Z`. \
+             Drop a final `?`, or percent-encode a byte of the path to match it literally; a template query decodes \
+             no escapes"
+        ));
+    }
     let canonical = canonical_path(template.as_bytes());
     let compile = |prefix: &str, class: &str, decoded: bool| {
         compile_template(&canonical, prefix, class, decoded)
@@ -1024,6 +1055,129 @@ SecRule REQUEST_URI "@restpath /p/{Id}" "id:2,phase:1,pass""#;
         for template in ["/users/{user-id}", "/url-{id/{name}", "/{a>b}", "/{id}/{id}", "/{1}"] {
             assert!(rest_path(template).is_err(), "{template}");
         }
+    }
+
+    #[test]
+    fn a_template_written_as_a_regular_expression_is_a_load_error() {
+        let templates = [
+            "^/users/{id}",
+            "/users/{id}$",
+            "/(users|accounts)/{id}",
+            r"/v1\.0/users/{id}",
+            r"/users/\d",
+            "(?i)/users/{id}",
+            "/users/.*",
+            "/a.+/{id}",
+            "/[abc]*",
+            "/[abc]+",
+            "/(a)*",
+            "/(a)+",
+            "/users/{id}/?",
+            "/item[s]?",
+            "/user(s)?",
+            "/api/v[0-9]/{id}",
+            "/v[7-9]/{id}",
+            "/[a-z]/{id}",
+            "/[a-f]/{id}",
+            "/[A-Z]/{id}",
+            "/[A-F]/{id}",
+        ];
+        let mut failures: Vec<String> = templates
+            .into_iter()
+            .filter(|template| !rest_path(template).is_err_and(|error| error.contains("not a regular expression")))
+            .map(str::to_owned)
+            .collect();
+        // Positive, negated and allow-list rules alike.
+        for (negation, action) in [("", "deny"), ("!", "deny"), ("", "allow")] {
+            let rule = format!("SecRule REQUEST_URI \"{negation}@restpath ^/users/{{id}}\" \"id:1,{action}\"");
+            if Parser::new().from_string(&rule).is_ok() {
+                failures.push(rule);
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    fn a_refused_template_fails_the_whole_load_by_default() {
+        let mut parser = Parser::new();
+        let result = parser.from_string(
+            "SecRule REQUEST_URI \"!@restpath ^/users/{id}\" \"id:1,phase:1,deny\"\nSecAction \"id:2,pass\"",
+        );
+
+        assert!(result.is_err_and(|error| error.message.contains("not a regular expression")));
+        assert!(parser.skipped().is_empty());
+        assert_eq!(parser.rule_count(), 0);
+    }
+
+    #[test]
+    fn skipping_failed_directives_skips_a_refused_template() -> Result<(), Box<dyn Error>> {
+        // Each rule would deny its request if the template loaded as literal text.
+        for (operator, uri) in [
+            ("!@restpath ^/users/{id}", "/users/5"),
+            ("@restpath /q?x=a|b", "/q?x=a|b"),
+        ] {
+            let mut parser = Parser::new();
+            parser.skip_failed_directives();
+            parser.from_string(&format!(
+                "SecRuleEngine On\n\
+                 SecRule REQUEST_URI \"{operator}\" \"id:1,phase:1,deny\""
+            ))?;
+
+            let skipped = parser.skipped();
+            assert!(
+                matches!(skipped, [error] if error.message.contains("not a regular expression")),
+                "{operator}: {skipped:?}"
+            );
+            assert_eq!(parser.rule_count(), 0, "{operator}");
+            let mut tx = parser.compile()?.new_transaction();
+            tx.process_uri(uri, "GET", "HTTP/1.1");
+            assert!(tx.process_request_headers().is_none(), "{operator}");
+        }
+        Ok(())
+    }
+
+    /// Where a regular expression would not put them, or written as escapes, the same bytes are literal.
+    #[test]
+    fn a_template_that_is_no_regular_expression_loads_and_reads_its_bytes_literally() -> Result<(), Box<dyn Error>> {
+        const DENY: &str = r#"SecAction "id:2,phase:1,deny""#;
+        let cases = [
+            ("/a.b-c_d~e/{id}", "/a.b-c_d~e/5"),
+            ("/users/{id}.json", "/users/5.json"),
+            ("/compare/{a}+{b}", "/compare/1+2"),
+            ("/a(b)/{id}", "/a(b)/5"),
+            ("/odata/Products({id})?$expand=all", "/odata/Products(1)?$expand=all"),
+            ("/items?filter[date-from]={day}", "/items?filter[date-from]=1"),
+            ("/users/{id}%24", "/users/5$"),
+            ("/%5Ea%7Cb%5C/{id}", "/%5Ea%7Cb%5C/5"),
+            ("/files/.%2A", "/files/.*"),
+            ("/v%5B0-9%5D/{id}", "/v[0-9]/5"),
+            ("/users?", "/users?"),
+            ("/users/{id}?", "/users/5?"),
+            ("/search/?q={q}", "/search/?q=1"),
+            ("/v1/[g-z]/{id}", "/v1/[g-z]/5"),
+            ("/v1/[abc]/{id}", "/v1/[abc]/5"),
+            ("/v1/[a-y]/{id}", "/v1/[a-y]/5"),
+            ("/v1/[A-f]/{id}", "/v1/[A-f]/5"),
+        ];
+        for (template, uri) in cases {
+            let rule = |operator: &str, action: &str| {
+                format!("SecRule REQUEST_URI \"{operator} {template}\" \"id:1,phase:1,{action}\"")
+            };
+            for (rules, denies) in [
+                (rule("@restpath", "deny"), [true, false]),
+                (rule("!@restpath", "deny"), [false, true]),
+                (format!("{}\n{DENY}", rule("@restpath", "allow")), [false, true]),
+            ] {
+                for (uri, denied) in [uri, "/other"].into_iter().zip(denies) {
+                    let mut parser = Parser::new();
+                    parser.from_string(&format!("SecRuleEngine On\n{rules}"))?;
+                    let mut tx = parser.compile()?.new_transaction();
+                    tx.process_uri(uri, "GET", "HTTP/1.1");
+                    assert_eq!(tx.process_request_headers().is_some(), denied, "{rules} {uri}");
+                }
+            }
+        }
+        Ok(())
     }
 
     /// What refuses the request: `-` for nothing, the id of the rule that denied, `R` after it for a refusal.

@@ -185,6 +185,12 @@ adding them requires a shared-corpus fixture first.
   without `severity`, reads as Go does there, unless its template holds an
   encoded `/`, `?` or `%` or its chain reads `MATCHED_VAR` (see the README;
   `coraza/src/operators/restpath.rs`).
+- A `@restpath` template that looks like a regular expression, such as
+  `^/users/{id}`, is a load error. Go Coraza 3.9.0 loads it and reads it
+  literally, so `!@restpath` denies the paths it means to let through. Templates
+  that use `$`, `(`, `[`, `*` or `+` where a regular expression would not, as
+  Go's own tests do, still load (see the README;
+  `coraza/src/operators/restpath.rs`).
 - Under multiphase an exclusion, by negation, `SecRuleUpdateTarget*` or
   `ctl:ruleRemoveTarget*`, is compared with the variable the rule was written
   with, so what a rule matches equals multiphase off: `!ARGS_NAMES:x` keeps the
