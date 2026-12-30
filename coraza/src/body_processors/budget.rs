@@ -33,6 +33,7 @@ use crate::{
         Growth, Map, PHP_NAMED_BYTES, VALUE_ENTRY_BYTES, allocation_bytes, grown_list_capacity, key_bytes,
         vec_grown_capacity,
     },
+    types::RuleVariable,
     utils::strings::PhpName,
 };
 
@@ -114,12 +115,10 @@ impl MemoryBudget {
 pub(crate) struct RuleBudget {
     /// Whether a budget is in force.
     armed: bool,
-    /// Which capture keys this body phase paid for, one bit per slot.
-    capture_keys: u16,
-    /// Which capture value lists this phase paid for, including replacements under inherited keys.
-    capture_values: u16,
-    /// The first growth replaces a TX table that predates this budget.
-    pub(crate) inherited_tx_table: bool,
+    /// Zero before arming. Transaction phase ordering allows at most two body budgets before reset.
+    tx_phase: u8,
+    /// Whether this phase allocated the current TX table.
+    paid_tx_table: bool,
     /// Bytes left while armed.
     remaining: AtomicUsize,
     /// Whether a charge did not fit, until the transaction is reset. It outlives the phase it ended, and arming the
@@ -141,40 +140,41 @@ impl RuleBudget {
     /// `MATCHED_VARS` already holds: it is not charged, and clearing the entries does not give it back.
     pub(crate) fn arm(&mut self, remaining: usize, matched_vars_table: usize) {
         self.armed = true;
-        self.capture_keys = 0;
-        self.capture_values = 0;
-        self.inherited_tx_table = false;
+        self.tx_phase = self.tx_phase.saturating_add(1);
+        self.paid_tx_table = false;
         *self.remaining.get_mut() = remaining;
         *self.pending.get_mut() = 0;
         *self.scratch.get_mut() = 0;
         *self.matched_vars.get_mut() = matched_vars_table;
     }
 
-    /// A replacement frees the old list only. Removal frees the key too, which may predate this phase.
-    pub(crate) fn refund_tx(&mut self, key: &str, freed: usize, removed: bool) {
-        let [digit @ b'0'..=b'9'] = key.as_bytes() else {
-            self.refund(freed);
+    /// Charge the new entry before writing it, then refund what the write released.
+    pub(crate) fn set_variable(&mut self, map: &mut Map, key: &str, value: &[u8]) {
+        let growth = set_growth(map, key.as_bytes(), value.len());
+        if !self.charge(growth.grown) {
             return;
-        };
-        let bit = 1_u16 << (digit - b'0');
-        if self.capture_values & bit != 0 {
-            let inherited = removed && self.capture_keys & bit == 0;
-            self.refund(if inherited {
-                freed.saturating_sub(allocation_bytes(1))
-            } else {
-                freed
-            });
         }
-        if removed {
-            self.capture_keys &= !bit;
-            self.capture_values &= !bit;
+        let tx = map.variable() == RuleVariable::TX;
+        let phase = if tx { self.tx_phase } else { 0 };
+        let capacity = map.key_table_capacity();
+        self.refund(map.set_in_phase(key.as_bytes(), [value], phase));
+        if tx && !self.paid_tx_table {
+            // The first table allocation replaces either nothing or an uncharged table.
+            self.paid_tx_table = map.key_table_capacity() != capacity;
         } else {
-            // A new entry replaces no list. Every existing TX slot has one value, even when empty.
-            if freed == 0 {
-                self.capture_keys |= bit;
-            }
-            self.capture_values |= bit;
+            self.refund(growth.freed);
         }
+    }
+
+    /// Refund only the removed entry. The TX map retains its table.
+    pub(crate) fn remove_tx(&self, map: &mut Map, key: &str) {
+        let freed = if self.armed {
+            map.removal_frees(key.as_bytes(), self.tx_phase)
+        } else {
+            0
+        };
+        map.remove(key);
+        self.refund(freed);
     }
 
     /// Ends the budget of the rules of a phase; a stop stays reported.

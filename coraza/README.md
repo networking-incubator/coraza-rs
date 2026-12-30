@@ -549,9 +549,13 @@ Coraza.
   the action assigns the expanded text. If `%{TX.amount}` expands to `+4`,
   `setvar:tx.n=%{TX.amount}` stores `+4` and `setvar:tx.n=+%{TX.amount}` adds 4.
   Relative updates clamp the expanded operand to the signed 64-bit range.
-  An empty or invalid operand counts as zero, except that an expanded operand
-  starting with `tx.` leaves the counter untouched. An empty, invalid or
-  out-of-range counter counts as zero. Negation and addition both saturate.
+  If the magnitude exceeds the unsigned 64-bit range before an invalid suffix,
+  parsing stops at overflow and the operand still clamps. For example,
+  `18446744073709551616x` clamps to the signed maximum, while
+  `9223372036854775808x` counts as zero. Other invalid or empty operands count
+  as zero, except that an expanded operand starting with `tx.` leaves the
+  counter untouched. An empty, invalid or out-of-range counter counts as zero.
+  Negation and addition both saturate.
   Subtracting the minimum value from -5 gives the maximum value minus five.
 - The request target is published as Go Coraza 3.9.0 publishes it.
   `REQUEST_URI` is the path and query, without scheme and authority,
@@ -936,7 +940,7 @@ it adds to `MATCHED_VARS` (held until the next rule clears it), the buffers
 `MATCHED_VAR` and `MATCHED_VAR_NAME` grow to, the `TX` entries `setvar` and
 `capture` write and the `ENV` entries `setenv` writes (net of replaced values
 or entries removed by `setvar:!tx.key`, with each recreated key charged again).
-For `TX:0` through `TX:9`, only storage charged in this phase is refunded.
+For all `TX` entries, only storage charged in this phase is refunded.
 Rules also charge
 the path arguments an operator adds to
 `ARGS_PATH` and `ARGS`, the matched rule's record (the rule's

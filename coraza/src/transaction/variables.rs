@@ -523,7 +523,7 @@ impl Transaction {
         let Some(inner) = self.inner.as_deref_mut() else {
             return;
         };
-        set_within_budget(&mut inner.tx, &mut inner.computed.rule_budget, key, value);
+        inner.computed.rule_budget.set_variable(&mut inner.tx, key, value);
     }
 
     /// Write one `ENV` value for `setenv`: with a budget in force it is charged as the write of a `TX` entry is, and
@@ -536,7 +536,7 @@ impl Transaction {
         let Some(inner) = self.inner.as_deref_mut() else {
             return;
         };
-        set_within_budget(&mut inner.env, &mut inner.computed.rule_budget, key, value);
+        inner.computed.rule_budget.set_variable(&mut inner.env, key, value);
     }
 
     /// Record the value and variable name matched by an operator.
@@ -605,27 +605,6 @@ impl Transaction {
         }
         self.rule.set_index("severity", 0, severity);
     }
-}
-
-/// [`Map::set`] of one value for a rule under a budget: the list that replaces the key's values, the value and the
-/// key's entry are charged first, and the list and values they replace given back once they are gone. Nothing is
-/// written when the charge does not fit.
-fn set_within_budget(map: &mut Map, budget: &mut budget::RuleBudget, key: &str, value: &[u8]) {
-    let growth = budget::set_growth(map, key.as_bytes(), value.len());
-    if !budget.charge(growth.grown) {
-        return;
-    }
-    let replaced = map.set(key, [value]);
-    if map.variable() == RuleVariable::TX {
-        budget.refund_tx(key, replaced, false);
-        if growth.freed != 0 && budget.inherited_tx_table {
-            budget.inherited_tx_table = false;
-            return;
-        }
-    } else {
-        budget.refund(replaced);
-    }
-    budget.refund(growth.freed);
 }
 
 /// What a buffer of `held` bytes allocates to hold `needed`: nothing when it does, and otherwise what it grows to,

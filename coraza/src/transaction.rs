@@ -1695,7 +1695,6 @@ impl Transaction {
                 },
                 table,
             );
-            self.computed.rule_budget.inherited_tx_table = self.tx.key_table_capacity() != 0;
         }
     }
 
@@ -2370,7 +2369,9 @@ impl Transaction {
             return;
         }
         if remove {
-            self.remove_tx_key(&key);
+            if let Some(inner) = self.inner.as_deref_mut() {
+                inner.computed.rule_budget.remove_tx(&mut inner.tx, &key);
+            }
             return;
         }
         // Go 3.9 decides arithmetic from the rule text, before a macro can supply a sign.
@@ -2734,17 +2735,6 @@ impl Transaction {
             let end = value.iter().position(|&byte| byte == b';').unwrap_or(value.len());
             self.response_content_type.set(value.get(..end).unwrap_or(value));
         }
-    }
-
-    /// Refund only the removed entry. The TX map retains its table.
-    fn remove_tx_key(&mut self, key: &str) {
-        let freed = if self.computed.rule_budget.is_armed() {
-            self.tx.removal_frees(key.as_bytes())
-        } else {
-            0
-        };
-        self.tx.remove(key);
-        self.computed.rule_budget.refund_tx(key, freed, true);
     }
 
     /// Clear the previous rule's matches before the next rule starts.
@@ -6255,27 +6245,38 @@ payload\r\n\
 
     #[test]
     fn relative_setvar_clamps_the_expanded_operand_before_arithmetic() {
-        let waf = build_waf(
-            "SecAction \"id:20,phase:1,pass,setvar:tx.a=-5,setvar:tx.a=+%{REQUEST_HEADERS.Amount}\"\n\
-             SecAction \"id:21,phase:1,pass,setvar:tx.b=-%{REQUEST_HEADERS.Amount}\"",
-        );
-        let min = "-9223372036854775808";
-        let max_minus_five = "9223372036854775802";
-        let text = "9223372036854775808x";
-        for (amount, initial_b, a, b) in [
-            ("9223372036854775808", "5", max_minus_five, "-9223372036854775802"),
-            ("-9223372036854775809", "5", min, "9223372036854775807"),
-            ("-9223372036854775809", "-5", min, max_minus_five),
-            (min, "-5", min, max_minus_five),
-            (text, "5", "-5", "5"),
-            ("18446744073709551616x", "5", max_minus_five, "-9223372036854775802"),
-        ] {
-            let mut tx = waf.new_transaction();
-            tx.set_tx_variable("b", initial_b);
-            tx.add_request_header("Amount", amount);
-            tx.process_request_headers();
-            assert_eq!(tx.get_variable(RuleVariable::TX, Some("a")).as_deref(), Some(a));
-            assert_eq!(tx.get_variable(RuleVariable::TX, Some("b")).as_deref(), Some(b));
+        for multiphase in [false, true] {
+            let mut parser = crate::seclang::Parser::new();
+            parser.config_mut().multiphase_evaluation = multiphase;
+            parser
+                .from_string(
+                    r#"SecAction "id:20,phase:2,pass,setvar:tx.a=-5,setvar:tx.a=+%{REQUEST_HEADERS.Amount}"
+SecAction "id:21,phase:2,pass,setvar:tx.b=-%{REQUEST_HEADERS.Amount}"
+SecRule REQUEST_HEADERS:Amount "@rx ." "id:22,phase:2,pass,setvar:tx.read=+%{TX.b}""#,
+                )
+                .unwrap();
+            let waf = parser.into_waf().unwrap();
+            let min = "-9223372036854775808";
+            let max_minus_five = "9223372036854775802";
+            let text = "9223372036854775808x";
+            for (amount, initial_b, a, b) in [
+                ("9223372036854775808", "5", max_minus_five, "-9223372036854775802"),
+                ("-9223372036854775809", "5", min, "9223372036854775807"),
+                ("-9223372036854775809", "-5", min, max_minus_five),
+                (min, "-5", min, max_minus_five),
+                (text, "5", "-5", "5"),
+                ("18446744073709551616x", "5", max_minus_five, "-9223372036854775802"),
+            ] {
+                let mut tx = waf.new_transaction();
+                tx.set_tx_variable("b", initial_b);
+                tx.add_request_header("Amount", amount);
+                tx.process_request_headers();
+                assert_eq!(tx.get_variable(RuleVariable::TX, Some("read")), None);
+                tx.process_request_body(b"");
+                assert_eq!(tx.get_variable(RuleVariable::TX, Some("a")).as_deref(), Some(a));
+                assert_eq!(tx.get_variable(RuleVariable::TX, Some("b")).as_deref(), Some(b));
+                assert_eq!(tx.get_variable(RuleVariable::TX, Some("read")).as_deref(), Some(b));
+            }
         }
     }
 
@@ -7534,23 +7535,56 @@ payload\r\n\
     }
 
     #[test]
-    fn a_capture_from_an_earlier_phase_cannot_fund_another_write() {
-        for action in ["!tx.1", "tx.1=x", "tx.1=x,setvar:!tx.1"] {
-            let waf = build_waf(&format!(
-                r#"SecRule REQUEST_HEADERS:X-Test "@rx (.+)" "id:1,phase:1,pass,capture"
+    fn earlier_tx_storage_cannot_fund_another_write() {
+        for key in ["1", "10", "named"] {
+            for action in [
+                format!("!tx.{key}"),
+                format!("tx.{key}=x"),
+                format!("tx.{key}=x,setvar:!tx.{key}"),
+            ] {
+                let waf = build_waf(&format!(
+                    r#"SecRule REQUEST_HEADERS:X-Test "@rx (.+)" "id:1,phase:1,pass,capture,setvar:tx.10=%{{TX.0}},setvar:tx.named=%{{TX.0}}"
 SecAction "id:2,phase:2,pass,setvar:{action},setvar:tx.more=%{{TX.0}}""#
-            ));
-            let mut tx = waf.new_transaction_with_id("pre-budget-capture");
-            tx.add_request_header("X-Test", "a".repeat(16384));
-            assert!(tx.process_request_headers().is_none());
-            tx.set_body_memory_budget(Some(8192));
-            assert_eq!(
-                tx.process_request_body(b"").map(|hit| hit.status),
-                Some(503),
-                "{action}"
-            );
-            assert!(tx.rule_evaluation_stopped_by_memory_budget());
-            assert_eq!(tx.get_variable(RuleVariable::TX, Some("more")), None);
+                ));
+                let mut tx = waf.new_transaction_with_id("pre-budget-capture");
+                tx.add_request_header("X-Test", "a".repeat(16384));
+                assert!(tx.process_request_headers().is_none());
+                tx.set_body_memory_budget(Some(8192));
+                assert_eq!(
+                    tx.process_request_body(b"").map(|hit| hit.status),
+                    Some(503),
+                    "{action}"
+                );
+                assert!(tx.rule_evaluation_stopped_by_memory_budget());
+                assert_eq!(tx.get_variable(RuleVariable::TX, Some("more")), None);
+            }
+        }
+    }
+
+    #[test]
+    fn tx_refunds_only_the_current_body_phases_values_keys_and_tables() {
+        let mut tx = Transaction::new("rule-budget-tx-table");
+        tx.set_body_memory_budget(Some(100_000));
+        tx.arm_rule_budget(tx.processor_memory_bytes(), true);
+        tx.set_tx_variable_in_rule("Named", "request");
+        tx.computed.rule_budget.disarm();
+
+        tx.arm_rule_budget(tx.processor_memory_bytes(), false);
+        let armed = tx.computed.rule_budget.remaining();
+        tx.set_tx_variable_in_rule("named", "response");
+        tx.apply_setvar("!tx.NAMED");
+        assert_eq!(tx.computed.rule_budget.remaining(), armed);
+
+        // The first growth retires the inherited table. The second retires one this budget paid for.
+        let mut next = 0;
+        for _ in 0..2 {
+            let capacity = tx.tx.key_table_capacity();
+            for index in next..=capacity {
+                tx.set_tx_variable_in_rule(&format!("k{index}"), "x");
+            }
+            next = capacity + 1;
+            assert!(tx.tx.key_table_capacity() > capacity);
+            assert_eq!(armed - tx.computed.rule_budget.remaining(), tx.tx.allocated_bytes());
         }
     }
 
