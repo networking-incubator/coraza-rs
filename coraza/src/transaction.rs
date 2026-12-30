@@ -359,7 +359,7 @@ pub struct TransactionInner {
     matched_var_name: Single,
     /// Values matched by the current rule and its chain.
     matched_vars: Map,
-    /// Whether matched variables or TX captures need clearing before the next rule.
+    /// Whether matched variables need clearing before the next rule.
     matched_vars_dirty: bool,
     /// The entry of `matched_vars` that has the latest value, whose name `matched_var_name` holds.
     matched_vars_entry: Option<usize>,
@@ -1695,6 +1695,7 @@ impl Transaction {
                 },
                 table,
             );
+            self.computed.rule_budget.inherited_tx_table = self.tx.key_table_capacity() != 0;
         }
     }
 
@@ -2360,7 +2361,6 @@ impl Transaction {
         if !collection.eq_ignore_ascii_case("TX") {
             return;
         }
-        self.matched_vars_dirty = true;
         let (key, value) = assignment.split_once('=').unwrap_or((assignment, "1"));
         let Ok(key) = Macro::new(key) else {
             return;
@@ -2744,17 +2744,10 @@ impl Transaction {
             0
         };
         self.tx.remove(key);
-        self.computed.rule_budget.refund(freed);
+        self.computed.rule_budget.refund_tx(key, freed, true);
     }
 
-    /// Unlike Go, clear captures between rules and between captured matches, leaving `TX:10` alone.
-    fn clear_captures(&mut self) {
-        let armed = self.computed.rule_budget.is_armed();
-        let freed = self.tx.remove_single_digit_keys(armed);
-        self.computed.rule_budget.refund(freed);
-    }
-
-    /// Clear the previous rule’s matches and captures before the next rule starts.
+    /// Clear the previous rule's matches before the next rule starts.
     fn reset_matched_vars(&mut self) {
         if !self.matched_vars_dirty {
             return;
@@ -2764,7 +2757,6 @@ impl Transaction {
         self.computed
             .rule_budget
             .matched_vars_cleared(self.matched_vars.allocated_bytes());
-        self.clear_captures();
         self.matched_vars_dirty = false;
     }
 
@@ -4268,7 +4260,7 @@ Content-Disposition: form-data; name=\"text\"; filename=\"ok.txt\"\r\n\
     }
 
     #[test]
-    fn operator_outputs_clear_stale_tx_capture_variables() {
+    fn operator_outputs_replace_only_emitted_tx_capture_variables() {
         let mut tx = Transaction::new("tx-captures");
         for index in 0..10 {
             tx.set_tx_variable(&index.to_string(), b"stale");
@@ -4280,12 +4272,15 @@ Content-Disposition: form-data; name=\"text\"; filename=\"ok.txt\"\r\n\
 
         assert_eq!(tx.get_variable(RuleVariable::TX, Some("0")).as_deref(), Some("current"));
         for index in 1..10 {
-            assert_eq!(tx.get_variable(RuleVariable::TX, Some(&index.to_string())), None);
+            assert_eq!(
+                tx.get_variable(RuleVariable::TX, Some(&index.to_string())).as_deref(),
+                Some("stale")
+            );
         }
     }
 
     #[test]
-    fn capture_reset_removes_only_single_digit_tx_keys() {
+    fn matched_vars_reset_preserves_capture_keys_and_insertion_order() {
         let mut tx = Transaction::new("tx-capture-reset");
         for key in ["0", "x", "1", "10", "9", "01"] {
             tx.set_tx_variable(key, "stale");
@@ -4293,16 +4288,19 @@ Content-Disposition: form-data; name=\"text\"; filename=\"ok.txt\"\r\n\
 
         tx.reset_matched_vars();
 
-        assert_eq!(tx.tx.value_count(), 3);
+        assert_eq!(tx.tx.value_count(), 6);
         assert_eq!(
             tx.tx.iter().collect::<Vec<_>>(),
-            ["x", "10", "01"].map(|key| (key, b"stale".as_slice()))
+            ["0", "x", "1", "10", "9", "01"].map(|key| (key, b"stale".as_slice()))
         );
         assert!(!tx.matched_vars_dirty, "reset marks the per-rule state clean");
 
         tx.set_tx_variable("0", "next-rule");
         tx.reset_matched_vars();
-        assert_eq!(tx.get_variable(RuleVariable::TX, Some("0")), None);
+        assert_eq!(
+            tx.get_variable(RuleVariable::TX, Some("0")).as_deref(),
+            Some("next-rule")
+        );
     }
 
     #[test]
@@ -7337,7 +7335,7 @@ payload\r\n\
     }
 
     #[test]
-    fn capture_removal_and_reset_refund_entries_but_keep_the_table_charged() {
+    fn capture_removal_refunds_entries_but_reset_keeps_them_charged() {
         let mut tx = Transaction::new("rule-budget-capture-keys");
         tx.computed.rule_budget.arm(1_000_000, 0);
         let armed = tx.computed.rule_budget.remaining();
@@ -7347,10 +7345,11 @@ payload\r\n\
                 tx.apply_setvar(&format!("tx.{key}=a value that takes a buffer of its own"));
             }
             let with_values = tx.computed.rule_budget.remaining();
-            if round % 2 == 0 {
-                for key in 0..10 {
-                    tx.apply_setvar(&format!("!tx.{key}"));
-                }
+            tx.reset_matched_vars();
+            assert_eq!(tx.computed.rule_budget.remaining(), with_values);
+            assert!(armed - with_values >= tx.tx.allocated_bytes());
+            for key in 0..10 {
+                tx.apply_setvar(&format!("!tx.{key}"));
             }
             tx.reset_matched_vars();
             let remaining = tx.computed.rule_budget.remaining();
@@ -7365,8 +7364,17 @@ payload\r\n\
     fn a_capture_charges_a_removed_key_each_time_it_makes_it_again() {
         let mut tx = Transaction::new("rule-budget-capture-keys-in-rule");
         tx.apply_setvar("!tx.1");
+        tx.set_tx_variable("2", "earlier");
         tx.computed.rule_budget.arm(1_000_000, 0);
         let armed = tx.computed.rule_budget.remaining();
+
+        tx.set_tx_variable_in_rule("2", "replacement");
+        tx.apply_setvar("!tx.2");
+        assert_eq!(
+            tx.computed.rule_budget.remaining(),
+            armed,
+            "the old key was never charged"
+        );
 
         for round in 0..100 {
             let mut outputs = Outputs::new(true);
@@ -7522,6 +7530,27 @@ payload\r\n\
             assert_eq!(hit.map(|value| value.status), Some(503), "{engine:?}");
             assert!(miss.is_none(), "{engine:?}");
             assert_eq!(engine_states(&tx), ["RuleEvaluationMemoryBudget"], "{engine:?}");
+        }
+    }
+
+    #[test]
+    fn a_capture_from_an_earlier_phase_cannot_fund_another_write() {
+        for action in ["!tx.1", "tx.1=x", "tx.1=x,setvar:!tx.1"] {
+            let waf = build_waf(&format!(
+                r#"SecRule REQUEST_HEADERS:X-Test "@rx (.+)" "id:1,phase:1,pass,capture"
+SecAction "id:2,phase:2,pass,setvar:{action},setvar:tx.more=%{{TX.0}}""#
+            ));
+            let mut tx = waf.new_transaction_with_id("pre-budget-capture");
+            tx.add_request_header("X-Test", "a".repeat(16384));
+            assert!(tx.process_request_headers().is_none());
+            tx.set_body_memory_budget(Some(8192));
+            assert_eq!(
+                tx.process_request_body(b"").map(|hit| hit.status),
+                Some(503),
+                "{action}"
+            );
+            assert!(tx.rule_evaluation_stopped_by_memory_budget());
+            assert_eq!(tx.get_variable(RuleVariable::TX, Some("more")), None);
         }
     }
 
@@ -9228,6 +9257,36 @@ payload\r\n\
                 tx.matched_rules().iter().any(|matched| matched.rule.id == rule_id),
                 "{name} did not match @eq 0"
             );
+        }
+    }
+
+    #[test]
+    fn captures_survive_independent_rules_until_overwritten_or_removed() {
+        for multiphase in [false, true] {
+            let mut parser = crate::seclang::Parser::new();
+            parser.config_mut().multiphase_evaluation = multiphase;
+            parser
+                .from_string(
+                    r#"SecRule REQUEST_HEADERS:X-Test "@rx ^(abc)()$" "id:1,phase:1,pass,capture"
+SecRule TX:1 "@streq abc" "id:2,phase:1,pass,setvar:tx.saved=%{TX.0}"
+SecRule REQUEST_HEADERS:X-Test "@rx b" "id:3,phase:1,pass,capture"
+SecRule &TX:2 "@eq 1" "id:4,phase:2,pass,setvar:tx.result=%{TX.0}/%{TX.1},setvar:!tx.1"
+SecRule &TX:1 "@eq 0" "id:5,phase:2,pass""#,
+                )
+                .unwrap();
+            let waf = parser.into_waf().unwrap();
+            let mut tx = waf.new_transaction_with_id("capture-lifetime");
+            tx.add_request_header("X-Test", "abc");
+            assert!(tx.process_request_headers().is_none());
+            assert_eq!(tx.get_variable(RuleVariable::TX, Some("saved")).as_deref(), Some("abc"));
+            assert_eq!(tx.get_variable(RuleVariable::TX, Some("2")).as_deref(), Some(""));
+            assert!(tx.process_request_body(b"").is_none());
+            assert_eq!(
+                tx.get_variable(RuleVariable::TX, Some("result")).as_deref(),
+                Some("b/abc")
+            );
+            assert_eq!(tx.get_variable(RuleVariable::TX, Some("1")), None);
+            assert!(tx.matched_rules().iter().any(|matched| matched.rule.id == 5));
         }
     }
 

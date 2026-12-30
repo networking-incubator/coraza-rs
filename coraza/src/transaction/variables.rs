@@ -452,21 +452,18 @@ impl Transaction {
 
     /// Store captures and path arguments produced by an operator.
     pub(crate) fn store_operator_outputs(&mut self, outputs: &mut Outputs) {
-        {
-            let captures = outputs.take_captures();
-            if captures.len() != 0 {
-                self.clear_captures();
-            }
-            for (index, value) in captures {
-                self.set_tx_variable_in_rule(&index.to_string(), value);
-            }
+        // A late evaluation must not overwrite state published by a later rule.
+        if self.after_own_phase {
+            return;
+        }
+        for (index, value) in outputs.take_captures() {
+            self.set_tx_variable_in_rule(&index.to_string(), value);
         }
         // A capture the budget refused ended the evaluation: nothing the operator made is written after it, and no
         // write after a path argument it refused, which would set `ARGUMENTS_LIMIT_REACHED` for an argument at the
         // limit.
         for (key, value) in outputs.take_path_arguments() {
-            // After its own phase a rule writes nothing a later rule could read, as with `setvar`.
-            if self.after_own_phase || self.computed.rule_budget.is_stopped() {
+            if self.computed.rule_budget.is_stopped() {
                 break;
             }
             self.store_path_argument(&key, &value);
@@ -505,7 +502,6 @@ impl Transaction {
 
     /// Replace the value of a transaction variable.
     pub fn set_tx_variable(&mut self, key: &str, value: impl AsRef<[u8]>) {
-        self.matched_vars_dirty = true;
         self.tx.set(key, [value]);
     }
 
@@ -527,9 +523,7 @@ impl Transaction {
         let Some(inner) = self.inner.as_deref_mut() else {
             return;
         };
-        if set_within_budget(&mut inner.tx, &inner.computed.rule_budget, key, value) {
-            inner.matched_vars_dirty = true;
-        }
+        set_within_budget(&mut inner.tx, &mut inner.computed.rule_budget, key, value);
     }
 
     /// Write one `ENV` value for `setenv`: with a budget in force it is charged as the write of a `TX` entry is, and
@@ -542,7 +536,7 @@ impl Transaction {
         let Some(inner) = self.inner.as_deref_mut() else {
             return;
         };
-        set_within_budget(&mut inner.env, &inner.computed.rule_budget, key, value);
+        set_within_budget(&mut inner.env, &mut inner.computed.rule_budget, key, value);
     }
 
     /// Record the value and variable name matched by an operator.
@@ -616,14 +610,22 @@ impl Transaction {
 /// [`Map::set`] of one value for a rule under a budget: the list that replaces the key's values, the value and the
 /// key's entry are charged first, and the list and values they replace given back once they are gone. Nothing is
 /// written when the charge does not fit.
-fn set_within_budget(map: &mut Map, budget: &budget::RuleBudget, key: &str, value: &[u8]) -> bool {
+fn set_within_budget(map: &mut Map, budget: &mut budget::RuleBudget, key: &str, value: &[u8]) {
     let growth = budget::set_growth(map, key.as_bytes(), value.len());
     if !budget.charge(growth.grown) {
-        return false;
+        return;
     }
     let replaced = map.set(key, [value]);
-    budget.refund(growth.freed.saturating_add(replaced));
-    true
+    if map.variable() == RuleVariable::TX {
+        budget.refund_tx(key, replaced, false);
+        if growth.freed != 0 && budget.inherited_tx_table {
+            budget.inherited_tx_table = false;
+            return;
+        }
+    } else {
+        budget.refund(replaced);
+    }
+    budget.refund(growth.freed);
 }
 
 /// What a buffer of `held` bytes allocates to hold `needed`: nothing when it does, and otherwise what it grows to,

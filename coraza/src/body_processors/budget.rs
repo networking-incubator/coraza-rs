@@ -114,6 +114,12 @@ impl MemoryBudget {
 pub(crate) struct RuleBudget {
     /// Whether a budget is in force.
     armed: bool,
+    /// Which capture keys this body phase paid for, one bit per slot.
+    capture_keys: u16,
+    /// Which capture value lists this phase paid for, including replacements under inherited keys.
+    capture_values: u16,
+    /// The first growth replaces a TX table that predates this budget.
+    pub(crate) inherited_tx_table: bool,
     /// Bytes left while armed.
     remaining: AtomicUsize,
     /// Whether a charge did not fit, until the transaction is reset. It outlives the phase it ended, and arming the
@@ -135,10 +141,40 @@ impl RuleBudget {
     /// `MATCHED_VARS` already holds: it is not charged, and clearing the entries does not give it back.
     pub(crate) fn arm(&mut self, remaining: usize, matched_vars_table: usize) {
         self.armed = true;
+        self.capture_keys = 0;
+        self.capture_values = 0;
+        self.inherited_tx_table = false;
         *self.remaining.get_mut() = remaining;
         *self.pending.get_mut() = 0;
         *self.scratch.get_mut() = 0;
         *self.matched_vars.get_mut() = matched_vars_table;
+    }
+
+    /// A replacement frees the old list only. Removal frees the key too, which may predate this phase.
+    pub(crate) fn refund_tx(&mut self, key: &str, freed: usize, removed: bool) {
+        let [digit @ b'0'..=b'9'] = key.as_bytes() else {
+            self.refund(freed);
+            return;
+        };
+        let bit = 1_u16 << (digit - b'0');
+        if self.capture_values & bit != 0 {
+            let inherited = removed && self.capture_keys & bit == 0;
+            self.refund(if inherited {
+                freed.saturating_sub(allocation_bytes(1))
+            } else {
+                freed
+            });
+        }
+        if removed {
+            self.capture_keys &= !bit;
+            self.capture_values &= !bit;
+        } else {
+            // A new entry replaces no list. Every existing TX slot has one value, even when empty.
+            if freed == 0 {
+                self.capture_keys |= bit;
+            }
+            self.capture_values |= bit;
+        }
     }
 
     /// Ends the budget of the rules of a phase; a stop stays reported.

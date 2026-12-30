@@ -3575,7 +3575,7 @@
         "go_reference": "internal/variables/variables.go",
         "fixtures": [],
         "differences": [
-          "The pinned Go reference seeds TX:0 through TX:10 with empty values (internal/corazawaf/waf.go:264-268). Like Go 3.9.0, Rust leaves them absent until written and removes TX:0 through TX:9 before each new rule or captured match; this is a deliberate deviation, because Go's resetCaptures (internal/corazawaf/transaction.go:477) is only called by its tests, so a Go rule can read the previous rule's captures."
+          "The pinned Go reference seeds TX:0 through TX:10 with empty values (internal/corazawaf/waf.go:264-268). Like Go 3.9.0, Rust leaves them absent until written. Captures replace only the slots they emit and remain visible to later rules until overwritten, explicitly removed or the transaction ends. Under multiphase evaluation a rule with capture on any link waits for its own phase and late evaluations publish no captures."
         ]
       },
       {

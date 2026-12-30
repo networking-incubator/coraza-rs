@@ -953,27 +953,6 @@ impl Map {
             .saturating_add(Self::list_frees(values.capacity(), values))
     }
 
-    /// Removes single ASCII digit keys in one pass, optionally counting the bytes freed.
-    pub(crate) fn remove_single_digit_keys(&mut self, count_freed: bool) -> usize {
-        self.assert_no_php_names();
-        // Avoid scanning the whole TX map when no capture is present.
-        if self.data.is_empty() || !(b'0'..=b'9').any(|digit| self.data.contains_key(&[digit][..])) {
-            return 0;
-        }
-        let mut freed = 0_usize;
-        self.data.retain(|key, values| {
-            if !matches!(key.as_bytes(), [b'0'..=b'9']) {
-                return true;
-            }
-            self.values = self.values.saturating_sub(count_of(values.len()));
-            if count_freed {
-                freed = freed.saturating_add(Self::entry_frees(key, values));
-            }
-            false
-        });
-        freed
-    }
-
     /// Removes `key` and all its values, keeping the other keys in insertion order.
     ///
     /// Each removal rebuilds the hash index (see [`index_table_bytes`]), O(N) whichever key it is (one runs per match

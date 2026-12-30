@@ -160,13 +160,11 @@ adding them requires a shared-corpus fixture first.
 - `SecRequestBodyNoFilesLimit` is accepted, validated and documented as not enforced,
   matching Go Coraza v3.8.1 (`internal/corazawaf/waf.go:120`, corazawaf/coraza#896).
   No admission decision depends on it on either side.
-- Capture presence and reset. The pinned Go reference seeds `TX:0` through `TX:10` with empty values
-  (`internal/corazawaf/waf.go:264-268`). Like Go 3.9.0, Rust leaves them absent until written
-  and removes `TX:0` through `TX:9` before each new rule or captured match,
-  leaving `TX:10` alone. Go's `resetCaptures`
-  (`internal/corazawaf/transaction.go:477`) is only called by its tests, so a Go
-  rule can read the previous rule's captures while a Rust rule cannot. This is a
-  deliberate deviation with no engine case ID or fixture hash yet.
+- Capture presence. The pinned Go reference seeds `TX:0` through `TX:10` with empty values
+  (`internal/corazawaf/waf.go:264-268`). Like Go 3.9.0, Rust leaves them absent until written.
+  A capture replaces only the slots it emits. Later rules can read them until they are overwritten,
+  explicitly removed or the transaction ends. Under multiphase evaluation a rule with `capture`
+  on any link waits for its own phase and late evaluations publish no captures.
 - Empty-regex `KeyStr` collapse. Go's rule parser drops the last byte of a
   regex selector that has no closing slash, so `ARGS://` compiles to the empty
   regex `//` and selects every argument through `FindRegex`, while `ARGS:/`

@@ -296,18 +296,21 @@ impl<'a> Order<'a> {
         if order.follows || links().any(Rule::may_write_path_arguments) {
             order.uses.push((Use::Removes, String::new()));
         }
+        // Capture writes survive the rule. Hold the whole chain and any reader that would pass it.
+        if links().any(|link| link.metadata().capture) {
+            order.uses.extend((0..10).map(|slot| (Use::Sets, slot.to_string())));
+        }
         // What a rule does beyond blocking, logging and adding may be what a larger number lets through.
         let adds = |(used, _): &(Use, String)| matches!(used, Use::Texts | Use::Adds | Use::Sums | Use::Tests);
         if !order.uses.iter().all(adds) {
             order.strict = order.reads().map(str::to_owned).collect();
         }
-        // Run early, a target of the rule's own matches or captures sees less of them than as written.
-        let own = |target: &VariableSpec| match target.variable() {
-            RuleVariable::MatchedVars | RuleVariable::MatchedVarsNames => true,
-            RuleVariable::TX => rule.metadata().capture && target.selects_captures(),
-            _ => false,
-        };
-        if rule.variables().iter().any(own) {
+        if rule.variables().iter().any(|target| {
+            matches!(
+                target.variable(),
+                RuleVariable::MatchedVars | RuleVariable::MatchedVarsNames
+            )
+        }) {
             order.uses.push((Use::Binds, String::new()));
         }
         order
@@ -1765,6 +1768,35 @@ mod tests {
             read,
             [vec![(args, "g"), (args, "early")], vec![(post, "early"), (post, "p")]]
         );
+    }
+
+    #[test]
+    fn multiphase_publishes_captures_in_rule_order() {
+        let check = |name, rules: &str| (name, rules.to_owned(), "/", "a=POST", 0, DENY, DENY);
+        assert_decisions(&[
+            check(
+                "no early write",
+                r#"SecRule REQUEST_METHOD "@rx (POST)" "id:2,phase:2,pass,capture"
+SecRule &TX:1 "@eq 0" "id:1,phase:1,deny""#,
+            ),
+            check(
+                "reader waits for capture",
+                r#"SecRule ARGS_POST:a "@rx (POST)" "id:2,phase:2,pass,capture"
+SecRule REQUEST_METHOD "@streq %{TX.1}" "id:1,phase:2,deny""#,
+            ),
+            check(
+                "late write",
+                r#"SecRule ARGS_POST:a "@rx (POST)" "id:2,phase:1,pass,capture"
+SecRule &TX:1 "@eq 0" "id:1,phase:2,deny""#,
+            ),
+            check(
+                "repeated chain",
+                r#"SecRule REQUEST_METHOD "@streq POST" "id:2,phase:2,pass,chain"
+SecRule REQUEST_METHOD "@rx (POST)" "capture"
+SecAction "id:3,phase:1,pass,setvar:tx.1=earlier"
+SecRule TX:1 "@streq POST" "id:1,phase:2,deny""#,
+            ),
+        ]);
     }
 
     #[test]
