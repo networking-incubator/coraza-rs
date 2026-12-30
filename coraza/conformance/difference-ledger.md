@@ -536,6 +536,30 @@ adding them requires a shared-corpus fixture first.
   in `coraza/src/transaction.rs`; pinned by
   `process_uri_matches_go_on_connect_opaque_and_rejected_targets`). This is a
   deliberate change of reference with no engine case ID or fixture hash yet.
+- CONNECT target. Stricter than Go Coraza 3.9.0, a CONNECT target without path
+  or query that is not `host:port` (`host`, `host:`, `user@host:443`, `[::1]`,
+  `[::1]:`, `*`) sets `URI_PARSE_ERROR`. The host of a `host:port` target keeps Go's
+  grammar (`*:80`, `a,b:80` and a host outside ASCII are not flagged); the `Host` header is
+  stricter (`RequestTarget::split` in
+  `coraza/src/transaction.rs`; pinned by
+  `process_uri_matches_go_on_connect_opaque_and_rejected_targets`).
+- Host. Stricter than Go Coraza 3.9.0, a `Host` header or a `set_server_name` value
+  sets `URI_PARSE_ERROR` unless it is empty, or a name of ASCII letters, digits, `-`,
+  `.` and `_` or a bracketed IPv6 address without zone, with an optional `:` and
+  digits. A `set_server_name` value is read as given, so one with a space or tab at
+  an end is flagged. `SERVER_NAME` is unchanged: it holds `a.example` for `a.example:@b.example`,
+  `a@b` for `a@b:80` and the whole of `a%3a%40b`, which a URL parser may read as `b`,
+  so a host exemption (`!@streq`, `!@beginsWith`, `@endsWith` with `allow`) matches
+  the wrong host. Rule 200009 of the recommended configuration denies these when it
+  runs before the exemption. Also flagged: an unbracketed IPv6 address, an IPv6 zone,
+  a port without a name (`:443`), a name that is only dots or ends in two (`.`,
+  `a.example..`), brackets around what is not an IPv6 address (`[192.0.2.1]:80`) and
+  a name outside ASCII. A custom rule that reads the flag changes with this: a
+  `URI_PARSE_ERROR "@eq 0"` or `"!@eq 1"` rule denies fewer requests, and a
+  `skipAfter`, `allow` or `ctl:ruleEngine=Off` on `"@eq 1"` skips or turns off the
+  later rules for more requests, than on Go, which never sets the flag for a host (`well_formed_host` in `coraza/src/transaction.rs`; pinned by
+  `a_host_that_is_not_host_and_port_sets_uri_parse_error` and
+  `a_malformed_host_is_denied_before_a_host_exemption_reads_it`).
 
 - Error line match pairs and URI. Go Coraza's `MatchedRule.ErrorLog` appends a
   `[msg_match_N ...] [data_match_N ...]` pair for every match after the first

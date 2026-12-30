@@ -47,7 +47,10 @@ baseline a body the engine could not parse is neither inspected nor blocked:
 - 200004 and 200005 deny a request whose arguments or cookies were dropped at
   `SecArgumentsLimit` (`ARGUMENTS_LIMIT_REACHED`).
 - 200009 denies a request target that does not parse (`URI_PARSE_ERROR`), one
-  with a raw `#` and a `scheme:rest` one included.
+  with a raw `#`, a `scheme:rest` one and a CONNECT target without path or query
+  that is not `host:port` included. It also denies a `Host` header or server
+  name that is not a name or a bracketed address with an optional numeric port
+  (`a.example:@b.example`, `a@b:80`, `a%3ab`).
 - 200000, 200001 and 200006 select the XML and JSON body processors, which the
   engine does not pick from the content type on its own.
 
@@ -546,9 +549,10 @@ Coraza.
   `REQUEST_FILENAME`, and `host:port/path` reads `/path`. A raw `#` ends the
   path, and the whole query, `#` included, reaches `QUERY_STRING` and
   `ARGS_GET`. `URI_PARSE_ERROR` is set for a raw `#`, a `scheme:rest` target, a
-  CONNECT target that names no host and a target Go's `net/url` rejects,
-  several colons in an `http` or `https` host included. A rule that matches
-  text as sent (`%2e%2e`, a scheme or a host) has to read `REQUEST_URI_RAW`;
+  CONNECT target without path or query that is not `host:port`, and a target
+  Go's `net/url` rejects, several colons in an `http` or `https` host included.
+  A rule that matches text as sent (`%2e%2e`, a scheme or a host) has to read
+  `REQUEST_URI_RAW`;
   `t:urlDecode` and `t:urlDecodeUni` on `REQUEST_URI` decode a second time; and
   a rule that allows requests by their `REQUEST_URI` also matches the encoded
   spelling and the absolute form of that target. A `redirect:` that expands
