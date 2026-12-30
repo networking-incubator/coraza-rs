@@ -420,6 +420,13 @@ fn sqli_dash_comment_opens_on_a_control_byte_as_in_mysql() {
 }
 
 #[test]
+fn sqli_ignores_union_inside_a_del_line_comment() {
+    let input = b"--\x7f1 union ";
+    assert_eq!(libperfusion::sqli(input), None);
+    assert_eq!(libperfusion::sqli_with_strict_fallback(input), None);
+}
+
+#[test]
 fn sqli_mariadb_executable_comment_is_banned_like_the_mysql_one() {
     // MariaDB runs the body of "/*M! ... */" as upstream's "/*! ... */" is
     // run by MySQL; upstream bans only the latter.

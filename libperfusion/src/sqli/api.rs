@@ -234,8 +234,12 @@ mod tests {
         assert_eq!(tokenizer.stats().folds, 0);
         assert_eq!(tokenizer.stats().comment_hash, 1);
 
-        let mut tokenizer = SqlTokenizer::new(b"--\x7f", Quote::None, Dialect::Ansi);
-        tokenizer.by_ref().count();
-        assert_eq!(tokenizer.stats().comment_ddx, 1);
+        for (dialect, ddx) in [(Dialect::Ansi, 1), (Dialect::Mysql, 0)] {
+            let mut tokenizer = SqlTokenizer::new(b"--\x7f", Quote::None, dialect);
+            assert_eq!(tokenizer.next().unwrap().kind(), TokenType::Comment);
+            assert_eq!(tokenizer.next(), None);
+            assert_eq!(tokenizer.stats().tokens, 1);
+            assert_eq!(tokenizer.stats().comment_ddx, ddx);
+        }
     }
 }
