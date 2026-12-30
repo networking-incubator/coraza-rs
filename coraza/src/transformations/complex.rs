@@ -36,6 +36,26 @@ pub fn html_entity_decode(input: &[u8]) -> TransformationResult {
 /// A trailing slash is kept, and a path that ends in `/.` or `/..` gets one: it names a directory too
 /// (RFC 3986, section 5.2.4).
 pub(crate) fn normalise_path(input: &[u8]) -> TransformationResult {
+    normalise_path_with(input, true)
+}
+
+/// `t:normalizePath` as Go Coraza gives it: a relative path gets no slash for a last `/.` or `/..`.
+pub(crate) fn normalise_path_as_go(input: &[u8]) -> TransformationResult {
+    normalise_path_with(input, input.first() == Some(&b'/'))
+}
+
+/// Whether [`normalise_path_as_go`] can give another output than [`normalise_path`].
+pub(crate) fn path_can_differ(input: &[u8]) -> bool {
+    input.first() != Some(&b'/') && ends_in_dot_segment(input)
+}
+
+/// Whether the last element of `path` is `.` or `..`.
+fn ends_in_dot_segment(path: &[u8]) -> bool {
+    path.ends_with(b"/.") || path.ends_with(b"/..")
+}
+
+/// [`normalise_path`], where `dot_directory` says whether a last `/.` or `/..` gets a slash.
+fn normalise_path_with(input: &[u8], dot_directory: bool) -> TransformationResult {
     if input.is_empty() {
         return (Vec::new(), false, None);
     }
@@ -45,7 +65,7 @@ pub(crate) fn normalise_path(input: &[u8]) -> TransformationResult {
         return (Vec::new(), true, None);
     }
 
-    let directory = input.ends_with(b"/") || input.ends_with(b"/.") || input.ends_with(b"/..");
+    let directory = input.ends_with(b"/") || dot_directory && ends_in_dot_segment(input);
     let result = if directory && !clean.ends_with(b"/") {
         [clean.as_slice(), b"/"].concat()
     } else {
@@ -102,10 +122,7 @@ fn clean_path(path: &[u8]) -> Vec<u8> {
 /// The drive is set aside first, so `C:..\x` keeps its `..` and `C:\x\.` is rooted. A drive that only cleaning
 /// brings to the front, as in `.\C:boot.ini`, is kept too, so that a rule still sees the name after it.
 pub(crate) fn normalise_path_win(input: &[u8]) -> TransformationResult {
-    let converted: Vec<u8> = input
-        .iter()
-        .map(|&byte| if byte == b'\\' { b'/' } else { byte })
-        .collect();
+    let converted = slashed(input);
     let (mut drive, rest) = split_drive(&converted);
     let mut clean = normalise_path(rest).0;
     // `C:./x` is read as `C:/x`, so that a rule for `/x` still matches. A `..` stays visible, as in `C:./../x`.
@@ -120,13 +137,54 @@ pub(crate) fn normalise_path_win(input: &[u8]) -> TransformationResult {
     let mut path = strip_trailing_dots_and_spaces(rest);
     if path.contains(&b':') {
         // Removing a stream can expose dots and spaces again, as in `file.txt. :s`.
-        path = strip_trailing_dots_and_spaces(&strip_streams(&path));
+        path = strip_trailing_dots_and_spaces(&strip_streams(&path, false));
     }
     if !drive.is_empty() {
         path = [drive, &path].concat();
     }
     let changed = path != input;
     (path, changed, None)
+}
+
+/// `t:normalizePathWin` as Go Coraza gives it. It sets a drive aside only before a name or dots, as in `C:..\x`, and
+/// removes a stream without dropping elements or adding slashes.
+pub(crate) fn normalise_path_win_as_go(input: &[u8]) -> TransformationResult {
+    let converted = slashed(input);
+    let (drive, rest) = split_relative_drive(&converted);
+    let clean = [drive, &normalise_path_as_go(rest).0].concat();
+    let (drive, rest) = split_relative_drive(&clean);
+    let trimmed = [drive, &strip_trailing_dots_and_spaces(rest)].concat();
+    let (drive, rest) = split_drive(&trimmed);
+    let streamless = [drive, &strip_streams(rest, true)].concat();
+    let (drive, rest) = split_relative_drive(&streamless);
+    let path = [drive, &strip_trailing_dots_and_spaces(rest)].concat();
+    let changed = path != input;
+    (path, changed, None)
+}
+
+/// Whether [`normalise_path_win_as_go`] can give another output than [`normalise_path_win`]: for a leading drive, a
+/// directory index stream, or a relative path that ends in `/.` or `/..`.
+pub(crate) fn win_path_can_differ(input: &[u8]) -> bool {
+    let slash = |byte: u8| byte == b'/' || byte == b'\\';
+    matches!(input, [letter, b':', ..] if letter.is_ascii_alphabetic())
+        || input.contains(&b':') && input.windows(2).any(|pair| pair == b":$")
+        || !input.first().is_some_and(|&byte| slash(byte))
+            && matches!(input, [.., separator, b'.'] | [.., separator, b'.', b'.'] if slash(*separator))
+}
+
+/// `path` with its backslashes as slashes.
+fn slashed(path: &[u8]) -> Vec<u8> {
+    path.iter()
+        .map(|&byte| if byte == b'\\' { b'/' } else { byte })
+        .collect()
+}
+
+/// Splits a leading drive off only before a name or dots, as Go Coraza does.
+fn split_relative_drive(path: &[u8]) -> (&[u8], &[u8]) {
+    match split_drive(path) {
+        (drive @ [_, _], rest @ [next, ..]) if *next != b'/' => (drive, rest),
+        _ => (&[], path),
+    }
 }
 
 /// Splits a leading drive such as `C:` off, or gives an empty one.
@@ -141,8 +199,9 @@ fn split_drive(path: &[u8]) -> (&[u8], &[u8]) {
 /// stream from each element. Another colon before the last one stays, since a data stream has no children.
 ///
 /// `a/.::$INDEX_ALLOCATION/b` becomes `a/b`, but a first element keeps its slash. A `..` stays: cleaning `passwd/..:s`
-/// would hide the name before it.
-fn strip_streams(path: &[u8]) -> Vec<u8> {
+/// would hide the name before it. `as_go` leaves the element that is left of a stream and adds no slash, as Go Coraza
+/// does.
+fn strip_streams(path: &[u8], as_go: bool) -> Vec<u8> {
     let (path, trailing_slash) = match path.strip_suffix(b"/") {
         Some(path) => (path, &b"/"[..]),
         None => (path, &b""[..]),
@@ -151,7 +210,8 @@ fn strip_streams(path: &[u8]) -> Vec<u8> {
     let mut elements = path.split(|&byte| byte == b'/').peekable();
     while let Some(element) = elements.next() {
         let name = strip_directory_stream(element);
-        if name.len() < element.len() && matches!(name, b"" | b".") && !stripped.is_empty() {
+        let index = !as_go && name.len() < element.len();
+        if index && matches!(name, b"" | b".") && !stripped.is_empty() {
             continue;
         }
         if elements.peek().is_some() {
@@ -160,11 +220,7 @@ fn strip_streams(path: &[u8]) -> Vec<u8> {
         } else {
             stripped.extend(name.iter().take_while(|&&byte| byte != b':'));
             // Only a directory has an index stream.
-            stripped.extend_from_slice(if name.len() < element.len() {
-                b"/"
-            } else {
-                trailing_slash
-            });
+            stripped.extend_from_slice(if index { b"/" } else { trailing_slash });
         }
     }
     stripped
@@ -213,7 +269,49 @@ fn strip_trailing_dots_and_spaces(path: &[u8]) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::{html_entity_decode, normalise_path, normalise_path_win};
+    use super::{
+        html_entity_decode, normalise_path, normalise_path_as_go, normalise_path_win, normalise_path_win_as_go,
+        path_can_differ, win_path_can_differ,
+    };
+
+    // Go Coraza 3.9.0's outputs, for inputs where ours differs: the predicate must say so.
+    #[test]
+    fn the_go_readings_give_go_coraza_outputs() {
+        for (input, output) in [
+            (b"admin/.".as_slice(), b"admin".as_slice()),
+            (b"a/b/..", b"a"),
+            (b".git/.", b".git"),
+        ] {
+            assert_ne!(normalise_path(input).0, output, "input: {input:?}");
+            assert_eq!(
+                normalise_path_as_go(input),
+                (output.to_vec(), true, None),
+                "input: {input:?}"
+            );
+            assert!(path_can_differ(input), "input: {input:?}");
+        }
+        for (input, output) in [
+            (br"admin\.".as_slice(), b"admin".as_slice()),
+            (br"C:\..\..\windows/win.ini", b"../windows/win.ini"),
+            (br"C:\..\x", b"x"),
+            (br"c:.\foo.", b"c:foo"),
+            (br"C:\u\.ssh\.", b"C:/u/.ssh"),
+            (b"C:./.history", b"C:.history"),
+            (b"C:./..", b"C:.."),
+            (b"/.git::$INDEX_ALLOCATION", b"/.git"),
+            (b"/etc/::$INDEX_ALLOCATION/passwd", b"/etc//passwd"),
+            (b"/admin/:::$INDEX_ALLOCATION", b"/admin/"),
+            (b"a/:::$INDEX_ALLOCATION", b"a/"),
+        ] {
+            assert_ne!(normalise_path_win(input).0, output, "input: {input:?}");
+            assert_eq!(
+                normalise_path_win_as_go(input),
+                (output.to_vec(), true, None),
+                "input: {input:?}"
+            );
+            assert!(win_path_can_differ(input), "input: {input:?}");
+        }
+    }
 
     #[test]
     fn html_entity_decode_reports_every_change() {
@@ -369,6 +467,9 @@ mod tests {
             (b"/etc/::$INDEX_ALLOCATION/passwd", b"/etc/passwd"),
             (b"/admin/.::$INDEX_ALLOCATION", b"/admin/"),
             (b"/admin/::$INDEX_ALLOCATION", b"/admin/"),
+            // A rule can match the two slashes; Go's reading gives one.
+            (b"/admin/:::$INDEX_ALLOCATION", b"/admin//"),
+            (b"a/:::$INDEX_ALLOCATION", b"a//"),
             (b"/admin/.:$I30:$INDEX_ALLOCATION/", b"/admin/"),
             (b".::$INDEX_ALLOCATION", b"./"),
             // A drive that cleaning brings to the front.

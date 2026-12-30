@@ -80,7 +80,10 @@ impl RuleGroup {
 
     /// Finalize rule and phase metadata once all chain links and target updates are present.
     pub(crate) fn finalize(&mut self, multiphase_evaluation: bool) {
-        self.rules.iter_mut().for_each(Rule::finalize_restpath);
+        self.rules.iter_mut().for_each(|rule| {
+            rule.finalize_restpath();
+            rule.finalize_path_readings();
+        });
         if multiphase_evaluation {
             let waits = waits(&self.rules);
             for (rule, wait) in self.rules.iter_mut().zip(waits) {

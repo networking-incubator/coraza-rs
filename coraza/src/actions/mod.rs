@@ -31,7 +31,7 @@ use crate::{
     body_processors::BodyProcessorFactory,
     collection::allocation_bytes,
     operators::{Macro, MacroError},
-    rules::{KeyRegex, TransformationChain},
+    rules::{KeyRegex, TransformationChain, TransformationFunction},
     transaction::{AllowScope, Transaction},
     transformations::{self, CustomTransformation},
     types::{RulePhase, RuleSeverity},
@@ -647,12 +647,12 @@ pub(crate) fn compile_action(
                     .transformations
                     .add_custom(argument, Arc::clone(transformation))
                     .map_err(ActionError::InvalidArguments)?;
-            } else if argument.eq_ignore_ascii_case("cmdline") {
-                // The built-in `t:cmdLine` is a step of its own, which a rule reads again where a backtick makes its
-                // output ambiguous; an embedder's `cmdline` (the branch above) is not.
+            } else if let Some(function) = read_again_by_name(argument) {
+                // These built-ins are steps of their own, which a rule reads again; an embedder's transformation of the
+                // same name (the branch above) is not.
                 metadata
                     .transformations
-                    .add_cmd_line(argument)
+                    .add_read_again(argument, function)
                     .map_err(ActionError::InvalidArguments)?;
             } else {
                 let function = transformation_by_name(argument)
@@ -897,6 +897,16 @@ fn parse_id_range(value: &str) -> Result<std::ops::RangeInclusive<i32>, ()> {
     (!range.is_empty()).then_some(range).ok_or(())
 }
 
+/// The step of a built-in transformation that a rule reads again.
+fn read_again_by_name(name: &str) -> Option<TransformationFunction> {
+    match name.to_ascii_lowercase().as_str() {
+        "cmdline" => Some(TransformationFunction::CmdLine),
+        "normalisepath" | "normalizepath" => Some(TransformationFunction::NormalisePath),
+        "normalisepathwin" | "normalizepathwin" => Some(TransformationFunction::NormalisePathWin),
+        _ => None,
+    }
+}
+
 /// Resolves a SecLang transformation name to its implementation.
 fn transformation_by_name(name: &str) -> Option<transformations::Transformation> {
     match name.to_ascii_lowercase().as_str() {
@@ -914,8 +924,6 @@ fn transformation_by_name(name: &str) -> Option<transformations::Transformation>
         "length" => Some(transformations::length),
         "lowercase" => Some(transformations::lowercase),
         "none" => Some(transformations::none),
-        "normalisepath" | "normalizepath" => Some(transformations::normalise_path),
-        "normalisepathwin" | "normalizepathwin" => Some(transformations::normalise_path_win),
         "removecomments" => Some(transformations::remove_comments),
         "removecommentschar" => Some(transformations::remove_comments_char),
         "removenulls" => Some(transformations::remove_nulls),

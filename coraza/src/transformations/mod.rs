@@ -31,7 +31,10 @@ mod simple;
 mod unicode_bestfit;
 
 pub use complex::html_entity_decode;
-pub(crate) use complex::{normalise_path, normalise_path_win};
+pub(crate) use complex::{
+    normalise_path, normalise_path_as_go, normalise_path_win, normalise_path_win_as_go, path_can_differ,
+    win_path_can_differ,
+};
 pub use encoding::remove_nulls;
 pub(crate) use encoding::{
     base64_decode, base64_decode_ext, base64_encode, hex_decode, hex_encode, length, none, replace_nulls, sha1_hash,

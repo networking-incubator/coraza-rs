@@ -197,7 +197,7 @@ pub(crate) fn url_decode(input: &[u8]) -> TransformationResult {
 /// must lose its backtick for CRS 932120, and a Windows keyword that a backtick splits from the word before it must
 /// keep it for 932140), so a rule that misses on this reading, on a value with a backtick, is read again as Go reads
 /// it (`cmd_line_go`) and as `PowerShell` does (`cmd_line_powershell`), which keeps every backtick or writes some
-/// escapes as a space. See `TransformationChain::apply_cmd_line_fallback`.
+/// escapes as a space. See `TransformationChain::apply_reading_fallback`.
 pub fn cmd_line(input: &[u8]) -> TransformationResult {
     let (transformed, changed, _) = cmd_line_primary(input);
     (transformed, changed, None)

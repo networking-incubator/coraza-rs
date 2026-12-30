@@ -28,7 +28,7 @@ use crate::{
     debug_log::{DebugEvent, DebugField, DebugLevel},
     operators::{Macro, OperatorOutcome, Outputs},
     rules::{
-        CmdLineReading, RuleOperator, TransformationValue, VariableSpec,
+        Reading, RuleOperator, TransformationValue, VariableSpec,
         multiphase::{
             CollectiveMatches, is_multiphase_double_evaluation, multiphase_skip_variable, read_in_part,
             starts_with_headers,
@@ -109,6 +109,27 @@ struct ValueRef<'a> {
 
 /// An operator result and the match it made, if any: the captures it left, its outcome, and the match.
 type Verdict = (Outputs, OperatorOutcome, Option<MatchData>);
+
+/// Whether the action can let a request through. See [`Effect`].
+fn lets_through(action: &CompiledAction) -> bool {
+    matches!(action.effect(), Effect::Skips | Effect::Loosens)
+}
+
+/// Whether a `deny` of a rule evaluating now ends the request: not in `DetectionOnly`, and not in phase 5. Only then is
+/// a path read as Go does, since what a match on that reading leaves behind could let a later rule let the request
+/// through.
+fn deny_ends_request(tx: &Transaction) -> bool {
+    tx.rule_engine() == crate::types::RuleEngineStatus::On && tx.last_phase() != Some(RulePhase::Logging)
+}
+
+/// What a rule keeps of an operator's `outputs` on the value of a `multiMatch` slot: nothing for a miss of a value only
+/// Go has, as for a miss of an alternate, so that no capture of it reaches a later value or rule.
+fn kept_outputs(go_only: bool, outcome: OperatorOutcome, outputs: Outputs) -> Outputs {
+    if go_only && outcome == OperatorOutcome::NotMatched {
+        return Outputs::new(outputs.wants_captures());
+    }
+    outputs
+}
 
 impl Rule {
     /// Creates an empty rule.
@@ -199,6 +220,46 @@ impl Rule {
         self.chain.iter_mut().for_each(|link| link.join_args_variables(false));
     }
 
+    /// Whether nothing the rule does lets a request through: no action of any link can, or a match only ends the
+    /// request. See [`Effect`].
+    fn lets_nothing_through(&self) -> bool {
+        let links = std::iter::once(self).chain(&self.chain);
+        self.denies() || !links.flat_map(|link| &link.actions).any(lets_through)
+    }
+
+    /// Whether a match of the whole rule only ends the request.
+    fn denies(&self) -> bool {
+        let links = || std::iter::once(self).chain(&self.chain);
+        let ends = |action: &CompiledAction| ["deny", "drop", "redirect"].iter().any(|name| action.is_builtin(name));
+        // In a chain, what a link before the last sets stays when a later one fails.
+        self.actions.iter().any(ends)
+            && !links()
+                .flat_map(|link| &link.actions)
+                .any(|action| action.argument.starts_with("ruleEngine=") && lets_through(action))
+            && !links()
+                .take(self.chain.len())
+                .flat_map(|link| &link.actions)
+                .any(lets_through)
+    }
+
+    /// Once actions are final, leave Go's reading of a path only to the link whose match ends the request: the last one
+    /// of a rule that denies. What any other match does stays, as `TX`, `MATCHED_VAR` or a severity, and can let a
+    /// later rule let the request through.
+    pub(crate) fn finalize_path_readings(&mut self) {
+        // A host action can do anything when Go's reading matches, such as run a phase that turns the engine off before
+        // the `deny` applies, so a rule with one reads a path one way.
+        let hosted = std::iter::once(&*self)
+            .chain(&self.chain)
+            .flat_map(|link| &link.actions)
+            .any(|action| matches!(action.implementation, ActionImplementation::Custom(_)));
+        let ending = usize::from(self.denies() && !hosted);
+        std::iter::once(&mut self.metadata)
+            .chain(self.chain.iter_mut().map(|link| &mut link.metadata))
+            .rev()
+            .skip(ending)
+            .for_each(|metadata| metadata.transformations.read_paths_once());
+    }
+
     /// Mark the `@restpath` operators of a rule whose match can let a request through, once its actions are final.
     pub(crate) fn finalize_restpath(&mut self) {
         use RuleVariable::{
@@ -206,21 +267,10 @@ impl Rule {
         };
         /// How a macro that reads what matched starts, in any case.
         const MATCHED: &[u8] = b"%{matched_var";
-        let links = || std::iter::once(&*self).chain(&self.chain);
-        let lets_through = |action: &CompiledAction| matches!(action.effect(), Effect::Skips | Effect::Loosens);
-        let can_let_through = |link: &Rule| link.actions.iter().any(lets_through);
-        let ends = |action: &CompiledAction| ["deny", "drop", "redirect"].iter().any(|name| action.is_builtin(name));
-        // A rule that only ends the request lets nothing through. In a chain, what a link before the last sets stays
-        // when a later one fails.
-        let blocks = self.actions.iter().any(ends);
-        let denies = blocks
-            && !links()
-                .flat_map(|link| &link.actions)
-                .any(|action| action.argument.starts_with("ruleEngine=") && lets_through(action))
-            && !links().take(self.chain.len()).any(can_let_through);
-        if denies || !links().any(can_let_through) {
+        if self.lets_nothing_through() {
             return;
         }
+        let links = || std::iter::once(&*self).chain(&self.chain);
         let reads = |wanted: &[RuleVariable]| {
             let mut read = self.chain.iter().flat_map(|link| &link.variables);
             read.any(|variable| wanted.contains(&variable.variable()))
@@ -748,7 +798,8 @@ impl Rule {
                     PendingMatch::Owned(value) => {
                         let stored = std::ptr::from_ref(&*value.key);
                         if self.metadata.multi_match {
-                            let (slots, errors) = self.metadata.transformations.apply_multimatch_slots(&value.value);
+                            let chain = &self.metadata.transformations;
+                            let (slots, errors) = chain.multimatch(&value.value, true, deny_ends_request(tx));
                             Self::log_transformation_errors(tx, id, value.variable, &errors);
                             for slot in slots {
                                 let made = matched_values.len();
@@ -768,6 +819,7 @@ impl Rule {
                                     slot.primary.as_bytes(),
                                     &mut outputs,
                                 );
+                                let outputs = kept_outputs(slot.go_only, outcome, outputs);
                                 let other = (outcome == OperatorOutcome::NotMatched
                                     && slot.alternates.iter().any(Option::is_some))
                                 .then(|| {
@@ -941,8 +993,8 @@ impl Rule {
             for value in values {
                 let raw = value.value();
                 // Every value the operator reads: each step under `multiMatch`, else the last one, and the other
-                // readings of `t:cmdLine`.
-                let (primary, backtick, _) = chain.apply_primary_cow(raw);
+                // readings of the chain.
+                let (primary, readings, _) = chain.apply_primary_cow(raw);
                 let others: Vec<Cow<'_, [u8]>> = if self.metadata.multi_match {
                     let (slots, _) = chain.apply_multimatch_slots(raw);
                     slots
@@ -953,10 +1005,10 @@ impl Rule {
                         })
                         .collect()
                 } else {
-                    CmdLineReading::ALL
+                    Reading::ALL
                         .into_iter()
-                        .filter(|_| backtick)
-                        .filter_map(|reading| chain.apply_cmd_line_fallback(raw, &primary, reading).0)
+                        .filter(|&reading| readings.has(reading))
+                        .filter_map(|reading| chain.apply_reading_fallback(raw, &primary, reading).0)
                         .map(Cow::Owned)
                         .collect()
                 };
@@ -988,10 +1040,11 @@ impl Rule {
     /// Evaluate the operator on one value of a rule without `multiMatch`, and make the match if there is one. `None` is
     /// a plain miss: no match, and no capture to keep, which is what nearly every value of a request gives.
     ///
-    /// A value is read as the transformations give it. When that does not match and `t:cmdLine` found a backtick in the
-    /// value, it is read as Go's `t:cmdLine` gives it and then as `PowerShell` does, each only if the one before
-    /// missed, and each only if it differs from the first. See [`Self::evaluate_readings`]. The value counts once: the
-    /// result is that of the first reading that matched, or the first reading's when none did.
+    /// A value is read as the transformations give it. When that does not match, it is read again: where `t:cmdLine`
+    /// found a backtick in the value, as Go's `t:cmdLine` gives it and then as `PowerShell` does; and where Go's path
+    /// transformations can give another output while a `deny` ends the request, as Go gives the whole chain. Each is
+    /// read only if the ones before it missed, and only if it differs from them. See [`Self::evaluate_readings`]. The
+    /// value counts once: the result is that of the first reading that matched, or the first reading's when none did.
     ///
     /// A result of [`OperatorOutcome::NotInspected`] is final, as a match is: it has no verdict for the
     /// value, and a second reading would give the operator the value twice.
@@ -1004,19 +1057,23 @@ impl Rule {
     ) -> Option<Verdict> {
         let ValueRef { rule_id, variable, .. } = target;
         let chain = &self.metadata.transformations;
-        let (candidate, saw_backtick, errors) = chain.apply_primary_cow(input);
+        let (candidate, others, errors) = chain.apply_primary_cow(input);
+        let others = others.keep_path(deny_ends_request(tx));
         Self::log_transformation_errors(tx, rule_id, variable, &errors);
         Self::log_operator_argument(tx, rule_id, variable, &candidate);
         let mut outputs = Outputs::new(self.metadata.capture);
         let outcome = operator.evaluate_outcome(tx, variable, &candidate, &mut outputs);
         // A miss with captures (a negated operator whose pattern matched) is read again too: the captures are kept
         // when no other reading matches.
-        if saw_backtick && outcome == OperatorOutcome::NotMatched {
-            let readings = CmdLineReading::ALL.into_iter().filter_map(|reading| {
-                let (reading, errors) = chain.apply_cmd_line_fallback(input, &candidate, reading);
-                Self::log_transformation_errors(tx, rule_id, variable, &errors);
-                reading
-            });
+        if others.any() && outcome == OperatorOutcome::NotMatched {
+            let readings = Reading::ALL
+                .into_iter()
+                .filter(|&reading| others.has(reading))
+                .filter_map(|reading| {
+                    let (reading, errors) = chain.apply_reading_fallback(input, &candidate, reading);
+                    Self::log_transformation_errors(tx, rule_id, variable, &errors);
+                    reading
+                });
             if let Some(other) = self.evaluate_readings(tx, operator, target, readings) {
                 return Some(other);
             }
@@ -1036,8 +1093,8 @@ impl Rule {
     /// with it its captures, which a negated operator leaves where its pattern matched. Each reading has its argument
     /// and its outcome in the log, the outcome of the last being the caller's to log.
     ///
-    /// The two alternatives can converge after a later transformation. Keep the first until the second has been
-    /// compared. Only what a match keeps, `new_match`, is charged as any.
+    /// The alternatives can converge after a later transformation, so each is evaluated only if it differs from those
+    /// that missed. Only what a match keeps, `new_match`, is charged as any.
     #[cold]
     fn evaluate_readings(
         &self,
@@ -1047,9 +1104,9 @@ impl Rule {
         readings: impl Iterator<Item = Vec<u8>>,
     ) -> Option<Verdict> {
         let ValueRef { rule_id, variable, .. } = target;
-        let mut previous = None;
+        let mut missed = Vec::new();
         for reading in readings {
-            if previous.as_ref() == Some(&reading) {
+            if missed.contains(&reading) {
                 continue;
             }
             // The one before it missed.
@@ -1063,7 +1120,7 @@ impl Rule {
                     .flatten();
                 return Some((outputs, outcome, matched));
             }
-            previous = Some(reading);
+            missed.push(reading);
         }
         None
     }
@@ -1621,6 +1678,223 @@ mod tests {
         }
     }
 
+    // Go Coraza gives `admin` for `admin/.`, `../windows/` for `C:\..\..\windows\` and `/admin/` for
+    // `/admin/:::$INDEX_ALLOCATION`.
+    #[test]
+    fn a_path_rule_that_misses_reads_the_value_as_go_does() {
+        for (pattern, actions, value) in [
+            ("^admin$", "t:normalizePath", "admin/."),
+            ("^admin$", "t:normalisePath,multiMatch", "x/../admin/."),
+            ("^\\.\\./windows/", "t:normalizePathWin", "C:\\..\\..\\windows\\win.ini"),
+            ("^/admin/$", "t:normalisePathWin", "/admin/:::$INDEX_ALLOCATION"),
+            ("^admin$", "t:cmdLine,t:normalizePath", "admin/."),
+            // Go's `t:cmdLine` keeps the backtick, and its path is not rooted: only the whole chain read as Go does
+            // ends in `x`.
+            ("x$", "t:cmdLine,t:normalizePath", "`/x/."),
+            // A rule that only ends the request lets nothing through, whatever it sets.
+            ("^admin$", "t:normalizePath,setvar:tx.x=1", "admin/."),
+        ] {
+            let rule = format!("SecRule ARGS:q \"@rx {pattern}\" \"id:1,phase:1,deny,t:none,{actions}\"");
+            let waf = build_waf(&rule);
+            let mut tx = waf.new_transaction_with_id("path-readings");
+            tx.add_get_argument("q", value);
+            assert!(tx.process_request_headers().is_some(), "{rule}: {value}");
+        }
+    }
+
+    // `drop`, `redirect`, a `block` that the phase default makes a `deny`, and the last link of a chain that denies
+    // read Go's too, whatever they set, as do a negated operator and a body argument. The last two rules match the two
+    // slashes that our reading leaves after `/admin/`.
+    #[test]
+    fn a_blocking_path_rule_keeps_our_reading_and_adds_go_s() {
+        const STREAM: &str = "/admin/:::$INDEX_ALLOCATION";
+        for (rule, argument, body, action) in [
+            (
+                "\"!@rx /$\" \"id:1,phase:1,deny,t:none,t:normalizePath\"",
+                "admin/.",
+                "",
+                "deny",
+            ),
+            (
+                "\"@rx ^admin$\" \"id:1,phase:1,drop,setvar:tx.x=1,t:none,t:normalizePath\"",
+                "admin/.",
+                "",
+                "drop",
+            ),
+            (
+                "\"@rx ^admin$\" \"id:1,phase:1,redirect:/denied,setvar:tx.x=1,t:none,t:normalizePath\"",
+                "admin/.",
+                "",
+                "redirect",
+            ),
+            (
+                "\"@rx ^admin$\" \"id:1,phase:1,block,t:none,t:normalizePath\"",
+                "admin/.",
+                "",
+                "deny",
+            ),
+            (
+                "\"@unconditionalMatch\" \"id:1,phase:1,deny,chain\"\nSecRule ARGS:q \"@rx ^admin$\" \"t:normalizePath\"",
+                "admin/.",
+                "",
+                "deny",
+            ),
+            (
+                "\"@rx ^admin$\" \"id:1,phase:2,deny,t:none,t:normalizePath\"",
+                "",
+                "q=admin%2F.",
+                "deny",
+            ),
+            (
+                "\"@contains //\" \"id:1,phase:1,deny,t:none,t:normalizePathWin\"",
+                STREAM,
+                "",
+                "deny",
+            ),
+            (
+                "\"!@streq /admin/\" \"id:1,phase:1,deny,t:none,t:normalizePathWin\"",
+                STREAM,
+                "",
+                "deny",
+            ),
+        ] {
+            let waf = build_waf(&format!(
+                "SecRequestBodyAccess On\nSecDefaultAction \"phase:1,deny\"\nSecRule ARGS:q {rule}"
+            ));
+            let mut tx = waf.new_transaction_with_id("path-reading-actions");
+            tx.add_request_header("content-type", "application/x-www-form-urlencoded");
+            if !argument.is_empty() {
+                tx.add_get_argument("q", argument);
+            }
+            let interruption = tx
+                .process_request_headers()
+                .or_else(|| tx.process_request_body(body.as_bytes()));
+            assert_eq!(
+                interruption.map(|value| value.action).as_deref(),
+                Some(action),
+                "{rule}"
+            );
+        }
+    }
+
+    // `@pm` of a `TX` macro reads the captures of the values before, so what Go's paths add must leave our readings as
+    // they are: none dropped where one repeats an earlier value, and no capture from a value that only Go has.
+    #[test]
+    fn a_multi_match_path_rule_keeps_the_captures_its_operator_reads() {
+        for (transforms, value) in [
+            ("t:uppercase,t:cmdLine,t:normalizePath", "aa`aa`aa"),
+            ("t:normalizePath,t:trim,t:hexEncode", "aaa: /."),
+        ] {
+            let waf = build_waf(&format!(
+                "SecAction \"id:1,phase:1,pass,setvar:tx.p=a\"\n\
+                 SecRule ARGS:q \"!@pm %{{tx.p}}%{{tx.1}}\" \"id:2,phase:1,deny,multiMatch,capture,t:none,{transforms}\""
+            ));
+            let mut tx = waf.new_transaction_with_id("path-reading-captures");
+            tx.add_get_argument("q", value);
+            assert!(tx.process_request_headers().is_some(), "{transforms}: {value}");
+        }
+    }
+
+    // Only a match that ends the request reads a path two ways. What another leaves behind, as `TX`, `MATCHED_VAR` or a
+    // severity, can let a later rule let the request through.
+    #[test]
+    fn a_path_rule_that_does_not_end_the_request_reads_it_one_way() {
+        const FIRST: &str = "SecRule ARGS:q \"@rx ^admin$\" \"id:1,phase:1,";
+        for rules in [
+            format!("{FIRST}allow,t:normalizePath\""),
+            format!("{FIRST}allow,multiMatch,t:normalizePathWin\""),
+            format!("{FIRST}pass,skip:1,t:normalizePath\""),
+            format!("{FIRST}pass,skipAfter:END,t:normalizePath\"\nSecMarker END"),
+            format!("{FIRST}pass,ctl:ruleRemoveById=2,t:normalizePath\""),
+            format!("{FIRST}pass,setvar:tx.ok=1,t:normalizePath\""),
+            "SecRule ARGS:q \"@rx .\" \"id:1,phase:1,allow,chain\"\nSecRule ARGS:q \"@rx ^admin$\" \"t:normalizePath\""
+                .to_owned(),
+            // A `deny` that a `ctl:ruleEngine` of the rule undoes, or of a chain whose first link sets a flag.
+            format!("{FIRST}deny,ctl:ruleEngine=DetectionOnly,t:normalizePath\""),
+            "SecRule ARGS:q \"@rx .\" \"id:1,phase:1,deny,setvar:tx.ok=1,chain\"\nSecRule ARGS:q \"@rx ^admin$\" \
+             \"t:normalizePath\""
+                .to_owned(),
+            // A log-only, scoring or body processor rule ends nothing.
+            format!("{FIRST}pass,t:normalizePath\""),
+            format!("{FIRST}pass,severity:5,t:normalizePath\""),
+            format!("{FIRST}pass,setvar:tx.n=+1,t:normalizePath\""),
+            format!("{FIRST}pass,ctl:requestBodyProcessor=JSON,t:normalizePath\""),
+            // A chain's first link runs its `setvar` and sets `MATCHED_VAR` even when a later link fails.
+            format!(
+                "{FIRST}deny,t:normalizePath,setvar:tx.n=+1,chain\"\nSecRule ARGS:x \"@streq never\" \"\"\n\
+                 SecRule TX:n \"@ge 1\" \"id:2,phase:1,pass\""
+            ),
+            format!(
+                "{FIRST}deny,t:normalizePath,chain\"\nSecRule ARGS:x \"@streq never\" \"\"\n\
+                 SecRule MATCHED_VAR \"@rx ^admin$\" \"id:2,phase:1,pass\""
+            ),
+        ] {
+            let waf = build_waf(&rules);
+            let mut tx = waf.new_transaction_with_id("path-reading-once");
+            tx.add_get_argument("q", "admin/.");
+            assert!(tx.process_request_headers().is_none(), "{rules}");
+            assert!(tx.matched_rules().is_empty(), "{rules}");
+        }
+    }
+
+    // In `DetectionOnly` and in phase 5 a `deny` ends nothing, so it reads a path one way there: the `TX` flag that a
+    // match on Go's reading leaves could let a later `allow` pass the request.
+    #[test]
+    fn a_path_deny_reads_go_s_only_while_its_match_ends_the_request() {
+        let deny = |phase: u8, actions: &str| {
+            format!("SecRule ARGS:q \"@rx ^admin$\" \"id:1,phase:{phase},deny,setvar:tx.ok=1,{actions}\"\n")
+        };
+        let engine =
+            |phase: u8, id: u8, mode: &str| format!("SecAction \"id:{id},phase:{phase},pass,ctl:ruleEngine={mode}\"\n");
+        let off_around = |phase: u8, rule: String| {
+            let (off, on) = (engine(phase, 10, "DetectionOnly"), engine(phase, 11, "On"));
+            format!("{off}{rule}{on}")
+        };
+        let detection_only = |rules: String| format!("SecRuleEngine DetectionOnly\n{rules}");
+        let on_before = |actions: &str| detection_only(format!("{}{}", engine(1, 10, "On"), deny(1, actions)));
+        for (rules, value, flag, ends) in [
+            (detection_only(deny(1, "t:normalizePath")), "admin/.", None, false),
+            (detection_only(deny(2, "t:normalizePath")), "admin/.", None, false),
+            (
+                detection_only(deny(1, "multiMatch,t:normalizePath")),
+                "admin/.",
+                None,
+                false,
+            ),
+            (off_around(1, deny(1, "t:normalizePath")), "admin/.", None, false),
+            (off_around(2, deny(2, "t:normalizePath")), "admin/.", None, false),
+            (
+                off_around(1, deny(1, "multiMatch,t:normalizePath")),
+                "admin/.",
+                None,
+                false,
+            ),
+            (deny(5, "t:normalizePath"), "admin/.", None, false),
+            // Turned `On` before the rule, the engine ends the request, and the rule reads Go's.
+            (on_before("t:normalizePath"), "admin/.", Some("1"), true),
+            (on_before("multiMatch,t:normalizePath"), "admin/.", Some("1"), true),
+            // The readings of `t:cmdLine` are read in `DetectionOnly` too: `b.c` needs the backtick.
+            (
+                detection_only(deny(1, "t:cmdLine,t:normalizePath").replace("^admin$", "b.c")),
+                "ab`c",
+                Some("1"),
+                false,
+            ),
+        ] {
+            let waf = build_waf(&format!("SecRequestBodyAccess On\n{rules}"));
+            let mut tx = waf.new_transaction_with_id("path-reading-engine");
+            tx.add_get_argument("q", value);
+            tx.process_request_headers();
+            tx.process_request_body(b"");
+            tx.process_logging().unwrap();
+            let got = (
+                tx.get_variable(RuleVariable::TX, Some("ok")),
+                tx.interruption().is_some(),
+            );
+            assert_eq!(got, (flag.map(str::to_owned), ends), "{rules}");
+        }
+    }
+
     #[test]
     fn borrowed_selection_materializes_a_snapshot_at_the_first_match() {
         let waf = build_waf("SecRule ARGS:q \"@streq hit\" \"id:969,phase:1,pass,setvar:TX.last=%{MATCHED_VAR}\"");
@@ -1937,6 +2211,37 @@ mod tests {
 
         fn evaluate(&self, _rule: &RuleMetadata, tx: &mut Transaction) {
             tx.process_response_headers(200, "HTTP/1.1");
+        }
+    }
+
+    #[test]
+    fn a_path_deny_with_a_host_action_reads_the_path_one_way() {
+        // Were Go's reading of `admin/.` to match rule 1, its action would run phase 3, which turns the engine off
+        // before rule 1's `deny` applies, and rule 2 would never run. The host action may sit on any link.
+        for first in [
+            "SecRule ARGS:q \"@rx ^admin$\" \"id:1,phase:1,deny,t:none,t:normalizePath,runphase\"",
+            "SecRule ARGS:q \"@rx .\" \"id:1,phase:1,deny,chain\"\n\
+             SecRule ARGS:q \"@rx ^admin$\" \"t:none,t:normalizePath,runphase\"",
+        ] {
+            let mut parser = Parser::new();
+            parser
+                .register_action("runphase", Arc::new(|_| Ok(Box::new(RunResponseHeaders))))
+                .unwrap();
+            parser
+                .from_string(&format!(
+                    "{first}\n\
+                     SecRule REQUEST_METHOD \"@streq GET\" \"id:3,phase:3,pass,ctl:ruleEngine=Off\"\n\
+                     SecRule ARGS:q \"@contains admin\" \"id:2,phase:1,deny\""
+                ))
+                .unwrap();
+            let waf = parser.into_waf().unwrap();
+            let mut tx = waf.new_transaction_with_id("path-host-action");
+            tx.process_uri("/?q=admin/.", "GET", "HTTP/1.1");
+            assert_eq!(
+                tx.process_request_headers().map(|interruption| interruption.rule_id),
+                Some(2),
+                "{first}"
+            );
         }
     }
 
