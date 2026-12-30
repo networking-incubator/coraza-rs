@@ -23,7 +23,6 @@ indexmap = { workspace = true }
 ipnet = "2.9"
 jsonschema = { version = "0.67", default-features = false, optional = true }
 libperfusion = { version = "0.1.0", path = "../libperfusion" }
-md-5 = { version = "0.11", optional = true }
 memchr = { version = "2.7", default-features = false, features = ["std"] }
 regex = "1.10"
 serde_json = "1"
@@ -44,10 +43,10 @@ tempfile = "3"
 
 [features]
 default = ["hash-transformations"]
-# The `t:md5` and `t:sha1` transformations and their digest crates, on by default.
-hash-transformations = ["dep:md-5", "dep:sha1"]
-# Disable t:md5 and t:sha1 at compile time. Use with --no-default-features to
-# omit their digest crates from the dependency graph.
+# The `t:sha1` transformation and its digest crate, on by default.
+hash-transformations = ["dep:sha1"]
+# Disable t:sha1 at compile time. Use with --no-default-features to
+# omit its digest crate from the dependency graph.
 fips = []
 async-server = [
   "dep:base64",

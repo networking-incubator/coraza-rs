@@ -97,6 +97,20 @@ struct Actual {
 /// behaviour with `Parser::skip_failed_directives`.
 const REFUSED_PROFILES: &[&str] = &["chains_ignore_compilation_errors.yaml"];
 
+/// A profile refused as written for `t:md5`, which is not a transformation here; see the same ledger. The replay runs
+/// it with `t:sha1`, so that each of its rules keeps its assertion.
+const MD5_PROFILE: &str = "transformations.yaml";
+/// What the replay changes in it: the transformation, the digest of "1234" that rule 777 expects and the length of a
+/// digest that rule 778 expects.
+const MD5_AS_SHA1: [(&str, &str); 3] = [
+    ("t:md5", "t:sha1"),
+    (
+        "81dc9bdb52d04dc20036dbd8313ed055",
+        "7110eda4d09e062aa5e4a390b0a572ac0d2c0220",
+    ),
+    ("\"@eq 32\"", "\"@eq 40\""),
+];
+
 /// Profile, stage and detail of every mismatch the multiphase replay must give, in fixture order. Some chains run
 /// only in their own phase here (a `setvar`, `setenv` or custom non-disruptive action before the last link, a
 /// `SecAction` link, or no id); see `conformance/difference-ledger.md`.
@@ -184,12 +198,11 @@ fn replay_go_profiles(fixture_data: &str, inventory: FixtureInventory, multiphas
         let logs = Arc::new(Mutex::new(Vec::new()));
         let refused = REFUSED_PROFILES.contains(&name.as_str());
         let rules = if refused {
-            let error = compile_profile(&name, &rules, Arc::clone(&logs), multiphase, false).err();
-            assert!(
-                error
-                    .as_deref()
-                    .is_some_and(|error| error.contains("unknown directive \"SecIgnoreRuleCompilationErrors\"")),
-                "{name} is not refused for its directive: {error:?}"
+            assert_refused(
+                &name,
+                &rules,
+                multiphase,
+                "unknown directive \"SecIgnoreRuleCompilationErrors\"",
             );
             let kept = rules.replace("SecIgnoreRuleCompilationErrors On\n", "");
             assert_eq!(
@@ -198,6 +211,12 @@ fn replay_go_profiles(fixture_data: &str, inventory: FixtureInventory, multiphas
                 "{name}: one line is dropped"
             );
             kept
+        } else if name == MD5_PROFILE {
+            assert_refused(&name, &rules, multiphase, "unknown transformation: md5");
+            MD5_AS_SHA1.iter().fold(rules, |rules, (md5, sha1)| {
+                assert!(rules.contains(md5), "{name}: no {md5}");
+                rules.replace(md5, sha1)
+            })
         } else {
             rules
         };
@@ -313,6 +332,15 @@ fn fixture(document: &Value, inventory: FixtureInventory) -> &[Value] {
         "the fixture stage inventory changed; regenerate it"
     );
     profiles
+}
+
+/// Assert that a profile does not load as it is written, with an error that holds `reason`.
+fn assert_refused(name: &str, rules: &str, multiphase: bool, reason: &str) {
+    let error = compile_profile(name, rules, Arc::default(), multiphase, false).err();
+    assert!(
+        error.as_deref().is_some_and(|error| error.contains(reason)),
+        "{name} is not refused with {reason:?}: {error:?}"
+    );
 }
 
 /// Compile one profile's rules with the data files its file-backed operators name.

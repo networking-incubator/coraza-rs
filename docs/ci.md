@@ -39,9 +39,9 @@
   a stack overflow that needs an unoptimized build of another combination is
   not caught. The matrix entry `--no-default-features --features fips` is the
   only test of the digest-free FIPS profile: do not exclude it. The job then
-  asserts that the profile's graph omits both digest crates with
+  asserts that the profile's graph omits `md-5` and `sha1` with
   `tree=$(cargo tree -p coraza --no-default-features --features fips) && ! printf '%s\n' "$tree" | grep -Eq '(^|[[:space:]])(md-5|sha1) v'`.
-  Cargo features are additive: plain `--features fips` keeps the crates but
+  Cargo features are additive: plain `--features fips` keeps the `sha1` crate but
   selects FIPS behavior.
 
 ### `differential parity`

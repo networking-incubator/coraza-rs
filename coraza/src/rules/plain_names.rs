@@ -127,7 +127,7 @@ mod tests {
         assert!(is_plain_name(&[b'a'; 128]) && !is_plain_name(&[b'a'; 129]));
         let mut kept = 0;
         let known = "base64Decode base64DecodeExt base64Encode cmdLine compressWhitespace cssDecode escapeSeqDecode \
-            hexDecode hexEncode htmlEntityDecode jsDecode length lowercase md5 normalisePath normalizePath \
+            hexDecode hexEncode htmlEntityDecode jsDecode length lowercase normalisePath normalizePath \
             normalisePathWin normalizePathWin removeComments removeCommentsChar removeNulls removeWhitespace \
             replaceComments replaceNulls sha1 trim trimLeft trimRight uppercase urlDecode urlDecodeUni urlEncode \
             utf8toUnicode";

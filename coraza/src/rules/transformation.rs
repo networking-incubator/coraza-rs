@@ -759,19 +759,6 @@ mod tests {
             );
         }
 
-        #[cfg(feature = "fips")]
-        {
-            let mut chain = TransformationChain::new();
-            add(&mut chain, "md5", crate::transformations::md5_hash);
-            add(&mut chain, "hexEncode", hex_encode);
-            let (result, errors) = chain.apply(b"hello");
-            assert_eq!(result, b"68656c6c6f");
-            assert_eq!(
-                errors.iter().map(TransformationError::message).collect::<Vec<_>>(),
-                ["md5 transformation is unavailable in FIPS 140-3 mode"]
-            );
-        }
-
         let mut chain = TransformationChain::new();
         add(&mut chain, "urlDecode", url_decode);
         add(&mut chain, "hexEncode", hex_encode);

@@ -28,11 +28,12 @@ Each file holds an array of cases with the shape Go's `operators.Test` decodes:
 
 `ret` is `1` when the case expects a match and `0` when it expects no match.
 `coraza/tests/go_operators.rs` replays every `type == "op"` case through
-`OperatorEnum` as an acceptance test. Of the 3934 cases it executes 3836 and
-skips 98, counted by reason with the total pinned:
+`OperatorEnum` as an acceptance test. Of the 3934 cases it executes 3832 and
+skips 102, counted by reason with the total pinned:
 
-- 93 name operators this crate does not implement: `containsWord` (15),
-  `verifyCC` (69), `verifycpf` (2), `verifyssn` (4), `verifysvnr` (3).
+- 97 name operators this crate does not implement: `containsWord` (15),
+  `validateNid` (4), `verifyCC` (69), `verifycpf` (2), `verifyssn` (4),
+  `verifysvnr` (3).
 - 5 are `@validateSchema` cases whose argument is `testdata/schema.json`;
   Go's testdata ships no such file, so upstream cannot run them either.
 

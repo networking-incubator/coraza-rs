@@ -26,8 +26,7 @@ mod fips {
         parser
             .from_string(
                 "SecRuleEngine On\n\
-                 SecRule REQUEST_URI \"@rx ^/fips-raw-value$\" \"id:1001,phase:1,pass,t:sha1\"\n\
-                 SecRule REQUEST_URI \"@rx ^/fips-raw-value$\" \"id:1002,phase:1,pass,t:md5\"",
+                 SecRule REQUEST_URI \"@rx ^/fips-raw-value$\" \"id:1001,phase:1,pass,t:sha1\"",
             )
             .expect("FIPS SecLang rules compile");
         let waf = parser.compile().expect("WAF compiles");
@@ -41,7 +40,7 @@ mod fips {
                 .iter()
                 .map(coraza::audit_log::MatchedRule::rule_id)
                 .collect::<Vec<_>>(),
-            [1001, 1002]
+            [1001]
         );
     }
 }

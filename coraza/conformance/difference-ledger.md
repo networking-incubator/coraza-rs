@@ -968,6 +968,23 @@ on every reading, as before.
 `SecRemoteRules` stays refused (`not supported`), as in Go Coraza: a control plane
 delivers the rules.
 
+## Removed national ID operator
+
+`@validateNid` does not exist here: a rule that names it fails to load (`unknown
+operator`). Go Coraza 3.9.0 keeps it. This engine's operator, ported from Go Coraza
+before 3.9.0, stopped after ten candidates and numbered each capture by its candidate
+(GHSA-3mv2-px53-9pfm). Go 3.9.0 fixed that. It is removed here rather than fixed,
+because it checks only Chilean and US numbers. CRS does not use it. An embedder that
+needs it registers its own operator with `Parser::register_operator`.
+
+## Removed MD5 transformation
+
+`t:md5` does not exist: a rule that names it fails to load (`unknown transformation:
+md5`), where Go Coraza keeps it. MD5 is old, and in a `fips` build, or without
+`hash-transformations`, this engine returned the input unchanged, so a rule checked the
+wrong value. CRS does not use it. `t:sha1` stays, and an embedder can register its own
+`md5` with `Parser::register_transformation`.
+
 ## Removed rule compilation error directive
 
 Go Coraza has `SecIgnoreRuleCompilationErrors`; this engine does not, so a policy naming it

@@ -34,8 +34,8 @@ pub use complex::html_entity_decode;
 pub(crate) use complex::{normalise_path, normalise_path_win};
 pub use encoding::remove_nulls;
 pub(crate) use encoding::{
-    base64_decode, base64_decode_ext, base64_encode, hex_decode, hex_encode, length, md5_hash, none, replace_nulls,
-    sha1_hash, url_encode,
+    base64_decode, base64_decode_ext, base64_encode, hex_decode, hex_encode, length, none, replace_nulls, sha1_hash,
+    url_encode,
 };
 pub use escape::{css_decode, js_decode, url_decode_uni};
 pub(crate) use escape::{escape_seq_decode, utf8_to_unicode};

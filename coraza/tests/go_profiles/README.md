@@ -112,4 +112,7 @@ that `multipart_error.yaml` leaves open in its last rule: Go only warns about it
 this crate refuses the rule. `chains_ignore_compilation_errors.yaml` uses
 `SecIgnoreRuleCompilationErrors`, which is not a directive of this crate: the replay
 checks that the profile is refused, then drops that line and loads the rest with
-`Parser::skip_failed_directives` (`REFUSED_PROFILES`).
+`Parser::skip_failed_directives` (`REFUSED_PROFILES`). `transformations.yaml` uses
+`t:md5`, which is not a transformation of this crate: the replay checks that the
+profile is refused, then runs it with `t:sha1`, rule 777 expecting the SHA-1
+digest and rule 778 its length (`MD5_AS_SHA1`).

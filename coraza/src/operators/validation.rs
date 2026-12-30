@@ -18,13 +18,11 @@
 // Copyright 2022 Juan Pablo Tosso and the OWASP Coraza contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Validation and utility operators for encoding, byte ranges, and national IDs.
+//! Validation and utility operators for encoding and byte ranges.
 
-use super::pattern::ascii_perl_classes;
 use crate::{
     operators::{Operator, Outputs},
     transaction::Transaction,
-    transformations::{RegexText, text_of},
 };
 
 /// Unconditional match operator.
@@ -221,132 +219,12 @@ pub(crate) fn validate_utf8_encoding() -> ValidateUtf8Encoding {
     ValidateUtf8Encoding
 }
 
-/// `@validateNid KIND REGEX`: finds national ids with REGEX and checks each, as Go
-/// Coraza does: `cl` for Chilean RUTs (their check digit), `us` for US social security
-/// numbers (their area, group and serial, and not all the same or consecutive digits).
-///
-/// Matches if one of the first 10 found is valid; each valid one is captured, at the
-/// index it was found at.
-#[derive(Debug, Clone)]
-pub struct ValidateNid {
-    /// National ID format being checked.
-    kind: NidKind,
-    /// Pattern used to find candidate IDs in the input.
-    regex: regex::Regex,
-}
-
-/// National ID formats supported by `@validateNid`.
-#[derive(Debug, Clone, Copy)]
-enum NidKind {
-    /// Chile
-    Cl,
-    /// United States
-    Us,
-}
-
-impl Operator for ValidateNid {
-    fn evaluate(&self, _tx: &Transaction, input: &[u8], out: &mut Outputs) -> bool {
-        let text = RegexText::new(input);
-        let mut valid = false;
-        for (index, found) in self.regex.find_iter(text.as_str()).take(10).enumerate() {
-            let range = text.original_range(found.start(), found.end());
-            let original = input.get(range).unwrap_or_default();
-            let nid = text_of(original);
-            let checks = match self.kind {
-                NidKind::Cl => is_rut(&nid),
-                NidKind::Us => is_ssn(&nid),
-            };
-            if checks {
-                valid = true;
-                out.capture(index, original);
-            }
-        }
-        valid
-    }
-}
-
-/// Creates a `@validateNid` operator from `KIND REGEX`.
-///
-/// # Errors
-///
-/// If KIND is neither `cl` nor `us`, or REGEX isn't a valid regular expression.
-pub(crate) fn validate_nid(argument: &str) -> Result<ValidateNid, String> {
-    let invalid = || format!("invalid @validateNid argument: {argument:?}");
-    let (kind, pattern) = argument.split_once(' ').ok_or_else(invalid)?;
-    let kind = match kind {
-        "cl" => NidKind::Cl,
-        "us" => NidKind::Us,
-        _ => return Err(invalid()),
-    };
-    let pattern = ascii_perl_classes(pattern);
-    let regex = regex::Regex::new(pattern.as_ref())
-        .map_err(|error| format!("invalid @validateNid argument {argument:?}: {error}"))?;
-    Ok(ValidateNid { kind, regex })
-}
-
-/// Whether `nid` is a Chilean RUT whose last character is its check digit.
-fn is_rut(nid: &str) -> bool {
-    if nid.len() < 8 {
-        return false;
-    }
-    let nid: String = nid
-        .to_lowercase()
-        .chars()
-        .filter(|c| c.is_ascii_digit() || *c == 'k')
-        .collect();
-    let Some(check) = nid.chars().last() else {
-        return false;
-    };
-    let Some(mut rut) = nid.strip_suffix(check).and_then(|digits| digits.parse::<u64>().ok()) else {
-        return false;
-    };
-    let mut sum = 0_u32;
-    let mut factor = 2_u32;
-    while rut != 0 {
-        sum += u32::try_from(rut % 10).unwrap_or_default() * factor;
-        factor = if factor == 7 { 2 } else { factor + 1 };
-        rut /= 10;
-    }
-    let expected = match sum % 11 {
-        0 => '0',
-        1 => 'k',
-        remainder => char::from_digit(11 - remainder, 10).unwrap_or('?'),
-    };
-    expected == check
-}
-
-/// Whether `nid` is a plausible US social security number.
-fn is_ssn(nid: &str) -> bool {
-    let digits: Vec<u32> = nid.chars().filter_map(|c| c.to_digit(10)).collect();
-    if digits.len() < 9 {
-        return false;
-    }
-    let number = |range: std::ops::Range<usize>| {
-        digits
-            .get(range)
-            .unwrap_or_default()
-            .iter()
-            .fold(0_u32, |number, digit| number * 10 + *digit)
-    };
-    let (area, group, serial) = (number(0..3), number(3..5), number(5..9));
-    if area == 0 || group == 0 || serial == 0 || area >= 900 || area == 666 {
-        return false;
-    }
-    let all_equal = digits.windows(2).all(|pair| pair.first() == pair.get(1));
-    let consecutive = digits.windows(2).all(|pair| {
-        pair.first()
-            .zip(pair.get(1))
-            .is_some_and(|(first, second)| *second == first.saturating_add(1))
-    });
-    !all_equal && !consecutive
-}
-
 #[cfg(test)]
 #[expect(clippy::unwrap_used, reason = "operator tests use fixed valid parameters")]
 mod tests {
     use super::{
-        Operator as _, Outputs, no_match, unconditional_match, validate_byte_range, validate_nid,
-        validate_url_encoding, validate_utf8_encoding,
+        Operator as _, Outputs, no_match, unconditional_match, validate_byte_range, validate_url_encoding,
+        validate_utf8_encoding,
     };
     use crate::transaction::Transaction;
 
@@ -379,52 +257,10 @@ mod tests {
     }
 
     #[test]
-    fn validates_utf8_and_national_ids() {
+    fn validates_utf8() {
         let tx = Transaction::new("operator-test");
         let utf8 = validate_utf8_encoding();
         assert!(!utf8.evaluate(&tx, b"valid", &mut Outputs::default()));
         assert!(utf8.evaluate(&tx, b"\xff", &mut Outputs::default()));
-
-        let rut = validate_nid("cl [0-9.]{1,12}-?[0-9kK]").unwrap();
-        for valid in [
-            b"11.111.111-1".as_slice(),
-            b"16100407-3",
-            b"8.492.655-8",
-            b"84926558",
-            b"111111111",
-            b"5348281-3",
-            b"10727393-k",
-            b"10727393-K",
-        ] {
-            assert!(rut.evaluate(&tx, valid, &mut Outputs::default()));
-        }
-        for invalid in [
-            b"11.111.111-k".as_slice(),
-            b"16100407-2",
-            b"8.492.655-7",
-            b"84926557",
-            b"111111112",
-            b"5348281-4",
-        ] {
-            assert!(!rut.evaluate(&tx, invalid, &mut Outputs::default()));
-        }
-
-        let ssn = validate_nid("us [0-9]{3}-?[0-9]{2}-?[0-9]{4}").unwrap();
-        assert!(ssn.evaluate(&tx, b"078-05-1120", &mut Outputs::default()));
-        assert!(!ssn.evaluate(&tx, b"000-12-3456", &mut Outputs::default()));
-        assert!(!ssn.evaluate(&tx, b"123-45-6789", &mut Outputs::default()));
-        assert!(validate_nid("xx [0-9]+").is_err());
-    }
-
-    #[test]
-    fn validate_nid_uses_ascii_perl_classes_and_accepts_randomized_ssn_areas() {
-        let tx = Transaction::new("operator-test");
-        let ssn = validate_nid(r"us \b\d{3}-\d{2}-\d{4}\b").unwrap();
-
-        assert!(ssn.evaluate(&tx, "é234-56-7891é".as_bytes(), &mut Outputs::default()));
-        for area in [b"740-12-3456".as_slice(), b"899-12-3456"] {
-            assert!(ssn.evaluate(&tx, area, &mut Outputs::default()));
-        }
-        assert!(!ssn.evaluate(&tx, b"900-12-3456", &mut Outputs::default()));
     }
 }
