@@ -35,6 +35,7 @@ use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     mem::size_of,
+    num::IntErrorKind,
     ops::{Deref, DerefMut, RangeInclusive},
     sync::{Arc, Mutex, OnceLock},
     time::SystemTime,
@@ -285,8 +286,8 @@ pub struct TransactionInner {
     removed_rule_targets: BTreeMap<i32, Vec<(RuleVariable, VariableException)>>,
     /// Monotonic rule-removal controls already applied in this transaction.
     applied_rule_removals: BTreeSet<String>,
-    /// Marker label to skip through, if any.
-    skip_after: Option<String>,
+    /// Marker label and its numeric rule ID, if applicable.
+    skip_after: Option<(String, Option<i32>)>,
     /// Rule allowance scope set by an `allow` action.
     allow: AllowType,
     /// The unique transaction identifier.
@@ -358,7 +359,7 @@ pub struct TransactionInner {
     matched_var_name: Single,
     /// Values matched by the current rule and its chain.
     matched_vars: Map,
-    /// Whether matched variables or TX captures need clearing before the next rule.
+    /// Whether matched variables need clearing before the next rule.
     matched_vars_dirty: bool,
     /// The entry of `matched_vars` that has the latest value, whose name `matched_var_name` holds.
     matched_vars_entry: Option<usize>,
@@ -634,9 +635,6 @@ impl TransactionInner {
             matched_vars,
         );
         self.tx.reset_and_release();
-        for key in TX_CAPTURE_KEYS {
-            self.tx.set_index(key, 0, "");
-        }
         self.cookie_count = 0;
         self.unquoted_count = 0;
         self.matched_vars_dirty = false;
@@ -895,12 +893,6 @@ impl TransactionInner {
     }
 }
 
-/// The `TX` capture keys, `"0"` through `"10"`.
-///
-/// Go seeds all eleven on every transaction (`internal/corazawaf/waf.go:264-268`,
-/// v3.8.1), so they stay present and a rule that reads a missing capture still sees an
-/// empty value.
-const TX_CAPTURE_KEYS: [&str; 11] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10"];
 /// Maximum source bytes accepted for a transaction-local dynamic `@pm` matcher.
 const MAX_DYNAMIC_PM_PATTERN_BYTES: usize = 64 * 1024;
 /// Maximum estimated retained bytes for one transaction-local dynamic matcher.
@@ -1009,7 +1001,7 @@ impl Transaction {
             .as_secs();
         let at = LocalTime::from_unix(i64::try_from(epoch).unwrap_or(i64::MAX));
 
-        let mut transaction = Box::new(TransactionInner {
+        let transaction = Box::new(TransactionInner {
             rule_engine: config.rule_engine,
             request_body_access: config.request_body_access,
             request_body_limit: config.request_body_limit,
@@ -1157,9 +1149,6 @@ impl Transaction {
                 value
             },
         });
-        for key in TX_CAPTURE_KEYS {
-            transaction.tx.set_index(key, 0, "");
-        }
         Self {
             inner: Some(transaction),
             pool: None,
@@ -2204,19 +2193,23 @@ impl Transaction {
             if self.rule_engine == RuleEngineStatus::Off || self.rule_memory_stopped() {
                 break;
             }
+            if let Some((_, Some(id))) = &self.skip_after
+                && rules.follows_removed_target(index, *id)
+            {
+                self.skip_after = None;
+            }
+            // A rule ID marks a position in directive order even when that rule runs in another phase.
+            let target = self.skip_after.as_ref().is_some_and(|(label, id)| {
+                rule.metadata().sec_mark.as_ref() == Some(label) || *id == Some(rule.metadata().id)
+            });
+            if target {
+                self.skip_after = None;
+            }
             if !rule.should_evaluate_in_phase(phase, self.config.multiphase_evaluation) {
                 continue;
             }
-            if (!self.removed_rule_ids.is_empty() || !self.removed_rule_id_ranges.is_empty())
-                && self.is_rule_removed(rule.metadata().id)
-            {
-                continue;
-            }
             let ended = (phase != RulePhase::Logging && self.interruption.is_some()) || self.is_allowed(phase);
-            if ended || self.skip_after.is_some() {
-                if !ended && rule.metadata().sec_mark == self.skip_after {
-                    self.skip_after = None;
-                }
+            if ended || target || self.skip_after.is_some() {
                 // What ends or skips this phase was not written for a rule of a later one that runs early here:
                 // the rule reads in its own phase what it did not read now.
                 if rule.metadata().phase > phase {
@@ -2229,16 +2222,20 @@ impl Transaction {
             }
             // `skip` counts the rules of this phase, as without multiphase evaluation.
             if self.skip > 0 && [phase, RulePhase::Unknown].contains(&rule.metadata().phase) {
-                self.skip -= 1;
+                if rule.metadata().sec_mark.is_none() {
+                    self.skip -= 1;
+                }
+                continue;
+            }
+            if (!self.removed_rule_ids.is_empty() || !self.removed_rule_id_ranges.is_empty())
+                && self.is_rule_removed(rule.metadata().id)
+            {
                 continue;
             }
             self.passed_over_now = self.passed_over.get(index).copied().unwrap_or(0);
             self.after_own_phase = RulePhase::Unknown < rule.metadata().phase && rule.metadata().phase < phase;
 
-            // A capture key the budget had no room to make again ends the phase before the rule runs.
-            if self.reset_matched_vars() {
-                break;
-            }
+            self.reset_matched_vars();
             let kept = self.late_match;
             rule.evaluate(self, phase);
             // Later rules do not see the match of a late run, which as written was not there.
@@ -2337,9 +2334,14 @@ impl Transaction {
         self.skip = count;
     }
 
-    /// Skip rules through the named marker.
+    /// Skip rules through the named marker or rule ID.
     pub fn set_skip_after(&mut self, marker: &str) {
-        self.skip_after = Some(marker.to_owned());
+        // Only canonical decimal IDs match. Labels such as "03" and "+3" remain marker-only.
+        let id = marker
+            .parse::<i32>()
+            .ok()
+            .filter(|id| *id > 0 && !marker.starts_with(['0', '+']));
+        self.skip_after = Some((marker.to_owned(), id));
     }
 
     /// Apply the supported TX collection form of `setvar`.
@@ -2358,7 +2360,6 @@ impl Transaction {
         if !collection.eq_ignore_ascii_case("TX") {
             return;
         }
-        self.matched_vars_dirty = true;
         let (key, value) = assignment.split_once('=').unwrap_or((assignment, "1"));
         let Ok(key) = Macro::new(key) else {
             return;
@@ -2368,51 +2369,49 @@ impl Transaction {
             return;
         }
         if remove {
-            // What the entry held is given back once it is gone, as a rewrite gives back what it replaces.
-            let freed = if self.computed.rule_budget.is_armed() {
-                self.tx.removal_frees(key.as_bytes())
-            } else {
-                0
-            };
-            self.tx.remove(&key);
-            self.computed.rule_budget.refund(freed);
-            self.computed.rule_budget.note_removed(&key);
+            if let Some(inner) = self.inner.as_deref_mut() {
+                inner.computed.rule_budget.remove_tx(&mut inner.tx, &key);
+            }
             return;
         }
-        let Ok(value) = Macro::new(value) else {
+        // Go 3.9 decides arithmetic from the rule text, before a macro can supply a sign.
+        let relative = value.strip_prefix(['+', '-']).filter(|operand| {
+            let prefix = operand.split_once("%{").map_or(*operand, |(prefix, _)| prefix);
+            prefix.is_empty() || prefix.parse::<i64>().is_ok()
+        });
+        let add = value.starts_with('+');
+        let Ok(value) = Macro::new(relative.unwrap_or(value)) else {
             return;
         };
         let value = value.expand_cow(self);
-        let arithmetic = value
-            .strip_prefix('+')
-            .map(|number| (true, number))
-            .or_else(|| value.strip_prefix('-').map(|number| (false, number)));
-        if let Some((add, number)) = arithmetic {
-            // Go's evaluateTxCollection (internal/actions/setvar.go:158-190): an empty
-            // operand is 0; an unparsable operand is a raw-value write unless it starts
-            // with `tx.`, which writes nothing; an unparsable current value writes
-            // nothing; an unset or empty current value is 0.
+        if relative.is_some() {
+            let number = value.as_ref();
             let operand = match number.parse::<i64>() {
                 Ok(number) => number,
-                Err(_) if number.is_empty() => 0,
+                Err(error) if matches!(error.kind(), IntErrorKind::PosOverflow | IntErrorKind::NegOverflow) => {
+                    // Go's Atoi checks for a non-digit suffix until the unsigned magnitude overflows.
+                    let digits = number.strip_prefix(['+', '-']).unwrap_or(number);
+                    if digits
+                        .parse::<u64>()
+                        .is_err_and(|e| *e.kind() == IntErrorKind::InvalidDigit)
+                    {
+                        0
+                    } else if number.starts_with('-') {
+                        i64::MIN
+                    } else {
+                        i64::MAX
+                    }
+                },
                 Err(_) if number.starts_with("tx.") => return,
-                Err(_) => {
-                    self.set_tx_variable_in_rule(&key, value.as_bytes());
-                    return;
-                },
+                Err(_) => 0,
             };
-            let current = match self.get_variable(RuleVariable::TX, Some(&key)) {
-                Some(current) if !current.is_empty() => match current.parse::<i64>() {
-                    Ok(current) => current,
-                    Err(_) => return,
-                },
-                _ => 0,
-            };
-            let result = if add {
-                current.saturating_add(operand)
-            } else {
-                current.saturating_sub(operand)
-            };
+            let current = self
+                .get_variable_cow(RuleVariable::TX, Some(&key))
+                .and_then(|current| current.parse::<i64>().ok())
+                .unwrap_or_default();
+            // Go 3.9 saturates the negation of i64::MIN before adding it to the counter.
+            let delta = if add { operand } else { operand.saturating_neg() };
+            let result = current.saturating_add(delta);
             self.set_tx_variable_in_rule(&key, result.to_string());
             return;
         }
@@ -2738,35 +2737,17 @@ impl Transaction {
         }
     }
 
-    /// Clear captures and matched values from the rule evaluated previously.
-    ///
-    /// This is a deliberate deviation from Go: `resetCaptures` exists there
-    /// (`internal/corazawaf/transaction.go:477`, v3.8.1) but only its tests call it, so a
-    /// Go rule can read the previous rule's captures. Clearing `TX:0`..`TX:9` before every
-    /// rule keeps one rule's match from leaking into the next. The keys are seeded by the
-    /// constructor, so this rewrite allocates nothing, unless a rule removed one (`setvar:!tx.0`), which gave back what
-    /// it held: the key made again is charged, and one the budget has no room for is not made, which reads as empty.
-    /// Returns whether that ended the rules, and the transaction is interrupted.
-    fn reset_matched_vars(&mut self) -> bool {
+    /// Clear the previous rule's matches before the next rule starts.
+    fn reset_matched_vars(&mut self) {
         if !self.matched_vars_dirty {
-            return false;
+            return;
         }
         self.matched_vars.reset();
         // Its entries are gone and the table that held them is not.
         self.computed
             .rule_budget
             .matched_vars_cleared(self.matched_vars.allocated_bytes());
-        let removed = self.computed.rule_budget.take_removed_captures();
-        if removed != 0 && !self.make_removed_capture_keys(removed) {
-            // The rules are over, and what is left of the keys is not read.
-            self.matched_vars_dirty = false;
-            return self.interrupt_for_rule_memory();
-        }
-        for key in TX_CAPTURE_KEYS.iter().take(10) {
-            self.tx.set_index(key, 0, "");
-        }
         self.matched_vars_dirty = false;
-        false
     }
 
     /// Whether an argument was dropped because the configured limit was reached.
@@ -4269,7 +4250,7 @@ Content-Disposition: form-data; name=\"text\"; filename=\"ok.txt\"\r\n\
     }
 
     #[test]
-    fn operator_outputs_clear_stale_tx_capture_variables() {
+    fn operator_outputs_replace_only_emitted_tx_capture_variables() {
         let mut tx = Transaction::new("tx-captures");
         for index in 0..10 {
             tx.set_tx_variable(&index.to_string(), b"stale");
@@ -4283,34 +4264,33 @@ Content-Disposition: form-data; name=\"text\"; filename=\"ok.txt\"\r\n\
         for index in 1..10 {
             assert_eq!(
                 tx.get_variable(RuleVariable::TX, Some(&index.to_string())).as_deref(),
-                Some("")
+                Some("stale")
             );
         }
     }
 
     #[test]
-    fn capture_reset_rewrites_the_seeded_tx_keys_in_place() {
+    fn matched_vars_reset_preserves_capture_keys_and_insertion_order() {
         let mut tx = Transaction::new("tx-capture-reset");
-        for key in ["0", "1", "9", "10"] {
+        for key in ["0", "x", "1", "10", "9", "01"] {
             tx.set_tx_variable(key, "stale");
         }
 
         tx.reset_matched_vars();
 
-        let entries = byte_entries(&tx, RuleVariable::TX);
-        assert_eq!(entries.len(), 11, "the reset must not add or drop TX keys");
-        for (key, value) in entries {
-            if key == b"10" {
-                assert_eq!(value, b"stale".to_vec(), "TX:10 is seeded but not a reset target");
-            } else {
-                assert!(value.is_empty(), "TX:{} was not cleared", String::from_utf8_lossy(&key));
-            }
-        }
+        assert_eq!(tx.tx.value_count(), 6);
+        assert_eq!(
+            tx.tx.iter().collect::<Vec<_>>(),
+            ["0", "x", "1", "10", "9", "01"].map(|key| (key, b"stale".as_slice()))
+        );
         assert!(!tx.matched_vars_dirty, "reset marks the per-rule state clean");
 
         tx.set_tx_variable("0", "next-rule");
         tx.reset_matched_vars();
-        assert_eq!(tx.get_variable(RuleVariable::TX, Some("0")).as_deref(), Some(""));
+        assert_eq!(
+            tx.get_variable(RuleVariable::TX, Some("0")).as_deref(),
+            Some("next-rule")
+        );
     }
 
     #[test]
@@ -6204,11 +6184,42 @@ payload\r\n\
     }
 
     #[test]
-    fn setvar_arithmetic_matches_go_evaluate_tx_collection() {
-        // Go's evaluateTxCollection (internal/actions/setvar.go:158-190): an empty
-        // operand is 0, an unparsable `tx.`-prefixed operand writes nothing, any other
-        // unparsable operand writes the raw value, and an unparsable current value
-        // writes nothing.
+    fn setvar_classifies_the_rule_text_before_expansion() {
+        for (expression, amount, initial, expected) in [
+            ("%{REQUEST_HEADERS.Amount}", "+4", "5", "+4"),
+            ("%{REQUEST_HEADERS.Amount}", "-4", "5", "-4"),
+            ("+%{REQUEST_HEADERS.Amount}", "+4", "5", "9"),
+            ("-2", "", "5", "3"),
+            ("+9223372036854775808", "", "5", "+9223372036854775808"),
+            ("+2%{REQUEST_HEADERS.Amount}", "3", "5", "28"),
+            ("+x%{REQUEST_HEADERS.Amount}", "3", "5", "+x3"),
+            ("+%{REQUEST_HEADERS.Amount}", "tx.unset", "005", "005"),
+            ("+%{REQUEST_HEADERS.Amount}", "text", "005", "5"),
+            ("+%{REQUEST_HEADERS.Amount}", "7", "9223372036854775808", "7"),
+            ("+", "", "", "0"),
+            ("%{TX.missing}", "", "5", ""),
+        ] {
+            for multiphase in [false, true] {
+                let mut parser = crate::seclang::Parser::new();
+                parser.config_mut().multiphase_evaluation = multiphase;
+                parser
+                    .from_string(&format!("SecAction \"id:1,phase:1,pass,setvar:tx.n={expression}\""))
+                    .unwrap();
+                let mut tx = parser.into_waf().unwrap().new_transaction();
+                tx.set_tx_variable("n", initial);
+                tx.add_request_header("Amount", amount);
+                tx.process_request_headers();
+                assert_eq!(
+                    tx.get_variable(RuleVariable::TX, Some("n")).as_deref(),
+                    Some(expected),
+                    "{expression}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn setvar_handles_empty_and_nonnumeric_inputs() {
         let waf = build_waf(
             "SecAction \"id:20,phase:1,pass,setvar:TX.a=+%{TX.missing}\"\n\
              SecAction \"id:21,phase:1,pass,setvar:TX.b=5,setvar:TX.b=+%{TX.missing}\"\n\
@@ -6224,18 +6235,49 @@ payload\r\n\
         assert_eq!(tx.get_variable(RuleVariable::TX, Some("a")).as_deref(), Some("0"));
         // An existing value plus an empty operand keeps the value.
         assert_eq!(tx.get_variable(RuleVariable::TX, Some("b")).as_deref(), Some("5"));
-        // An unparsable `tx.`-prefixed operand writes nothing.
-        assert!(tx.get_variable(RuleVariable::TX, Some("c")).is_none());
-        // Any other unparsable operand writes the raw value.
+        assert_eq!(tx.get_variable(RuleVariable::TX, Some("c")).as_deref(), Some("+tx.foo"));
         assert_eq!(
             tx.get_variable(RuleVariable::TX, Some("d")).as_deref(),
             Some("+literal")
         );
-        // An unparsable current value writes nothing.
-        assert_eq!(
-            tx.get_variable(RuleVariable::TX, Some("e")).as_deref(),
-            Some("notanumber")
-        );
+        assert_eq!(tx.get_variable(RuleVariable::TX, Some("e")).as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn relative_setvar_clamps_the_expanded_operand_before_arithmetic() {
+        for multiphase in [false, true] {
+            let mut parser = crate::seclang::Parser::new();
+            parser.config_mut().multiphase_evaluation = multiphase;
+            parser
+                .from_string(
+                    r#"SecAction "id:20,phase:2,pass,setvar:tx.a=-5,setvar:tx.a=+%{REQUEST_HEADERS.Amount}"
+SecAction "id:21,phase:2,pass,setvar:tx.b=-%{REQUEST_HEADERS.Amount}"
+SecRule REQUEST_HEADERS:Amount "@rx ." "id:22,phase:2,pass,setvar:tx.read=+%{TX.b}""#,
+                )
+                .unwrap();
+            let waf = parser.into_waf().unwrap();
+            let min = "-9223372036854775808";
+            let max_minus_five = "9223372036854775802";
+            let text = "9223372036854775808x";
+            for (amount, initial_b, a, b) in [
+                ("9223372036854775808", "5", max_minus_five, "-9223372036854775802"),
+                ("-9223372036854775809", "5", min, "9223372036854775807"),
+                ("-9223372036854775809", "-5", min, max_minus_five),
+                (min, "-5", min, max_minus_five),
+                (text, "5", "-5", "5"),
+                ("18446744073709551616x", "5", max_minus_five, "-9223372036854775802"),
+            ] {
+                let mut tx = waf.new_transaction();
+                tx.set_tx_variable("b", initial_b);
+                tx.add_request_header("Amount", amount);
+                tx.process_request_headers();
+                assert_eq!(tx.get_variable(RuleVariable::TX, Some("read")), None);
+                tx.process_request_body(b"");
+                assert_eq!(tx.get_variable(RuleVariable::TX, Some("a")).as_deref(), Some(a));
+                assert_eq!(tx.get_variable(RuleVariable::TX, Some("b")).as_deref(), Some(b));
+                assert_eq!(tx.get_variable(RuleVariable::TX, Some("read")).as_deref(), Some(b));
+            }
+        }
     }
 
     #[test]
@@ -6342,6 +6384,48 @@ payload\r\n\
     }
 
     #[test]
+    fn skip_boundary_preserves_rule_order() {
+        for (actions, directives, expected) in [
+            ("ctl:ruleRemoveById=3,skip:2", "", 4),
+            ("skipAfter:3", "", 4),
+            ("ctl:ruleRemoveById=3,skipAfter:3", "", 4),
+            ("skipAfter:3", "SecRuleRemoveById 3", 4),
+            ("skipAfter:5", "SecRuleRemoveById 3", 4),
+            ("skipAfter:5", "SecRuleRemoveById 3 5", 4),
+            ("skipAfter:3", "SecRuleRemoveById 3\nSecRuleRemoveById 5", 4),
+            ("skip:1", "SecRuleRemoveById 3", 4),
+            ("skip:3", "SecMarker 6\nSecAction \"id:6,phase:1,deny\"", 4),
+            ("skipAfter:6", "SecMarker 6\nSecAction \"id:6,phase:1,deny\"", 6),
+            ("skipAfter:03", "SecAction \"id:6,phase:1,deny\"\nSecMarker 03", 4),
+            ("skipAfter:+3", "SecAction \"id:6,phase:1,deny\"\nSecMarker +3", 4),
+            ("skipAfter:3", "SecAction \"id:6,phase:1,deny\"\nSecMarker 3", 6),
+            (
+                "skipAfter:3",
+                "SecRuleRemoveById 3\nSecAction \"id:6,phase:1,deny\"\nSecMarker 3",
+                6,
+            ),
+        ] {
+            for multiphase in [false, true] {
+                let mut parser = crate::seclang::Parser::new();
+                parser.config_mut().multiphase_evaluation = multiphase;
+                parser
+                    .from_string(&format!(
+                        "SecAction \"id:1,phase:1,pass,{actions}\"\n\
+                         SecAction \"id:2,phase:1,deny\"\n\
+                         SecAction \"id:5,phase:2,pass\"\n\
+                         SecAction \"id:3,phase:1,deny\"\n\
+                         {directives}\nSecAction \"id:4,phase:1,deny\""
+                    ))
+                    .unwrap();
+                let mut tx = parser.into_waf().unwrap().new_transaction_with_id("skip-boundary");
+                assert_eq!(tx.process_request_headers().map(|i| i.rule_id), Some(expected));
+                let ids: Vec<_> = tx.matched_rules().iter().map(MatchedRule::rule_id).collect();
+                assert_eq!(ids, [1, expected]);
+            }
+        }
+    }
+
+    #[test]
     fn skip_after_skips_through_and_including_its_marker() {
         let waf = build_waf(
             "SecAction \"id:16,phase:1,skipAfter:END,pass\"\n\
@@ -6355,16 +6439,24 @@ payload\r\n\
     }
 
     #[test]
-    fn a_missing_skip_after_marker_does_not_leak_into_the_next_phase() {
-        let waf = build_waf(
-            "SecAction \"id:20,phase:1,skipAfter:NO_MARKER,pass\"\n\
-             SecAction \"id:21,phase:1,deny\"\n\
-             SecAction \"id:22,phase:2,deny\"",
-        );
-        let mut tx = waf.new_transaction_with_id("skip-after-missing");
+    fn unfinished_skips_end_with_the_phase() {
+        for actions in ["skipAfter:NO_MARKER", "skip:2"] {
+            for multiphase in [false, true] {
+                let mut parser = crate::seclang::Parser::new();
+                parser.config_mut().multiphase_evaluation = multiphase;
+                parser
+                    .from_string(&format!(
+                        "SecAction \"id:20,phase:1,{actions},pass\"\n\
+                         SecAction \"id:21,phase:1,deny\"\n\
+                         SecAction \"id:22,phase:2,deny\""
+                    ))
+                    .unwrap();
+                let mut tx = parser.into_waf().unwrap().new_transaction_with_id("skip-after-missing");
 
-        assert!(tx.process_request_headers().is_none());
-        assert_eq!(tx.process_request_body(b"").unwrap().rule_id, 22);
+                assert!(tx.process_request_headers().is_none());
+                assert_eq!(tx.process_request_body(b"").unwrap().rule_id, 22);
+            }
+        }
     }
 
     #[test]
@@ -7244,39 +7336,28 @@ payload\r\n\
     }
 
     #[test]
-    fn a_capture_key_that_a_rule_removes_is_charged_again_when_the_next_rule_makes_it() {
+    fn capture_removal_refunds_entries_but_reset_keeps_them_charged() {
         let mut tx = Transaction::new("rule-budget-capture-keys");
         tx.computed.rule_budget.arm(1_000_000, 0);
-        tx.reset_matched_vars();
         let armed = tx.computed.rule_budget.remaining();
-        // A removal gives back the key and its list, and the reset that follows makes both again: what the budget has
-        // left is what it had, however many rules do it, and whether or not the keys held a value.
-        for rule in 0..1_000 {
+        let mut after_reset = None;
+        for round in 0..1_000 {
+            for key in 0..10 {
+                tx.apply_setvar(&format!("tx.{key}=a value that takes a buffer of its own"));
+            }
+            let with_values = tx.computed.rule_budget.remaining();
+            tx.reset_matched_vars();
+            assert_eq!(tx.computed.rule_budget.remaining(), with_values);
+            assert!(armed - with_values >= tx.tx.allocated_bytes());
             for key in 0..10 {
                 tx.apply_setvar(&format!("!tx.{key}"));
             }
             tx.reset_matched_vars();
-            assert_eq!(tx.computed.rule_budget.remaining(), armed, "rule {rule}");
+            let remaining = tx.computed.rule_budget.remaining();
+            assert!(with_values < remaining && remaining < armed);
+            assert!(armed - remaining >= tx.tx.allocated_bytes());
+            assert_eq!(remaining, *after_reset.get_or_insert(remaining), "round {round}");
         }
-        tx.apply_setvar("tx.0=a value that takes a buffer of its own");
-        let with_value = tx.computed.rule_budget.remaining();
-        assert!(with_value < armed);
-        tx.apply_setvar("!tx.0");
-        tx.reset_matched_vars();
-        assert_eq!(
-            tx.computed.rule_budget.remaining(),
-            armed,
-            "the value is given back, the key is held"
-        );
-        // A key that the same rule writes again is made by that write, which charges it once: the reset does not.
-        tx.apply_setvar("!tx.0");
-        tx.apply_setvar("tx.0=x");
-        tx.reset_matched_vars();
-        assert!(
-            armed - tx.computed.rule_budget.remaining() < 64,
-            "the key and its list are charged once, the value is all that is held more: {} bytes",
-            armed - tx.computed.rule_budget.remaining()
-        );
         assert!(!tx.rule_evaluation_stopped_by_memory_budget());
     }
 
@@ -7284,8 +7365,17 @@ payload\r\n\
     fn a_capture_charges_a_removed_key_each_time_it_makes_it_again() {
         let mut tx = Transaction::new("rule-budget-capture-keys-in-rule");
         tx.apply_setvar("!tx.1");
+        tx.set_tx_variable("2", "earlier");
         tx.computed.rule_budget.arm(1_000_000, 0);
         let armed = tx.computed.rule_budget.remaining();
+
+        tx.set_tx_variable_in_rule("2", "replacement");
+        tx.apply_setvar("!tx.2");
+        assert_eq!(
+            tx.computed.rule_budget.remaining(),
+            armed,
+            "the old key was never charged"
+        );
 
         for round in 0..100 {
             let mut outputs = Outputs::new(true);
@@ -7445,12 +7535,67 @@ payload\r\n\
     }
 
     #[test]
-    fn a_capture_key_the_budget_has_no_room_to_make_again_ends_the_phase_before_the_next_rule() {
-        let waf = build_waf("SecAction \"id:2,phase:2,pass,nolog,setvar:tx.second=1\"");
+    fn earlier_tx_storage_cannot_fund_another_write() {
+        for key in ["1", "10", "named"] {
+            for action in [
+                format!("!tx.{key}"),
+                format!("tx.{key}=x"),
+                format!("tx.{key}=x,setvar:!tx.{key}"),
+            ] {
+                let waf = build_waf(&format!(
+                    r#"SecRule REQUEST_HEADERS:X-Test "@rx (.+)" "id:1,phase:1,pass,capture,setvar:tx.10=%{{TX.0}},setvar:tx.named=%{{TX.0}}"
+SecAction "id:2,phase:2,pass,setvar:{action},setvar:tx.more=%{{TX.0}}""#
+                ));
+                let mut tx = waf.new_transaction_with_id("pre-budget-capture");
+                tx.add_request_header("X-Test", "a".repeat(16384));
+                assert!(tx.process_request_headers().is_none());
+                tx.set_body_memory_budget(Some(8192));
+                assert_eq!(
+                    tx.process_request_body(b"").map(|hit| hit.status),
+                    Some(503),
+                    "{action}"
+                );
+                assert!(tx.rule_evaluation_stopped_by_memory_budget());
+                assert_eq!(tx.get_variable(RuleVariable::TX, Some("more")), None);
+            }
+        }
+    }
+
+    #[test]
+    fn tx_refunds_only_the_current_body_phases_values_keys_and_tables() {
+        let mut tx = Transaction::new("rule-budget-tx-table");
+        tx.set_body_memory_budget(Some(100_000));
+        tx.arm_rule_budget(tx.processor_memory_bytes(), true);
+        tx.set_tx_variable_in_rule("Named", "request");
+        tx.computed.rule_budget.disarm();
+
+        tx.arm_rule_budget(tx.processor_memory_bytes(), false);
+        let armed = tx.computed.rule_budget.remaining();
+        tx.set_tx_variable_in_rule("named", "response");
+        tx.apply_setvar("!tx.NAMED");
+        assert_eq!(tx.computed.rule_budget.remaining(), armed);
+
+        // The first growth retires the inherited table. The second retires one this budget paid for.
+        let mut next = 0;
+        for _ in 0..2 {
+            let capacity = tx.tx.key_table_capacity();
+            for index in next..=capacity {
+                tx.set_tx_variable_in_rule(&format!("k{index}"), "x");
+            }
+            next = capacity + 1;
+            assert!(tx.tx.key_table_capacity() > capacity);
+            assert_eq!(armed - tx.computed.rule_budget.remaining(), tx.tx.allocated_bytes());
+        }
+    }
+
+    #[test]
+    fn a_removed_capture_key_is_charged_only_when_the_next_rule_writes_it() {
+        let waf = build_waf("SecAction \"id:2,phase:2,pass,nolog,setvar:tx.0=x,setvar:tx.second=1\"");
         for room in [true, false] {
             let mut tx = waf.new_transaction_with_id("rule-budget-capture-key-refused");
             tx.computed.rule_budget.arm(1_000_000, 0);
             // A rule removed a key, which gave back what it held, and whatever it did after took that and the rest.
+            tx.apply_setvar("tx.0=old");
             tx.apply_setvar("!tx.0");
             if !room {
                 let left = tx.computed.rule_budget.remaining();
@@ -7460,10 +7605,10 @@ payload\r\n\
             let second = tx.get_variable(RuleVariable::TX, Some("second"));
             if room {
                 assert_eq!(second.as_deref(), Some("1"));
-                assert_eq!(tx.get_variable(RuleVariable::TX, Some("0")).as_deref(), Some(""));
+                assert_eq!(tx.get_variable(RuleVariable::TX, Some("0")).as_deref(), Some("x"));
                 assert!(tx.interruption().is_none());
             } else {
-                // The key is not made, which reads as empty, the rule does not run, and the transaction is refused.
+                // The refused write stops the remaining actions.
                 assert!(tx.rule_evaluation_stopped_by_memory_budget());
                 assert_eq!(tx.get_variable(RuleVariable::TX, Some("0")), None);
                 assert_eq!(second, None);
@@ -9150,21 +9295,68 @@ payload\r\n\
     }
 
     #[test]
-    fn fresh_transaction_initializes_the_go_tx_captures() {
-        let waf = build_waf("SecRule TX:1 \"@rx ^$\" \"id:701,phase:1,pass\"");
-        let mut tx = waf.new_transaction_with_id("tx-default-captures");
-
-        for index in 0..=10 {
+    fn captures_survive_independent_rules_until_overwritten_or_removed() {
+        for multiphase in [false, true] {
+            let mut parser = crate::seclang::Parser::new();
+            parser.config_mut().multiphase_evaluation = multiphase;
+            parser
+                .from_string(
+                    r#"SecRule REQUEST_HEADERS:X-Test "@rx ^(abc)()$" "id:1,phase:1,pass,capture"
+SecRule TX:1 "@streq abc" "id:2,phase:1,pass,setvar:tx.saved=%{TX.0}"
+SecRule REQUEST_HEADERS:X-Test "@rx b" "id:3,phase:1,pass,capture"
+SecRule &TX:2 "@eq 1" "id:4,phase:2,pass,setvar:tx.result=%{TX.0}/%{TX.1},setvar:!tx.1"
+SecRule &TX:1 "@eq 0" "id:5,phase:2,pass""#,
+                )
+                .unwrap();
+            let waf = parser.into_waf().unwrap();
+            let mut tx = waf.new_transaction_with_id("capture-lifetime");
+            tx.add_request_header("X-Test", "abc");
+            assert!(tx.process_request_headers().is_none());
+            assert_eq!(tx.get_variable(RuleVariable::TX, Some("saved")).as_deref(), Some("abc"));
+            assert_eq!(tx.get_variable(RuleVariable::TX, Some("2")).as_deref(), Some(""));
+            assert!(tx.process_request_body(b"").is_none());
             assert_eq!(
-                tx.get_variable(RuleVariable::TX, Some(&index.to_string())).as_deref(),
-                Some(""),
-                "TX:{index}"
+                tx.get_variable(RuleVariable::TX, Some("result")).as_deref(),
+                Some("b/abc")
             );
+            assert_eq!(tx.get_variable(RuleVariable::TX, Some("1")), None);
+            assert!(tx.matched_rules().iter().any(|matched| matched.rule.id == 5));
         }
-        assert!(tx.process_request_headers().is_none());
-        assert!(
-            tx.matched_rules().iter().any(|matched| matched.rule.id == 701),
-            "TX:1 must be empty on a fresh transaction"
+    }
+
+    #[test]
+    fn unwritten_captures_are_absent_on_fresh_and_reused_transactions() {
+        let waf = build_waf(
+            r#"SecAction "id:700,phase:1,pass,setvar:tx.other=1"
+SecRule &TX:1 "@eq 0" "id:701,phase:1,pass"
+SecRule REQUEST_HEADERS:X-Test "@rx ^(abc)()$" "id:702,phase:1,pass,capture,chain"
+SecRule TX:1 "@streq abc" "chain"
+SecRule TX:2 "@rx ^$" "chain"
+SecRule &TX:3 "@eq 0" "t:none""#,
         );
+        for round in 0..2 {
+            let mut tx = waf.new_transaction_with_id("tx-default-captures");
+            for index in 0..=10 {
+                assert_eq!(
+                    tx.get_variable(RuleVariable::TX, Some(&index.to_string())),
+                    None,
+                    "TX:{index}"
+                );
+            }
+            tx.add_request_header("X-Test", "abc");
+            assert!(tx.process_request_headers().is_none());
+            for id in [701, 702] {
+                assert!(
+                    tx.matched_rules().iter().any(|matched| matched.rule.id == id),
+                    "round {round}, rule {id}"
+                );
+            }
+            assert_eq!(tx.get_variable(RuleVariable::TX, Some("0")).as_deref(), Some("abc"));
+            assert_eq!(tx.get_variable(RuleVariable::TX, Some("2")).as_deref(), Some(""));
+            for index in 3..=10 {
+                assert_eq!(tx.get_variable(RuleVariable::TX, Some(&index.to_string())), None);
+            }
+            tx.finish().unwrap();
+        }
     }
 }

@@ -145,17 +145,15 @@ phase-matched evaluation behavior. A compiled rule set cannot be paired with a
 WAF config that changes this setting.
 
 Only a rule that can do no more than interrupt, log and add a number that is not
-negative to a `TX` name (`capture` and `severity` also act early, which no rule
-can see: captures are cleared before each rule, and a reader of
+negative to a `TX` name (`severity` also acts early, and a reader of
 `HIGHEST_SEVERITY` keeps its place) runs before its own phase. It can then see
 only part of its targets, so it can block a request that passes with multiphase
 off, or add more than once. Any other rule waits for its phase: one
-with `allow`, `skip`, `skipAfter`, `setenv`, a host action, a `ctl` that
+with `capture` on any link, `allow`, `skip`, `skipAfter`, `setenv`, a host action, a `ctl` that
 removes rules or targets, sets the rule engine or is about a request or response
 body, or any other `setvar` (a text, a subtraction, a value from the request, a
 name with a macro, the sum of a `TX` name that can hold a text). So does a rule
-with a target that reads its own `MATCHED_VARS`, `MATCHED_VARS_NAMES` or
-captures (`TX:0` to `TX:9`).
+with a target that reads its own `MATCHED_VARS` or `MATCHED_VARS_NAMES`.
 
 A rule that could run early still waits for its own phase when a rule that
 runs before it as written would then run after it, and that rule:
@@ -204,11 +202,16 @@ passes, so what passes on a part of the values passes on all of them. What is
 filled after its own phase it reads again in that later phase. There it
 interrupts and logs, and its `setvar`, `setenv`, `allow`, `skip` and `ctl`s
 about rules or bodies do nothing and its `@restpath` adds no path arguments;
-captures and the `ctl`s for the audit and debug logs still apply and a host
+it writes no captures. The `ctl`s for the audit and debug logs still apply and a host
 action runs in full. Later rules do not see its `MATCHED_VAR` or severity in
 `HIGHEST_SEVERITY`, which the audit entry still has. What a `skipAfter`, an
 `allow` or an interruption passes over in an earlier phase, a rule reads in its
-own, and `skip` counts the rules of its own phase.
+own, and `skip` counts the rules of its own phase, including those excluded at
+runtime. Markers and rules removed at load time do not count toward `skip`.
+`skipAfter` resumes after the first matching marker or rule ID in directive
+order, even if the rule belongs to another phase or was removed at load time.
+The label must match exactly, so `03` can target a marker named `03` but
+cannot target rule 3. An unresolved skip ends with the phase.
 
 A phase 1 rule on body data, or a phase 2 rule on response data, reads it late
 and still blocks before an `allow`, a rule removal, a body `ctl` or its own
@@ -540,6 +543,20 @@ The rules below describe observable behavior of selectors, variables,
 interruptions, limits and body processors, including where it differs from Go
 Coraza.
 
+- As in Go Coraza 3.9.0 on 64-bit systems, `setvar` decides whether to add or
+  subtract before expanding macros. After a leading `+` or `-`, the text up to
+  the first macro or the end must be empty or a signed 64-bit integer. Otherwise
+  the action assigns the expanded text. If `%{TX.amount}` expands to `+4`,
+  `setvar:tx.n=%{TX.amount}` stores `+4` and `setvar:tx.n=+%{TX.amount}` adds 4.
+  Relative updates clamp the expanded operand to the signed 64-bit range.
+  If the magnitude exceeds the unsigned 64-bit range before an invalid suffix,
+  parsing stops at overflow and the operand still clamps. For example,
+  `18446744073709551616x` clamps to the signed maximum, while
+  `9223372036854775808x` counts as zero. Other invalid or empty operands count
+  as zero, except that an expanded operand starting with `tx.` leaves the
+  counter untouched. An empty, invalid or out-of-range counter counts as zero.
+  Negation and addition both saturate.
+  Subtracting the minimum value from -5 gives the maximum value minus five.
 - The request target is published as Go Coraza 3.9.0 publishes it.
   `REQUEST_URI` is the path and query, without scheme and authority,
   percent-decoded once with `+` kept: `/a%2Fb?x=%2541` reads `/a/b?x=%41`.
@@ -661,12 +678,11 @@ Coraza.
   before that `;`. Response-body MIME selection, as in Go Coraza 3.9.0, ignores
   case and the whitespace around the media type, so `Text/HTML` and
   `text/html ; charset=utf-8` both select `text/html`.
-- `TX:0` through `TX:10` are always present and empty on a fresh transaction.
-  `TX:0` through `TX:9` are cleared before every rule, so `TX:10` persists.
-  This mirrors Go's seed of `TX:0` through `TX:10` and its reset of `TX:0`
-  through `TX:9`, which leaves `TX:10` alone. The clear itself is a deliberate
-  deviation: Go's `resetCaptures` exists but only its tests call it, so a Go
-  rule can see the previous rule's captures.
+- As in Go Coraza 3.9.0, fresh and reused transactions start without `TX:0` through `TX:10`.
+  A capture publishes only the slots it writes. An empty capture counts as one
+  value, while an absent slot counts as zero. Later links, rules and phases can
+  read each value until another write replaces it, `setvar:!tx.N` removes it or
+  the transaction ends. The next rule still clears `MATCHED_VARS`.
 - `percent_decode_lenient` accepts only ASCII hexadecimal digits after a `%`, as
   Go's `fromHex` does, so `%+1` is not decoded.
 - The first interruption is kept in every engine mode. A later disruptive
@@ -922,9 +938,10 @@ they allocate it, each match (value, message, data, its slot, and its key unless
 the match before has the same one, which the two then share), the entry
 it adds to `MATCHED_VARS` (held until the next rule clears it), the buffers
 `MATCHED_VAR` and `MATCHED_VAR_NAME` grow to, the `TX` entries `setvar` and
-`capture` write and the `ENV` entries `setenv` writes (each net of the value it
-replaces, or of the entry `setvar:!tx.key` removes; a removed capture key `TX:0`
-to `TX:9` is charged if a later capture or the next rule has to make it again),
+`capture` write and the `ENV` entries `setenv` writes (net of replaced values
+or entries removed by `setvar:!tx.key`, with each recreated key charged again).
+For all `TX` entries, only storage charged in this phase is refunded.
+Rules also charge
 the path arguments an operator adds to
 `ARGS_PATH` and `ARGS`, the matched rule's record (the rule's
 metadata the record copies, meaning its text, `msg` and `logdata` templates,

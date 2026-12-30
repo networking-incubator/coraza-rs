@@ -22,7 +22,7 @@
 
 use std::{borrow::Cow, mem::size_of, sync::Arc};
 
-use super::{TX_CAPTURE_KEYS, Transaction, TransactionInner, request_body::SIZE_TEXT};
+use super::{Transaction, TransactionInner, request_body::SIZE_TEXT};
 use crate::{
     body_processors::budget,
     collection::{Map, MatchData, MatchLocation, MatchRef, Single, allocation_bytes},
@@ -452,31 +452,18 @@ impl Transaction {
 
     /// Store captures and path arguments produced by an operator.
     pub(crate) fn store_operator_outputs(&mut self, outputs: &mut Outputs) {
-        {
-            let mut captures = outputs.take_captures();
-            if let Some((index, value)) = captures.next() {
-                let removed = self.computed.rule_budget.take_removed_captures();
-                if removed != 0 && !self.make_removed_capture_keys(removed) {
-                    return;
-                }
-                // Clear the captures of the value matched previously in this rule. Go leaves
-                // them alone: its `resetCaptures` is only used by its tests, so this is a
-                // deliberate deviation, and the seeded keys make it allocation-free.
-                for key in TX_CAPTURE_KEYS.iter().take(10) {
-                    self.tx.set_index(key, 0, "");
-                }
-                self.set_tx_variable_in_rule(&index.to_string(), value);
-                for (index, value) in captures {
-                    self.set_tx_variable_in_rule(&index.to_string(), value);
-                }
-            }
+        // A late evaluation must not overwrite state published by a later rule.
+        if self.after_own_phase {
+            return;
+        }
+        for (index, value) in outputs.take_captures() {
+            self.set_tx_variable_in_rule(&index.to_string(), value);
         }
         // A capture the budget refused ended the evaluation: nothing the operator made is written after it, and no
         // write after a path argument it refused, which would set `ARGUMENTS_LIMIT_REACHED` for an argument at the
         // limit.
         for (key, value) in outputs.take_path_arguments() {
-            // After its own phase a rule writes nothing a later rule could read, as with `setvar`.
-            if self.after_own_phase || self.computed.rule_budget.is_stopped() {
+            if self.computed.rule_budget.is_stopped() {
                 break;
             }
             self.store_path_argument(&key, &value);
@@ -515,7 +502,6 @@ impl Transaction {
 
     /// Replace the value of a transaction variable.
     pub fn set_tx_variable(&mut self, key: &str, value: impl AsRef<[u8]>) {
-        self.matched_vars_dirty = true;
         self.tx.set(key, [value]);
     }
 
@@ -537,9 +523,7 @@ impl Transaction {
         let Some(inner) = self.inner.as_deref_mut() else {
             return;
         };
-        if set_within_budget(&mut inner.tx, &inner.computed.rule_budget, key, value) {
-            inner.matched_vars_dirty = true;
-        }
+        inner.computed.rule_budget.set_variable(&mut inner.tx, key, value);
     }
 
     /// Write one `ENV` value for `setenv`: with a budget in force it is charged as the write of a `TX` entry is, and
@@ -552,7 +536,7 @@ impl Transaction {
         let Some(inner) = self.inner.as_deref_mut() else {
             return;
         };
-        set_within_budget(&mut inner.env, &inner.computed.rule_budget, key, value);
+        inner.computed.rule_budget.set_variable(&mut inner.env, key, value);
     }
 
     /// Record the value and variable name matched by an operator.
@@ -601,28 +585,6 @@ impl Transaction {
         };
     }
 
-    /// Makes the capture keys of `removed` (one bit for each, lowest for `TX:0`) that are not there, which a rule
-    /// removed and a later capture or `reset_matched_vars` may need to make again: each is charged first, what it takes
-    /// is the key and its list of one empty value, and a key the budget has no room for is not made. Returns whether
-    /// they all were. Kept out of line, as the other charges of a write are.
-    #[inline(never)]
-    pub(super) fn make_removed_capture_keys(&mut self, removed: u16) -> bool {
-        let mut bit = 1_u16;
-        for key in TX_CAPTURE_KEYS.iter().take(10) {
-            if removed & bit != 0 && self.tx.first(key).is_none() {
-                let growth = budget::set_growth(&self.tx, key.as_bytes(), 0);
-                let budget = &self.computed.rule_budget;
-                if !budget.charge(growth.grown) {
-                    return false;
-                }
-                budget.refund(growth.freed);
-                self.tx.set_index(key, 0, "");
-            }
-            bit = bit.wrapping_shl(1);
-        }
-        true
-    }
-
     /// Update `RULE` values before evaluating a compiled rule.
     #[expect(clippy::too_many_arguments, reason = "fields mirror the RULE collection")]
     pub(crate) fn set_rule_variables(
@@ -643,19 +605,6 @@ impl Transaction {
         }
         self.rule.set_index("severity", 0, severity);
     }
-}
-
-/// [`Map::set`] of one value for a rule under a budget: the list that replaces the key's values, the value and the
-/// key's entry are charged first, and the list and values they replace given back once they are gone. Nothing is
-/// written when the charge does not fit.
-fn set_within_budget(map: &mut Map, budget: &budget::RuleBudget, key: &str, value: &[u8]) -> bool {
-    let growth = budget::set_growth(map, key.as_bytes(), value.len());
-    if !budget.charge(growth.grown) {
-        return false;
-    }
-    let replaced = map.set(key, [value]);
-    budget.refund(growth.freed.saturating_add(replaced));
-    true
 }
 
 /// What a buffer of `held` bytes allocates to hold `needed`: nothing when it does, and otherwise what it grows to,

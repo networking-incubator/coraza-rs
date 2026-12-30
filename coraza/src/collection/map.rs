@@ -41,7 +41,7 @@ use std::{
     },
 };
 
-use indexmap::IndexMap;
+use indexmap::{IndexMap, map::MutableKeys as _};
 pub(crate) use php_names::PHP_NAMED_BYTES;
 use php_names::PhpNames;
 
@@ -146,6 +146,16 @@ impl ByteKey {
     }
 }
 
+/// Which body budget paid for a TX key and its current list. Zero means uncharged.
+/// Both fields fit beside the plain-name flag, including on 32-bit targets.
+#[derive(Debug, Default, Clone, Copy)]
+struct Charges {
+    /// Budget that inserted the key.
+    key: u8,
+    /// Budget that last set its values.
+    values: u8,
+}
+
 /// A stored key.
 ///
 /// Keys that arrived as text stay `Text`, so the common path keeps a single allocation and a
@@ -155,7 +165,7 @@ impl ByteKey {
 enum Key {
     /// A valid UTF-8 key, with its original casing, and what [`Key::is_plain`] has found: nothing yet (0), yes (1)
     /// or no (2). A box rather than a `String`, so that the flag fits in the three words.
-    Text(Box<str>, AtomicU8),
+    Text(Box<str>, AtomicU8, Charges),
     /// A byte key that is not valid UTF-8. Boxed so every key stays three words: this is rare.
     Bytes(Box<ByteKey>),
 }
@@ -164,7 +174,7 @@ impl Key {
     /// Stores `bytes`, keeping their exact spelling.
     fn from_slice(bytes: &[u8]) -> Self {
         match std::str::from_utf8(bytes) {
-            Ok(text) => Self::Text(text.into(), AtomicU8::new(0)),
+            Ok(text) => Self::Text(text.into(), AtomicU8::new(0), Charges::default()),
             Err(_) => Self::Bytes(Box::new(ByteKey::new(bytes))),
         }
     }
@@ -172,7 +182,7 @@ impl Key {
     /// The key bytes.
     fn as_bytes(&self) -> &[u8] {
         match self {
-            Self::Text(text, _) => text.as_bytes(),
+            Self::Text(text, ..) => text.as_bytes(),
             Self::Bytes(key) => &key.bytes,
         }
     }
@@ -180,7 +190,7 @@ impl Key {
     /// The text view, invalid UTF-8 replaced with U+FFFD.
     fn text(&self) -> &str {
         match self {
-            Self::Text(text, _) => text,
+            Self::Text(text, ..) => text,
             Self::Bytes(key) => &key.lossy,
         }
     }
@@ -188,7 +198,7 @@ impl Key {
     /// [`is_plain_name`] of the key, worked out when first asked and then kept: the key never changes, so the answer
     /// cannot go stale.
     fn is_plain(&self) -> bool {
-        let Self::Text(text, found) = self else {
+        let Self::Text(text, found, _) = self else {
             return false;
         };
         match found.load(Relaxed) {
@@ -204,7 +214,7 @@ impl Key {
     /// Bytes held by this key's string or byte backing allocations.
     fn allocated_bytes(&self) -> usize {
         match self {
-            Self::Text(text, _) => allocation_bytes(text.len()),
+            Self::Text(text, ..) => allocation_bytes(text.len()),
             Self::Bytes(key) => key.allocated_bytes(0),
         }
     }
@@ -857,8 +867,17 @@ impl Map {
     /// Replaces the values of `key`, which keeps its position in insertion order if it is
     /// already present. Returns the bytes that dropping the values it replaced freed.
     pub(crate) fn set<V: AsRef<[u8]>>(&mut self, key: impl AsRef<[u8]>, values: impl IntoIterator<Item = V>) -> usize {
+        self.set_in_phase(key.as_ref(), values, 0)
+    }
+
+    /// Like [`Map::set`], returning only bytes paid for by this phase when a budget is active.
+    pub(crate) fn set_in_phase<V: AsRef<[u8]>>(
+        &mut self,
+        key: &[u8],
+        values: impl IntoIterator<Item = V>,
+        phase: u8,
+    ) -> usize {
         self.assert_no_php_names();
-        let key = key.as_ref();
         let lookup = self.lookup_key(key);
         let key_values: Vec<KeyValue> = values
             .into_iter()
@@ -866,11 +885,28 @@ impl Map {
             .collect();
         let added = key_values.len();
         // Not `insert` for a held key, see `index_table_bytes`.
-        let (replaced, freed) = if let Some(held) = self.data.get_mut(lookup.as_ref()) {
+        let (replaced, freed) = if let Some((_, key, held)) = self.data.get_full_mut2(lookup.as_ref()) {
             let old = std::mem::replace(held, key_values);
-            (old.len(), Self::list_frees(old.capacity(), &old))
+            // Charges never participate in equality or hashing. TX names are always UTF-8.
+            let previous = match key {
+                Key::Text(_, _, charges) => std::mem::replace(&mut charges.values, phase),
+                Key::Bytes(_) => 0,
+            };
+            let freed = if phase == 0 || previous == phase {
+                Self::list_frees(old.capacity(), &old)
+            } else {
+                0
+            };
+            (old.len(), freed)
         } else {
-            self.data.insert(Key::from_slice(lookup.as_ref()), key_values);
+            let mut key = Key::from_slice(lookup.as_ref());
+            if let Key::Text(_, _, charges) = &mut key {
+                *charges = Charges {
+                    key: phase,
+                    values: phase,
+                };
+            }
+            self.data.insert(key, key_values);
             (0, 0)
         };
         self.values = self
@@ -938,14 +974,20 @@ impl Map {
         }
     }
 
-    /// What [`Map::remove`] of `key` is sure to free: the key, the list of its values and their buffers. The table that
-    /// held them is kept, as it is by a removal.
-    pub(crate) fn removal_frees(&self, key: &[u8]) -> usize {
+    /// What [`Map::remove`] frees that this phase paid for. The map retains the table.
+    pub(crate) fn removal_frees(&self, key: &[u8], phase: u8) -> usize {
         let lookup = self.lookup_key(key);
-        self.data.get_full(lookup.as_ref()).map_or(0, |(_, map_key, values)| {
-            map_key
-                .allocated_bytes()
-                .saturating_add(Self::list_frees(values.capacity(), values))
+        self.data.get_full(lookup.as_ref()).map_or(0, |(_, key, values)| {
+            let charges = match key {
+                Key::Text(_, _, charges) => *charges,
+                Key::Bytes(_) => Charges::default(),
+            };
+            let key_bytes = if charges.key == phase { key.allocated_bytes() } else { 0 };
+            if charges.values == phase {
+                key_bytes.saturating_add(Self::list_frees(values.capacity(), values))
+            } else {
+                key_bytes
+            }
         })
     }
 
@@ -1817,7 +1859,7 @@ mod tests {
                 .spelling
                 .clone();
             let _spelling = outside.then_some(spelling);
-            let removal = map.removal_frees(b"name");
+            let removal = map.removal_frees(b"name", 0);
             (removal, map.set("name", ["w"]))
         };
         let spelling = allocation_bytes(4 + ARC_COUNTS_BYTES);
@@ -2014,10 +2056,10 @@ mod tests {
         for (round, key) in keys.iter().cycle().take(40).enumerate() {
             map.add_bytes(key, vec![b'x'; round * 37]);
         }
-        assert_eq!(map.removal_frees(b"absent"), 0);
+        assert_eq!(map.removal_frees(b"absent", 0), 0);
         for key in keys {
             let held = map.allocated_bytes();
-            let frees = map.removal_frees(key);
+            let frees = map.removal_frees(key, 0);
             map.truncate_values(key, 0);
             assert!(frees > 0, "{key:?}");
             // `Beta` is not the map key: its values share the spelling, which is not promised to be freed.
