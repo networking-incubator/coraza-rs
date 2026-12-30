@@ -2373,46 +2373,41 @@ impl Transaction {
             self.remove_tx_key(&key);
             return;
         }
-        let Ok(value) = Macro::new(value) else {
+        // Go 3.9 decides arithmetic from the rule text, before a macro can supply a sign.
+        let relative = value.strip_prefix(['+', '-']).filter(|operand| {
+            let prefix = operand.split_once("%{").map_or(*operand, |(prefix, _)| prefix);
+            prefix.is_empty() || prefix.parse::<i64>().is_ok()
+        });
+        let add = value.starts_with('+');
+        let Ok(value) = Macro::new(relative.unwrap_or(value)) else {
             return;
         };
         let value = value.expand_cow(self);
-        let arithmetic = value
-            .strip_prefix('+')
-            .map(|number| (true, number))
-            .or_else(|| value.strip_prefix('-').map(|number| (false, number)));
-        if let Some((add, number)) = arithmetic {
-            // Go 3.9 clamps the operand first. Rust can report overflow before seeing a non-digit suffix.
+        if relative.is_some() {
+            let number = value.as_ref();
             let operand = match number.parse::<i64>() {
                 Ok(number) => number,
-                Err(_) if number.is_empty() => 0,
-                Err(error)
-                    if matches!(error.kind(), IntErrorKind::PosOverflow | IntErrorKind::NegOverflow)
-                        && number
-                            .strip_prefix(['+', '-'])
-                            .unwrap_or(number)
-                            .bytes()
-                            .all(|b| b.is_ascii_digit()) =>
-                {
-                    if number.starts_with('-') {
+                Err(error) if matches!(error.kind(), IntErrorKind::PosOverflow | IntErrorKind::NegOverflow) => {
+                    // Go's Atoi checks for a non-digit suffix until the unsigned magnitude overflows.
+                    let digits = number.strip_prefix(['+', '-']).unwrap_or(number);
+                    if digits
+                        .parse::<u64>()
+                        .is_err_and(|e| *e.kind() == IntErrorKind::InvalidDigit)
+                    {
+                        0
+                    } else if number.starts_with('-') {
                         i64::MIN
                     } else {
                         i64::MAX
                     }
                 },
                 Err(_) if number.starts_with("tx.") => return,
-                Err(_) => {
-                    self.set_tx_variable_in_rule(&key, value.as_bytes());
-                    return;
-                },
+                Err(_) => 0,
             };
-            let current = match self.get_variable(RuleVariable::TX, Some(&key)) {
-                Some(current) if !current.is_empty() => match current.parse::<i64>() {
-                    Ok(current) => current,
-                    Err(_) => return,
-                },
-                _ => 0,
-            };
+            let current = self
+                .get_variable_cow(RuleVariable::TX, Some(&key))
+                .and_then(|current| current.parse::<i64>().ok())
+                .unwrap_or_default();
             // Go 3.9 saturates the negation of i64::MIN before adding it to the counter.
             let delta = if add { operand } else { operand.saturating_neg() };
             let result = current.saturating_add(delta);
@@ -6201,11 +6196,42 @@ payload\r\n\
     }
 
     #[test]
-    fn setvar_arithmetic_preserves_empty_and_nonnumeric_inputs() {
-        // Preserve the existing Rust handling of nonnumeric inputs. An empty
-        // operand is 0, an unparsable `tx.`-prefixed operand writes nothing, any other
-        // unparsable operand writes the raw value, and an unparsable current value
-        // writes nothing.
+    fn setvar_classifies_the_rule_text_before_expansion() {
+        for (expression, amount, initial, expected) in [
+            ("%{REQUEST_HEADERS.Amount}", "+4", "5", "+4"),
+            ("%{REQUEST_HEADERS.Amount}", "-4", "5", "-4"),
+            ("+%{REQUEST_HEADERS.Amount}", "+4", "5", "9"),
+            ("-2", "", "5", "3"),
+            ("+9223372036854775808", "", "5", "+9223372036854775808"),
+            ("+2%{REQUEST_HEADERS.Amount}", "3", "5", "28"),
+            ("+x%{REQUEST_HEADERS.Amount}", "3", "5", "+x3"),
+            ("+%{REQUEST_HEADERS.Amount}", "tx.unset", "005", "005"),
+            ("+%{REQUEST_HEADERS.Amount}", "text", "005", "5"),
+            ("+%{REQUEST_HEADERS.Amount}", "7", "9223372036854775808", "7"),
+            ("+", "", "", "0"),
+            ("%{TX.missing}", "", "5", ""),
+        ] {
+            for multiphase in [false, true] {
+                let mut parser = crate::seclang::Parser::new();
+                parser.config_mut().multiphase_evaluation = multiphase;
+                parser
+                    .from_string(&format!("SecAction \"id:1,phase:1,pass,setvar:tx.n={expression}\""))
+                    .unwrap();
+                let mut tx = parser.into_waf().unwrap().new_transaction();
+                tx.set_tx_variable("n", initial);
+                tx.add_request_header("Amount", amount);
+                tx.process_request_headers();
+                assert_eq!(
+                    tx.get_variable(RuleVariable::TX, Some("n")).as_deref(),
+                    Some(expected),
+                    "{expression}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn setvar_handles_empty_and_nonnumeric_inputs() {
         let waf = build_waf(
             "SecAction \"id:20,phase:1,pass,setvar:TX.a=+%{TX.missing}\"\n\
              SecAction \"id:21,phase:1,pass,setvar:TX.b=5,setvar:TX.b=+%{TX.missing}\"\n\
@@ -6221,18 +6247,12 @@ payload\r\n\
         assert_eq!(tx.get_variable(RuleVariable::TX, Some("a")).as_deref(), Some("0"));
         // An existing value plus an empty operand keeps the value.
         assert_eq!(tx.get_variable(RuleVariable::TX, Some("b")).as_deref(), Some("5"));
-        // An unparsable `tx.`-prefixed operand writes nothing.
-        assert!(tx.get_variable(RuleVariable::TX, Some("c")).is_none());
-        // Any other unparsable operand writes the raw value.
+        assert_eq!(tx.get_variable(RuleVariable::TX, Some("c")).as_deref(), Some("+tx.foo"));
         assert_eq!(
             tx.get_variable(RuleVariable::TX, Some("d")).as_deref(),
             Some("+literal")
         );
-        // An unparsable current value writes nothing.
-        assert_eq!(
-            tx.get_variable(RuleVariable::TX, Some("e")).as_deref(),
-            Some("notanumber")
-        );
+        assert_eq!(tx.get_variable(RuleVariable::TX, Some("e")).as_deref(), Some("1"));
     }
 
     #[test]
@@ -6249,7 +6269,8 @@ payload\r\n\
             ("-9223372036854775809", "5", min, "9223372036854775807"),
             ("-9223372036854775809", "-5", min, max_minus_five),
             (min, "-5", min, max_minus_five),
-            (text, "5", "+9223372036854775808x", "-9223372036854775808x"),
+            (text, "5", "-5", "5"),
+            ("18446744073709551616x", "5", max_minus_five, "-9223372036854775802"),
         ] {
             let mut tx = waf.new_transaction();
             tx.set_tx_variable("b", initial_b);

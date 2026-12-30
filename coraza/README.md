@@ -545,11 +545,16 @@ The rules below describe observable behavior of selectors, variables,
 interruptions, limits and body processors, including where it differs from Go
 Coraza.
 
-- Relative `setvar` clamps an expanded decimal operand to the signed 64-bit
-  range. For subtraction, it negates the operand before adding it to the
-  counter. Both steps saturate, as in Go Coraza 3.9.0 on 64-bit systems.
+- As in Go Coraza 3.9.0 on 64-bit systems, `setvar` decides whether to add or
+  subtract before expanding macros. After a leading `+` or `-`, the text up to
+  the first macro or the end must be empty or a signed 64-bit integer. Otherwise
+  the action assigns the expanded text. If `%{TX.amount}` expands to `+4`,
+  `setvar:tx.n=%{TX.amount}` stores `+4` and `setvar:tx.n=+%{TX.amount}` adds 4.
+  Relative updates clamp the expanded operand to the signed 64-bit range.
+  An empty or invalid operand counts as zero, except that an expanded operand
+  starting with `tx.` leaves the counter untouched. An empty, invalid or
+  out-of-range counter counts as zero. Negation and addition both saturate.
   Subtracting the minimum value from -5 gives the maximum value minus five.
-  Rust retains its existing handling of nonnumeric operands and current values.
 - The request target is published as Go Coraza 3.9.0 publishes it.
   `REQUEST_URI` is the path and query, without scheme and authority,
   percent-decoded once with `+` kept: `/a%2Fb?x=%2541` reads `/a/b?x=%41`.
