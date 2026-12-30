@@ -258,6 +258,14 @@ adding them requires a shared-corpus fixture first.
   dot-all and takes the same multi-line choice. Go's `newBinaryRX` compiles the
   raw pattern without flags (`internal/operators/rx.go:186-194`). CRS 933180
   sees `$f(` and `)` split by a newline.
+- `@rx` with `(?i)` folds case the Unicode way, so U+212A (Kelvin sign) matches
+  `k` and U+017F (long s) matches `s`; Go Coraza 3.9.0 matches neither. A positive
+  rule fires more: `@rx (?i)like` catches `li<U+212A>e`, `@rx (?i)select` catches
+  `<U+017F>elect`, and CRS 932235 and 942260 fire on such spellings. A negated rule
+  fires less: `!@rx (?i)k` takes U+212A for `k`, so a `(?i)` allow-list accepts the
+  two letters where Go denies them. Kept for the detections; a backend reads either
+  letter as an ASCII one only after Unicode case folding, which then also gives the
+  letter the allow-list allows.
 - `t:normalizePath` and `t:normalizePathWin` end a relative path in a slash when it ends in `/.` or `/..`, as they do a
   rooted one: `x/.git/.` becomes `x/.git/`. Go Coraza v3.9.0 gives `x/.git`, which CRS 930120 does not match.
   A value such as `perl/.` is then blocked as `perl/` is.
