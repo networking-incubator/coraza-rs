@@ -1309,6 +1309,41 @@ fn duplicate_json_members_are_charged_for_what_they_allocate_and_a_fitting_budge
 }
 
 #[test]
+fn colonless_json_names_and_folded_names_are_kept_within_the_budget() {
+    let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+    // A stray bracket makes each of these names a value too.
+    let pairs = format!(r#""{}",0,"#, "x".repeat(1024)).repeat(500);
+    let long_s: String = (0..500).map(|index| format!("\"{index}\u{17f}\":1,")).collect();
+    for (label, body) in [
+        ("colonless names", format!(r#"{{"a":[}},{pairs}"tail":1}}"#)),
+        ("folded names", format!(r#"{{{long_s}"tail":1}}"#)),
+    ] {
+        let case = case(label, "json", "SecArgumentsLimit 100000", body.into_bytes());
+        // The smallest budget that does not stop the walk.
+        let smallest = smallest_budget(1 << 24, |budget| {
+            let mut tx = prepared(&case, Some(budget));
+            tx.process_request_body(&case.body);
+            !tx.request_body_stopped_by_memory_budget()
+        });
+        let retained = [smallest, smallest + 65 * 1024, smallest * 2, smallest * 4].map(|budget| {
+            let measured = measure(&case, Some(budget));
+            let copies = case.copies(&measured) * chunk(case.body.len());
+            assert!(
+                measured.peak_chunks <= copies + budget,
+                "{label}: the peak {} passes the {budget} budget beside {copies} bytes of copies of the body",
+                measured.peak_chunks
+            );
+            assert_accounting_is_conservative(label, &measured);
+            measured.retained
+        });
+        assert!(
+            retained[3] > retained[0],
+            "{label}: they are kept where there is room: {retained:?}"
+        );
+    }
+}
+
+#[test]
 fn json_and_multipart_values_are_charged_for_growing_a_list_the_query_or_body_filled_before() {
     let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
     let processors = [

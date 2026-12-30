@@ -29,7 +29,8 @@ use crate::{
     body_processors::{
         BodyDirection, BodyProcessor as CustomBodyProcessor, BodyProcessorFactory, BodyProcessorFile,
         BodyProcessorOptions, BodyProcessorOutput, budget,
-        budget::MemoryBudget,
+        budget::{MemoryBudget, RULE_RESERVE_AFTER_STOP_BYTES},
+        collection_copy_bytes,
         multipart::{self, FailureCause},
         truncate_custom_body_text, xml,
     },
@@ -452,7 +453,7 @@ impl Transaction {
         let add = |map: &mut Map, value: &[u8]| {
             map.add_filed(field, &lookup, value);
             if let Some(name) = php_name {
-                map.add_php_name(&lookup, name);
+                map.add_php_name(&lookup, name, true);
             }
         };
         for filename in filenames {
@@ -918,6 +919,12 @@ pub(super) struct JsonArguments {
     ///
     /// The path is held once: the index map is both the order and the row lookup.
     entries: IndexMap<Vec<u8>, Vec<Vec<u8>>, ahash::RandomState>,
+    /// The colonless names published as values too: the path each ends, and its length. They are no entries, so that
+    /// a count or a size is what it is without them.
+    names_as_values: Vec<(Vec<u8>, usize)>,
+    /// Whether the values under a name with `ſ` or `K` are filed under its folded name too, see
+    /// `publish_folded_name`: not where the memory budget had no room for that.
+    folded_names: bool,
 }
 
 impl JsonArguments {
@@ -925,6 +932,8 @@ impl JsonArguments {
     fn new() -> Self {
         Self {
             entries: IndexMap::with_hasher(ahash::RandomState::new()),
+            names_as_values: Vec::new(),
+            folded_names: false,
         }
     }
 
@@ -988,6 +997,9 @@ enum JsonValue<'a> {
 enum JsonKey<'a> {
     /// An object member name, unescaped.
     Name(Cow<'a, [u8]>),
+    /// A member name that no `:` follows, read after a bracket of the other kind closed a container: it may be a value
+    /// the walk misread.
+    Colonless(Cow<'a, [u8]>),
     /// An array element index, or the zero key gjson gives a scalar root.
     Index(usize),
 }
@@ -1001,6 +1013,9 @@ struct JsonReader<'a> {
     input: &'a [u8],
     /// Offset of the next byte to read.
     offset: usize,
+    /// Set once a bracket of the other kind closed a container, as the second `}` of `{"a":[{b:{}}` closes the array:
+    /// from then on the walk can read a value as a name.
+    out_of_step: bool,
 }
 
 impl<'a> JsonReader<'a> {
@@ -1019,11 +1034,18 @@ impl<'a> JsonReader<'a> {
             self.seek(nested, starts_json_value)
         };
         if first.is_none() {
+            let other_kind = if frame.object { b']' } else { b'}' };
+            self.out_of_step |= self.input.get(self.offset) == Some(&other_kind);
             self.offset += 1;
             return None;
         }
         let key = if frame.object {
-            JsonKey::Name(self.string(scratch)?)
+            let name = self.string(scratch)?;
+            if self.out_of_step && !self.colon_follows() {
+                JsonKey::Colonless(name)
+            } else {
+                JsonKey::Name(name)
+            }
         } else {
             JsonKey::Index(frame.array_len)
         };
@@ -1062,6 +1084,12 @@ impl<'a> JsonReader<'a> {
             self.offset += 1;
         }
         None
+    }
+
+    /// Whether the next byte that is not whitespace is a `:`.
+    fn colon_follows(&self) -> bool {
+        let rest = self.input.get(self.offset..).unwrap_or_default();
+        rest.iter().find(|byte| **byte > b' ') == Some(&b':')
     }
 
     /// The content of the string at the current quote. The input ends at a string that is not closed.
@@ -1197,6 +1225,17 @@ impl TableLedger {
     }
 }
 
+/// Which walk over a document a [`JsonFlattener`] is on, see [`JsonFlattener::add_extras`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Walk {
+    /// The walk that stores the entries of the document.
+    First,
+    /// That walk, once it has read a colonless name with a value.
+    FoundColonless,
+    /// The walk that stores those names as values, and nothing else.
+    Second,
+}
+
 /// The state of one gjson-compatible flattening walk.
 struct JsonFlattener<'m> {
     /// Flattened paths and their values, in discovery order.
@@ -1207,7 +1246,12 @@ struct JsonFlattener<'m> {
     argument_count: usize,
     /// Array-length entries counted against their own cap.
     length_count: usize,
-    /// A later parse error must not hide entries already dropped at either cap.
+    /// The bytes of the colonless names published as values and of their paths. Their count and bytes are capped
+    /// apart, so that they take nothing from the entries Go Coraza reads.
+    colonless_bytes: usize,
+    /// Which walk this is.
+    walk: Walk,
+    /// A later parse error must not hide entries already dropped at a cap.
     truncated: bool,
     /// Configured argument limit; zero means unlimited.
     argument_limit: usize,
@@ -1307,6 +1351,8 @@ impl<'m> JsonFlattener<'m> {
             used_bytes: 0,
             argument_count: 0,
             length_count: 0,
+            colonless_bytes: 0,
+            walk: Walk::First,
             truncated: false,
             argument_limit,
             byte_budget,
@@ -1426,13 +1472,21 @@ impl<'m> JsonFlattener<'m> {
         // The path keeps the capacity it grew to, which doubles: charge what it adds to its high-water mark twice.
         // An index is at most twenty digits.
         let growth = match &key {
-            JsonKey::Name(name) => name.len(),
+            JsonKey::Name(name) | JsonKey::Colonless(name) => name.len(),
             JsonKey::Index(_) => 20,
         };
         self.reserve_path(previous_len.saturating_add(1).saturating_add(growth))?;
         path.push(b'.');
         match key {
             JsonKey::Name(name) => path.extend_from_slice(name.as_ref()),
+            JsonKey::Colonless(name) => {
+                path.extend_from_slice(name.as_ref());
+                // Go Coraza reads it only as a name. It is published as a value too, so that the rules that read
+                // values see the `x` of `{"a":[{b:{}},"x","y"]}`. With no value it is published as one below.
+                if !matches!(value, JsonValue::Missing) {
+                    self.record_colonless_name(path, name.as_ref());
+                }
+            },
             JsonKey::Index(index) => {
                 path.extend_from_slice(index.to_string().as_bytes());
                 frame.array_len += 1;
@@ -1634,16 +1688,82 @@ impl<'m> JsonFlattener<'m> {
         index_table_bytes::<(Vec<u8>, Vec<Vec<u8>>)>(index_capacity_for(distinct))
     }
 
-    /// Retain one flattened entry, enforcing the byte budget.
+    /// Makes room for what is added to the entries of the document: stores the colonless names as values and, where
+    /// this returns `true`, lets the values under a name with `ſ` or `K` be filed under its folded name too.
+    ///
+    /// It runs after the walk and the check of the document, and takes only what the memory budget has left past the
+    /// reserve of the rules of the phase, as the XML processor's normalized attribute values do, so that the walk keeps
+    /// every entry it would keep without these. What does not fit is left out, and that is no dropped argument:
+    /// `truncated`, which sets `ARGUMENTS_LIMIT_REACHED`, stays what the walk left it.
+    fn add_extras(&mut self, input: &[u8], max_recursion: usize) -> bool {
+        let reserved = self.scratch.memory.charge(RULE_RESERVE_AFTER_STOP_BYTES);
+        if reserved && self.walk == Walk::FoundColonless {
+            let truncated = self.truncated;
+            self.walk = Walk::Second;
+            (self.argument_count, self.length_count, self.used_bytes) = (0, 0, 0);
+            // It ends where the first walk did, or where a string no longer fits the scratch to unescape it in.
+            self.flatten(input, max_recursion).unwrap_or_default();
+            self.truncated = truncated;
+        }
+        let bytes = self.folded_name_bytes();
+        bytes == 0 || (reserved && self.scratch.memory.charge(bytes))
+    }
+
+    /// What filing the values under their folded names takes, see `publish_folded_name`: nothing without a budget.
+    fn folded_name_bytes(&self) -> usize {
+        if !self.scratch.memory.is_limited() {
+            return 0;
+        }
+        self.values.iter().fold(0, |bytes, (key, values)| {
+            let Some(folded) = folded_json_name(key) else {
+                return bytes;
+            };
+            // A collection that files the folded name with the sent one, as `K` with `k` (names are not
+            // case-sensitive), keeps nothing for it.
+            let copies = self
+                .held
+                .iter()
+                .filter(|map| map.lookup_key(&folded) != map.lookup_key(key));
+            let value_bytes = collection_copy_bytes(folded.len(), 0, copies.count(), false);
+            bytes.saturating_add(values.len().saturating_mul(value_bytes))
+        })
+    }
+
+    /// Publishes `name`, the colonless member name that ends `path`, as a value of `path`, within its caps. The first
+    /// walk only notes it, for the second to store.
+    fn record_colonless_name(&mut self, path: &[u8], name: &[u8]) {
+        if self.walk != Walk::Second {
+            self.walk = Walk::FoundColonless;
+            return;
+        }
+        let names = &mut self.values.names_as_values;
+        let bytes = self
+            .colonless_bytes
+            .saturating_add(path.len())
+            .saturating_add(name.len());
+        let full = bytes > self.byte_budget || (self.argument_limit > 0 && names.len() >= self.argument_limit);
+        // The path is kept here, and each collection files it as one more name.
+        let kept = collection_copy_bytes(path.len(), 0, self.held.len().saturating_add(1), false);
+        if full || !self.scratch.memory.charge(kept) {
+            return;
+        }
+        self.colonless_bytes = bytes;
+        names.push((path.to_vec(), name.len()));
+    }
+
+    /// Retain one flattened entry, enforcing the byte budget. The second walk only counts it, to stop where the first
+    /// did.
     fn record(&mut self, key: &[u8], value: &[u8]) -> Result<(), JsonFlattenError> {
         let used = self.used_bytes.saturating_add(key.len()).saturating_add(value.len());
         if used > self.byte_budget {
             return Err(JsonFlattenError::Budget);
         }
-        // Only a host's memory budget bounds what the entry costs beyond Go's raw budget above.
-        self.reserve_entry(key, value.len())?;
+        if self.walk != Walk::Second {
+            // Only a host's memory budget bounds what the entry costs beyond Go's raw budget above.
+            self.reserve_entry(key, value.len())?;
+            self.values.push(key, value.to_vec());
+        }
         self.used_bytes = used;
-        self.values.push(key, value.to_vec());
         Ok(())
     }
 }
@@ -1756,7 +1876,14 @@ fn parse_json_root<'a>(input: &'a [u8], scratch: &mut JsonScratch) -> (JsonReade
         Some(byte) if starts_json_value(byte) => Some(scan_scalar(input, start, byte).1),
         _ => None,
     };
-    (JsonReader { input, offset }, root)
+    (
+        JsonReader {
+            input,
+            offset,
+            out_of_step: false,
+        },
+        root,
+    )
 }
 
 /// Reads the string gjson's `Parse` returns for a document that is one string, or `None` when the buffer it
@@ -2129,6 +2256,8 @@ pub(super) fn read_json_body_within(
         )),
         Err(JsonFlattenError::Memory) => Some(memory_budget_message(flattener.scratch.memory.limit())),
     };
+    let folded_names = checked != Err(JsonFlattenError::Memory) && flattener.add_extras(body, max_recursion);
+    flattener.values.folded_names = folded_names;
     JsonBody {
         arguments: flattener.values,
         truncated: flattener.truncated,
@@ -2172,7 +2301,61 @@ pub(super) fn publish_json_arguments(tx: &mut Transaction, arguments: &JsonArgum
             tx.args.add_bytes(key, value);
             tx.update_args_combined_size(key, value);
         }
+        // An ASCII name, as most are, has no folded form.
+        if arguments.folded_names && !key.is_ascii() {
+            publish_folded_name(tx, key, response);
+        }
     });
+    for (path, len) in &arguments.names_as_values {
+        in_json_collections(tx, response, |map| map.add_name_end(path, *len));
+    }
+}
+
+/// Calls `add` with each collection a JSON body is published into.
+fn in_json_collections(tx: &mut Transaction, response: bool, add: impl Fn(&mut Map)) {
+    if response {
+        add(&mut tx.response_args);
+    } else {
+        add(&mut tx.args_post);
+        add(&mut tx.args);
+    }
+}
+
+/// Files the value just published under `key` under its folded name too, where it has one. Out of line, to keep the
+/// loop over the other names small.
+#[inline(never)]
+fn publish_folded_name(tx: &mut Transaction, key: &[u8], response: bool) {
+    let Some(folded) = folded_json_name(key) else {
+        return;
+    };
+    in_json_collections(tx, response, |map| {
+        let lookup = map.lookup_key(key);
+        if map.lookup_key(&folded) != lookup {
+            // No count reads the folded name: it stays what it is without it.
+            map.add_php_name(&lookup, &folded, false);
+        }
+    });
+}
+
+/// `name` with `ſ` (U+017F) and `K` (U+212A) written as `s` and `k`, or `None` when it has neither. Go Coraza's JSON
+/// processor also files a value under that name, so a selector with it finds the value here too.
+fn folded_json_name(name: &[u8]) -> Option<Vec<u8>> {
+    // Nearly no name has the end of either letter: those are not copied.
+    if !name.windows(2).any(|pair| matches!(pair, [0xC5, 0xBF] | [0x84, 0xAA])) {
+        return None;
+    }
+    let mut folded = Vec::with_capacity(name.len());
+    let mut rest = name;
+    while let [byte, tail @ ..] = rest {
+        let (letter, tail) = match rest {
+            [0xC5, 0xBF, tail @ ..] => (b's', tail),
+            [0xE2, 0x84, 0xAA, tail @ ..] => (b'k', tail),
+            _ => (*byte, tail),
+        };
+        folded.push(letter);
+        rest = tail;
+    }
+    (folded.len() < name.len()).then_some(folded)
 }
 
 #[cfg(test)]
@@ -3687,7 +3870,11 @@ two\r\n\
 #[cfg(test)]
 mod json_tests {
     use super::{JsonBody, JsonFlattener, json_nesting, read_json_body, read_json_body_within};
-    use crate::{body_processors::budget::MemoryBudget, collection::Map, types::RuleVariable};
+    use crate::{
+        body_processors::budget::{MemoryBudget, RULE_RESERVE_AFTER_STOP_BYTES as RESERVE},
+        collection::Map,
+        types::RuleVariable,
+    };
 
     /// Flatten with Go Coraza's test limits: no argument cap, generous depth.
     fn flatten(body: &[u8]) -> JsonBody {
@@ -4176,6 +4363,123 @@ mod json_tests {
         let parsed = flatten(br#"{"a":{"b"},"c":"d"}"#);
         assert_eq!(text(&parsed, "json.a.b"), ["b"]);
         assert_eq!(text(&parsed, "json.c"), ["d"]);
+    }
+
+    /// The colonless names published as values: the path each ends, and its length.
+    fn names_as_values(arguments: &super::JsonArguments) -> Vec<(&str, usize)> {
+        let names = arguments.names_as_values.iter();
+        names
+            .map(|(path, len)| (std::str::from_utf8(path).unwrap_or_default(), *len))
+            .collect()
+    }
+
+    #[test]
+    fn a_member_name_with_no_colon_after_a_stray_bracket_is_published_as_a_value_too() {
+        // The bracket after a name in no quotes closes a container early, and the strings after it read as names.
+        for (body, want) in [
+            (r#"{"a":[{b:{}},"attack","y"]}"#, &[("json.attack", 6)][..]),
+            (r#"{"a":[{b:{}},"p","q","a.b","y"]}"#, &[("json.p", 1), ("json.a.b", 3)]),
+            (r#"{"a":[{b:{}},"attack",{"k":1}]}"#, &[("json.attack", 6)]),
+            (r#"{"a":[{b:{}},"attack",[1,2]]}"#, &[("json.attack", 6)]),
+            // A `]` that closes an object does the same.
+            (r#"{"a":{b:[]},"attack","y"}"#, &[("json.attack", 6)]),
+            // With no value, the name is its own value in the entries, as before, and so not here.
+            (r#"{"a":[{b:{}},"x"]}"#, &[]),
+            // A name that `:` follows is only a name, however much space comes between.
+            ("{\"a\":[{b:{}},\"attack\" \t\r\n:\"y\"]}", &[]),
+            // Without such a bracket before it, a name is only a name, as in Go Coraza.
+            (r#"{"a":1,"attack","y"}"#, &[]),
+            (r#"{"attack" ,"y"}"#, &[]),
+            (r#"{"a":{},"attack","y"}"#, &[]),
+            (r#"{"attack","y","a":{"b":1]}"#, &[]),
+        ] {
+            let parsed = flatten(body.as_bytes());
+            assert_eq!(names_as_values(&parsed.arguments), want, "{body}");
+        }
+        // They are no entries: the counts and the size are what they are without them.
+        let parsed = flatten(br#"{"a":[{b:{}},"x","attack"]}"#);
+        assert_eq!(text(&parsed, "json.x"), ["attack"]);
+        assert_eq!(text(&flatten(br#"{"a":[{b:{}},"x"]}"#), "json.x"), ["x"]);
+    }
+
+    #[test]
+    fn colonless_names_have_their_own_caps() {
+        // They take nothing from the argument limit. The `}` closes the array of `a`.
+        let parsed = read_json_body(br#"{"a":[},"x","y","z":"w"}"#, 10, 3);
+        assert!(!parsed.truncated);
+        assert_eq!(names_as_values(&parsed.arguments), [("json.x", 1)]);
+        assert_eq!(text(&parsed, "json.z"), ["w"]);
+
+        // Past the same count of their own, they are left out. No argument was: the body is not reported as cut.
+        let parsed = read_json_body(br#"{"a":[},"x",1,"y"[{}],"w"[{}],"z",2}"#, 10, 3);
+        assert!(!parsed.truncated);
+        assert_eq!(
+            names_as_values(&parsed.arguments),
+            [("json.x", 1), ("json.y", 1), ("json.w", 1)]
+        );
+        assert_eq!(text(&parsed, "json.z"), ["2"]);
+
+        // Their bytes are capped apart too: the entries Go Coraza reads take 32 of the 40 bytes, the first name 21
+        // of its own 40, and the second name does not fit.
+        let body = br#"{"a":[},"aaaaaaaa"{},"bbbbbbbb"{}}"#;
+        let mut flattener = JsonFlattener::new(0, 40, MemoryBudget::default(), &[]);
+        assert!(flattener.flatten(body, 10).is_ok());
+        flattener.add_extras(body, 10);
+        assert!(!flattener.truncated);
+        assert_eq!(names_as_values(&flattener.values), [("json.aaaaaaaa", 8)]);
+    }
+
+    #[test]
+    fn colonless_values_and_folded_names_are_left_out_rather_than_stop_the_walk() {
+        let members = |name: &str, value: &str| {
+            let members: Vec<String> = (0..200).map(|index| format!(r#""{name}{index}"{value}"#)).collect();
+            members.join(",")
+        };
+        let (post, args) = (Map::new(RuleVariable::ArgsPost), Map::new(RuleVariable::Args));
+        let read = |body: &str, budget: usize| {
+            read_json_body_within(body.as_bytes(), 10, 0, MemoryBudget::new(Some(budget)), &[&post, &args])
+        };
+        let smallest = |body: &str| {
+            let (mut low, mut high) = (0_usize, 1 << 24);
+            while low + 1 < high {
+                let middle = low + (high - low) / 2;
+                if read(body, middle).memory_stopped {
+                    low = middle;
+                } else {
+                    high = middle;
+                }
+            }
+            high
+        };
+
+        // Only after a stray bracket are the names of the pairs values too. They are kept where there is room for
+        // them past what the rules of the phase are left, and the folded names only where all of them fit.
+        let pairs = members("p", r#","q""#);
+        let stray = format!(r#"{{"a":[}},{pairs},"tail":"ATTACK"}}"#);
+        let folded = format!("{{{}}}", members("\u{17f}", ":1"));
+        assert_eq!(
+            smallest(&stray),
+            smallest(&format!(r#"{{"a":[],{pairs},"tail":"ATTACK"}}"#))
+        );
+        let kept = |body: &str, extra: usize| {
+            let parsed = read(body, smallest(body) + extra);
+            assert!(!parsed.memory_stopped, "{extra}");
+            assert!(!parsed.truncated, "{extra}: what is left out is no dropped argument");
+            (parsed.arguments.names_as_values.len(), parsed.arguments.folded_names)
+        };
+        for (extra, names, folded_names) in [
+            (0, 0..=0, false),
+            (RESERVE / 2, 0..=0, false),
+            (RESERVE + 2_048, 1..=199, false),
+            (16 * RESERVE, 200..=200, true),
+        ] {
+            let as_values = kept(&stray, extra).0;
+            assert!(names.contains(&as_values), "{extra}: {as_values}");
+            assert_eq!(kept(&folded, extra), (0, folded_names), "{extra}");
+        }
+        // `K` is filed with `k`, as names are not case-sensitive, so nothing more is kept for it.
+        let kelvin = format!("{{{}}}", members("\u{212a}", ":1"));
+        assert!(read(&kelvin, smallest(&kelvin)).arguments.folded_names);
     }
 
     #[test]

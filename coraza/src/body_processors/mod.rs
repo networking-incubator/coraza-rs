@@ -170,7 +170,7 @@ fn metadata_capacity(byte_capacity: usize) -> usize {
 /// A processor emitting minimal entries pays little for them staged, but each publication into a collection costs
 /// hundreds of bytes of tables and a copy of its key at least twice, and a request argument goes into two. Those also
 /// file it under its PHP name, which [`php_name_copy_bytes`] charges.
-fn collection_copy_bytes(name: usize, value: usize, copies: usize, first: bool) -> usize {
+pub(crate) fn collection_copy_bytes(name: usize, value: usize, copies: usize, first: bool) -> usize {
     /// Key bytes retained per input key byte by one insertion.
     const KEY: usize = KEY_COPIES_PER_INSERT * KEY_RETAINED_BYTES_PER_BYTE;
 

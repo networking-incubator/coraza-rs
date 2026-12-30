@@ -440,9 +440,11 @@ impl VariableSpec {
 
     /// Visit the map entries selected by this specification, with keys as stored.
     ///
-    /// A selector with a key also finds the values PHP reads under it: after those sent under it, and under the PHP
-    /// name, which the exclusions then see. The values sent under other names are found once, under the sent name.
+    /// A selector with a key also finds the values read under it by another name, see `Map::php_names`: after those
+    /// sent under it, and under that name, which the exclusions then see. The values sent under other names are found
+    /// once, under the sent name.
     /// `names` is set for the names views, which list both names of such a value but count it once.
+    /// A count reads what it does without the folded JSON names and the JSON names read as values.
     fn select<'a>(&'a self, map: &'a Map, names: bool, mut found: impl FnMut(IndexedValue<'a>)) {
         if map.has_php_names() {
             self.select_with_php_names(map, names, &mut found);
@@ -468,15 +470,18 @@ impl VariableSpec {
     #[inline(never)]
     fn select_with_php_names<'a>(&'a self, map: &'a Map, names: bool, found: &mut dyn FnMut(IndexedValue<'a>)) {
         self.select_sent(map, &mut *found);
-        let lists_both = names && !self.count;
+        let (count, lists_both) = (self.count, names && !self.count);
         match &self.key {
             Some(VariableKey::Regex(regex)) => map
-                .iter_php_names_matching_indexed(|key, text| regex.is_match(key, text), lists_both)
+                .iter_php_names_matching_indexed(|key, text| regex.is_match(key, text), lists_both, count)
                 .for_each(found),
             Some(VariableKey::String(key)) if !key.is_empty() => {
-                map.iter_php_name_indexed(key.as_bytes()).for_each(found);
+                map.iter_php_name_indexed(key.as_bytes(), count).for_each(found);
             },
-            _ if lists_both => map.iter_php_names_matching_indexed(|_, _| true, true).for_each(found),
+            // Without a key, the values are found by their sent names above: what is left is a name read as a value.
+            _ if !count => map
+                .iter_php_names_matching_indexed(|_, _| true, names, false)
+                .for_each(found),
             _ => {},
         }
     }
