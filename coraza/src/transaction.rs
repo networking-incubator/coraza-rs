@@ -2610,11 +2610,9 @@ impl Transaction {
                 },
                 _ => 0,
             };
-            let result = if add {
-                current.saturating_add(operand)
-            } else {
-                current.saturating_sub(operand)
-            };
+            // Go 3.9 saturates the negation of i64::MIN before adding it to the counter.
+            let delta = if add { operand } else { operand.saturating_neg() };
+            let result = current.saturating_add(delta);
             self.set_tx_variable_in_rule(&key, result.to_string());
             return;
         }
@@ -6440,14 +6438,20 @@ payload\r\n\
     fn relative_setvar_clamps_the_expanded_operand_before_arithmetic() {
         let waf = build_waf(
             "SecAction \"id:20,phase:1,pass,setvar:tx.a=-5,setvar:tx.a=+%{REQUEST_HEADERS.Amount}\"\n\
-             SecAction \"id:21,phase:1,pass,setvar:tx.b=5,setvar:tx.b=-%{REQUEST_HEADERS.Amount}\"",
+             SecAction \"id:21,phase:1,pass,setvar:tx.b=-%{REQUEST_HEADERS.Amount}\"",
         );
-        for (amount, a, b) in [
-            ("9223372036854775808", "9223372036854775802", "-9223372036854775802"),
-            ("-9223372036854775809", "-9223372036854775808", "9223372036854775807"),
-            ("9223372036854775808x", "+9223372036854775808x", "-9223372036854775808x"),
+        let min = "-9223372036854775808";
+        let max_minus_five = "9223372036854775802";
+        let text = "9223372036854775808x";
+        for (amount, initial_b, a, b) in [
+            ("9223372036854775808", "5", max_minus_five, "-9223372036854775802"),
+            ("-9223372036854775809", "5", min, "9223372036854775807"),
+            ("-9223372036854775809", "-5", min, max_minus_five),
+            (min, "-5", min, max_minus_five),
+            (text, "5", "+9223372036854775808x", "-9223372036854775808x"),
         ] {
             let mut tx = waf.new_transaction();
+            tx.set_tx_variable("b", initial_b);
             tx.add_request_header("Amount", amount);
             tx.process_request_headers();
             assert_eq!(tx.get_variable(RuleVariable::TX, Some("a")).as_deref(), Some(a));

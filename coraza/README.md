@@ -621,10 +621,10 @@ interruptions, limits and body processors, including where it differs from Go
 Coraza.
 
 - Relative `setvar` clamps an expanded decimal operand to the signed 64-bit
-  range before adding or subtracting it. The result also saturates. As in
-  Go Coraza 3.9.0 on 64-bit systems, adding an oversized positive operand
-  to -5 gives the maximum value minus five. Rust retains its existing
-  handling of nonnumeric operands and current values.
+  range. For subtraction, it negates the operand before adding it to the
+  counter. Both steps saturate, as in Go Coraza 3.9.0 on 64-bit systems.
+  Subtracting the minimum value from -5 gives the maximum value minus five.
+  Rust retains its existing handling of nonnumeric operands and current values.
 - The request target is published as Go Coraza 3.9.0 publishes it.
   `REQUEST_URI` is the path and query, without scheme and authority,
   percent-decoded once with `+` kept: `/a%2Fb?x=%2541` reads `/a/b?x=%41`.
