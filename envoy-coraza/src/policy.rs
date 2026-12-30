@@ -799,18 +799,12 @@ pub(crate) fn split_port(authority: &str) -> Option<(&str, &str)> {
 
 /// Rejects an effective WAF configuration that cannot run on a WASM host.
 ///
-/// Body buffers have to stay within the memory a filtered stream can afford. Audit
+/// Body buffers have to stay within the memory a filtered stream can afford; the
+/// engine keeps every body in memory, so no in-memory limit can apply. Audit
 /// sinks cannot reach this check: the engine has no built-in audit writers, so a
 /// policy naming one fails to compile, and audit output reaches the host only through
 /// the bounded Proxy-Wasm log callback.
 fn check_wasm_safety(config: &WafConfig) -> Result<(), String> {
-    // `SecUploadDir` and `SecUploadKeepFiles` do not exist in this engine, so no policy can
-    // configure upload storage and this check sees none of it.
-    if config.request_body_in_memory_limit != 0 && config.request_body_in_memory_limit < config.request_body_limit {
-        return Err(
-            "SecRequestBodyInMemoryLimit is below SecRequestBodyLimit, so the body would spill to a file".to_owned(),
-        );
-    }
     if config.request_body_access {
         if config.request_body_limit <= 0 {
             return Err("SecRequestBodyLimit must be greater than 0 when SecRequestBodyAccess is on".to_owned());
@@ -1407,7 +1401,7 @@ mod tests {
 
     /// The directives `build.rs` comments out of the built-in baseline: two need a filesystem, and the engine mode
     /// is left to the engine default (On).
-    const DISABLED_DIRECTIVES: [&str; 3] = ["SecRequestBodyInMemoryLimit", "SecDataDir", "SecRuleEngine"];
+    const DISABLED_DIRECTIVES: [&str; 2] = ["SecDataDir", "SecRuleEngine"];
 
     /// The disabled directive `line` sets, if any.
     fn disabled_directive(line: &str) -> Option<&'static str> {
@@ -2292,20 +2286,6 @@ mod tests {
     }
 
     #[test]
-    fn body_limit_directives_are_rejected_on_the_host() {
-        let error = compile_error(&single_policy(&[
-            "SecRequestBodyLimit 1000",
-            "SecRequestBodyInMemoryLimit 100",
-        ]));
-        assert!(error.contains("SecRequestBodyInMemoryLimit"), "{error}");
-        assert!(error.contains("spill"), "{error}");
-        assert!(
-            error.starts_with("policy \"p\" cannot run on this host: "),
-            "message was {error:?}"
-        );
-    }
-
-    #[test]
     fn audit_engine_on_uses_the_connector_sink_without_a_native_target() {
         let generation =
             parse_generation(r#"{"directives_map": {"p": ["SecAuditEngine On"]}, "default_directives": "p"}"#);
@@ -2314,17 +2294,6 @@ mod tests {
         assert!(
             policy.waf.config().audit_log.is_empty(),
             "no native target is configured"
-        );
-    }
-
-    #[test]
-    fn a_matching_in_memory_limit_is_accepted() {
-        let generation = parse_generation(
-            r#"{"directives_map": {"p": ["SecRequestBodyLimit 1000", "SecRequestBodyInMemoryLimit 1000"]}, "default_directives": "p"}"#,
-        );
-        assert!(
-            generation.policies.contains_key("p"),
-            "a matching in-memory limit is compiled"
         );
     }
 

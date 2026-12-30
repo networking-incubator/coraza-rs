@@ -29,20 +29,6 @@ pub const DEFAULT_ARGUMENT_LIMIT: usize = 1000;
 /// `SecResponseBodyJsonDepthLimit`) and of an XML request body, as in Go Coraza.
 pub const DEFAULT_JSON_DEPTH_LIMIT: usize = 1024;
 
-/// Whether uploaded files are kept after the transaction ends; only an embedder
-/// can set it, as no SecLang directive does.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum UploadKeepFiles {
-    /// Delete temporary files, the default.
-    #[default]
-    Off,
-    /// Keep every temporary file.
-    On,
-    /// Keep temporary files only when a matched rule has the `log` action enabled
-    /// (excluding `nolog`), as Go Coraza's `hasLogRelevantMatchedRules` decides.
-    RelevantOnly,
-}
-
 /// Configuration for a WAF instance.
 ///
 /// A plain set of settings, built with struct-update syntax over [`Default`].
@@ -80,18 +66,9 @@ pub struct WafConfig {
     /// Host policy ceiling, in bytes, on the request body limit a transaction may set
     /// with `ctl:requestBodyLimit` or make effective with `ctl:requestBodyAccess=On`.
     ///
-    /// `0`, the default, means no ceiling. A positive value also clamps the effective limit to a positive
-    /// [`Self::request_body_in_memory_limit`], so a `ctl` cannot reintroduce spill. This
-    /// is a host setting, not a `SecLang` directive.
+    /// `0`, the default, means no ceiling. This is a host setting, not a `SecLang`
+    /// directive.
     pub max_request_body_limit: i64,
-
-    /// Request body bytes kept in memory before spilling to a private temporary file
-    /// (`SecRequestBodyInMemoryLimit`).
-    ///
-    /// `0` means unset: the effective limit follows [`Self::request_body_limit`], as in
-    /// Go Coraza when the directive is unset, so the default path never spills. A positive
-    /// value is used as configured and must not exceed [`Self::request_body_limit`].
-    pub request_body_in_memory_limit: i64,
 
     /// Maximum request body size excluding uploaded files, in bytes
     /// (`SecRequestBodyNoFilesLimit`).
@@ -229,15 +206,8 @@ pub struct WafConfig {
     /// collections are unsupported.
     pub data_dir: String,
 
-    /// Directory where uploaded files are stored; empty for the system's
-    /// temporary directory (`std::env::temp_dir`), as in Go Coraza.
-    pub upload_dir: String,
-
     /// Maximum number of uploaded files processed per transaction (`SecUploadFileLimit`).
     pub upload_file_limit: usize,
-
-    /// Permission bits for stored uploaded files, e.g. `0o600` (`SecUploadFileMode`).
-    pub upload_file_mode: u32,
 
     /// Host policy: reject multipart requests that contain file parts before any upload
     /// is written to a temporary file. A body the multipart parser stopped in before its end, because the
@@ -246,11 +216,6 @@ pub struct WafConfig {
     /// the chance to deny the failure first. `false`, the default, does not reject a multipart request for its file
     /// parts.
     pub reject_multipart_file_uploads: bool,
-
-    /// Whether uploaded files are kept after the transaction ends. No SecLang
-    /// directive sets it: a policy cannot confine or check an upload directory,
-    /// so only an embedder can turn it on.
-    pub upload_keep_files: UploadKeepFiles,
 }
 
 impl Default for WafConfig {
@@ -261,9 +226,6 @@ impl Default for WafConfig {
             request_body_access: false,
             request_body_limit: 128 * 1024 * 1024,
             max_request_body_limit: 0,
-            // Unset; the effective limit follows request_body_limit, as in Go
-            // (internal/corazawaf/waf.go:242-247), so the default path never spills.
-            request_body_in_memory_limit: 0,
             request_body_no_files_limit: 64 * 1024,
             request_body_limit_action: BodyLimitAction::Reject,
             response_body_access: false,
@@ -299,11 +261,8 @@ impl Default for WafConfig {
             server_signature: String::new(),
             component_names: Vec::new(),
             data_dir: String::new(),
-            upload_dir: String::new(),
             upload_file_limit: 100,
-            upload_file_mode: 0o600,
             reject_multipart_file_uploads: false,
-            upload_keep_files: UploadKeepFiles::Off,
         }
     }
 }
@@ -318,7 +277,6 @@ mod tests {
         assert_eq!(config.rule_engine, RuleEngineStatus::On);
         assert_eq!(config.request_body_limit, 134_217_728);
         assert_eq!(config.max_request_body_limit, 0);
-        assert_eq!(config.request_body_in_memory_limit, 0);
         assert_eq!(config.response_body_limit, 524_288);
         assert_eq!(config.max_response_body_limit, 0);
         assert_eq!(config.audit_engine, AuditEngineStatus::Off);
@@ -329,8 +287,7 @@ mod tests {
         assert_eq!(config.audit_log_format, AuditLogFormat::Native);
         assert!(!config.request_body_access);
         assert!(!config.response_body_access);
-        assert_eq!(config.upload_file_mode, 0o600);
-        assert_eq!(config.upload_keep_files, UploadKeepFiles::Off);
+        assert_eq!(config.upload_file_limit, 100);
         assert_eq!(
             config.audit_log_parts,
             [

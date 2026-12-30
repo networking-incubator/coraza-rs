@@ -251,8 +251,9 @@ could not parse is neither inspected nor blocked.
 The file has a single source, the engine copy
 [`coraza/coraza.conf-recommended`](../coraza/coraza.conf-recommended), which has
 the rules of Go Coraza v3.9.0. [`build.rs`](build.rs) derives the built-in file from it on every build:
-it adds a header and comments out `SecRequestBodyInMemoryLimit` and `SecDataDir`,
-because this filter has no filesystem and keeps the whole request body in memory.
+it adds a header and comments out `SecDataDir`,
+because this filter has no filesystem. The engine keeps every body in memory,
+so no in-memory limit applies.
 It also comments out upstream's `SecRuleEngine DetectionOnly` under its own note,
 so the engine default `On` applies: **a policy that includes `@recommended-conf`
 without `SecRuleEngine On` blocks.** A policy that wants detection only writes

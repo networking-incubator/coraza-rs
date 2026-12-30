@@ -85,7 +85,7 @@ test:
 	cargo xtask go-fixtures-check
 	$(MAKE) parity-manifest-check
 	cargo test --workspace $(_NOCAPTURE)
-	cargo test -p coraza --features host-operators,validate-schema $(_NOCAPTURE)
+	cargo test -p coraza --features validate-schema $(_NOCAPTURE)
 	cargo test --release -p libperfusion --test release_profile $(_NOCAPTURE)
 
 conformance-check:

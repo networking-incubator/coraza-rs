@@ -104,11 +104,6 @@ impl RuleOperator {
         !self.negated && self.operator.miss_covers_lines()
     }
 
-    /// Whether an uninspected result from this operator must interrupt the transaction.
-    pub(crate) fn fails_closed_on_not_inspected(&self) -> bool {
-        self.operator.fails_closed_on_not_inspected()
-    }
-
     /// The macros of what the operator reads that its rule does not name.
     pub(crate) fn unnamed_reads(&self) -> &'static str {
         self.operator.unnamed_reads()

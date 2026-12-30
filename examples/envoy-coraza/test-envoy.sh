@@ -718,8 +718,9 @@ if [[ $envoy_target == build-envoy-wasm-crs ]]; then
         http://127.0.0.1:10001/status/500
 fi
 
-# A field-only multipart body must not need a temporary upload directory: asking for one
-# aborts the WASI plugin in std::env::temp_dir() before the part is published.
+# A field-only multipart body must never touch the process filesystem: the engine stores
+# no upload, and on WASI asking for a temporary directory aborts the plugin before the
+# part is published.
 printf '%b' '--X\r\nContent-Disposition: form-data; name="name"\r\n\r\nAlice\r\n--X--\r\n' \
     >"$temp_dir/multipart-field"
 # The default policy's 32-byte ProcessPartial limit would cut this body, and a cut multipart body is refused

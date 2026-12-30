@@ -234,14 +234,10 @@ struct ParserState {
 /// first and installs them with [`with_rule_data`](Parser::with_rule_data), so
 /// an `Include` or file-based operator fails with `NotFound` until it does.
 /// `SecUploadDir` and `SecUploadKeepFiles` are not directives of this engine:
-/// a policy cannot confine or check an upload directory. With the default
-/// [`WafConfig`](crate::config::WafConfig), a native build writes uploads to
-/// the process' temporary directory at request time; a WASI build with an
-/// empty `upload_dir` stores no files and flags every file part as a strict
-/// error, and an embedder can set `upload_dir` to use another directory. The
-/// built-in multipart processor turns a write failure there into a multipart
-/// strict error, which the recommended configuration blocks, while a custom
-/// body processor sets the body error, which rule 200002 blocks on requests.
+/// a policy cannot confine or check an upload directory. The engine stores no
+/// uploaded files at all: it reads multipart parts in memory and publishes the
+/// file names and sizes to rules, so no request makes it write to, or read
+/// from, the process filesystem.
 ///
 /// # Example
 ///
@@ -1038,11 +1034,9 @@ fn directive_handler(name: &str) -> Option<Directive> {
         "secsensorid" => WithArgument(directive_sec_sensor_id),
         "secresponsebodylimit" => WithArgument(directive_sec_response_body_limit),
         "secresponsebodylimitaction" => WithArgument(directive_sec_response_body_limit_action),
-        "secrequestbodyinmemorylimit" => WithArgument(directive_sec_request_body_in_memory_limit),
         "secrequestbodynofileslimit" => WithArgument(directive_sec_request_body_no_files_limit),
         "secargumentslimit" => WithArgument(directive_sec_arguments_limit),
         "secuploadfilelimit" => WithArgument(directive_sec_upload_file_limit),
-        "secuploadfilemode" => WithArgument(directive_sec_upload_file_mode),
         "secauditengine" => WithArgument(directive_sec_audit_engine),
         "secauditlog" => WithArgument(directive_sec_audit_log),
         "secauditlogformat" => WithArgument(directive_sec_audit_log_format),
@@ -1515,20 +1509,6 @@ fn directive_sec_response_body_limit_action(options: &mut DirectiveOptions<'_>) 
     Ok(())
 }
 
-/// `SecRequestBodyInMemoryLimit` `limit_in_bytes`
-///
-/// Sets the limit for request body data stored in memory before writing to disk.
-/// `0` means unset, so the effective limit follows `SecRequestBodyLimit`.
-fn directive_sec_request_body_in_memory_limit(options: &mut DirectiveOptions<'_>) -> Result<(), String> {
-    let limit = options
-        .opts
-        .parse::<i64>()
-        .map_err(|e| format!("invalid in-memory limit: {e}"))?;
-
-    options.waf_config.request_body_in_memory_limit = limit;
-    Ok(())
-}
-
 /// `SecRequestBodyNoFilesLimit` `limit_in_bytes`
 ///
 /// Sets the limit for request body excluding files.
@@ -1569,16 +1549,6 @@ fn directive_sec_upload_file_limit(options: &mut DirectiveOptions<'_>) -> Result
         .map_err(|e| format!("invalid upload file limit: {e}"))?;
 
     options.waf_config.upload_file_limit = limit;
-    Ok(())
-}
-
-/// `SecUploadFileMode mode`
-///
-/// Sets the file mode (permissions) for uploaded files.
-fn directive_sec_upload_file_mode(options: &mut DirectiveOptions<'_>) -> Result<(), String> {
-    let mode = u32::from_str_radix(&options.opts, 8).map_err(|e| format!("invalid file mode (expected octal): {e}"))?;
-
-    options.waf_config.upload_file_mode = mode;
     Ok(())
 }
 
@@ -2438,15 +2408,11 @@ UnknownDirective
             ("SecResponseBodyLimitAction ProcessPartial", |c| {
                 c.response_body_limit_action == BodyLimitAction::ProcessPartial
             }),
-            ("SecRequestBodyInMemoryLimit 131072", |c| {
-                c.request_body_in_memory_limit == 131_072
-            }),
             ("SecRequestBodyNoFilesLimit 65536", |c| {
                 c.request_body_no_files_limit == 65536
             }),
             ("SecArgumentsLimit 500", |c| c.argument_limit == 500),
             ("SecUploadFileLimit 50", |c| c.upload_file_limit == 50),
-            ("SecUploadFileMode 0644", |c| c.upload_file_mode == 0o644),
             ("SecAuditEngine On", |c| c.audit_engine == AuditEngineStatus::On),
             ("SecAuditEngine Off", |c| c.audit_engine == AuditEngineStatus::Off),
             ("SecAuditEngine RelevantOnly", |c| {
@@ -2574,14 +2540,45 @@ UnknownDirective
     }
 
     #[test]
-    fn upload_directory_directives_do_not_exist() {
-        // A policy cannot confine or check an upload directory, so the directives
-        // are unknown; the default native configuration stores uploads in the
-        // process' temporary directory and WASI stores none.
-        for directive in ["SecUploadDir /var/uploads", "SecUploadKeepFiles On"] {
+    fn upload_directives_that_served_stored_uploads_do_not_exist() {
+        // The engine stores no uploaded files and keeps no body on disk, so every
+        // directive that only described that storage is an unknown directive.
+        for directive in [
+            "SecUploadDir /var/uploads",
+            "SecUploadKeepFiles On",
+            "SecUploadFileMode 0600",
+            "SecRequestBodyInMemoryLimit 131072",
+        ] {
             let mut parser = Parser::new();
             let error = parser.from_string(directive).unwrap_err();
             assert!(error.message.contains("unknown directive"), "{directive}: {error:?}");
+        }
+    }
+
+    #[test]
+    fn remote_rules_are_refused_as_in_go() {
+        // Loading rules over the network is left to the embedder, as in Go Coraza.
+        let mut parser = Parser::new();
+        let error = parser
+            .from_string("SecRemoteRules key https://example.invalid/rules.conf")
+            .unwrap_err();
+        assert!(error.message.contains("not supported"), "{error:?}");
+    }
+
+    #[test]
+    fn a_rule_that_names_files_tmpnames_is_a_load_error() {
+        // The engine stores no uploaded file, so the variable can hold nothing: a rule
+        // that names it is refused at load, as a target and inside a macro.
+        for rules in [
+            "SecRule FILES_TMPNAMES \".\" \"id:1,phase:2,pass\"",
+            "SecRule ARGS \".\" \"id:2,phase:1,pass,setvar:tx.seen=%{FILES_TMPNAMES.x}\"",
+        ] {
+            let mut parser = Parser::new();
+            let error = parser.from_string(rules).unwrap_err();
+            assert!(
+                error.message.contains("unknown variable") && error.message.contains("FILES_TMPNAMES"),
+                "{rules}: {error:?}"
+            );
         }
     }
 

@@ -42,7 +42,6 @@ use crate::{
     utils::strings::{go_quote, push_go_quoted},
 };
 
-
 /// How long an internal caller waits before retrying a failed audit activation.
 ///
 /// A failed sink may recover without an explicit [`AuditLogger::activate`], so the
@@ -54,7 +53,6 @@ const ACTIVATION_RETRY_BACKOFF: Duration = Duration::from_secs(30);
 /// The backoff doubles on every failure up to this cap, so a sink that stays down costs
 /// at most one bounded attempt every five minutes.
 const ACTIVATION_RETRY_BACKOFF_MAX: Duration = Duration::from_secs(300);
-
 
 /// A transaction's audit log entry.
 #[derive(Debug, Clone, Default)]
@@ -2011,7 +2009,6 @@ fn next_backoff(current: Duration) -> Duration {
     current.saturating_mul(2).min(ACTIVATION_RETRY_BACKOFF_MAX)
 }
 
-
 /// A custom writer factory and its configuration.
 struct CustomWriterPlan {
     /// Factory selected while the parser's registry was frozen into the WAF.
@@ -2343,7 +2340,6 @@ impl AuditLogger {
         writer.write(entry, bytes, self.formatter.mime())
     }
 }
-
 
 #[cfg(test)]
 #[expect(clippy::unwrap_used, reason = "audit log tests use fixed temporary paths")]

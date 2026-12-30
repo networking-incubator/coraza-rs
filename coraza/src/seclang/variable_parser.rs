@@ -894,7 +894,6 @@ mod tests {
             ("FILES_SIZES:/^up_f$/", parts, multipart, &["FILES_SIZES:up_f=3"]),
             // Its values are the sent names, as in Go.
             ("FILES_NAMES:up_f", parts, multipart, &["FILES_NAMES:up_f=up.f"]),
-            ("&FILES_TMPNAMES:up_f", parts, multipart, &["FILES_TMPNAMES:up_f=1"]),
             ("&FILES", parts, multipart, &["FILES:=1"]),
             ("FILES|!FILES:up_f", parts, multipart, &["FILES:up.f=a.txt"]),
             ("MULTIPART_NAME:up_f", parts, multipart, &[]),

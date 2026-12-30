@@ -24,12 +24,11 @@ use super::{
     Interruption, Transaction,
     body_buffer::BodyBuffer,
     request_body::{
-        process_custom_body_processor, publish_json_arguments, read_json_body_within, selected_custom_body_processor,
+        process_custom_body, publish_json_arguments, read_json_body_within, selected_custom_body_processor,
     },
     variables::BodyProcessor,
 };
 use crate::{
-    audit_log::Failure,
     body_processors::{BodyDirection, truncate_custom_body_text},
     types::{BodyLimitAction, RulePhase},
 };
@@ -57,19 +56,16 @@ impl Transaction {
 
     /// Process an eligible response body and evaluate response-body rules.
     ///
-    /// When the body is eligible, bytes are retained in a bounded buffer truncated to
-    /// `Transaction::response_body_limit`. Like Go Coraza v3.8.1 `WriteResponseBody`
-    /// (`internal/corazawaf/transaction.go:1263`), reaching the limit itself sets
-    /// `OUTBOUND_DATA_ERROR`, so the boundary is `>=`. The response buffer never spills:
-    /// its memory limit equals the response body limit, as in Go. An I/O failure while
-    /// retaining or replaying the body fails closed with a 500 interruption.
+    /// When the body is eligible, bytes are retained in a bounded in-memory buffer
+    /// truncated to `Transaction::response_body_limit`. Like Go Coraza v3.8.1
+    /// `WriteResponseBody` (`internal/corazawaf/transaction.go:1263`), reaching the
+    /// limit itself sets `OUTBOUND_DATA_ERROR`, so the boundary is `>=`.
     pub fn process_response_body(&mut self, body: &[u8]) -> Option<Interruption> {
         if !self.begin_phase(RulePhase::ResponseBody) {
             return self.interruption.clone();
         }
 
         let held_before = self.processor_memory_before_body();
-        let mut ingest_error = false;
         let processable = self.response_body_access && self.is_response_body_processable();
         if processable {
             self.response_content_length.set(body.len().to_string());
@@ -77,7 +73,7 @@ impl Transaction {
                 // A conversion failure must not disable inspection: fail closed with the
                 // largest usable bound instead of retaining nothing.
                 let limit = usize::try_from(self.response_body_limit).unwrap_or(usize::MAX);
-                self.response_body_buffer = BodyBuffer::new(limit, limit);
+                self.response_body_buffer = BodyBuffer::new(limit);
                 if body.len() >= limit.saturating_sub(self.response_body_buffer.len()) {
                     self.outbound_data_error.set("1");
                     if self.config.response_body_limit_action == BodyLimitAction::Reject {
@@ -88,43 +84,20 @@ impl Transaction {
                         }
                     }
                 }
-                if let Err(error) = self.response_body_buffer.accept(body) {
-                    self.finalization_errors.push(Failure::new(&error));
-                    ingest_error = true;
-                }
+                self.response_body_buffer.accept(body);
             }
         }
 
-        if ingest_error {
-            self.outbound_data_error.set("1");
-            self.engine_stop(0, "ResponseBodyBuffer", 500, "");
-            // Detection-only records a would-be interruption; the body phase
-            // must still evaluate its rules rather than being skipped.
-            if self.interruption.is_some() {
-                return self.interruption.clone();
-            }
-        } else if processable {
+        if processable {
             // Go runs the selected processor even for an empty response body
             // (`internal/corazawaf/transaction.go:1389-1423`).
             let truncated = self.response_body_buffer.stats().truncated;
             let buffer = std::mem::take(&mut self.response_body_buffer);
-            let inspected = buffer.contiguous().map(|body| {
-                let length = body.len();
-                self.inspect_response_body(&body, truncated);
-                length
-            });
+            let body = buffer.contiguous();
+            let length = body.len();
+            self.inspect_response_body(body, truncated);
             self.response_body_buffer = buffer;
-            match inspected {
-                Ok(length) => self.response_body_buffer.set_inspected(length),
-                Err(error) => {
-                    self.finalization_errors.push(Failure::new(&error));
-                    self.outbound_data_error.set("1");
-                    self.engine_stop(0, "ResponseBodyBufferRead", 500, "");
-                    if self.interruption.is_some() {
-                        return self.interruption.clone();
-                    }
-                },
-            }
+            self.response_body_buffer.set_inspected(length);
         }
 
         self.arm_rule_budget(held_before, false);
@@ -142,7 +115,7 @@ impl Transaction {
     /// existing contract.
     fn inspect_response_body(&mut self, body: &[u8], truncated: bool) {
         if let Some(processor) = selected_custom_body_processor(self, BodyDirection::Response) {
-            process_custom_body_processor(self, body, BodyDirection::Response, truncated, processor.as_ref());
+            process_custom_body(self, body, BodyDirection::Response, truncated, processor.as_ref());
             return;
         }
         if let Some(BodyProcessor::Json) = self.response_body_processor {

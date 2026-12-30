@@ -51,9 +51,9 @@ baseline a body the engine could not parse is neither inspected nor blocked:
 - 200000, 200001 and 200006 select the XML and JSON body processors, which the
   engine does not pick from the content type on its own.
 
-The file sets `SecRequestBodyInMemoryLimit` and `SecDataDir`, which need a
-filesystem. The envoy-coraza filter embeds a copy without those two directives,
-and without its `SecRuleEngine DetectionOnly`, as `@recommended-conf`.
+The file sets `SecDataDir`, which needs a filesystem. The envoy-coraza filter
+embeds a copy without that directive, and without its `SecRuleEngine
+DetectionOnly`, as `@recommended-conf`.
 
 ### CRS rules 905100 and 905110
 
@@ -281,14 +281,11 @@ Parsing and compiling a policy does not activate its audit resources:
 `Parser::compile` validates the configuration and returns a `Waf` without
 calling the audit writer factory, so a candidate policy can be
 discarded safely. `SecUploadDir` and `SecUploadKeepFiles` do not exist in this
-engine: a policy cannot confine or check an upload directory. With the default
-`WafConfig`, a native build writes uploads to the process' temporary directory
-at request time; a WASI build with an empty `upload_dir` stores no files and
-flags every file part as a strict error, and an embedder can set
-`WafConfig::upload_dir` to use another directory. The built-in multipart
-processor makes a write failure there a strict error that the recommended
-configuration blocks; a custom body processor sets the body error, which rule
-200002 blocks on requests.
+engine: a policy cannot confine or check an upload directory. The engine stores
+no uploaded file at all: it reads multipart parts in memory and publishes the
+file names and sizes to rules, so no request makes it write to or read from the
+process filesystem. A custom body processor that reports a file populates the
+same `FILES*` and `MULTIPART_*` collections, also without storing content.
 `Waf::activate` opens the writer explicitly, retries a failed activation
 immediately, and is idempotent. The first `Transaction::finish` that writes an
 entry also activates it. A failed activation is memoised: `finish` reports it,
@@ -345,20 +342,14 @@ Call `Transaction::finish` after response processing when the caller needs to
 observe the terminal outcome. It writes the audit entry at most once: a
 successful write makes later calls return `Ok(())` without writing again, and a
 failed write is stored and returned by this and every later call; the
-transaction layer never retries it. `Transaction::process_logging` remains as an alias, so
-it also removes temporary upload files and returns their cleanup errors.
+transaction layer never retries it. `Transaction::process_logging` remains as an alias.
 Dropping a transaction calls `finish` and ignores its error.
 `Parser::on_error_log` provides a synchronous callback for matched rules with
 the `log` action and for engine stops (see [Engine events](#engine-events)); use
 `MatchedRule::error_log` to format the Coraza-compatible line.
 
-`finish` also removes temporary upload files unless `WafConfig::upload_keep_files`
-keeps them: `On` keeps all files and `RelevantOnly` keeps them only when a matched
-rule has the `log` action enabled, excluding `nolog`. An embedder keeping files must
-also set `WafConfig::upload_dir`, as validation refuses retention without a
-directory. A removal failure is
-returned from `finish`, as Go Coraza's `Close` does, and cleanup is not retried
-on a later call. The default, `Off`, deletes every temporary file.
+`finish` also releases the body buffers; no step of it does I/O, so it cannot
+fail after the audit write.
 
 Body capture is bounded by the configured request and response body limits.
 Review the selected parts and storage permissions before enabling audit logging
@@ -385,10 +376,9 @@ quotes around it.
 
 When the engine interrupts on its own, it records a synthetic `MatchedRule` with
 rule ID 0, severity CRITICAL and the tag `coraza-rs/engine/<state>`. `<state>`
-is one of `RequestBodyLimit`, `RequestBodyBuffer`, `RequestBodyBufferRead`,
-`MultipartUploadBan`, `ResponseBodyLimit`, `ResponseBodyBuffer`,
-`ResponseBodyBufferRead`, `RuleEvaluationMemoryBudget`, `OperatorNotInspected`
-or `EventsOmitted` (the audit-only summary described below). Events are recorded
+is one of `RequestBodyLimit`, `MultipartUploadBan`, `ResponseBodyLimit`,
+`RuleEvaluationMemoryBudget` or `EventsOmitted` (the audit-only summary
+described below). Events are recorded
 in `On` and `DetectionOnly` (not `Off`), read through
 `Transaction::engine_events()`, and never added to `matched_rules()`. Each kept
 event goes to the `Parser::on_error_log` callback and to audit parts `H` and
@@ -401,8 +391,7 @@ purpose: their transaction ID is the key to correlate them with the request.
 Consumers that filter on `rule_id > 0` drop these lines and must also accept ID
 0 to receive them. Engine events do not raise `HIGHEST_SEVERITY` or the audit
 entry's severity, so a transaction stopped only by the engine can report a lower
-severity, or none. An `OperatorNotInspected` event names the rule whose operator
-refused in its data (`rule <id>`).
+severity, or none.
 
 ## Custom transformations
 
@@ -446,8 +435,8 @@ override built-ins when selected by `ctl:requestBodyProcessor` or
 compiled. A later registration does not rewrite an existing rule or WAF.
 Content-Type selection remains built-in (URLENCODED and MULTIPART); it never
 selects a custom processor. `BodyProcessorOptions` supplies the transaction's
-resolved MIME, argument and upload limits, upload directory/mode/retention policy,
-and request/response truncation and data-error state. Recursion limits are
+resolved MIME, argument and upload limits, and request/response truncation and
+data-error state. Recursion limits are
 advisory for custom processors and enforced only by built-ins; a truncated body
 passed to a processor is the prefix retained by the engine.
 `truncated` means bytes were actually discarded; reaching a body limit at the
@@ -459,12 +448,11 @@ Processors can publish arguments, files, XML paths, a processor name, and an
 error through `BodyProcessorOutput`; they do not receive `Transaction` access.
 Request arguments enter `ARGS_POST` and `ARGS`, response arguments enter
 `RESPONSE_ARGS`, and XML values enter `REQUEST_XML` or `RESPONSE_XML` by
-direction. File bytes are written by the engine to its private temporary-file
-path and populate `FILES_COMBINED_SIZE` and, under the field name as for a
-multipart body, `FILES`, `FILES_NAMES`, `FILES_SIZES`, `FILES_TMPNAMES`,
-`MULTIPART_NAME`, `MULTIPART_FILENAME`, and `MULTIPART_PART_HEADERS`; the
-processor cannot supply a path. Argument/file
-limit drops follow the transaction's existing flags. A
+direction. A file's name, content type and size populate `FILES_COMBINED_SIZE`
+and, under the field name as for a multipart body, `FILES`, `FILES_NAMES`,
+`FILES_SIZES`, `MULTIPART_NAME`, `MULTIPART_FILENAME`, and
+`MULTIPART_PART_HEADERS`; the content is never stored and no path exists.
+Argument/file limit drops follow the transaction's existing flags. A
 processor error (returned or set with `set_error`) sets the corresponding
 `REQBODY_*` or response body error variables while retaining output already
 published. The engine caps cumulative output bytes at the applicable request or response
@@ -505,53 +493,13 @@ observer panic.
 
 ## Operators
 
-The default build compiles the built-in operators. Three upstream operators
-live behind the `inspect-file`, `rbl` and `validate-schema` crate features,
-with `host-operators` as the umbrella for the first two. Without its feature
-the name is rejected when the `SecRule` is compiled, never silently mapped to
-another operator:
+The default build compiles the built-in operators. One upstream operator
+lives behind the `validate-schema` crate feature; without it the name is
+rejected when the `SecRule` is compiled, never silently mapped to another
+operator. `@inspectFile` and `@rbl` do not exist in this engine, feature or
+not: the engine starts no program and resolves no name, so a rule that names
+either is a load error (see the difference ledger).
 
-- `inspect-file` adds `@inspectFile`, which runs a local program with the
-  inspected value as its only argument. A first output byte other than `1`
-  matches; for a run that stays within the 1 MiB output cap, a non-zero exit
-  status does not. On Unix both streams share one socket, so the combined output
-  keeps the program's write order like Go's `CombinedOutput`; other platforms
-  use separate pipes and read stdout before stderr, so an over-cap verdict can
-  be decided from stderr there. The 10-second deadline bounds the program and
-  its exit wait: a killed program is reaped within a short grace, and one stuck
-  in uninterruptible sleep is left to be reaped when the process exits rather
-  than parking the caller. On Unix an abandoned reader is stopped and joined
-  before the call returns; on other platforms a reader a surviving descendant
-  keeps blocked is detached instead and holds one descriptor and at most the cap
-  until the last write end closes. The retained output is capped at 1 MiB: an
-  over-cap run keeps the collected prefix, and since Go's verdict is only the
-  first output byte, that byte still decides it before the run is abandoned. The
-  exit status is not consulted for an over-cap run, so a program that writes
-  more than the cap and then exits non-zero matches here, where Go reads the
-  whole output and returns false. A spawn failure, a read error, or a missed
-  deadline reports `OperatorOutcome::NotMatched`, because Go returns `false` for
-  every error, so a negated `!@inspectFile` matches on failure exactly as it does
-  in Go. At most 64 runs execute at once in a process; a run above that cap
-  reports `OperatorOutcome::NotInspected`, and with `SecRuleEngine On` the rule
-  engine interrupts with status 500 rather than treating the value as clean;
-  `DetectionOnly` records that as a would-be interruption. The value is raw bytes on
-  Unix and converted lossily elsewhere. An empty or whitespace-only program is
-  rejected when the rule loads, where Go accepts it and fails on every value.
-- `rbl` adds `@rbl`, which resolves a DNS blocklist. It queries A/AAAA records
-  only: it does not read the TXT record, set `TX.httpbl_msg`, or copy the
-  message into capture 0, so an address with a record but no TXT entry matches
-  here where Go reports no match. The configured service is trimmed and must be
-  non-empty at load, where Go appends it verbatim; the value is decoded lossily
-  before it is appended, so invalid UTF-8 reaches the resolver as U+FFFD. A
-  resolver failure is a plain miss, as in Go. A lookup past the 500 ms budget
-  or a failed lookup-thread spawn reports `NotMatched` too, because Go returns
-  `false` on its timeout; a negated `!@rbl` therefore matches on those failures
-  exactly as it does in Go. A lookup above the 64-lookups-in-flight cap reports
-  `OperatorOutcome::NotInspected` instead, and with `SecRuleEngine On` the rule
-  engine interrupts with status 500, so a negated `!@rbl` cannot pass the value
-  through; `DetectionOnly` records a would-be interruption and does not block.
-- `host-operators` is the umbrella feature that enables `inspect-file` and
-  `rbl`.
 - `validate-schema` adds `@validateSchema`, which validates JSON documents.
   Go's pinned `kaptinlin/jsonschema` compiler parses `$schema` but never
   consults it and compiles every schema as 2020-12; this port does the same, so
@@ -933,8 +881,7 @@ Coraza.
   decoded as Go's `mime/multipart` does, and published twice when decoding
   changes it: the decoded body first, as Go publishes it, then the body as it
   was sent. A field's two values are both values of its name in `ARGS_POST` and
-  `ARGS`; a file is two temporary uploads in `FILES_TMPNAMES` and two values for
-  each of its filenames in `FILES_SIZES`. A backend that decodes the part, as Go's does, and
+  `ARGS`; a file is a size for each of its readings in `FILES_SIZES`. A backend that decodes the part, as Go's does, and
   one that takes it as sent (busboy, Starlette's `MultipartParser`, PHP) act on
   different text, so a rule reads both. The second value does not count against
   `SecArgumentsLimit`, is charged to the body memory budget, and counts in
