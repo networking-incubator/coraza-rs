@@ -124,9 +124,7 @@ mod tests {
 
     #[test]
     fn native_audit_totals_the_occurrences_of_a_reused_filename() {
-        let dir = tempfile::tempdir().unwrap();
         let mut parser = Parser::new();
-        parser.config_mut().upload_dir = dir.path().display().to_string();
         parser
             .from_string("SecRequestBodyAccess On\nSecAuditLogParts AJZ")
             .unwrap();

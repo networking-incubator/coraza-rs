@@ -76,14 +76,7 @@ const RECOMMENDED_SOURCE: &str = "../coraza/coraza.conf-recommended";
 const RECOMMENDED_OUTPUT: &str = "recommended.conf";
 /// The directives of [`RECOMMENDED_SOURCE`] the Wasm filter cannot honour, each
 /// with the reason the derived file gives, one note line per reason line.
-const WASM_DISABLED_DIRECTIVES: [(&str, &str); 2] = [
-    (
-        "SecRequestBodyInMemoryLimit",
-        "the filter has no filesystem, keeps the whole request\n\
-         body in memory, and refuses an in-memory limit below SecRequestBodyLimit.",
-    ),
-    ("SecDataDir", "the filter has no filesystem."),
-];
+const WASM_DISABLED_DIRECTIVES: [(&str, &str); 1] = [("SecDataDir", "the filter has no filesystem.")];
 /// The start of the note above each directive the derivation comments out.
 const DISABLED_NOTE: &str = "# Disabled for WASM: ";
 /// The directives of [`RECOMMENDED_SOURCE`] left to the engine default rather than

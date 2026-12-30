@@ -153,7 +153,7 @@
 //! * The body ceilings are host policy, not policy syntax: they are installed as
 //!   `WafConfig::max_request_body_limit`/`max_response_body_limit` so a request-time `ctl:requestBodyLimit`,
 //!   `ctl:responseBodyLimit`, `ctl:requestBodyAccess=On` or `ctl:responseBodyAccess=On` cannot raise the effective
-//!   limit above what the host buffers, and cannot reintroduce body spill above a positive in-memory limit.
+//!   limit above what the host buffers.
 //! * Request body access is on by default: every policy is compiled with `SecRequestBodyAccess On` and
 //!   `SecRequestBodyLimit` at `MAX_REQUEST_BODY_LIMIT` before its own directives, so a policy must say
 //!   `SecRequestBodyAccess Off` to leave bodies uninspected, which logs a configure-time warning; a rule that runs
@@ -162,7 +162,7 @@
 //!   access off unless the policy turns it on, so a policy without the line streams request bodies there. Here it holds
 //!   each one until it ends, and refuses with 413 a body of `SecRequestBodyLimit` bytes or more (under `Reject` in
 //!   `SecRuleEngine On`) or over 16 `MiB`, a multipart body with a file part (in `SecRuleEngine On`: the engine's ban
-//!   on uploads, as this host has no filesystem) and a URL-encoded body, or a JSON body that a rule parses as JSON (CRS
+//!   on uploads, which stores no file content) and a URL-encoded body, or a JSON body that a rule parses as JSON (CRS
 //!   does for `application/*+json` and AWS JSON types), over `SecArgumentsLimit` fields, and refuses with 415 every
 //!   request whose `Content-Encoding` is not `identity`. `SecRequestBodyAccess Off`, or a phase-1
 //!   `ctl:requestBodyAccess=Off` rule scoped to the paths concerned, lets them through unread, and `SecArgumentsLimit`

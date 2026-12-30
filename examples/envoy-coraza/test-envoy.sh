@@ -718,8 +718,9 @@ if [[ $envoy_target == build-envoy-wasm-crs ]]; then
         http://127.0.0.1:10001/status/500
 fi
 
-# A field-only multipart body must not need a temporary upload directory: asking for one
-# aborts the WASI plugin in std::env::temp_dir() before the part is published.
+# A field-only multipart body must never touch the process filesystem: the engine stores
+# no upload, and on WASI asking for a temporary directory aborts the plugin before the
+# part is published.
 printf '%b' '--X\r\nContent-Disposition: form-data; name="name"\r\n\r\nAlice\r\n--X--\r\n' \
     >"$temp_dir/multipart-field"
 # The default policy's 32-byte ProcessPartial limit would cut this body, and a cut multipart body is refused
@@ -764,7 +765,7 @@ status=$(request "$temp_dir/response" --header 'Host: recommended.local' \
     --data-binary "@$temp_dir/multipart-field" http://127.0.0.1:10001/recommended-benign)
 check_status 200 "$status" 'recommended baseline passes a well-formed multipart body'
 
-# The host has no filesystem, so the engine refuses a file part with 413. A Go backend reads `multİpart/form-data`
+# The engine stores no file content, so it refuses a file part with 413. A Go backend reads `multİpart/form-data`
 # (U+0130) as multipart too, so the ban must see it; recommended.local's limit does not cut this body.
 printf '%b' '--X\r\nContent-Disposition: form-data; name="f"; filename="a.txt"\r\n\r\nhello\r\n--X--\r\n' \
     >"$temp_dir/multipart-file"

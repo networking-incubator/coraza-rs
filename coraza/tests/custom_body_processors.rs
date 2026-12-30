@@ -20,19 +20,14 @@
 
 //! End-to-end tests for parser-registered body processors.
 
-use std::{
-    fs,
-    path::PathBuf,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
-    },
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicUsize, Ordering},
 };
 
 use coraza::{
     BodyDirection, BodyLimitAction, BodyProcessor, BodyProcessorOptions, BodyProcessorOutput, RuleVariable,
     collection::Map,
-    config::UploadKeepFiles,
     seclang::Parser,
     transaction::{Transaction, VariableCollection},
 };
@@ -165,10 +160,7 @@ struct RecordedBodyOptions {
     direction: BodyDirection,
     mime: Vec<u8>,
     argument_limit: usize,
-    upload_dir: PathBuf,
     upload_file_limit: usize,
-    upload_file_mode: u32,
-    upload_keep_files: UploadKeepFiles,
     truncated: bool,
     data_error: bool,
 }
@@ -187,10 +179,7 @@ impl BodyProcessor for FullOptionsRecorder {
             direction,
             mime: options.mime.to_vec(),
             argument_limit: options.argument_limit,
-            upload_dir: options.upload_dir.to_path_buf(),
             upload_file_limit: options.upload_file_limit,
-            upload_file_mode: options.upload_file_mode,
-            upload_keep_files: options.upload_keep_files,
             truncated: options.truncated,
             data_error: options.data_error,
         });
@@ -337,17 +326,13 @@ fn json_lines_processor_selected_by_ctl_survives_waf_compile_and_runs_rules() {
 
 #[test]
 fn custom_processors_receive_resolved_non_default_body_options() {
-    let directory = tempfile::tempdir().unwrap();
     let observed = Arc::new(Mutex::new(None));
     let mut parser = Parser::new();
     parser.config_mut().request_body_access = true;
     parser.config_mut().request_body_limit = 4;
     parser.config_mut().request_body_limit_action = BodyLimitAction::ProcessPartial;
     parser.config_mut().argument_limit = 17;
-    parser.config_mut().upload_dir = directory.path().to_string_lossy().into_owned();
     parser.config_mut().upload_file_limit = 3;
-    parser.config_mut().upload_file_mode = 0o640;
-    parser.config_mut().upload_keep_files = UploadKeepFiles::On;
     parser.register_body_processor(
         "options",
         Arc::new({
@@ -370,10 +355,7 @@ fn custom_processors_receive_resolved_non_default_body_options() {
             direction: BodyDirection::Request,
             mime: b"application/x-options".to_vec(),
             argument_limit: 17,
-            upload_dir: directory.path().to_path_buf(),
             upload_file_limit: 3,
-            upload_file_mode: 0o640,
-            upload_keep_files: UploadKeepFiles::On,
             truncated: true,
             data_error: true,
         })
@@ -458,22 +440,17 @@ fn processor_factories_are_lazy_and_multiple_selectors_construct_once() {
 }
 
 #[test]
-fn output_byte_budget_covers_arguments_files_and_xml_and_keeps_the_prefix() {
+fn output_byte_budget_covers_arguments_and_xml_and_keeps_the_prefix() {
     const TOO_LARGE: [u8; 128] = [b'x'; 128];
     // The processor name, the output past the body limit, and the variable and key that must not hold it.
+    // A file is not a case: its content is never retained, so it cannot exhaust the content budget.
     type Case = (&'static str, fn(&mut BodyProcessorOutput), RuleVariable, &'static str);
-    let cases: [Case; 3] = [
+    let cases: [Case; 2] = [
         (
             "oversized-argument",
             |out| out.add_argument(b"large", &TOO_LARGE),
             RuleVariable::ArgsPost,
             "large",
-        ),
-        (
-            "oversized-file",
-            |out| out.add_file(b"upload", b"large.txt", b"text/plain", &TOO_LARGE),
-            RuleVariable::FilesSizes,
-            "large.txt",
         ),
         (
             "oversized-xml",
@@ -631,17 +608,15 @@ fn custom_request_truncation_option_tracks_discarded_bytes_at_the_limit_boundary
 }
 
 #[test]
-fn custom_files_use_engine_temp_paths_and_xml_keeps_its_path() {
-    let directory = tempfile::tempdir().unwrap();
+fn custom_files_publish_their_metadata_and_xml_keeps_its_path() {
     let mut parser = Parser::new();
     parser.config_mut().request_body_access = true;
-    parser.config_mut().upload_dir = directory.path().to_string_lossy().into_owned();
     parser.register_body_processor("filexml", Arc::new(|| Box::new(Emit(file_and_xml()))));
     parser
         .from_string("SecAction \"id:1,phase:1,ctl:requestBodyProcessor=filexml,pass\"")
         .unwrap();
     let waf = parser.compile().unwrap();
-    let mut tx = request_transaction(&waf, b"custom body", b"application/x-custom");
+    let tx = request_transaction(&waf, b"custom body", b"application/x-custom");
 
     assert_eq!(
         tx.get_variable(RuleVariable::Files, Some("upload")).as_deref(),
@@ -678,11 +653,6 @@ fn custom_files_use_engine_temp_paths_and_xml_keeps_its_path() {
         Some("xml value")
     );
 
-    let path = tx.get_variable(RuleVariable::FilesTmpNames, Some("upload")).unwrap();
-    assert_eq!(fs::read(&*path).unwrap(), b"file bytes");
-    tx.finish().unwrap();
-    assert!(!std::path::Path::new(&*path).exists());
-
     let mut parser = Parser::new();
     parser.config_mut().request_body_access = true;
     parser.from_string("SecRequestBodyAccess On").unwrap();
@@ -701,11 +671,9 @@ fn custom_files_use_engine_temp_paths_and_xml_keeps_its_path() {
 #[test]
 fn custom_files_obey_the_transaction_upload_file_limit() {
     for multiphase in [false, true] {
-        let directory = tempfile::tempdir().unwrap();
         let mut parser = Parser::new();
         parser.config_mut().request_body_access = true;
         parser.config_mut().multiphase_evaluation = multiphase;
-        parser.config_mut().upload_dir = directory.path().to_string_lossy().into_owned();
         parser.config_mut().upload_file_limit = 1;
         parser.register_body_processor(
             "twofiles",
@@ -722,7 +690,7 @@ fn custom_files_obey_the_transaction_upload_file_limit() {
                  SecRule FILES \"@contains second.txt\" \"id:2,phase:2,setvar:tx.real_upload=matched,pass\"",
             )
             .unwrap();
-        let mut tx = request_transaction(&parser.compile().unwrap(), b"body", b"application/x-custom");
+        let tx = request_transaction(&parser.compile().unwrap(), b"body", b"application/x-custom");
 
         assert_eq!(
             read_map(&tx, RuleVariable::Files, |files| [
@@ -762,33 +730,16 @@ fn custom_files_obey_the_transaction_upload_file_limit() {
             Some("matched"),
             "a rule on FILES matches the file past the limit, multiphase_evaluation {multiphase}"
         );
-        let path = tx.get_variable(RuleVariable::FilesTmpNames, Some("first")).unwrap();
-        assert_eq!(
-            fs::read(&*path).unwrap(),
-            b"first",
-            "multiphase_evaluation {multiphase}"
-        );
-        assert_eq!(
-            fs::read_dir(directory.path()).unwrap().count(),
-            1,
-            "multiphase_evaluation {multiphase}"
-        );
         assert_eq!(
             tx.get_variable(RuleVariable::MultipartStrictError, None).as_deref(),
             Some("1"),
-            "multiphase_evaluation {multiphase}"
-        );
-        tx.finish().unwrap();
-        assert!(
-            !std::path::Path::new(&*path).exists(),
             "multiphase_evaluation {multiphase}"
         );
     }
 }
 
 #[test]
-fn response_file_capacity_counts_stored_uploads_not_alternate_filenames() {
-    let directory = tempfile::tempdir().unwrap();
+fn response_file_capacity_counts_reported_uploads_not_alternate_filenames() {
     let mut parser = Parser::new();
     parser.config_mut().request_body_access = true;
     parser.config_mut().response_body_access = true;
@@ -797,7 +748,6 @@ fn response_file_capacity_counts_stored_uploads_not_alternate_filenames() {
         .response_body_mime_types
         .push("text/plain".to_owned());
     parser.config_mut().upload_file_limit = 2;
-    parser.config_mut().upload_dir = directory.path().to_string_lossy().into_owned();
     parser.register_body_processor(
         "response-file",
         Arc::new(|| {
@@ -945,7 +895,6 @@ fn custom_processor_errors_and_names_are_bounded_before_storage_and_formatting()
 
 #[test]
 fn custom_response_processor_populates_outputs_and_matches_request_error_semantics() {
-    let directory = tempfile::tempdir().unwrap();
     let mut parser = Parser::new();
     parser.config_mut().request_body_access = true;
     parser.config_mut().response_body_access = true;
@@ -954,7 +903,6 @@ fn custom_response_processor_populates_outputs_and_matches_request_error_semanti
         .response_body_mime_types
         .push("text/plain".to_owned());
     parser.config_mut().upload_file_limit = 1;
-    parser.config_mut().upload_dir = directory.path().to_string_lossy().into_owned();
     parser.register_body_processor("reply", Arc::new(|| Box::new(ResponseOutputs)));
     parser
         .from_string("SecAction \"id:1,phase:3,ctl:responseBodyProcessor=reply,pass\"")
@@ -994,7 +942,7 @@ fn custom_response_processor_populates_outputs_and_matches_request_error_semanti
         tx.get_variable(RuleVariable::Files, Some("upload")).as_deref(),
         Some("request.txt")
     );
-    // Past the limit the response file is still recorded; only its temp-file write stops.
+    // Past the limit the response file is still recorded and flagged.
     assert_eq!(
         tx.get_variable(RuleVariable::FilesSizes, Some("response")).as_deref(),
         Some("13")
@@ -1245,11 +1193,9 @@ fn upload_then_argument(content: &'static [u8]) -> Emitter {
 
 /// Runs `emit` as the request processor under a 1,024-byte body limit.
 fn run_request(emit: Emitter, rules: &str) -> Transaction {
-    let directory = tempfile::tempdir().unwrap();
     let mut parser = Parser::new();
     parser.config_mut().request_body_access = true;
     parser.config_mut().request_body_limit = 1024;
-    parser.config_mut().upload_dir = directory.path().to_string_lossy().into_owned();
     parser.register_body_processor("emit", Arc::new(move || Box::new(Emit(Arc::clone(&emit)))));
     parser
         .from_string(&format!(
@@ -1263,7 +1209,6 @@ fn run_request(emit: Emitter, rules: &str) -> Transaction {
 
 /// Runs `emit` as the response processor under a 1,024-byte body limit.
 fn run_response(emit: Emitter, rules: &str) -> Transaction {
-    let directory = tempfile::tempdir().unwrap();
     let mut parser = Parser::new();
     parser.config_mut().request_body_access = true;
     parser.config_mut().response_body_access = true;
@@ -1272,7 +1217,6 @@ fn run_response(emit: Emitter, rules: &str) -> Transaction {
         .config_mut()
         .response_body_mime_types
         .push("text/plain".to_owned());
-    parser.config_mut().upload_dir = directory.path().to_string_lossy().into_owned();
     parser.register_body_processor("emit", Arc::new(move || Box::new(Emit(Arc::clone(&emit)))));
     parser
         .from_string(&format!(
@@ -1340,46 +1284,34 @@ fn an_upload_that_fits_the_body_limit_keeps_its_metadata_and_the_next_argument()
 }
 
 #[test]
-fn file_content_may_use_the_whole_body_limit_and_not_one_byte_more() {
-    static FULL: [u8; 1024] = [b'A'; 1024];
-    static OVER: [u8; 1025] = [b'A'; 1025];
+fn file_content_is_reported_whatever_its_size_and_never_charged() {
+    // The engine stores no content, so a file larger than the body limit is still reported and does not
+    // consume the content budget an argument needs.
+    static HUGE: [u8; 4096] = [b'A'; 4096];
     for request in [true, false] {
         let run = if request { run_request } else { run_response };
-        let (error, message) = if request {
-            (RuleVariable::ReqbodyError, RuleVariable::ReqbodyErrorMsg)
+        let error = if request {
+            RuleVariable::ReqbodyError
         } else {
-            (RuleVariable::ResBodyError, RuleVariable::ResBodyErrorMsg)
+            RuleVariable::ResBodyError
         };
-
-        let only_file: Emitter = Arc::new(|out| out.add_file(b"upload", b"payload.txt", b"text/plain", &FULL));
-        let tx = run(only_file, "");
-        assert!(!errored(&tx, error), "request={request}");
-        assert_eq!(
-            tx.get_variable(RuleVariable::FilesSizes, Some("upload")).as_deref(),
-            Some("1024"),
-            "content of exactly the body limit is kept"
-        );
-
-        let tx = run(upload_then_argument(&OVER), "");
-        assert!(errored(&tx, error), "request={request}");
-        assert_eq!(
-            tx.get_variable(message, None).as_deref(),
-            Some("EMIT: custom body processor output exceeded byte limit")
-        );
-        assert_eq!(
-            tx.get_variable(RuleVariable::FilesSizes, Some("upload")),
-            None,
-            "content over the body limit is refused before it is copied"
-        );
         let arguments = if request {
             RuleVariable::ArgsPost
         } else {
             RuleVariable::ResponseArgs
         };
+
+        let tx = run(upload_then_argument(&HUGE), "");
+        assert!(!errored(&tx, error), "request={request}");
         assert_eq!(
-            tx.get_variable(arguments, Some("after")),
-            None,
-            "request={request}: the argument after the refused file is not published"
+            tx.get_variable(RuleVariable::FilesSizes, Some("upload")).as_deref(),
+            Some("4096"),
+            "content larger than the body limit is still reported, request={request}"
+        );
+        assert_eq!(
+            tx.get_variable(arguments, Some("after")).as_deref(),
+            Some("x"),
+            "request={request}: the argument after the file is published"
         );
     }
 }
@@ -1486,14 +1418,11 @@ fn an_argument_flood_under_a_raised_limit_stops_with_an_error_inside_the_allowan
     );
 }
 
-#[cfg(not(target_os = "wasi"))]
 #[test]
 fn custom_response_files_count_a_quoted_printable_part_as_one_upload() {
-    for (limit, file_count, strict_error) in [(3, 4, "0"), (2, 3, "1")] {
-        let dir = tempfile::tempdir().unwrap();
+    for (limit, file_count, strict_error) in [(3, 3, "0"), (2, 3, "1")] {
         let mut parser = Parser::new();
         parser.config_mut().upload_file_limit = limit;
-        parser.config_mut().upload_dir = dir.path().display().to_string();
         parser.register_body_processor(
             "twofiles",
             Arc::new(|| {
@@ -1509,11 +1438,19 @@ fn custom_response_files_count_a_quoted_printable_part_as_one_upload() {
             b"--b\r\nContent-Disposition: form-data; name=\"upload\"; filename=\"payload.txt\"\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nh=65llo\r\n--b--\r\n",
             b"multipart/form-data; boundary=b",
         );
-        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+        assert_eq!(
+            read_map(&tx, RuleVariable::FilesNames, Map::value_count),
+            1,
+            "the quoted-printable part is one file, limit {limit}"
+        );
         tx.add_response_header("Content-Type", "text/plain");
         tx.process_response_headers(200, "HTTP/1.1");
         tx.process_response_body(b"ok");
-        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), file_count, "limit {limit}");
+        assert_eq!(
+            read_map(&tx, RuleVariable::FilesNames, Map::value_count),
+            file_count,
+            "limit {limit}"
+        );
         assert_eq!(
             tx.get_variable(RuleVariable::MultipartStrictError, None).as_deref(),
             Some(strict_error),
@@ -1522,13 +1459,10 @@ fn custom_response_files_count_a_quoted_printable_part_as_one_upload() {
     }
 }
 
-#[cfg(not(target_os = "wasi"))]
 #[test]
 fn multipart_twins_share_one_slot_and_a_later_custom_file_keeps_its_own_size() {
-    let dir = tempfile::tempdir().unwrap();
     let mut parser = Parser::new();
     parser.config_mut().upload_file_limit = 3;
-    parser.config_mut().upload_dir = dir.path().display().to_string();
     parser.register_body_processor("report", Arc::new(|| Box::new(Emit(file_and_xml()))));
     parser.from_string("SecRequestBodyAccess On\nSecResponseBodyAccess On\nSecResponseBodyMimeType text/plain\nSecAuditLogParts AJZ\nSecAction \"id:1,phase:3,ctl:responseBodyProcessor=report,pass\"\nSecRule &FILES_SIZES:upload \"@eq 3\" \"id:2,phase:4,pass\"").unwrap();
     let mut tx = parser.compile().unwrap().new_transaction();
@@ -1539,12 +1473,9 @@ fn multipart_twins_share_one_slot_and_a_later_custom_file_keeps_its_own_size() {
     tx.process_response_headers(200, "HTTP/1.1");
     tx.process_response_body(b"ok");
     assert!(tx.matched_rules().iter().any(|m| m.rule.id() == 2));
-    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 4);
     let files = tx.audit_log().transaction.request.files.unwrap();
     // Read field by field, so the custom file of `upload` comes before the earlier file of `other`.
     let sizes: Vec<_> = files.iter().map(|f| (f.name.as_str(), f.size)).collect();
     assert_eq!(sizes, [("payload.txt", 5), ("payload.txt", 10), ("o.txt", 5)]);
     assert!(files.iter().all(|f| f.mime == "text/plain; charset=utf-8"));
-    tx.finish().unwrap();
-    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
 }

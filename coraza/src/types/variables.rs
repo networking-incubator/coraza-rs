@@ -151,8 +151,6 @@ pub enum RuleVariable {
     Geo,
     /// `REQUEST_COOKIES_NAMES` - Names of request cookies (collection)
     RequestCookiesNames,
-    /// `FILES_TMPNAMES` - Names of temporary uploaded files (collection)
-    FilesTmpNames,
     /// `ARGS_NAMES` - Names of all arguments (POST and GET, collection)
     ArgsNames,
     /// `ARGS_GET_NAMES` - Names of GET arguments (collection)
@@ -321,7 +319,6 @@ const VARIABLES: &[(RuleVariable, &str)] = &[
     (RuleVariable::ResBodyProcessor, "RES_BODY_PROCESSOR"),
     (RuleVariable::Geo, "GEO"),
     (RuleVariable::RequestCookiesNames, "REQUEST_COOKIES_NAMES"),
-    (RuleVariable::FilesTmpNames, "FILES_TMPNAMES"),
     (RuleVariable::ArgsNames, "ARGS_NAMES"),
     (RuleVariable::ArgsGetNames, "ARGS_GET_NAMES"),
     (RuleVariable::ArgsPostNames, "ARGS_POST_NAMES"),
@@ -433,7 +430,6 @@ impl RuleVariable {
             | Self::MultipartFilenameLanguage
             | Self::MultipartName
             | Self::Files
-            | Self::FilesTmpNames
             | Self::JSON
             | Self::RequestXML
             | Self::XML
@@ -595,7 +591,6 @@ impl RuleVariable {
                 | Self::ResponseHeaders
                 | Self::Geo
                 | Self::RequestCookiesNames
-                | Self::FilesTmpNames
                 | Self::ArgsNames
                 | Self::ArgsGetNames
                 | Self::ArgsPostNames
@@ -759,7 +754,6 @@ mod tests {
     fn test_parse_coraza_canonical_names() {
         let variables = [
             ("RES_BODY_PROCESSOR", RuleVariable::ResBodyProcessor),
-            ("FILES_TMPNAMES", RuleVariable::FilesTmpNames),
             ("RES_BODY_ERROR", RuleVariable::ResBodyError),
             ("RES_BODY_ERROR_MSG", RuleVariable::ResBodyErrorMsg),
             ("RES_BODY_PROCESSOR_ERROR", RuleVariable::ResBodyProcessorError),
@@ -791,7 +785,6 @@ mod tests {
             RuleVariable::Files,
             RuleVariable::FilesNames,
             RuleVariable::FilesSizes,
-            RuleVariable::FilesTmpNames,
             RuleVariable::MultipartPartHeaders,
             RuleVariable::MultipartName,
             RuleVariable::MultipartFilename,
@@ -910,7 +903,6 @@ mod tests {
                     RuleVariable::MultipartFilenameLanguage,
                     RuleVariable::MultipartName,
                     RuleVariable::Files,
-                    RuleVariable::FilesTmpNames,
                     RuleVariable::JSON,
                     RuleVariable::RequestXML,
                     RuleVariable::XML,

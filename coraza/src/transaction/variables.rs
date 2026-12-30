@@ -92,7 +92,6 @@ macro_rules! variable_storage {
             RuleVariable::Files => Some(Map($($borrow)+ $tx.files)),
             RuleVariable::FilesNames => Some(Map($($borrow)+ $tx.files_names)),
             RuleVariable::FilesSizes => Some(Map($($borrow)+ $tx.files_sizes)),
-            RuleVariable::FilesTmpNames => Some(Map($($borrow)+ $tx.files_tmp_names)),
             RuleVariable::MultipartFilename => Some(Map($($borrow)+ $tx.multipart_filename)),
             RuleVariable::MultipartFilenameCharset => {
                 Some(Map($($borrow)+ $tx.multipart_filename_charset))

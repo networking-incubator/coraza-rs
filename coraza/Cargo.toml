@@ -28,7 +28,6 @@ memchr = { version = "2.7", default-features = false, features = ["std"] }
 regex = "1.10"
 serde_json = "1"
 sha1 = { version = "0.11", optional = true }
-tempfile = "3"
 tokio = { version = "1", features = [
   "io-util",
   "macros",
@@ -41,6 +40,7 @@ winnow = "1.0.4"
 [dev-dependencies]
 base64 = { version = "0.23", default-features = false, features = ["alloc"] }
 sha2 = "0.11"
+tempfile = "3"
 
 [features]
 default = ["hash-transformations"]
@@ -57,13 +57,6 @@ async-server = [
   "dep:hyper-util",
   "dep:tokio",
 ]
-# `@inspectFile`, which runs a local program over each value.
-inspect-file = []
-# `@rbl`, which resolves a DNS blocklist. Split from `inspect-file` so an
-# embedder can allow DNS lookups without granting process execution.
-rbl = []
-# Both host operators, `inspect-file` and `rbl`.
-host-operators = ["inspect-file", "rbl"]
 # `@validateSchema`, which compiles JSON Schema documents.
 validate-schema = ["dep:jsonschema"]
 

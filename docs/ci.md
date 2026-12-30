@@ -7,7 +7,7 @@
 - Lint: `make lint`
 - Tests: `make test` runs the corpus, table, conformance and parity-manifest
   checks, the workspace tests with default features, and then a second
-  `cargo test -p coraza` pass with the `host-operators,validate-schema` umbrella
+  `cargo test -p coraza` pass with the `validate-schema` umbrella
   feature set, so the feature-gated operators keep their tests. It ends with a
   `--release` test that fails if the release profile turns overflow checks off.
 - `envoy-wasm-crs`: fetches the CRS release pinned in `envoy-coraza/crs.pin`
@@ -34,7 +34,7 @@
   fetches the pinned CRS release first so `envoy-coraza`'s `embed-crs` feature
   can build. The job builds with `CARGO_PROFILE_DEV_OPT_LEVEL=1`, which keeps
   debug assertions and overflow checks on. Unoptimized tests run in the `test`
-  job (workspace defaults, and `coraza` with `host-operators,validate-schema`)
+  job (workspace defaults, and `coraza` with `validate-schema`)
   and the coverage job (workspace defaults, and `coraza` with all features), so
   a stack overflow that needs an unoptimized build of another combination is
   not caught. The matrix entry `--no-default-features --features fips` is the

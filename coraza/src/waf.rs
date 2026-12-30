@@ -27,7 +27,7 @@ use std::sync::{
 
 use crate::{
     audit_log::{AuditLogCallback, AuditLogRegistry, AuditLogger, ErrorLog},
-    config::{UploadKeepFiles, WafConfig},
+    config::WafConfig,
     debug_log::{DebugEvent, DebugLevel, DebugLogger, Writer, noop_logger},
     rules::{Rule, RuleGroup},
     transaction::{Transaction, TransactionPool},
@@ -51,10 +51,11 @@ impl std::error::Error for ConfigError {}
 /// A thread-safe WAF containing compiled SecLang rules and configuration.
 ///
 /// The runtime evaluates request and response header/body rules. Request bodies support
-/// RAW, URLENCODED, JSON, XML, and multipart/form-data processing, including temporary
-/// upload files. Response bodies support raw storage and JSON argument parsing. Audit
-/// logging is available through the configured writer. The deferred `exec`,
-/// `initcol`, and `expirevar` effects are not implemented.
+/// RAW, URLENCODED, JSON, XML, and multipart/form-data processing, which publishes the
+/// names and sizes of uploaded files without storing their content. Response bodies
+/// support raw storage and JSON argument parsing. Audit logging is available through
+/// the configured writer. The deferred `exec`, `initcol`, and `expirevar` effects are
+/// not implemented.
 pub struct Waf {
     /// Configuration inherited by each transaction.
     config: Arc<WafConfig>,
@@ -93,8 +94,8 @@ impl Waf {
     ///
     /// # Errors
     ///
-    /// Returns an error for invalid limits, incompatible upload settings, or invalid
-    /// audit logging configuration. Log sinks are not opened here.
+    /// Returns an error for invalid limits or invalid audit logging configuration. Log
+    /// sinks are not opened here.
     pub fn new(config: WafConfig) -> Result<Self, ConfigError> {
         Self::with_rules(config, RuleGroup::new(), None, None, None, &AuditLogRegistry::default())
     }
@@ -346,18 +347,6 @@ pub(crate) fn validate_config(config: &WafConfig) -> Result<(), ConfigError> {
     if config.response_body_limit > MAX_BODY_LIMIT {
         return Err(ConfigError("response body limit must be at most 1GiB".to_owned()));
     }
-    if config.request_body_in_memory_limit < 0 {
-        return Err(ConfigError(
-            "request body in-memory limit must be non-negative".to_owned(),
-        ));
-    }
-    // Zero means unset; a positive limit may not exceed the body limit. This matches Go
-    // (internal/corazawaf/waf.go:448-457).
-    if config.request_body_in_memory_limit > config.request_body_limit {
-        return Err(ConfigError(
-            "request body limit must be at least the in-memory limit".to_owned(),
-        ));
-    }
     if config.request_body_no_files_limit < 0 {
         return Err(ConfigError(
             "request body no-files limit must be non-negative".to_owned(),
@@ -371,11 +360,6 @@ pub(crate) fn validate_config(config: &WafConfig) -> Result<(), ConfigError> {
     }
     if config.argument_limit == 0 {
         return Err(ConfigError("argument limit must be greater than 0".to_owned()));
-    }
-    if config.upload_keep_files != UploadKeepFiles::Off && config.upload_dir.is_empty() {
-        return Err(ConfigError(
-            "upload directory is required when uploaded files are kept".to_owned(),
-        ));
     }
     Ok(())
 }
@@ -923,41 +907,6 @@ mod tests {
     }
 
     #[test]
-    fn validates_request_body_memory_limit_against_the_body_limit() {
-        assert!(
-            Waf::new(WafConfig {
-                request_body_in_memory_limit: -1,
-                ..WafConfig::default()
-            })
-            .is_err()
-        );
-        assert!(
-            Waf::new(WafConfig {
-                request_body_limit: 1024,
-                request_body_in_memory_limit: 2048,
-                ..WafConfig::default()
-            })
-            .is_err()
-        );
-        assert!(
-            Waf::new(WafConfig {
-                request_body_limit: 1024,
-                request_body_in_memory_limit: 1024,
-                ..WafConfig::default()
-            })
-            .is_ok()
-        );
-        assert!(
-            Waf::new(WafConfig {
-                request_body_limit: 1024,
-                request_body_in_memory_limit: 0,
-                ..WafConfig::default()
-            })
-            .is_ok()
-        );
-    }
-
-    #[test]
     fn rejects_body_limits_outside_go_range() {
         for limit in [0, -1, 1_073_741_825] {
             assert!(
@@ -983,7 +932,6 @@ mod tests {
                 Waf::new(WafConfig {
                     request_body_limit: limit,
                     response_body_limit: limit,
-                    request_body_in_memory_limit: 0,
                     ..WafConfig::default()
                 })
                 .is_ok(),

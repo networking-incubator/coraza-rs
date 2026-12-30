@@ -21,8 +21,8 @@
 //! Transaction variable storage and lookup.
 //!
 //! This module stores values supplied by a connector and evaluates request and response
-//! phases. Body bytes are retained in a bounded buffer that spills to a temporary file,
-//! and each transaction exposes counters for what it supplied, retained and inspected.
+//! phases. Body bytes are retained in a bounded in-memory buffer, and each transaction
+//! exposes counters for what it supplied, retained and inspected.
 
 mod body_buffer;
 mod ctl;
@@ -37,7 +37,6 @@ use std::{
     mem::size_of,
     num::IntErrorKind,
     ops::{Deref, DerefMut, RangeInclusive},
-    path::PathBuf,
     sync::{Arc, Mutex, OnceLock},
     time::SystemTime,
 };
@@ -60,7 +59,7 @@ use crate::{
         budget::{self, MemoryBudget, RULE_RESERVE_AFTER_STOP_BYTES, RuleBudget},
     },
     collection::{MATCH_SLOT_BYTES, Map, MatchData, Single, allocation_bytes, map_capacity_bytes, match_key_bytes},
-    config::{UploadKeepFiles, WafConfig},
+    config::WafConfig,
     debug_log::{DebugEvent, DebugField, DebugLevel, DebugLogger, noop_logger},
     operators::{DynamicPmMatcher, Macro, Outputs, SentTarget},
     rules::{RuleGroup, VariableException},
@@ -253,16 +252,11 @@ pub struct TransactionInner {
     started: SystemTime,
     /// The last phase evaluated.
     last_phase: Option<RulePhase>,
-    /// Whether the audit write was attempted; an attempt is never repeated.
+    /// Whether `finish` already ran: the audit write and the body buffer release each
+    /// happen at most once.
     audit_attempted: bool,
     /// The terminal audit outcome, returned by every later `finish`.
     audit_error: Option<Failure>,
-    /// Whether temporary upload cleanup already ran, successfully or not.
-    uploads_closed: bool,
-    /// Whether upload cleanup and the body buffer resets already ran.
-    finalized: bool,
-    /// Finalization failures in the order they occurred, returned by every later `finish`.
-    finalization_errors: Vec<Failure>,
     /// A disruptive action applied while the engine is on.
     interruption: Option<Interruption>,
     /// Whether `interruption` was raised in the logging phase, after the response was released, so it was
@@ -325,10 +319,6 @@ pub struct TransactionInner {
     /// Decoded byte count of each value of `files`, in body order, after the position of its field in that map. The
     /// size map also holds the sizes as sent of decoded parts.
     audit_file_sizes: Vec<(usize, u64)>,
-    /// Temporary paths exposed through `FILES_TMPNAMES`, indexed by form field name.
-    files_tmp_names: Map,
-    /// Native paths for uploads, retained so cleanup also works with non-UTF-8 paths.
-    uploaded_paths: Vec<PathBuf>,
     /// Combined size of multipart file parts, including files skipped by the upload-file limit.
     files_combined_size: Single,
     /// Multipart metadata indexed by each part name.
@@ -600,12 +590,6 @@ impl TransactionInner {
         self.last_phase = None;
         self.audit_attempted = false;
         self.audit_error = None;
-        self.uploads_closed = false;
-        self.finalized = false;
-        self.finalization_errors.clear();
-        if self.finalization_errors.capacity() > 64 {
-            self.finalization_errors = Vec::new();
-        }
         self.interruption = None;
         self.interruption_after_release = false;
         self.would_be_interruption = None;
@@ -643,7 +627,6 @@ impl TransactionInner {
             files,
             files_names,
             files_sizes,
-            files_tmp_names,
             multipart_name,
             multipart_filename,
             multipart_filename_charset,
@@ -664,10 +647,6 @@ impl TransactionInner {
         self.audit_file_sizes.clear();
         if self.audit_file_sizes.capacity() > 256 {
             self.audit_file_sizes = Vec::new();
-        }
-        self.uploaded_paths.clear();
-        if self.uploaded_paths.capacity() > 256 {
-            self.uploaded_paths = Vec::new();
         }
         self.files_combined_size.set("0");
         self.multipart_strict_error.set("0");
@@ -764,7 +743,6 @@ impl TransactionInner {
             self.files.allocated_bytes(),
             self.files_names.allocated_bytes(),
             self.files_sizes.allocated_bytes(),
-            self.files_tmp_names.allocated_bytes(),
             self.multipart_name.allocated_bytes(),
             self.multipart_filename.allocated_bytes(),
             self.multipart_filename_charset.allocated_bytes(),
@@ -848,7 +826,6 @@ impl TransactionInner {
             .capacity()
             .saturating_mul(size_of::<MatchedRule>())
             .saturating_add(self.engine_events.capacity().saturating_mul(size_of::<MatchedRule>()))
-            .saturating_add(self.finalization_errors.capacity().saturating_mul(size_of::<Failure>()))
             .saturating_add(
                 self.removed_rule_id_ranges
                     .capacity()
@@ -859,7 +836,6 @@ impl TransactionInner {
                     .capacity()
                     .saturating_mul(size_of::<(usize, u64)>()),
             )
-            .saturating_add(self.uploaded_paths.capacity().saturating_mul(size_of::<PathBuf>()))
             .saturating_add(
                 self.audit_log_parts
                     .capacity()
@@ -978,15 +954,14 @@ impl Transaction {
     ///
     /// This is the fallible form of [`Transaction::with_config`]. It applies the same
     /// configuration checks [`crate::Waf::new`] applies to a rule-less WAF: body and
-    /// collection limits, the debug log level, and the upload-directory requirement. It
-    /// does not validate audit-log sinks, which only a WAF that writes audit entries
-    /// prepares, and it pairs no compiled rules with the configuration.
+    /// collection limits and the debug log level. It does not validate audit-log sinks,
+    /// which only a WAF that writes audit entries prepares, and it pairs no compiled
+    /// rules with the configuration.
     ///
     /// # Errors
     ///
     /// Returns an error if the configuration has invalid limits, such as a zero or
-    /// negative body limit, a body limit above `1 GiB`, or an in-memory limit above the
-    /// body limit.
+    /// negative body limit or a body limit above `1 GiB`.
     pub fn try_with_config(id: impl Into<String>, config: Arc<WafConfig>) -> Result<Self, ConfigError> {
         crate::waf::validate_config(&config)?;
         Ok(Self::with_rules(config, Arc::new(RuleGroup::new()), id))
@@ -1054,9 +1029,6 @@ impl Transaction {
             last_phase: None,
             audit_attempted: false,
             audit_error: None,
-            uploads_closed: false,
-            finalized: false,
-            finalization_errors: Vec::new(),
             interruption: None,
             interruption_after_release: false,
             would_be_interruption: None,
@@ -1087,8 +1059,6 @@ impl Transaction {
             files_names: map(RuleVariable::FilesNames),
             files_sizes: map(RuleVariable::FilesSizes),
             audit_file_sizes: Vec::new(),
-            files_tmp_names: map(RuleVariable::FilesTmpNames),
-            uploaded_paths: Vec::new(),
             files_combined_size: flag(RuleVariable::FilesCombinedSize),
             multipart_name: map(RuleVariable::MultipartName),
             multipart_filename: map(RuleVariable::MultipartFilename),
@@ -1299,7 +1269,7 @@ impl Transaction {
         &self.matched_rules
     }
 
-    /// Engine-originated stops (body limits, buffer failures, upload ban, memory budget, refused host operator).
+    /// Engine-originated stops (body limits, upload ban, memory budget).
     ///
     /// Each has rule ID 0 and is recorded in `On` and `DetectionOnly`, not `Off`. At most 16 are kept; later
     /// ones are only counted in [`Transaction::engine_events_omitted`].
@@ -1510,8 +1480,8 @@ impl Transaction {
     /// Return counters for the request body bytes this transaction received.
     ///
     /// [`Transaction::finish`] releases the request body buffer, so a call after it
-    /// reports `retained` as zero and `spilled` as false while `supplied`, `inspected`
-    /// and `truncated` keep the values recorded during the request body phase.
+    /// reports `retained` as zero while `supplied`, `inspected` and `truncated` keep
+    /// the values recorded during the request body phase.
     pub fn request_body_stats(&self) -> BodyIngestionStats {
         self.request_body_buffer.stats()
     }
@@ -1519,8 +1489,8 @@ impl Transaction {
     /// Return counters for the response body bytes this transaction received.
     ///
     /// [`Transaction::finish`] releases the response body buffer, so a call after it
-    /// reports `retained` as zero and `spilled` as false while `supplied`, `inspected`
-    /// and `truncated` keep the values recorded during the response body phase.
+    /// reports `retained` as zero while `supplied`, `inspected` and `truncated` keep
+    /// the values recorded during the response body phase.
     pub fn response_body_stats(&self) -> BodyIngestionStats {
         self.response_body_buffer.stats()
     }
@@ -1559,10 +1529,10 @@ impl Transaction {
         .fold(0_usize, usize::saturating_add)
     }
 
-    /// What the body processors fill, in the units of [`Transaction::body_memory_bytes`]: the parsed collections, the
-    /// paths of the temporary uploads, and the messages of their errors, which a body can make as long as the name or
-    /// value that is quoted in them and which are kept for as long as the transaction is. The copies of a body, the
-    /// buffers, `TX` and what rules keep are not part of it.
+    /// What the body processors fill, in the units of [`Transaction::body_memory_bytes`]: the parsed collections and
+    /// the messages of their errors, which a body can make as long as the name or value that is quoted in them and
+    /// which are kept for as long as the transaction is. The copies of a body, the buffers, `TX` and what rules keep
+    /// are not part of it.
     fn processor_memory_bytes(&self) -> usize {
         let maps = [
             &self.args,
@@ -1573,7 +1543,6 @@ impl Transaction {
             &self.files,
             &self.files_names,
             &self.files_sizes,
-            &self.files_tmp_names,
             &self.multipart_name,
             &self.multipart_filename,
             &self.multipart_filename_charset,
@@ -1589,24 +1558,12 @@ impl Transaction {
         maps.into_iter()
             .map(Map::allocated_bytes)
             .chain(errors.into_iter().map(Single::allocated_bytes))
-            .chain([
-                self.uploaded_paths_bytes(),
-                allocation_bytes(
-                    self.audit_file_sizes
-                        .capacity()
-                        .saturating_mul(size_of::<(usize, u64)>()),
-                ),
-            ])
+            .chain([allocation_bytes(
+                self.audit_file_sizes
+                    .capacity()
+                    .saturating_mul(size_of::<(usize, u64)>()),
+            )])
             .fold(0_usize, usize::saturating_add)
-    }
-
-    /// The bytes of the paths of the temporary uploads kept for cleanup: the list that holds them and each path's own
-    /// buffer.
-    fn uploaded_paths_bytes(&self) -> usize {
-        self.uploaded_paths.iter().fold(
-            allocation_bytes(self.uploaded_paths.capacity().saturating_mul(size_of::<PathBuf>())),
-            |total, path| total.saturating_add(allocation_bytes(path.capacity())),
-        )
     }
 
     /// Limit what the body processors may retain for one body, in the units [`Transaction::body_memory_bytes`]
@@ -1875,12 +1832,6 @@ impl Transaction {
         )
     }
 
-    /// Return the request body spill file path, if the body spilled, for cleanup tests.
-    #[cfg(test)]
-    fn request_body_spill_path(&self) -> Option<&std::path::Path> {
-        self.request_body_buffer.spill_path()
-    }
-
     /// Evaluate request-header rules once using the values already stored on this
     /// transaction. Returns the disruptive interruption, if any.
     pub fn process_request_headers(&mut self) -> Option<Interruption> {
@@ -1932,124 +1883,48 @@ impl Transaction {
         self.interruption.clone()
     }
 
-    /// Run the terminal logging phase, temporary upload cleanup and body buffer release
-    /// once, returning the stored terminal outcome.
+    /// Run the terminal logging phase and body buffer release once, returning the
+    /// stored terminal outcome.
     ///
     /// The transaction writes at most one audit entry, and only when one is due, so a
     /// `finish` with nothing to write activates no sink. The audit write is attempted
     /// **at most once by the transaction**: the first audit failure is stored and
-    /// returned by this and every later call and is never retried here. Temporary upload files are removed
-    /// in the same call, unless [`WafConfig::upload_keep_files`] keeps them; Go Coraza
-    /// calls `Close` once, so every removal failure is stored and reported here rather
-    /// than retried.
+    /// returned by this and every later call and is never retried here.
     ///
     /// Like Go's `Close` (`internal/corazawaf/transaction.go:1739-1745`, v3.8.1), the
     /// first call also resets the request body buffer and then the response body buffer,
-    /// releasing either spill file. A reset zeroes `retained` and clears `spilled` in
+    /// releasing their memory. A reset zeroes `retained` in
     /// [`Transaction::request_body_stats`] and [`Transaction::response_body_stats`];
     /// `supplied`, `inspected` and `truncated` survive so the counters still describe the
     /// body the transaction saw.
     ///
-    /// [`WafConfig::upload_keep_files`]: crate::config::WafConfig::upload_keep_files
-    ///
     /// # Errors
     ///
-    /// Returns the stored audit write failure, or a combined finalization failure. Every
-    /// finalization failure is kept, in the order it happened: an I/O failure while
-    /// processing the response body, each temporary upload removal failure, the request
-    /// body buffer reset, then the response body buffer reset. The combined message names
-    /// each failure and starts with `transaction close failed:`, as in Go. An audit failure
-    /// takes precedence when both are stored; [`Transaction::finalization_error`] still
-    /// reports the stored finalization failure in that case.
+    /// Returns the stored audit write failure. No finalization step does I/O, so the
+    /// buffers' release cannot fail.
     pub fn finish(&mut self) -> std::io::Result<()> {
         if !self.audit_attempted {
             self.audit_attempted = true;
             if let Err(error) = self.write_audit_log() {
                 self.audit_error = Some(Failure::new(&error));
             }
+            // Go's `Transaction.Close` resets the request and then the response
+            // body buffer (`internal/corazawaf/transaction.go:1712-1745`, v3.8.1).
+            self.request_body_buffer.reset();
+            self.response_body_buffer.reset();
+            self.debug_log(DebugLevel::Debug, "Transaction finalized", || []);
         }
-        if !self.finalized {
-            self.finalized = true;
-            // Go's `Transaction.Close` removes temporary uploads and resets the request
-            // and response body buffers in this order, joining every failure
-            // (`internal/corazawaf/transaction.go:1712-1745`, v3.8.1).
-            if let Err(error) = self.close_uploads_once() {
-                self.finalization_errors.push(Failure::new(&error));
-            }
-            for (step, error) in [
-                ("resetting request body buffer", self.request_body_buffer.reset()),
-                ("resetting response body buffer", self.response_body_buffer.reset()),
-            ] {
-                if let Err(error) = error {
-                    self.finalization_errors.push(Failure::new(&std::io::Error::new(
-                        error.kind(),
-                        format!("{step}: {error}"),
-                    )));
-                }
-            }
-            self.log_finalization();
-        }
-        if let Some(error) = self.audit_error.as_ref() {
-            return Err(error.to_error());
-        }
-        self.finalization_failure().map_or(Ok(()), Err)
-    }
-
-    /// The combined finalization failure, or `None` when every step succeeded.
-    fn finalization_failure(&self) -> Option<std::io::Error> {
-        if self.finalization_errors.is_empty() {
-            return None;
-        }
-        let messages = self
-            .finalization_errors
-            .iter()
-            .map(|failure| failure.to_error().to_string())
-            .collect::<Vec<_>>()
-            .join("\n");
-        Some(std::io::Error::other(format!("transaction close failed: {messages}")))
-    }
-
-    /// Log finalization and expose failure details only at Trace level.
-    fn log_finalization(&self) {
-        self.debug_log(DebugLevel::Debug, "Transaction finalized", || []);
-        if !self.finalization_errors.is_empty() {
-            self.debug_log(DebugLevel::Error, "Transaction finalization failed", || []);
-            self.debug_log_with(DebugLevel::Trace, |logger| {
-                let details = self
-                    .finalization_errors
-                    .iter()
-                    .map(|failure| failure.to_error().to_string())
-                    .collect::<Vec<_>>()
-                    .join("; ");
-                logger.log(
-                    DebugLevel::Trace,
-                    &DebugEvent {
-                        message: "Finalization failure detail",
-                        fields: &[DebugField::Text(&details)],
-                    },
-                );
-            });
-        }
-    }
-
-    /// Return the combined finalization failure stored by [`Transaction::finish`], if any.
-    ///
-    /// [`Transaction::finish`] reports a stored audit write failure in preference to this
-    /// one when both happened, so this accessor is how the finalization failure stays
-    /// observable. Every removal and reset failure is included, in the order it happened.
-    pub fn finalization_error(&self) -> Option<std::io::Error> {
-        self.finalization_failure()
+        self.audit_error.as_ref().map_or(Ok(()), |error| Err(error.to_error()))
     }
 
     /// Run logging rules and write this transaction's audit entry at most once.
     ///
     /// Alias for [`Transaction::finish`], kept for callers that only need the logging
-    /// outcome. A failed audit write or finalization step is stored and not retried by
-    /// the transaction.
+    /// outcome. A failed audit write is stored and not retried by the transaction.
     ///
     /// # Errors
     ///
-    /// Returns the stored audit write failure, or the combined finalization failure.
+    /// Returns the stored audit write failure.
     pub fn process_logging(&mut self) -> std::io::Result<()> {
         self.finish()
     }
@@ -2088,7 +1963,7 @@ impl Transaction {
         };
         if should_log {
             self.debug_log(DebugLevel::Debug, "Transaction marked for audit logging", || []);
-            let entry = self.audit_log_checked();
+            let entry = self.audit_log();
             if let Some(callback) = &self.audit_log_callback {
                 callback.write(&entry);
             }
@@ -2111,46 +1986,6 @@ impl Transaction {
         Ok(())
     }
 
-    /// Remove temporary upload files once, reporting every removal failure.
-    ///
-    /// Go Coraza calls `Close` once, so cleanup is not retried on a later `finish`.
-    fn close_uploads_once(&mut self) -> std::io::Result<()> {
-        if self.uploads_closed {
-            return Ok(());
-        }
-        self.uploads_closed = true;
-        self.close_uploads()
-    }
-
-    /// Remove temporary upload files unless the configured retention policy keeps them.
-    ///
-    /// Go Coraza keeps them with `On`, or with `RelevantOnly` when a matched rule has the
-    /// `log` action enabled, excluding `nolog`
-    /// (`internal/corazawaf/transaction.go:1712-1730`, v3.8.1). Like Go's joined `Close`
-    /// errors, every removal failure is kept in upload order
-    /// (`internal/corazawaf/transaction.go:1731-1745`).
-    fn close_uploads(&mut self) -> std::io::Result<()> {
-        let keep = match self.config.upload_keep_files {
-            UploadKeepFiles::Off => false,
-            UploadKeepFiles::On => true,
-            UploadKeepFiles::RelevantOnly => self.matched_rules.iter().any(|matched| matched.rule.log),
-        };
-        if keep {
-            return Ok(());
-        }
-        let mut messages = Vec::new();
-        for path in std::mem::take(&mut self.uploaded_paths) {
-            if let Err(error) = std::fs::remove_file(&path) {
-                messages.push(format!("removing temporary file {}: {error}", path.display()));
-            }
-        }
-        if messages.is_empty() {
-            Ok(())
-        } else {
-            Err(std::io::Error::other(messages.join("\n")))
-        }
-    }
-
     /// Build this transaction's audit entry using the current audit parts.
     ///
     /// The body parts are read from the retained buffers, so call this before
@@ -2159,46 +1994,10 @@ impl Transaction {
         let has = |part| self.audit_log_parts.contains(&part);
         // Go reads the retained body here, at log time, rather than when it was
         // ingested, so a phase 2/4/5 `ctl:auditLogParts=+C` still captures it
-        // (`internal/corazawaf/transaction.go:1584-1592`, v3.8.1). This accessor is
-        // best-effort; the write path uses `audit_log_checked` to report a spill failure.
-        let request_body =
-            has(AuditLogPart::RequestBody).then(|| self.request_body_buffer.retained().unwrap_or(Cow::Borrowed(&[])));
-        let response_body = has(AuditLogPart::IntermediaryResponseBody)
-            .then(|| self.response_body_buffer.retained().unwrap_or(Cow::Borrowed(&[])));
-        self.audit_log_with(request_body.as_deref(), response_body.as_deref())
-    }
-
-    /// Build the audit entry for the write path, recording a spill read failure.
-    ///
-    /// `audit_log` is best-effort because it cannot mutate the transaction; `finish`
-    /// uses this so a disappeared spill file is reported by `finish` instead of silently
-    /// producing an entry with an empty body.
-    fn audit_log_checked(&mut self) -> AuditLog {
-        let has_request_body = self.audit_log_parts.contains(&AuditLogPart::RequestBody);
-        let has_response_body = self.audit_log_parts.contains(&AuditLogPart::IntermediaryResponseBody);
-        let request_body = if has_request_body {
-            match self.request_body_buffer.retained() {
-                Ok(body) => Some(body.into_owned()),
-                Err(error) => {
-                    self.finalization_errors.push(Failure::new(&error));
-                    None
-                },
-            }
-        } else {
-            None
-        };
-        let response_body = if has_response_body {
-            match self.response_body_buffer.retained() {
-                Ok(body) => Some(body.into_owned()),
-                Err(error) => {
-                    self.finalization_errors.push(Failure::new(&error));
-                    None
-                },
-            }
-        } else {
-            None
-        };
-        self.audit_log_with(request_body.as_deref(), response_body.as_deref())
+        // (`internal/corazawaf/transaction.go:1584-1592`, v3.8.1).
+        let request_body = has(AuditLogPart::RequestBody).then(|| self.request_body_buffer.contiguous());
+        let response_body = has(AuditLogPart::IntermediaryResponseBody).then(|| self.response_body_buffer.contiguous());
+        self.audit_log_with(request_body, response_body)
     }
 
     /// Build the audit entry from bodies already read, or `None` when the part is off.
@@ -3239,14 +3038,13 @@ fn path_after_authority(part: &[u8]) -> &[u8] {
 impl Drop for Transaction {
     fn drop(&mut self) {
         if std::thread::panicking() {
-            // Go's deferred `Close` still removes temporary uploads during a panic;
-            // only the audit write is skipped.
-            drop(self.close_uploads_once());
+            // Only the audit write is skipped during a panic; nothing left to release
+            // matters, as the buffers drop with the transaction.
             return;
         }
         // Best effort: the terminal outcome is observable through `finish`.
         drop(self.finish());
-        if self.pool.is_none() || self.audit_error.is_some() || !self.finalization_errors.is_empty() {
+        if self.pool.is_none() || self.audit_error.is_some() {
             return;
         }
         let Some(mut inner) = self.inner.take() else {
@@ -3274,13 +3072,12 @@ mod tests {
     use super::{
         BodyIngestionStats, DynamicPmMatcher, MAX_CACHED_DYNAMIC_PM_BYTES, MAX_DYNAMIC_PM_PATTERN_BYTES,
         MAX_POOL_RETAINED_BYTES, MatchedRule, RuleGroup, Transaction, TransactionPool, VariableCollection,
-        body_buffer::{BufferFailure, inject_failure},
     };
     use crate::{
         Waf,
         actions::RuleMetadata,
         collection::{MATCH_SLOT_BYTES, MatchData, allocation_bytes, map_capacity_bytes},
-        config::{UploadKeepFiles, WafConfig},
+        config::WafConfig,
         operators::Outputs,
         rules::VariableSpec,
         types::{AuditEngineStatus, AuditLogPart, BodyLimitAction, RuleEngineStatus, RulePhase, RuleVariable},
@@ -3315,14 +3112,6 @@ mod tests {
         parser.into_waf().unwrap()
     }
 
-    /// [`build_waf`](Self::build_waf) with the upload directory set programmatically, as `SecUploadDir` is refused.
-    fn build_waf_with_upload_dir(rules: &str, upload_dir: &std::path::Path) -> Waf {
-        let mut parser = crate::seclang::Parser::new();
-        parser.from_string(rules).unwrap();
-        parser.config_mut().upload_dir = upload_dir.display().to_string();
-        parser.into_waf().unwrap()
-    }
-
     /// Public variables compared between a fresh and a pooled transaction.
     const POOL_RESET_VARIABLES: &str = "\
         RESPONSE_CONTENT_TYPE ARGS_COMBINED_SIZE FILES_COMBINED_SIZE FULL_REQUEST_LENGTH INBOUND_DATA_ERROR
@@ -3333,7 +3122,7 @@ mod tests {
         RESPONSE_BODY RESPONSE_CONTENT_LENGTH RESPONSE_PROTOCOL RESPONSE_STATUS SERVER_ADDR SERVER_NAME
         SERVER_PORT HIGHEST_SEVERITY STATUS_LINE DURATION ARGS ARGS_GET ARGS_POST ARGS_PATH FILES_SIZES
         FILES_NAMES MULTIPART_FILENAME MULTIPART_NAME MATCHED_VARS FILES REQUEST_COOKIES REQUEST_HEADERS
-        RESPONSE_HEADERS RES_BODY_PROCESSOR FILES_TMPNAMES TX RULE ENV URLENCODED_ERROR RESPONSE_ARGS
+        RESPONSE_HEADERS RES_BODY_PROCESSOR TX RULE ENV URLENCODED_ERROR RESPONSE_ARGS
         RESPONSE_XML REQUEST_XML MULTIPART_PART_HEADERS MULTIPART_INVALID_QUOTING MULTIPART_STRICT_ERROR
         RES_BODY_ERROR RES_BODY_ERROR_MSG RES_BODY_PROCESSOR_ERROR RES_BODY_PROCESSOR_ERROR_MSG
         ARGUMENTS_LIMIT_REACHED MULTIPART_DUPLICATE_PART_HEADER MULTIPART_FILENAME_CHARSET
@@ -3486,7 +3275,7 @@ mod tests {
         parser
             .from_string(&format!(
                 "SecRuleEngine {engine}\nSecRequestBodyAccess On\nSecRequestBodyLimit 4\n\
-                 SecRequestBodyInMemoryLimit 4\nSecRequestBodyLimitAction Reject\n{rules}"
+                 SecRequestBodyLimitAction Reject\n{rules}"
             ))
             .unwrap();
         let tx = parser.into_waf().unwrap().new_transaction_with_id("engine-stop");
@@ -3770,7 +3559,7 @@ mod tests {
         const BUDGET: usize = 100_000_000;
         let charged_after = |clearing_rule: bool| {
             let rules = format!(
-                "SecRequestBodyAccess On\nSecRequestBodyLimit 134217728\nSecRequestBodyInMemoryLimit 134217728\n\
+                "SecRequestBodyAccess On\nSecRequestBodyLimit 134217728\n\
                  SecRule ARGS_POST \"@rx ^v$\" \"id:1,phase:2,pass,nolog\"\n{}",
                 if clearing_rule {
                     "SecAction \"id:2,phase:2,pass,nolog\""
@@ -3957,8 +3746,7 @@ mod tests {
 
     #[test]
     fn multipart_names_and_file_sizes_fold_case() {
-        let upload_dir = tempfile::tempdir().unwrap();
-        let waf = build_waf_with_upload_dir("SecRequestBodyAccess On", upload_dir.path());
+        let waf = build_waf("SecRequestBodyAccess On");
         let mut tx = waf.new_transaction_with_id("multipart-case");
         tx.add_request_header("Content-Type", b"multipart/form-data; boundary=boundary");
         tx.process_request_headers();
@@ -3987,10 +3775,8 @@ payload\r\n\
 
     #[test]
     fn audit_files_report_sizes_for_non_utf8_filenames() {
-        let upload_dir = tempfile::tempdir().unwrap();
         let config = WafConfig {
             request_body_access: true,
-            upload_dir: upload_dir.path().to_string_lossy().into_owned(),
             audit_log_parts: crate::types::parse_audit_log_parts("AJZ").unwrap(),
             ..WafConfig::default()
         };
@@ -4586,11 +4372,9 @@ Content-Disposition: form-data; name=\"text\"; filename=\"ok.txt\"\r\n\
     }
 
     #[test]
-    fn multipart_body_populates_fields_metadata_and_temporary_uploads() {
-        let upload_dir = tempfile::tempdir().unwrap();
-        let waf = build_waf_with_upload_dir(
+    fn multipart_body_populates_fields_and_metadata() {
+        let waf = build_waf(
             "SecRequestBodyAccess On\nSecRule ARGS_POST \"@contains hello\" \"id:77,phase:2,deny,status:403\"",
-            upload_dir.path(),
         );
         let mut tx = waf.new_transaction_with_id("multipart-body");
         tx.add_request_header("Content-Type", b"multipart/form-data; boundary=boundary");
@@ -4664,20 +4448,13 @@ payload\r\n\
             tx.get_variable(RuleVariable::MultipartInvalidQuoting, None).as_deref(),
             Some("0")
         );
-
-        let path = tx.get_variable(RuleVariable::FilesTmpNames, Some("upload")).unwrap();
-        assert_eq!(std::fs::read(&path).unwrap(), b"payload");
-        assert!(std::path::Path::new(&path).exists());
         drop(tx);
-        assert!(!std::path::Path::new(&path).exists());
     }
 
     #[test]
     fn multipart_upload_limit_skips_extra_files_and_continues_fields() {
-        let upload_dir = tempfile::tempdir().unwrap();
         let config = WafConfig {
             request_body_access: true,
-            upload_dir: upload_dir.path().to_string_lossy().into_owned(),
             upload_file_limit: 1,
             ..WafConfig::default()
         };
@@ -4705,12 +4482,6 @@ field value\r\n\
             files.iter().map(|matched| matched.value.as_slice()).collect::<Vec<_>>(),
             [&b"first.txt"[..], &b"second.txt"[..]],
             "past the limit every upload is still recorded in FILES"
-        );
-        assert_eq!(
-            tx.find_matches(&VariableSpec::new_string(RuleVariable::FilesTmpNames, String::new()))
-                .len(),
-            1,
-            "only the first upload is written to disk"
         );
         assert_eq!(
             tx.get_variable(RuleVariable::ArgsPost, Some("after")).as_deref(),
@@ -4805,12 +4576,9 @@ field value\r\n\
     }
 
     #[test]
-    fn multipart_upload_keep_files_preserves_files_after_transaction_drop() {
-        let upload_dir = tempfile::tempdir().unwrap();
+    fn multipart_upload_metadata_is_published_without_storing_the_file() {
         let config = WafConfig {
             request_body_access: true,
-            upload_dir: upload_dir.path().to_string_lossy().into_owned(),
-            upload_keep_files: UploadKeepFiles::On,
             ..WafConfig::default()
         };
         let mut tx = Transaction::with_config("kept-multipart-upload", Arc::new(config));
@@ -4823,10 +4591,14 @@ payload\r\n\
 --boundary--";
         assert_eq!(tx.process_request_body(body), None);
 
-        let path = tx.get_variable(RuleVariable::FilesTmpNames, Some("upload")).unwrap();
-        drop(tx);
-        assert!(std::path::Path::new(&path).exists());
-        std::fs::remove_file(path).unwrap();
+        assert_eq!(
+            tx.get_variable(RuleVariable::Files, Some("upload")).as_deref(),
+            Some("file.txt")
+        );
+        assert_eq!(
+            tx.get_variable(RuleVariable::FilesSizes, Some("upload")).as_deref(),
+            Some("7")
+        );
     }
 
     #[test]
@@ -4939,7 +4711,6 @@ payload\r\n\
                 retained: 3,
                 inspected: 3,
                 truncated: false,
-                spilled: false,
             }
         );
 
@@ -4957,7 +4728,6 @@ payload\r\n\
                 retained: 0,
                 inspected: 0,
                 truncated: true,
-                spilled: false,
             }
         );
 
@@ -5102,11 +4872,9 @@ payload\r\n\
 
     #[test]
     fn request_body_without_a_processor_is_retained_but_not_inspected() {
-        // The one-byte memory limit forces a spill, so a replay would read the file.
         let config = WafConfig {
             request_body_access: true,
             request_body_limit: 8,
-            request_body_in_memory_limit: 1,
             ..WafConfig::default()
         };
         let mut tx = Transaction::with_config("request-no-processor", Arc::new(config));
@@ -5121,20 +4889,15 @@ payload\r\n\
                 retained: 3,
                 inspected: 0,
                 truncated: false,
-                spilled: true,
             }
         );
-        assert_eq!(tx.request_body_buffer.replay_count(), 0);
     }
 
     #[test]
     fn request_body_is_not_buffered_or_audited_when_access_is_off() {
-        // A one-byte in-memory limit makes any retained byte spill, so a missing spill
-        // path proves admission never happened.
         let config = WafConfig {
             request_body_access: false,
             request_body_limit: 16,
-            request_body_in_memory_limit: 1,
             audit_engine: AuditEngineStatus::On,
             audit_log_parts: vec![AuditLogPart::Header, AuditLogPart::RequestBody, AuditLogPart::EndMarker],
             ..WafConfig::default()
@@ -5146,7 +4909,6 @@ payload\r\n\
         assert_eq!(tx.get_variable(RuleVariable::RequestBody, None).as_deref(), Some(""));
         assert_eq!(tx.request_body_stats(), BodyIngestionStats::default());
         assert_eq!(tx.audit_log().transaction.request.body, "");
-        assert!(tx.request_body_spill_path().is_none());
     }
 
     #[test]
@@ -5177,7 +4939,6 @@ payload\r\n\
             rule_engine: RuleEngineStatus::Off,
             request_body_access: true,
             request_body_limit: 16,
-            request_body_in_memory_limit: 1,
             audit_engine: AuditEngineStatus::On,
             audit_log_parts: vec![AuditLogPart::Header, AuditLogPart::RequestBody, AuditLogPart::EndMarker],
             ..WafConfig::default()
@@ -5190,7 +4951,6 @@ payload\r\n\
         assert_eq!(tx.process_request_body(b"audited"), None);
         assert_eq!(tx.request_body_stats(), BodyIngestionStats::default());
         assert_eq!(tx.audit_log().transaction.request.body, "");
-        assert!(tx.request_body_spill_path().is_none());
     }
 
     #[test]
@@ -5237,108 +4997,6 @@ payload\r\n\
         let native = log.format(crate::types::AuditLogFormat::Native);
         assert!(native.contains("-E--\nsecret\n"), "part E holds the body: {native}");
         assert!(native.contains("-G--\n\n"), "part G stays empty: {native}");
-    }
-
-    #[test]
-    fn request_body_spills_to_a_temporary_file_and_replays_to_processor_and_audit() {
-        let config = WafConfig {
-            request_body_access: true,
-            request_body_limit: 16,
-            request_body_in_memory_limit: 2,
-            audit_engine: AuditEngineStatus::On,
-            audit_log_parts: vec![AuditLogPart::Header, AuditLogPart::RequestBody, AuditLogPart::EndMarker],
-            ..WafConfig::default()
-        };
-        let mut tx = Transaction::with_config("request-spill", Arc::new(config));
-        tx.process_request_headers();
-        tx.set_request_body_processor("RAW");
-
-        assert_eq!(tx.process_request_body(b"0123456789"), None);
-        assert_eq!(
-            tx.get_variable(RuleVariable::RequestBody, None).as_deref(),
-            Some("0123456789")
-        );
-        assert_eq!(
-            tx.request_body_stats(),
-            BodyIngestionStats {
-                supplied: 10,
-                retained: 10,
-                inspected: 10,
-                truncated: false,
-                spilled: true,
-            }
-        );
-        assert_eq!(tx.audit_log().transaction.request.body, "0123456789");
-
-        let path = tx.request_body_spill_path().unwrap().to_owned();
-        assert!(path.exists(), "spill file {path:?} should exist");
-        drop(tx);
-        assert!(
-            !path.exists(),
-            "spill file {path:?} should be removed with the transaction"
-        );
-    }
-
-    #[test]
-    fn default_in_memory_limit_keeps_a_body_above_128_kib_in_memory() {
-        // The unset default follows the raised body limit, so a body above 128 KiB stays
-        // in memory instead of spilling at a fixed 128 KiB threshold.
-        let config = WafConfig {
-            request_body_access: true,
-            request_body_limit: 1024 * 1024,
-            ..WafConfig::default()
-        };
-        let mut tx = Transaction::with_config("request-default-memory", Arc::new(config));
-        tx.process_request_headers();
-        tx.set_request_body_processor("RAW");
-
-        let body = vec![b'a'; 128 * 1024 + 1];
-        assert_eq!(tx.process_request_body(&body), None);
-        assert!(!tx.request_body_stats().spilled);
-        assert_eq!(tx.request_body_stats().retained, u64::try_from(body.len()).unwrap());
-        assert_eq!(tx.request_body_stats().inspected, u64::try_from(body.len()).unwrap());
-        assert!(!tx.request_body_stats().truncated);
-    }
-
-    #[test]
-    fn explicit_in_memory_limit_spills_above_the_configured_value() {
-        let config = WafConfig {
-            request_body_access: true,
-            request_body_limit: 1024 * 1024,
-            request_body_in_memory_limit: 131_072,
-            ..WafConfig::default()
-        };
-        let mut tx = Transaction::with_config("request-explicit-memory", Arc::new(config));
-        tx.process_request_headers();
-        tx.set_request_body_processor("RAW");
-
-        let body = vec![b'a'; 131_073];
-        assert_eq!(tx.process_request_body(&body), None);
-        assert!(tx.request_body_stats().spilled);
-        assert_eq!(tx.request_body_stats().retained, u64::try_from(body.len()).unwrap());
-        assert_eq!(tx.request_body_stats().inspected, u64::try_from(body.len()).unwrap());
-    }
-
-    #[test]
-    fn spilled_request_body_replays_through_the_json_processor() {
-        let config = WafConfig {
-            request_body_access: true,
-            request_body_limit: 64,
-            request_body_in_memory_limit: 2,
-            ..WafConfig::default()
-        };
-        let mut tx = Transaction::with_config("request-spill-json", Arc::new(config));
-        tx.process_request_headers();
-        tx.set_request_body_processor("JSON");
-
-        let body = br#"{"user":"attack"}"#;
-        assert_eq!(tx.process_request_body(body), None);
-        assert!(tx.request_body_stats().spilled);
-        assert_eq!(tx.request_body_stats().inspected, u64::try_from(body.len()).unwrap());
-        assert_eq!(
-            tx.get_variable(RuleVariable::ArgsPost, Some("json.user")).as_deref(),
-            Some("attack")
-        );
     }
 
     #[test]
@@ -6083,7 +5741,6 @@ payload\r\n\
         assert_eq!(tx.response_body_stats().retained, 3);
         assert_eq!(tx.response_body_stats().inspected, 3);
         assert!(!tx.response_body_stats().truncated);
-        assert!(!tx.response_body_stats().spilled);
 
         // One byte below the limit never reaches the `>=` comparison (`internal/corazawaf/transaction.go:1263`), so
         // under either action it is neither rejected nor flagged.
@@ -7412,53 +7069,6 @@ payload\r\n\
     }
 
     #[test]
-    fn panic_in_a_transaction_still_removes_temporary_uploads() {
-        let upload_dir = tempfile::tempdir().unwrap();
-        let config = WafConfig {
-            request_body_access: true,
-            upload_dir: upload_dir.path().to_string_lossy().into_owned(),
-            ..WafConfig::default()
-        };
-        let mut tx = Transaction::with_config("panic-with-upload", Arc::new(config));
-        tx.add_request_header("Content-Type", b"multipart/form-data; boundary=boundary");
-        tx.process_request_headers();
-        let body = b"--boundary\r\n\
-Content-Disposition: form-data; name=\"upload\"; filename=\"file.txt\"\r\n\
-\r\n\
-payload\r\n\
---boundary--";
-        assert_eq!(tx.process_request_body(body), None);
-        let path = tx.get_variable(RuleVariable::FilesTmpNames, Some("upload")).unwrap();
-        assert!(std::path::Path::new(&path).exists());
-
-        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-            let _tx = tx;
-            std::panic::resume_unwind(Box::new("transaction dropped while panicking"));
-        }));
-
-        assert!(unwound.is_err());
-        assert!(
-            !std::path::Path::new(&path).exists(),
-            "a panic must not leak the temporary upload"
-        );
-    }
-
-    #[test]
-    fn body_memory_bytes_counts_the_paths_of_the_temporary_uploads_kept_for_cleanup() {
-        let mut tx = Transaction::new("upload-paths");
-        let before = tx.body_memory_bytes();
-        for index in 0..10 {
-            tx.uploaded_paths
-                .push(std::path::PathBuf::from(format!("{}{index}", "d".repeat(499))));
-        }
-        let expected = tx.uploaded_paths_bytes();
-        assert!(expected >= 10 * 500, "the paths are long enough to tell");
-        assert_eq!(tx.body_memory_bytes() - before, expected);
-        tx.uploaded_paths.clear();
-        assert!(tx.body_memory_bytes() - before < 10 * 500, "only the list is left");
-    }
-
-    #[test]
     fn the_rules_of_a_body_phase_draw_on_what_the_parse_left_of_the_budget_and_only_while_it_runs() {
         let waf = build_waf("SecRequestBodyAccess On\nSecRequestBodyLimit 1048576");
         let mut tx = waf.new_transaction_with_id("rule-budget-armed");
@@ -7993,90 +7603,10 @@ payload\r\n\
     }
 
     #[test]
-    fn finish_reports_every_upload_removal_failure_in_order() {
-        let dir = tempfile::tempdir().unwrap();
-        let missing = [dir.path().join("first"), dir.path().join("second")];
-        // The directory is gone, so both removals fail as Go joins them.
-        drop(dir);
-        let mut tx = Transaction::new("cleanup-failures");
-        tx.uploaded_paths.extend(missing.iter().cloned());
-
-        let error = tx.finish().unwrap_err().to_string();
-        assert!(error.starts_with("transaction close failed: "), "{error}");
-        let first = error.find(&missing[0].display().to_string()).unwrap();
-        let second = error.find(&missing[1].display().to_string()).unwrap();
-        assert!(first < second, "removal failures keep their order: {error}");
-    }
-
-    #[test]
-    fn finish_reports_a_stored_audit_failure_before_the_finalization_failure() {
-        let (waf, _writes) = waf_with_failing_write_sink();
-        let mut tx = waf.new_transaction_with_id("finish-audit-and-close");
-        let dir = tempfile::tempdir().unwrap();
-        tx.uploaded_paths.push(dir.path().join("missing"));
-        drop(dir);
-
-        let error = tx.finish().unwrap_err();
-        assert_eq!(
-            error.kind(),
-            std::io::ErrorKind::StorageFull,
-            "the audit failure takes precedence: {error}"
-        );
-        let finalization = tx.finalization_error().unwrap().to_string();
-        assert!(finalization.starts_with("transaction close failed: "), "{finalization}");
-        assert!(finalization.contains("removing temporary file"), "{finalization}");
-        // A later finish still reports the stored audit failure, and the stored
-        // finalization failure is still there.
-        assert_eq!(tx.finish().unwrap_err().kind(), std::io::ErrorKind::StorageFull);
-        assert!(tx.finalization_error().is_some());
-    }
-
-    #[test]
-    fn finish_reports_a_response_body_buffer_accept_failure() {
-        let config = WafConfig {
-            response_body_access: true,
-            response_body_mime_types: vec!["text/plain".to_owned()],
-            ..WafConfig::default()
-        };
-        let mut tx = response_transaction("response-buffer-accept", config);
-
-        inject_failure(BufferFailure::Accept);
-        assert_eq!(tx.process_response_body(b"payload").unwrap().status, 500);
-        // A cleanup failure happens after the ingest failure, so it must not be dropped.
-        tx.uploaded_paths
-            .push(std::env::temp_dir().join(format!("coraza-missing-upload-{}", std::process::id())));
-        let error = tx.finish().unwrap_err().to_string();
-        assert!(error.starts_with("transaction close failed: "), "{error}");
-        assert!(error.contains("injected body buffer failure"), "{error}");
-        assert!(error.contains("removing temporary file"), "{error}");
-    }
-
-    #[test]
-    fn finish_reports_every_finalization_failure_in_close_order() {
-        let mut tx = Transaction::new("finalization-order");
-        tx.uploaded_paths
-            .push(std::env::temp_dir().join(format!("coraza-missing-upload-{}", std::process::id())));
-        // Consumed by the first reset, as Go's `Close` resets the request buffer first.
-        inject_failure(BufferFailure::Reset);
-
-        let error = tx.finish().unwrap_err().to_string();
-        assert!(error.starts_with("transaction close failed: "), "{error}");
-        let upload = error.find("removing temporary file").unwrap();
-        let request = error
-            .find("resetting request body buffer: injected body buffer failure")
-            .unwrap();
-        assert!(upload < request, "Go reports uploads before buffer resets: {error}");
-
-        let repeated = tx.finish().unwrap_err().to_string();
-        assert_eq!(repeated, error, "a stored finalization failure is reported unchanged");
-    }
-
-    #[test]
     fn finish_releases_both_body_buffers_and_keeps_the_ingestion_counters() {
         let config = WafConfig {
             request_body_access: true,
             request_body_limit: 16,
-            request_body_in_memory_limit: 2,
             response_body_access: true,
             response_body_mime_types: vec!["text/plain".to_owned()],
             ..WafConfig::default()
@@ -8088,9 +7618,6 @@ payload\r\n\
         tx.add_response_header("Content-Type", "text/plain");
         tx.process_response_headers(200, "HTTP/1.1");
         assert_eq!(tx.process_response_body(b"response-bytes"), None);
-
-        let spill = tx.request_body_spill_path().unwrap().to_owned();
-        assert!(spill.exists(), "spill file {spill:?} should exist");
         assert_eq!(
             tx.request_body_stats(),
             BodyIngestionStats {
@@ -8098,14 +7625,12 @@ payload\r\n\
                 retained: 10,
                 inspected: 10,
                 truncated: false,
-                spilled: true,
             }
         );
         assert_eq!(tx.response_body_stats().retained, 14);
 
         tx.finish().unwrap();
 
-        assert!(!spill.exists(), "finish must release the request spill file {spill:?}");
         assert_eq!(
             tx.request_body_stats(),
             BodyIngestionStats {
@@ -8113,7 +7638,6 @@ payload\r\n\
                 retained: 0,
                 inspected: 10,
                 truncated: false,
-                spilled: false,
             }
         );
         assert_eq!(
@@ -8123,51 +7647,8 @@ payload\r\n\
                 retained: 0,
                 inspected: 14,
                 truncated: false,
-                spilled: false,
             }
         );
-    }
-
-    #[test]
-    fn relevant_only_uploads_are_kept_only_after_a_logged_match() {
-        for (actions, kept) in [(",log", true), (",nolog", false)] {
-            let upload_dir = tempfile::tempdir().unwrap();
-            let mut parser = crate::seclang::Parser::new();
-            *parser.config_mut() = WafConfig {
-                request_body_access: true,
-                upload_dir: upload_dir.path().to_string_lossy().into_owned(),
-                upload_keep_files: UploadKeepFiles::RelevantOnly,
-                ..WafConfig::default()
-            };
-            parser
-                .from_string(&format!(
-                    "SecRule ARGS:field \"@streq payload\" \"id:210,phase:2,pass{actions}\""
-                ))
-                .unwrap();
-            let waf = parser.into_waf().unwrap();
-            let mut tx = waf.new_transaction_with_id(format!("relevant-upload-{kept}"));
-            tx.add_request_header("Content-Type", b"multipart/form-data; boundary=boundary");
-            tx.process_request_headers();
-            let body = b"--boundary\r\n\
-Content-Disposition: form-data; name=\"field\"\r\n\
-\r\n\
-payload\r\n\
---boundary\r\n\
-Content-Disposition: form-data; name=\"upload\"; filename=\"file.txt\"\r\n\
-\r\n\
-content\r\n\
---boundary--";
-            assert_eq!(tx.process_request_body(body), None, "{actions}");
-            let path = tx.get_variable(RuleVariable::FilesTmpNames, Some("upload")).unwrap();
-
-            tx.finish().unwrap();
-            assert_eq!(std::path::Path::new(&path).exists(), kept, "{actions}");
-            drop(tx);
-            assert_eq!(std::path::Path::new(&path).exists(), kept, "{actions}");
-            if kept {
-                std::fs::remove_file(path).unwrap();
-            }
-        }
     }
 
     #[test]
@@ -9429,44 +8910,6 @@ content\r\n\
         assert_eq!(tx.get_variable(RuleVariable::ResponseArgs, Some("json.5")), None);
     }
 
-    #[test]
-    fn request_body_phase_runs_after_ingest_failure_in_detection_only() {
-        for (failure, state) in [
-            (BufferFailure::Accept, "RequestBodyBuffer"),
-            (BufferFailure::Replay, "RequestBodyBufferRead"),
-        ] {
-            for (engine, detection_only) in [("On", false), ("DetectionOnly", true)] {
-                let waf = build_waf(&format!(
-                    "SecRuleEngine {engine}\n\
-                     SecRequestBodyAccess On\n\
-                     SecAction \"id:150,phase:1,ctl:requestBodyProcessor=JSON,pass\"\n\
-                     SecAction \"id:151,phase:2,deny,status:403\""
-                ));
-                let mut tx = waf.new_transaction_with_id(format!("ingest-{engine}-{failure:?}"));
-                tx.process_request_headers();
-                inject_failure(failure);
-
-                let interruption = tx.process_request_body(br#"{"a":1}"#);
-                assert_eq!(
-                    tx.get_variable(RuleVariable::InboundDataError, None).as_deref(),
-                    Some("1")
-                );
-                assert_eq!(engine_states(&tx), [state]);
-                let phase_ran = tx.matched_rules().iter().any(|matched| matched.rule.id == 151);
-                if detection_only {
-                    assert_eq!(interruption, None);
-                    assert_eq!(tx.interruption(), None);
-                    assert!(tx.would_be_interruption().is_some());
-                    assert!(phase_ran);
-                    assert_eq!(tx.last_phase(), Some(RulePhase::RequestBody));
-                } else {
-                    assert_eq!(interruption.map(|value| value.status), Some(500));
-                    assert!(!phase_ran);
-                }
-            }
-        }
-    }
-
     /// Return `payload` padded with spaces up to exactly `len` bytes.
     fn detector_input(payload: &[u8], len: usize) -> Vec<u8> {
         let mut value = payload.to_vec();
@@ -9624,47 +9067,6 @@ SecRule &TX:3 "@eq 0" "t:none""#,
                 assert_eq!(tx.get_variable(RuleVariable::TX, Some(&index.to_string())), None);
             }
             tx.finish().unwrap();
-        }
-    }
-
-    #[test]
-    fn response_body_phase_runs_after_ingest_failure_in_detection_only() {
-        for (failure, state) in [
-            (BufferFailure::Accept, "ResponseBodyBuffer"),
-            (BufferFailure::Replay, "ResponseBodyBufferRead"),
-        ] {
-            for (engine, detection_only) in [("On", false), ("DetectionOnly", true)] {
-                let waf = build_waf(&format!(
-                    "SecRuleEngine {engine}\n\
-                     SecResponseBodyAccess On\n\
-                     SecResponseBodyMimeType text/plain\n\
-                     SecAction \"id:152,phase:4,deny,status:403\""
-                ));
-                let mut tx = waf.new_transaction_with_id(format!("res-ingest-{engine}-{failure:?}"));
-                tx.process_request_headers();
-                tx.process_request_body(b"");
-                tx.add_response_header("Content-Type", "text/plain");
-                tx.process_response_headers(200, "HTTP/1.1");
-                inject_failure(failure);
-
-                let interruption = tx.process_response_body(b"response");
-                assert_eq!(
-                    tx.get_variable(RuleVariable::OutboundDataError, None).as_deref(),
-                    Some("1")
-                );
-                assert_eq!(engine_states(&tx), [state]);
-                let phase_ran = tx.matched_rules().iter().any(|matched| matched.rule.id == 152);
-                if detection_only {
-                    assert_eq!(interruption, None);
-                    assert_eq!(tx.interruption(), None);
-                    assert!(tx.would_be_interruption().is_some());
-                    assert!(phase_ran);
-                    assert_eq!(tx.last_phase(), Some(RulePhase::ResponseBody));
-                } else {
-                    assert_eq!(interruption.map(|value| value.status), Some(500));
-                    assert!(!phase_ran);
-                }
-            }
         }
     }
 }

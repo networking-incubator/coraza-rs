@@ -147,11 +147,8 @@ impl Transaction {
                 if self.last_phase.is_none_or(|last| last < RulePhase::RequestBody) {
                     self.request_body_access = value.eq_ignore_ascii_case("on");
                     if self.request_body_access {
-                        self.request_body_limit = clamp_limit(
-                            self.request_body_limit,
-                            self.config.max_request_body_limit,
-                            self.config.request_body_in_memory_limit,
-                        );
+                        self.request_body_limit =
+                            clamp_limit(self.request_body_limit, self.config.max_request_body_limit);
                     }
                 }
             },
@@ -160,11 +157,7 @@ impl Transaction {
                     && let Ok(limit) = value.parse::<i64>()
                     && limit >= 0
                 {
-                    self.request_body_limit = clamp_limit(
-                        limit,
-                        self.config.max_request_body_limit,
-                        self.config.request_body_in_memory_limit,
-                    );
+                    self.request_body_limit = clamp_limit(limit, self.config.max_request_body_limit);
                 }
             },
             "responseBodyAccess" => {
@@ -172,7 +165,7 @@ impl Transaction {
                     self.response_body_access = value.eq_ignore_ascii_case("on");
                     if self.response_body_access {
                         self.response_body_limit =
-                            clamp_limit(self.response_body_limit, self.config.max_response_body_limit, 0);
+                            clamp_limit(self.response_body_limit, self.config.max_response_body_limit);
                     }
                 }
             },
@@ -181,7 +174,7 @@ impl Transaction {
                     && let Ok(limit) = value.parse::<i64>()
                     && limit >= 0
                 {
-                    self.response_body_limit = clamp_limit(limit, self.config.max_response_body_limit, 0);
+                    self.response_body_limit = clamp_limit(limit, self.config.max_response_body_limit);
                 }
             },
             _ => {},
@@ -263,23 +256,15 @@ impl Transaction {
     }
 }
 
-/// Clamp a `ctl` body limit to a positive host ceiling and, when positive, an
-/// in-memory limit; `0` means unset for either.
+/// Clamp a `ctl` body limit to a positive host ceiling; `0` means unset.
 ///
-/// A positive ceiling also clamps the limit to a positive in-memory limit, so a
-/// `ctl` cannot reintroduce body spill; the response path passes `0` there.
 /// Without a positive ceiling the host has no policy, so the limit is left as
 /// configured and native behavior is unchanged.
-fn clamp_limit(limit: i64, ceiling: i64, in_memory_limit: i64) -> i64 {
+fn clamp_limit(limit: i64, ceiling: i64) -> i64 {
     if ceiling <= 0 {
         return limit;
     }
-    let limit = limit.min(ceiling);
-    if in_memory_limit > 0 {
-        limit.min(in_memory_limit)
-    } else {
-        limit
-    }
+    limit.min(ceiling)
 }
 
 /// Parse a single rule ID or an inclusive rule ID range.
@@ -634,25 +619,6 @@ mod tests {
         transaction.process_request_headers();
         assert!(transaction.request_body_access);
         assert_eq!(transaction.request_body_limit, 16 * 1024 * 1024);
-    }
-
-    #[test]
-    fn ctl_never_raises_the_request_limit_above_a_positive_in_memory_limit() {
-        let rules = "SecAction \"id:80,phase:1,ctl:requestBodyLimit=1073741824\"";
-        let mut transaction = transaction_with_config(rules, |config| {
-            config.request_body_access = true;
-            config.request_body_limit = 4;
-            config.request_body_in_memory_limit = 4;
-            config.max_request_body_limit = 16 * 1024 * 1024;
-            config.request_body_limit_action = crate::types::BodyLimitAction::ProcessPartial;
-        });
-        transaction.process_request_headers();
-        assert_eq!(transaction.request_body_limit, 4, "the in-memory limit wins");
-        transaction.process_request_body(b"0123456789");
-        assert!(
-            transaction.request_body_buffer.spill_path().is_none(),
-            "a clamped limit cannot spill the body to a file"
-        );
     }
 
     #[test]

@@ -20,12 +20,7 @@
 
 //! Request body ingestion and request body processor parsing.
 
-use std::{
-    borrow::Cow,
-    collections::LinkedList,
-    io::Write as _,
-    path::{Path, PathBuf},
-};
+use std::{borrow::Cow, collections::LinkedList};
 
 use indexmap::IndexMap;
 
@@ -59,35 +54,23 @@ impl Transaction {
     /// `ctl:requestBodyProcessor` selects RAW, JSON, or XML. Phase 2 rules still run when
     /// body access is disabled or no processor is selected.
     ///
-    /// When body access is enabled, bytes are retained in a bounded buffer, truncated to
-    /// [`Transaction::request_body_limit`], and spilled to a private temporary file above
-    /// `SecRequestBodyInMemoryLimit`. Like Go Coraza v3.8.1 `WriteRequestBody`
-    /// (`internal/corazawaf/transaction.go:965-967`), a disabled rule engine or disabled
-    /// body access returns without buffering, limit checks or audit capture, and the `>=`
-    /// comparison at the limit matches `WriteRequestBody` (`transaction.go:992`). A
-    /// processor that requires one contiguous slice receives a copy read back from the
-    /// spill file, bounded by the body limit. An I/O failure while retaining or replaying
-    /// the body fails closed with a 500 interruption.
+    /// When body access is enabled, bytes are retained in a bounded in-memory buffer,
+    /// truncated to [`Transaction::request_body_limit`]. Like Go Coraza v3.8.1
+    /// `WriteRequestBody` (`internal/corazawaf/transaction.go:965-967`), a disabled rule
+    /// engine or disabled body access returns without buffering, limit checks or audit
+    /// capture, and the `>=` comparison at the limit matches `WriteRequestBody`
+    /// (`transaction.go:992`).
     pub fn process_request_body(&mut self, body: &[u8]) -> Option<Interruption> {
         if !self.begin_phase(RulePhase::RequestBody) {
             return self.interruption.clone();
         }
 
         let held_before = self.processor_memory_before_body();
-        let mut ingest_error = false;
         if self.request_body_access && !body.is_empty() {
             // A conversion failure must not disable inspection: fail closed with the
             // largest usable bound instead of retaining nothing.
             let limit = usize::try_from(self.request_body_limit).unwrap_or(usize::MAX);
-            let configured_memory = usize::try_from(self.config.request_body_in_memory_limit).unwrap_or(usize::MAX);
-            // Zero means unset: follow the body limit, as in Go
-            // (internal/corazawaf/waf.go:242-247).
-            let memory_limit = if configured_memory == 0 {
-                limit
-            } else {
-                configured_memory
-            };
-            self.request_body_buffer = BodyBuffer::new(memory_limit, limit);
+            self.request_body_buffer = BodyBuffer::new(limit);
             if body.len() >= limit.saturating_sub(self.request_body_buffer.len()) {
                 self.inbound_data_error.set("1");
                 if self.config.request_body_limit_action == BodyLimitAction::Reject {
@@ -98,20 +81,10 @@ impl Transaction {
                     }
                 }
             }
-            if self.request_body_buffer.accept(body).is_err() {
-                ingest_error = true;
-            }
+            self.request_body_buffer.accept(body);
         }
 
-        if ingest_error {
-            self.inbound_data_error.set("1");
-            self.engine_stop(0, "RequestBodyBuffer", 500, "");
-            // Detection-only records a would-be interruption; the body phase
-            // must still evaluate its rules rather than being skipped.
-            if self.interruption.is_some() {
-                return self.interruption.clone();
-            }
-        } else if self.request_body_access && !self.request_body_buffer.is_empty() {
+        if self.request_body_access && !self.request_body_buffer.is_empty() {
             if self.force_request_body_variable && self.reqbody_processor.get_bytes().is_empty() {
                 self.set_request_body_processor("URLENCODED");
             }
@@ -130,22 +103,10 @@ impl Transaction {
                 // Go's multipart processor treats any >= limit hit as partial, even when
                 // no bytes were discarded. Keep that separate from the custom option.
                 let partial = stats.truncated || stats.supplied >= u64::try_from(self.request_body_limit).unwrap_or(0);
-                let buffer = std::mem::take(&mut self.request_body_buffer);
-                let inspected = buffer.contiguous().map(|body| {
-                    let length = body.len();
-                    self.inspect_request_body(&body, truncated, partial);
-                    length
-                });
+                let mut buffer = std::mem::take(&mut self.request_body_buffer);
+                self.inspect_request_body(buffer.contiguous(), truncated, partial);
+                buffer.mark_inspected();
                 self.request_body_buffer = buffer;
-                if let Ok(length) = inspected {
-                    self.request_body_buffer.set_inspected(length);
-                } else {
-                    self.inbound_data_error.set("1");
-                    self.engine_stop(0, "RequestBodyBufferRead", 500, "");
-                    if self.interruption.is_some() {
-                        return self.interruption.clone();
-                    }
-                }
             }
         }
 
@@ -174,7 +135,7 @@ impl Transaction {
     /// handling, including an exact `>=` boundary with no discarded bytes.
     fn inspect_request_body(&mut self, body: &[u8], truncated: bool, partial: bool) {
         if let Some(processor) = selected_custom_body_processor(self, BodyDirection::Request) {
-            process_custom_body_processor(self, body, BodyDirection::Request, truncated, processor.as_ref());
+            process_custom_body(self, body, BodyDirection::Request, truncated, processor.as_ref());
             return;
         }
         let Some(processor) = self.request_body_processor else {
@@ -318,14 +279,14 @@ impl Transaction {
         }
     }
 
-    /// Applies the host's ban on file uploads to a multipart body, where the policy has one. Returns whether the
-    /// parts that were read hold an upload, or `None` when that has interrupted the transaction.
+    /// Applies the host's ban on file uploads to a multipart body, where the policy has one. Returns `false`
+    /// when that has interrupted the transaction.
     fn ban_multipart_uploads(
         &mut self,
         parts: &LinkedList<multipart::Part<'_>>,
         failure: Option<&multipart::ParseFailure>,
         may_miss_parts: bool,
-    ) -> Option<bool> {
+    ) -> bool {
         let published_upload = self.config.reject_multipart_file_uploads
             && parts.iter().any(|part| part.published_filenames().next().is_some());
         if published_upload {
@@ -338,7 +299,7 @@ impl Transaction {
                 "multipart file uploads are unavailable on this host",
             );
             if self.interruption.is_some() {
-                return None;
+                return false;
             }
         }
         // A parser that stopped before the end of the body has not looked at what follows its last part, and a
@@ -353,10 +314,10 @@ impl Transaction {
         if self.config.reject_multipart_file_uploads && !published_upload && (may_miss_parts || parts_unread) {
             self.computed.unchecked_multipart_upload = true;
         }
-        Some(published_upload)
+        true
     }
 
-    /// Populate multipart fields, metadata, and temporary upload files.
+    /// Populate multipart fields and metadata.
     ///
     /// `partial` is how the parser reads a body that reached the limit, as Go's does; `discarded` is whether bytes
     /// really were left out, which is what the ban on uploads depends on. A stop for the memory budget is noted as
@@ -373,9 +334,9 @@ impl Transaction {
         // A body that ends exactly at the limit is read as cut by it, but nothing of it was left out, so no part
         // can be hiding past its end.
         let may_miss_parts = parsed.ambiguous || (parsed.cut_open && discarded);
-        let Some(reject_uploads) = self.ban_multipart_uploads(&parts, failure.as_ref(), may_miss_parts) else {
+        if !self.ban_multipart_uploads(&parts, failure.as_ref(), may_miss_parts) {
             return Ok(());
-        };
+        }
         // Go's `NextPart` loop sets the strict error as soon as a part fails, but it
         // has already published the parts before it (`internal/bodyprocessors/multipart.go:52-70`,
         // v3.8.1), so publishing continues here and the error is reported afterwards.
@@ -383,21 +344,15 @@ impl Transaction {
             self.multipart_strict_error.set("1");
         }
         let mut total_size = 0_u64;
-        let mut file_count = self.uploaded_paths.len();
+        // File parts published so far; past the upload limit a part is still recorded, as Go does.
+        let mut file_count = 0_usize;
         // The values published a second time, which `SecArgumentsLimit` does not count: see [`Part::as_sent`].
         let mut repeated_fields = 0_usize;
 
         // What the part just published held, freed by the time the next is taken.
         let mut release_previous = 0_usize;
-        // The bytes a temporary upload's path takes, worked out once and only when a file needs one.
-        let mut upload_path_bytes = None;
-        // The first failure to store an upload, returned after the loop so parsing keeps going.
-        let mut save_error: Option<String> = None;
         while let Some(part) = parts.pop_front() {
             memory.refund(release_previous);
-            // Past the limit, as when rejected, an upload is still recorded (as Go does) but not written.
-            let over_limit = file_count >= self.config.upload_file_limit;
-            let written = !over_limit && !reject_uploads;
             // Everything the part adds is charged before any of it is, so a part that does not fit adds nothing.
             let php_name = PhpName::of(&part.name);
             if memory.is_limited() {
@@ -412,13 +367,7 @@ impl Transaction {
             let php_name = php_name.map(PhpName::to_vec);
             let php_name = php_name.as_deref();
             if memory.is_limited() {
-                let cost = self.multipart_publish_cost(&part, php_name, repeated_fields, || {
-                    if written {
-                        *upload_path_bytes.get_or_insert_with(|| upload_path_bytes_of(&self.config.upload_dir))
-                    } else {
-                        0
-                    }
-                });
+                let cost = self.multipart_publish_cost(&part, php_name, repeated_fields);
                 if !self.charge_dropping_last(&mut memory, &mut parts, cost.grown) {
                     break;
                 }
@@ -446,7 +395,7 @@ impl Transaction {
                 .checked_add(counted)
                 .ok_or_else(|| "multipart size overflow".to_owned())?;
 
-            // Before the file, as a file that is not written ends the turn of its part.
+            // Go publishes the field of a part before its file.
             if part.is_field() {
                 self.publish_multipart_field(&part, php_name, &mut repeated_fields);
             }
@@ -455,33 +404,20 @@ impl Transaction {
             // part with no non-empty filename as a field, which is what an empty file
             // input sends (`internal/bodyprocessors/multipart.go:106-115`, v3.8.1).
             if filenames.clone().next().is_some() {
-                if over_limit {
+                // Past the limit an upload is still recorded (as Go does) and flagged.
+                if file_count >= self.config.upload_file_limit {
                     self.multipart_strict_error.set("1");
                 }
                 self.publish_file(&part.name, php_name, filenames, (size, second.map(<[u8]>::len)));
                 file_count += 1;
-                if !written {
-                    continue;
-                }
-                // Compute the fallback only when a file actually needs a temporary file.
-                // `std::env::temp_dir()` aborts on WASI, and a field-only multipart body
-                // never has to touch the filesystem.
-                let Some(upload_dir) = upload_directory(&self.config.upload_dir) else {
-                    self.multipart_strict_error.set("1");
-                    continue;
-                };
-                self.store_upload(&part, php_name, &upload_dir, &mut save_error);
             }
         }
 
         self.files_combined_size.set(total_size.to_string());
-        match (failure, save_error) {
-            (Some(failure), _) => Err(failure.message),
-            (None, Some(error)) => Err(error),
-            (None, None) if self.request_body_stopped_by_memory_budget() => {
-                Err(MULTIPART_MEMORY_BUDGET_ERROR.to_owned())
-            },
-            (None, None) => Ok(()),
+        match failure {
+            Some(failure) => Err(failure.message),
+            None if self.request_body_stopped_by_memory_budget() => Err(MULTIPART_MEMORY_BUDGET_ERROR.to_owned()),
+            None => Ok(()),
         }
     }
 
@@ -530,34 +466,6 @@ impl Transaction {
             self.audit_file_sizes.push((position, size));
         }
         add(&mut self.files_names, field);
-    }
-
-    /// Saves one file part's contents as temporary uploads under `upload_dir`.
-    ///
-    /// A write failure is recorded in `save_error` instead of stopping the parse: the parts
-    /// after this one must still reach the rule variables. The strict error flag is set, and
-    /// the caller returns the recorded failure after the loop so the body error is reported.
-    fn store_upload(
-        &mut self,
-        part: &multipart::Part<'_>,
-        php_name: Option<&[u8]>,
-        upload_dir: &Path,
-        save_error: &mut Option<String>,
-    ) {
-        let (first, second) = published_values(part);
-        for content in std::iter::once(first).chain(second) {
-            let path = match save_to_temp(upload_dir, content) {
-                Ok(path) => path,
-                Err(error) => {
-                    save_error.get_or_insert(error);
-                    self.multipart_strict_error.set("1");
-                    break;
-                },
-            };
-            self.files_tmp_names
-                .add_named(&part.name, php_name, path.to_string_lossy().as_bytes());
-            self.uploaded_paths.push(path);
-        }
     }
 
     /// Sets the duplicate-header, quoting and strict errors that `part` carries.
@@ -635,14 +543,13 @@ impl Transaction {
             .plus(SIZE_TEXT)
     }
 
-    /// What publishing `part` allocates, its file's path `upload_path_bytes` long (0 when none is written), when
-    /// `repeated_fields` of the values in `ARGS_POST` are second values, which the argument limit does not count.
+    /// What publishing `part` allocates, when `repeated_fields` of the values in `ARGS_POST` are second values,
+    /// which the argument limit does not count.
     fn multipart_publish_cost(
         &self,
         part: &multipart::Part<'_>,
         php_name: Option<&[u8]>,
         repeated_fields: usize,
-        upload_path_bytes: impl FnOnce() -> usize,
     ) -> Growth {
         let name = part.name.as_slice();
         let (first, second) = published_values(part);
@@ -703,32 +610,6 @@ impl Transaction {
                 [name.len()],
             ))
             .plus(SIZE_TEXT);
-        let path = upload_path_bytes();
-        if path > 0 {
-            // Each file is kept in `FILES_TMPNAMES` and for cleanup; writing holds 3 more (tempfile 3.27 doubles its
-            // buffer), one file at a time.
-            let uploads = (self.uploaded_paths.len(), self.uploaded_paths.capacity());
-            let writing = allocation_bytes(path).saturating_mul(3);
-            cost = cost
-                .plus(budget::named_values_growth(
-                    &self.files_tmp_names,
-                    name,
-                    php_name,
-                    std::iter::repeat_n(path, copies),
-                ))
-                .plus(Growth {
-                    grown: allocation_bytes(path).saturating_mul(copies).saturating_add(writing),
-                    freed: writing,
-                });
-            for added in 0..copies {
-                cost = cost.plus(budget::list_growth(
-                    uploads,
-                    added,
-                    size_of::<PathBuf>(),
-                    vec_grown_capacity,
-                ));
-            }
-        }
         cost
     }
 
@@ -781,42 +662,14 @@ pub(super) const SIZE_TEXT: Growth = Growth {
     freed: allocation_bytes(SIZE_TEXT_BYTES),
 };
 
-/// The bytes the path of one temporary upload takes: the directory the file is written under, which is the one
-/// [`upload_directory`] resolves and not the configured text, as the lossy text `FILES_TMPNAMES` keeps of it, and
-/// the file name added to it. 0 for a host that has no directory, which writes no file.
-fn upload_path_bytes_of(configured: &str) -> usize {
-    /// The file name `tempfile` appends to the directory is a fixed-length random one.
-    const TEMP_NAME_BYTES: usize = 32;
-
-    upload_directory(configured).map_or(0, |dir| dir.to_string_lossy().len().saturating_add(TEMP_NAME_BYTES))
-}
-
 /// Process a custom body and merge its narrow output through transaction insertion paths.
-pub(super) fn process_custom_body_processor(
+pub(super) fn process_custom_body(
     tx: &mut Transaction,
     body: &[u8],
     direction: BodyDirection,
     truncated: bool,
     processor: &dyn CustomBodyProcessor,
 ) {
-    let upload_dir = upload_directory(&tx.config.upload_dir);
-    process_custom_body_in(tx, body, direction, truncated, processor, upload_dir.as_deref());
-}
-
-/// [`process_custom_body_processor`] with the upload directory already chosen.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the body processor inputs and the chosen upload directory are all explicit"
-)]
-fn process_custom_body_in(
-    tx: &mut Transaction,
-    body: &[u8],
-    direction: BodyDirection,
-    truncated: bool,
-    processor: &dyn CustomBodyProcessor,
-    upload_dir: Option<&Path>,
-) {
-    let options_upload_dir = upload_dir.unwrap_or_else(|| Path::new(""));
     // Both directions pass the raw `Content-Type` header, parameters included, so a
     // custom processor sees the same shape the built-in processors and Go receive
     // (`internal/corazawaf/transaction.go:1132-1135`). `RESPONSE_CONTENT_TYPE` is a
@@ -837,21 +690,14 @@ fn process_custom_body_in(
         tx.config.argument_limit.saturating_sub(current_argument_count),
         tx.config.upload_file_limit.saturating_sub(tx.files_names.value_count()),
         byte_capacity,
-        !cfg!(target_os = "wasi"),
     )
-    // `FILES_TMPNAMES` stores the path lossily (an invalid byte becomes U+FFFD, three bytes), so the lossy length
-    // is the one retained; it is never shorter than the native one.
-    .with_upload_path_bytes(options_upload_dir.to_string_lossy().len())
     .with_argument_copies(match direction {
         BodyDirection::Request => 2,
         BodyDirection::Response => 1,
     });
     let options = BodyProcessorOptions {
         mime,
-        upload_dir: options_upload_dir,
         upload_file_limit: tx.config.upload_file_limit,
-        upload_file_mode: tx.config.upload_file_mode,
-        upload_keep_files: tx.config.upload_keep_files,
         argument_limit: tx.config.argument_limit,
         truncated,
         data_error: match direction {
@@ -901,13 +747,7 @@ fn process_custom_body_in(
     let xml_error = publish_custom_xml(tx, direction, output.xml);
     error = error.or(xml_error);
     for file in &output.files {
-        let Some(upload_dir) = upload_dir else {
-            if error.is_none() {
-                error = Some("file uploads are unavailable on this host".to_owned());
-            }
-            break;
-        };
-        if let Err(message) = add_body_processor_file(tx, upload_dir, file) {
+        if let Err(message) = add_body_processor_file(tx, file) {
             if error.is_none() {
                 error = Some(message);
             }
@@ -981,27 +821,9 @@ fn add_response_body_argument(tx: &mut Transaction, name: &[u8], value: &[u8]) {
     }
 }
 
-/// The directory for temporary uploads, or `None` when WASI has no configured one.
-///
-/// `std::env::temp_dir()` aborts on WASI. Callers use this only when they actually
-/// need to write a file; a field-only body or a rejected upload never calls it.
-///
-/// A relative directory is made absolute against the current directory, which is where `tempfile` resolves
-/// it, so the length used to charge the retained file paths is the one of the paths actually created.
-fn upload_directory(configured: &str) -> Option<PathBuf> {
-    if !configured.is_empty() {
-        let configured = PathBuf::from(configured);
-        return Some(std::path::absolute(&configured).unwrap_or(configured));
-    }
-    if cfg!(target_os = "wasi") {
-        return None;
-    }
-    Some(std::env::temp_dir())
-}
-
-/// Store a custom file using the same private temporary-file path as multipart uploads.
-fn add_body_processor_file(tx: &mut Transaction, upload_dir: &Path, file: &BodyProcessorFile) -> Result<(), String> {
-    let size = u64::try_from(file.bytes.len()).map_err(|error| format!("upload size overflow: {error}"))?;
+/// Publish a custom file's metadata into the same collections the multipart processor fills.
+fn add_body_processor_file(tx: &mut Transaction, file: &BodyProcessorFile) -> Result<(), String> {
+    let size = file.size;
     let current_size = std::str::from_utf8(tx.files_combined_size.get_bytes())
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
@@ -1012,8 +834,8 @@ fn add_body_processor_file(tx: &mut Transaction, upload_dir: &Path, file: &BodyP
 
     tx.multipart_part_headers
         .add_bytes(&file.name, multipart::header_line("Content-Type", &file.content_type));
-    // Past the limit `FILES`, `FILES_SIZES` and `FILES_NAMES` still record the upload,
-    // as the built-in multipart processor does: only the temporary file write stops.
+    // Past the limit `FILES`, `FILES_SIZES` and `FILES_NAMES` still record the upload, as the built-in multipart
+    // processor does; the output's own capacity check flags it when the processor reports it.
     let php_name = PhpName::of(&file.name).map(PhpName::to_vec);
     let php_name = php_name.as_deref();
     let filenames = std::iter::once(file.filename.as_slice());
@@ -1021,27 +843,7 @@ fn add_body_processor_file(tx: &mut Transaction, upload_dir: &Path, file: &BodyP
     tx.multipart_name.add_bytes(&file.name, &file.name);
     tx.multipart_filename.add_bytes(&file.name, &file.filename);
     tx.files_combined_size.set(total_size.to_string());
-
-    if tx.files_names.value_count() > tx.config.upload_file_limit {
-        tx.multipart_strict_error.set("1");
-        return Ok(());
-    }
-    let path = save_to_temp(upload_dir, &file.bytes)?;
-    tx.files_tmp_names
-        .add_named(&file.name, php_name, path.to_string_lossy().as_bytes());
-    tx.uploaded_paths.push(path);
     Ok(())
-}
-
-/// Store an upload in a new private temporary file and return its path.
-fn save_to_temp(upload_dir: &Path, data: &[u8]) -> Result<PathBuf, String> {
-    let mut file = tempfile::Builder::new()
-        .prefix("crzmp")
-        .tempfile_in(upload_dir)
-        .map_err(|error| format!("I/O error: {error}"))?;
-    file.write_all(data).map_err(|error| format!("I/O error: {error}"))?;
-    let (_, path) = file.keep().map_err(|error| format!("I/O error: {}", error.error))?;
-    Ok(path)
 }
 
 /// Splits URLENCODED pairs in order into raw name and value bytes, skipping empty pairs.
@@ -2404,16 +2206,6 @@ mod multipart_tests {
         tx
     }
 
-    /// [`process_with_rules`](Self::process_with_rules) with the upload directory set
-    /// programmatically, as `SecUploadDir` is refused.
-    fn process_with_upload_dir(body: &[u8], upload_dir: &std::path::Path) -> Transaction {
-        let mut tx = multipart_tx("SecRequestBodyAccess On", "b", |config| {
-            config.upload_dir = upload_dir.display().to_string();
-        });
-        tx.process_request_body(body);
-        tx
-    }
-
     /// Process `body` under the profile's `ProcessPartial` limit and return the transaction.
     fn process_partial(body: &[u8]) -> Transaction {
         let mut tx = multipart_tx(
@@ -2606,14 +2398,13 @@ mod multipart_tests {
     }
 
     #[test]
-    fn a_quoted_printable_file_is_uploaded_decoded_and_as_sent() {
-        let upload_dir = tempfile::tempdir().unwrap();
-        let tx = process_with_upload_dir(
+    fn a_quoted_printable_file_is_published_decoded_and_as_sent() {
+        let tx = process_with_rules(
             &part_body(r#"name="u"; filename="a.txt""#, &[QP], b"<?php =65cho 1; ?>=0D=0Aline2"),
-            upload_dir.path(),
+            "SecRequestBodyAccess On",
         );
 
-        // The decoded upload is first, as in Go, and the file as sent is a second upload with its own path and size.
+        // The decoded size is first, as in Go, and the size as sent is a second size of the same file.
         assert_eq!(
             values(&tx.files_sizes, "u"),
             [b"23".to_vec(), b"29".to_vec()],
@@ -2622,14 +2413,6 @@ mod multipart_tests {
         assert_eq!(tx.files_combined_size.get(), "29");
         assert_eq!(tx.files.iter().collect::<Vec<_>>(), [("u", &b"a.txt"[..])]);
         assert_eq!(tx.files_names.iter().collect::<Vec<_>>(), [("u", &b"u"[..])]);
-        let paths: Vec<_> = tx
-            .files_tmp_names
-            .iter()
-            .map(|(_, path)| String::from_utf8(path.to_vec()).unwrap())
-            .collect();
-        let [decoded, as_sent] = <[String; 2]>::try_from(paths).unwrap();
-        assert_eq!(std::fs::read(decoded).unwrap(), b"<?php echo 1; ?>\r\nline2");
-        assert_eq!(std::fs::read(as_sent).unwrap(), b"<?php =65cho 1; ?>=0D=0Aline2");
         assert_eq!(
             part_headers(&tx, "u"),
             [r#"Content-Disposition: form-data; name="u"; filename="a.txt""#, QP]
@@ -2638,19 +2421,17 @@ mod multipart_tests {
 
     #[test]
     fn a_quoted_printable_part_that_decoding_does_not_change_is_published_once() {
-        let upload_dir = tempfile::tempdir().unwrap();
-        let tx = process_with_upload_dir(
+        let tx = process_with_rules(
             &part_body(r#"name="f""#, &[QP], b"plain text, nothing to decode"),
-            upload_dir.path(),
+            "SecRequestBodyAccess On",
         );
         assert_eq!(values(&tx.args_post, "f"), [b"plain text, nothing to decode".to_vec()]);
         assert_eq!(tx.args_combined_size, 30);
 
-        let tx = process_with_upload_dir(
+        let tx = process_with_rules(
             &part_body(r#"name="u"; filename="a.txt""#, &[QP], b"plain text, nothing to decode"),
-            upload_dir.path(),
+            "SecRequestBodyAccess On",
         );
-        assert_eq!(tx.files_tmp_names.value_count(), 1);
         assert_eq!(values(&tx.files_sizes, "u"), [b"29".to_vec()]);
     }
 
@@ -2829,50 +2610,6 @@ mod multipart_tests {
     }
 
     #[test]
-    fn failed_upload_preserves_the_total_of_published_parts() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut tx = multipart_tx("SecRequestBodyAccess On", "b", |config| {
-            config.upload_dir = dir.path().join("missing").display().to_string();
-        });
-        let mut body = part_body("name=title", &[], b"hello");
-        body.truncate(body.len() - CLOSE.len());
-        body.extend_from_slice(&part_body("name=f; filename=report.txt", &[], b"data"));
-        tx.process_request_body(&body);
-        assert_eq!(tx.multipart_strict_error.get(), "1");
-        assert_eq!(tx.files_combined_size.get(), "9");
-        assert_eq!(tx.files_sizes.get("f"), ["4"]);
-        assert!(tx.uploaded_paths.is_empty());
-    }
-
-    #[test]
-    fn a_field_after_an_unstorable_upload_is_still_inspected() {
-        // The save fails only at request time now that loading probes nothing,
-        // and the failure must not cost the fields after the file their
-        // inspection: without them a rule on ARGS_POST would see nothing.
-        let mut tx = multipart_tx(
-            "SecRequestBodyAccess On\n\
-             SecRule ARGS_POST \"@contains attack\" \"id:1,phase:2,deny\"",
-            "b",
-            |config| {
-                config.upload_dir = "/coraza-upload-dir-does-not-exist".to_owned();
-            },
-        );
-        let mut body = part_body("name=f; filename=report.txt", &[], b"data");
-        body.truncate(body.len() - CLOSE.len());
-        body.extend_from_slice(&part_body("name=q", &[], b"attack"));
-        tx.process_request_body(&body);
-
-        assert!(
-            tx.interruption().is_some(),
-            "the field after the file must be inspected: {:?}",
-            tx.interruption()
-        );
-        assert_eq!(tx.multipart_strict_error.get(), "1");
-        assert_eq!(tx.reqbody_error.get(), "1");
-        assert!(tx.uploaded_paths.is_empty());
-    }
-
-    #[test]
     fn every_upload_is_filed_under_its_field_with_sizes_of_its_own() {
         // The fields interleave, one of them in two cases, and every plain filename is the same.
         let upload = |params: &str, headers: &[&str], data: &str| {
@@ -2904,23 +2641,6 @@ mod multipart_tests {
             rows(&tx.files_sizes),
             ["Up=16", "uP=2", "b=1", "b=3", "b=1", "b=3", "b=4"]
         );
-        let uploads: Vec<_> = tx
-            .files_tmp_names
-            .iter()
-            .map(|(key, path)| {
-                let content = std::fs::read(String::from_utf8_lossy(path).as_ref()).unwrap();
-                (key, String::from_utf8(content).unwrap())
-            })
-            .collect();
-        let want = [
-            ("Up", "a big first file"),
-            ("uP", "xy"),
-            ("b", "A"),
-            ("b", "=41"),
-            ("b", "BBBB"),
-        ];
-        assert_eq!(uploads, want.map(|(key, content)| (key, content.to_owned())));
-
         // Part J has one size for each filename: its own, decoded.
         let files = tx.audit_log().transaction.request.files.unwrap();
         let files: Vec<_> = files.iter().map(|file| (file.name.as_str(), file.size)).collect();
@@ -2947,7 +2667,6 @@ mod multipart_tests {
             (r"FILES:upload \.php$", upload("FILES")),
             ("FILES_NAMES:UPLOAD ^Upload$", upload("FILES_NAMES")),
             ("FILES_SIZES:upload ^16$", upload("FILES_SIZES")),
-            ("FILES_TMPNAMES:upload crzmp", upload("FILES_TMPNAMES")),
             ("FILES:/^up/ php", upload("FILES")),
             ("FILES_SIZES @gt 10", upload("FILES_SIZES")),
             ("FILES|!FILES:other php", upload("FILES")),
@@ -2986,14 +2705,13 @@ mod multipart_tests {
 
     #[test]
     fn a_quoted_printable_part_with_an_extended_filename_is_decoded() {
-        let upload_dir = tempfile::tempdir().unwrap();
-        let tx = process_with_upload_dir(
+        let tx = process_with_rules(
             &part_body(
                 r#"name="u"; filename="d.txt"; filename*=UTF-8''r%2Ephp"#,
                 &[QP],
                 b"x=3Dy",
             ),
-            upload_dir.path(),
+            "SecRequestBodyAccess On",
         );
 
         assert_eq!(
@@ -3006,14 +2724,6 @@ mod multipart_tests {
             "both sizes for each filename"
         );
         assert_eq!(tx.files_combined_size.get(), "5");
-        let paths: Vec<_> = tx
-            .files_tmp_names
-            .iter()
-            .map(|(_, path)| String::from_utf8(path.to_vec()).unwrap())
-            .collect();
-        let [decoded, as_sent] = <[String; 2]>::try_from(paths).unwrap();
-        assert_eq!(std::fs::read(decoded).unwrap(), b"x=y");
-        assert_eq!(std::fs::read(as_sent).unwrap(), b"x=3Dy");
     }
 
     #[test]
@@ -3195,29 +2905,9 @@ PAYLOAD\r\n\
     }
 
     #[test]
-    fn upload_directory_follows_the_platform() {
-        #[cfg(target_os = "wasi")]
-        assert!(super::upload_directory("").is_none());
-        #[cfg(not(target_os = "wasi"))]
-        assert!(super::upload_directory("").is_some());
-        assert_eq!(super::upload_directory("/tmp/uploads"), Some("/tmp/uploads".into()));
-    }
-
-    #[test]
-    fn an_upload_path_is_charged_from_the_resolved_directory() {
-        // A relative directory is written under the current directory, so that is the path that is retained.
-        let resolved = std::path::absolute("relative").unwrap();
-        assert_eq!(
-            super::upload_path_bytes_of("relative"),
-            resolved.to_string_lossy().len() + 32
-        );
-        let long = format!("/{}", "d".repeat(400));
-        assert_eq!(super::upload_path_bytes_of(&long), 401 + 32);
-    }
-
-    #[test]
-    fn field_only_multipart_does_not_need_an_upload_directory() {
-        // A field-only body must not touch `std::env::temp_dir()`, which aborts on WASI.
+    fn field_only_multipart_never_touches_the_process_filesystem() {
+        // No body makes the engine write to or read from the process filesystem, which on
+        // WASI would abort the plugin.
         let mut tx = multipart_tx("SecRequestBodyAccess On", "X", |_config| {});
 
         assert_eq!(
@@ -3229,7 +2919,7 @@ PAYLOAD\r\n\
     }
 
     #[test]
-    fn host_policy_rejects_multipart_files_before_creating_a_temporary_upload() {
+    fn host_policy_rejects_multipart_files() {
         let mut tx = multipart_tx("SecRequestBodyAccess On", "b", |config| {
             config.reject_multipart_file_uploads = true;
         });
@@ -3242,14 +2932,12 @@ PAYLOAD\r\n\
 
         assert_eq!(interruption.status, 413);
         assert_eq!(interruption.rule_id, 0);
-        assert!(tx.uploaded_paths.is_empty(), "no temporary upload was created");
-        assert!(!tx.request_body_stats().spilled, "the body stayed in memory");
         assert_eq!(tx.multipart_strict_error.get(), "1");
         assert_eq!(engine_states(&tx), ["MultipartUploadBan"]);
     }
 
     #[test]
-    fn detection_only_host_rejection_publishes_parts_without_temporary_uploads() {
+    fn detection_only_host_rejection_publishes_parts_without_storing_uploads() {
         let body = b"--b\r\n\
 Content-Disposition: form-data; name=\"before\"\r\n\
 \r\n\
@@ -3300,8 +2988,6 @@ post-attack\r\n\
         assert_eq!(tx.files_names.value_count(), 2);
         // Both files (7 and 5 bytes) and both fields (10 and 11 bytes), as Go's total.
         assert_eq!(tx.files_combined_size.get(), "33");
-        assert_eq!(tx.files_tmp_names.value_count(), 0);
-        assert!(tx.uploaded_paths.is_empty());
         assert_eq!(
             tx.multipart_part_headers.first(b"upload"),
             Some(&b"Content-Disposition: form-data; name=\"upload\"; filename=\"x.txt\""[..])
@@ -3339,11 +3025,6 @@ Content-Disposition: form-data; name=\"real\"; filename=\"shell.php\"\r\n\
         assert_eq!(
             tx.files_names.iter().collect::<Vec<_>>(),
             [("decoy", &b"decoy"[..]), ("real", &b"real"[..])]
-        );
-        assert_eq!(
-            tx.files_tmp_names.value_count(),
-            1,
-            "only the first upload is written to disk"
         );
         assert_eq!(tx.multipart_strict_error.get(), "1");
     }
@@ -3383,10 +3064,7 @@ ATTACK\r\n\r\nTAIL\r\n\
         assert_eq!(tx.args_post.first(b"field"), Some(&b"ATTACK\r\n\r\nTAIL"[..]));
         assert_eq!(tx.reqbody_error.get(), "0");
         assert_eq!(tx.files_names.first("upload"), Some(&b"upload"[..]));
-        let path = tx
-            .get_variable(crate::types::RuleVariable::FilesTmpNames, Some("upload"))
-            .unwrap();
-        assert_eq!(std::fs::read(path).unwrap(), b"ATTACK\r\n\r\nTAIL");
+        assert_eq!(tx.files_sizes.first("upload"), Some(&b"14"[..]));
     }
 
     #[test]
@@ -3495,7 +3173,6 @@ DATA\r\n\
         assert_eq!(tx.args_post.first(b"f"), Some(&b"DATA"[..]));
         assert_eq!(tx.files.value_count(), 0);
         assert_eq!(tx.files_names.value_count(), 0);
-        assert_eq!(tx.files_tmp_names.value_count(), 0);
         assert_eq!(tx.multipart_filename.value_count(), 0);
         assert_eq!(tx.reqbody_error.get(), "0");
         assert_eq!(tx.multipart_strict_error.get(), "0");
@@ -3596,7 +3273,6 @@ DATA\r\n\
                 let all = (tx.files.value_count(), tx.files_names.value_count());
                 assert_eq!(all, (names.len() * 2, 2), "{what}");
                 assert_eq!(tx.files_sizes.value_count(), names.len() * 2, "{what}");
-                assert_eq!(tx.uploaded_paths.len(), files.min(2), "{what}");
                 assert_eq!(tx.files_combined_size.get(), (3 + last.len()).to_string(), "{what}");
                 let strict = if files == 0 { "1" } else { flag };
                 assert_eq!(tx.multipart_strict_error.get(), strict, "{what}");
@@ -3795,8 +3471,8 @@ DATA\r\n\
 
     #[test]
     fn an_inbound_data_error_alone_does_not_make_a_body_partial() {
-        // INBOUND_DATA_ERROR also reports ingest and replay I/O failures, which do not
-        // cut the body, so only the limit counters decide whether a body is partial.
+        // INBOUND_DATA_ERROR is also set by stops that do not cut the body, such as the
+        // upload ban, so only the limit counters decide whether a body is partial.
         let body = b"--b\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\nv";
         let mut tx = multipart_tx("SecRequestBodyAccess On", "b", |_config| {});
         tx.inbound_data_error.set("1");
@@ -4550,15 +4226,8 @@ mod json_tests {
 #[cfg(test)]
 #[expect(clippy::unwrap_used, reason = "custom file tests use fixed fixtures")]
 mod custom_file_metadata_tests {
-    use std::path::{Path, PathBuf};
-
-    use super::{add_body_processor_file, process_custom_body_processor};
-    use crate::{
-        body_processors::{
-            BodyDirection, BodyProcessor as CustomBodyProcessor, BodyProcessorOptions, BodyProcessorOutput,
-        },
-        transaction::Transaction,
-    };
+    use super::add_body_processor_file;
+    use crate::{body_processors::BodyProcessorOutput, transaction::Transaction};
 
     /// Bytes the collections `add_body_processor_file` writes hold, by the engine's own estimate.
     fn file_collection_bytes(tx: &Transaction) -> usize {
@@ -4566,7 +4235,6 @@ mod custom_file_metadata_tests {
             &tx.files,
             &tx.files_names,
             &tx.files_sizes,
-            &tx.files_tmp_names,
             &tx.multipart_name,
             &tx.multipart_filename,
             &tx.multipart_part_headers,
@@ -4582,9 +4250,7 @@ mod custom_file_metadata_tests {
     /// Stages `files` in an output with ample budgets, publishes them as the engine does, and returns the metadata
     /// bytes charged with the bytes the collections grew by.
     fn charged_and_measured(files: &[CustomFile], upload_file_limit: usize) -> (usize, usize) {
-        let directory = tempfile::tempdir().unwrap();
-        let mut output = BodyProcessorOutput::new(0, files.len(), 1 << 30, true)
-            .with_upload_path_bytes(directory.path().as_os_str().len());
+        let mut output = BodyProcessorOutput::new(0, files.len(), 1 << 30);
         for (name, filename, content_type) in files {
             output.add_file(name, filename, content_type, b"x");
         }
@@ -4597,15 +4263,9 @@ mod custom_file_metadata_tests {
         let mut tx = Transaction::with_config("custom-file-metadata", std::sync::Arc::new(config));
         let before = file_collection_bytes(&tx);
         for file in output.staged_files() {
-            add_body_processor_file(&mut tx, directory.path(), file).unwrap();
+            add_body_processor_file(&mut tx, file).unwrap();
         }
-        // The native copies of the temporary paths the transaction keeps for cleanup.
-        let paths = tx
-            .uploaded_paths
-            .capacity()
-            .saturating_mul(size_of::<PathBuf>())
-            .saturating_add(tx.uploaded_paths.iter().map(PathBuf::capacity).sum::<usize>());
-        let measured = file_collection_bytes(&tx).saturating_sub(before).saturating_add(paths);
+        let measured = file_collection_bytes(&tx).saturating_sub(before);
         tx.finish().unwrap();
         (output.metadata_charged(), measured)
     }
@@ -4644,7 +4304,7 @@ mod custom_file_metadata_tests {
             })
             .collect();
 
-        // Names PHP changes, which `FILES`, `FILES_NAMES`, `FILES_SIZES` and `FILES_TMPNAMES` file twice.
+        // Names PHP changes, which `FILES`, `FILES_NAMES` and `FILES_SIZES` file twice.
         let named = |names: Vec<Vec<u8>>| -> Vec<CustomFile> {
             names.into_iter().map(|name| (name, Vec::new(), Vec::new())).collect()
         };
@@ -4700,7 +4360,7 @@ mod custom_file_metadata_tests {
         // A body of a few bytes can make a processor emit minimal entries without end: staged, each is a few dozen
         // bytes and the content budget (the body limit) admits tens of thousands, but each costs the XML collection
         // hundreds of bytes.
-        let mut output = BodyProcessorOutput::new(0, 0, 1 << 20, true);
+        let mut output = BodyProcessorOutput::new(0, 0, 1 << 20);
         for _ in 0..300_000 {
             output.add_xml(b"/*", b"");
         }
@@ -4731,7 +4391,7 @@ mod custom_file_metadata_tests {
     /// Stages arguments under `names` in an output that charges for `copies` collections of each, and publishes them.
     /// Returns the output with the bytes the collections retain.
     fn staged_arguments(copies: usize, names: impl Iterator<Item = Vec<u8>>) -> (BodyProcessorOutput, usize) {
-        let mut output = BodyProcessorOutput::new(300_000, 0, 1 << 20, true).with_argument_copies(copies);
+        let mut output = BodyProcessorOutput::new(300_000, 0, 1 << 20).with_argument_copies(copies);
         for name in names {
             output.add_argument(&name, b"");
         }
@@ -4813,105 +4473,6 @@ mod custom_file_metadata_tests {
             );
         }
     }
-
-    /// A processor that stages one file and records the upload directory it was given and what the file cost.
-    struct ChargeProbe(std::sync::Mutex<Option<(PathBuf, usize)>>);
-
-    impl CustomBodyProcessor for ChargeProbe {
-        fn process(
-            &self,
-            _body: &[u8],
-            _direction: BodyDirection,
-            options: &BodyProcessorOptions<'_>,
-            out: &mut BodyProcessorOutput,
-        ) -> Result<(), String> {
-            out.add_file(b"f", b"f.txt", b"text/plain", b"x");
-            *self.0.lock().unwrap() = Some((options.upload_dir.to_path_buf(), out.metadata_charged()));
-            Ok(())
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn an_upload_directory_that_is_not_utf8_is_charged_by_its_lossy_path_length() {
-        use std::os::unix::ffi::OsStrExt as _;
-
-        let parent = tempfile::tempdir().unwrap();
-        let directory = parent.path().join(std::ffi::OsStr::from_bytes(b"up\xFF\xFEloads"));
-        std::fs::create_dir(&directory).unwrap();
-        assert!(directory.to_str().is_none(), "the directory is not UTF-8");
-        assert!(
-            directory.to_string_lossy().len() > directory.as_os_str().len(),
-            "the lossy form is longer than the native one"
-        );
-        let mut tx = Transaction::with_config(
-            "lossy-upload-dir",
-            std::sync::Arc::new(crate::config::WafConfig::default()),
-        );
-        let probe = ChargeProbe(std::sync::Mutex::new(None));
-
-        super::process_custom_body_in(&mut tx, b"", BodyDirection::Request, false, &probe, Some(&directory));
-
-        let (_, charged) = probe.0.lock().unwrap().take().unwrap();
-        let stored_len = tx.files_tmp_names.first(b"f").unwrap().len();
-        assert_eq!(
-            stored_len,
-            tx.uploaded_paths.first().unwrap().to_string_lossy().len(),
-            "FILES_TMPNAMES holds the lossy path"
-        );
-        let mut reference = BodyProcessorOutput::new(0, 1, 1 << 20, true)
-            .with_upload_path_bytes(directory.to_string_lossy().len())
-            .with_argument_copies(2);
-        reference.add_file(b"f", b"f.txt", b"text/plain", b"x");
-        assert_eq!(
-            charged,
-            reference.metadata_charged(),
-            "the charge is the lossy directory length plus the file name"
-        );
-        assert!(
-            stored_len <= directory.to_string_lossy().len() + 32,
-            "the charge covers the stored path: {stored_len}"
-        );
-        tx.finish().unwrap();
-    }
-
-    #[test]
-    fn a_relative_upload_directory_is_charged_by_its_absolute_path_length() {
-        // `tempfile` resolves a relative directory against the current directory, so the retained paths carry
-        // that prefix. The directory is made inside it, and its name alone is the configured value.
-        let current = std::env::current_dir().unwrap();
-        let directory = tempfile::tempdir_in(&current).unwrap();
-        let relative = directory.path().file_name().unwrap().to_string_lossy().into_owned();
-        assert!(Path::new(&relative).is_relative());
-        let config = crate::config::WafConfig {
-            upload_dir: relative.clone(),
-            ..crate::config::WafConfig::default()
-        };
-        let mut tx = Transaction::with_config("relative-upload-dir", std::sync::Arc::new(config));
-        let probe = ChargeProbe(std::sync::Mutex::new(None));
-
-        process_custom_body_processor(&mut tx, b"", BodyDirection::Request, false, &probe);
-
-        let (upload_dir, charged) = probe.0.lock().unwrap().take().unwrap();
-        let absolute = current.join(&relative);
-        assert_eq!(
-            upload_dir, absolute,
-            "the processor and the file write share the absolute directory"
-        );
-        let mut reference = BodyProcessorOutput::new(0, 1, 1 << 20, true)
-            // The lossy length, as the production charge uses.
-            .with_upload_path_bytes(absolute.to_string_lossy().len())
-            .with_argument_copies(2);
-        reference.add_file(b"f", b"f.txt", b"text/plain", b"x");
-        assert_eq!(charged, reference.metadata_charged());
-        let created = tx.uploaded_paths.first().cloned().unwrap();
-        assert!(created.starts_with(&absolute), "{created:?}");
-        assert!(
-            created.as_os_str().len() <= absolute.as_os_str().len() + 32 + 1,
-            "the charge covers the retained path"
-        );
-        tx.finish().unwrap();
-    }
 }
 
 #[cfg(test)]
@@ -4919,7 +4480,7 @@ mod custom_file_metadata_tests {
 mod xml_limit_tests {
     use std::sync::Arc;
 
-    use super::process_custom_body_processor;
+    use super::process_custom_body;
     use crate::{
         body_processors::{
             BodyDirection, BodyProcessor as CustomBodyProcessor, BodyProcessorOptions, BodyProcessorOutput,
@@ -5199,7 +4760,7 @@ mod xml_limit_tests {
         for direction in [BodyDirection::Request, BodyDirection::Response] {
             for (count, over) in [(1000, false), (1001, true)] {
                 let mut tx = Transaction::with_config("custom-xml-limit", Arc::new(WafConfig::default()));
-                process_custom_body_processor(&mut tx, b"", direction, false, &XmlValues(count));
+                process_custom_body(&mut tx, b"", direction, false, &XmlValues(count));
                 let (xml, error, message) = match direction {
                     BodyDirection::Request => (
                         &tx.request_xml,

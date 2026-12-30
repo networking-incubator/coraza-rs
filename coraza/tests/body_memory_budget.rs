@@ -53,7 +53,6 @@ fn waf_in(mut parser: Parser, rules: &str) -> Waf {
         .from_string(&format!(
             "SecRequestBodyAccess On\n\
              SecRequestBodyLimit 134217728\n\
-             SecRequestBodyInMemoryLimit 134217728\n\
              SecResponseBodyAccess On\n\
              SecResponseBodyMimeType application/json\n\
              SecArgumentsLimit 100000\n\
@@ -835,7 +834,7 @@ fn error_messages_quote_an_excerpt_under_a_budget_and_all_of_it_without_one() {
 }
 
 #[test]
-fn a_temporary_upload_is_charged_for_its_path_only_when_it_is_written() {
+fn upload_metadata_is_charged_the_same_wherever_the_engine_runs() {
     let mut body = String::new();
     for index in 0..30 {
         write!(
@@ -845,11 +844,10 @@ fn a_temporary_upload_is_charged_for_its_path_only_when_it_is_written() {
         .unwrap();
     }
     body.push_str("--b--\r\n");
-    // The smallest budget that admits the thirty uploads with up to `limit` of them written under `directory`.
-    let needed = |directory: &str, limit: usize| {
+    // No upload path exists to charge, so the smallest admitting budget does not depend on a directory.
+    let needed = |limit: usize| {
         let mut parser = Parser::new();
         parser.from_string("SecRequestBodyAccess On").unwrap();
-        parser.config_mut().upload_dir = directory.to_owned();
         parser.config_mut().upload_file_limit = limit;
         let waf = parser.into_waf().unwrap();
         smallest_budget(1_000_000, |budget| {
@@ -858,19 +856,9 @@ fn a_temporary_upload_is_charged_for_its_path_only_when_it_is_written() {
             !tx.request_body_stopped_by_memory_budget()
         })
     };
-    // Past the limit every upload is still published, but none is written, so its directory costs nothing.
-    let long_directory = format!("/nonexistent/{}", "d".repeat(300));
-    assert_eq!(needed("/nonexistent-a", 0), needed(&long_directory, 0));
-    // A file written keeps its path in `FILES_TMPNAMES` and for cleanup, each with the file name the engine adds.
-    let directory = tempfile::tempdir().unwrap();
-    let (short, long) = (directory.path(), directory.path().join("d".repeat(200)));
-    std::fs::create_dir(&long).unwrap();
-    let longer = long.as_os_str().len() - short.as_os_str().len();
-    let (short_need, long_need) = (needed(short.to_str().unwrap(), 30), needed(long.to_str().unwrap(), 30));
-    assert!(
-        long_need >= short_need + 29 * 2 * longer,
-        "a directory {longer} bytes longer raised the smallest budget from {short_need} to {long_need}"
-    );
+    // Past the limit every upload is still published; the charge is the same at any limit, because no
+    // part of it depends on where a file would have been written.
+    assert_eq!(needed(0), needed(30));
 }
 
 #[test]

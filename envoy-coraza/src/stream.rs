@@ -4207,8 +4207,7 @@ mod scripted_host_tests {
 
     /// The body limits of the policies above, with an argument limit the dense XML lists never reach, so that only the
     /// budget stops them.
-    const LIMITS: &str =
-        r#""SecRequestBodyLimit 8388608", "SecRequestBodyInMemoryLimit 8388608", "SecArgumentsLimit 100000000","#;
+    const LIMITS: &str = r#""SecRequestBodyLimit 8388608", "SecArgumentsLimit 100000000","#;
 
     /// What the transaction of `stream` holds, which the engine's share of the root's cap starts from.
     fn held(stream: &CorazaHttp) -> usize {
@@ -4293,7 +4292,7 @@ mod scripted_host_tests {
     #[test]
     fn a_body_the_engine_keeps_a_prefix_of_is_leased_the_prefix_and_not_the_whole_of_what_the_host_holds() {
         const LIMIT: usize = 8 * MIB;
-        let limits = r#""SecRequestBodyLimit 8388608", "SecRequestBodyInMemoryLimit 8388608", "SecArgumentsLimit 100000000", "SecRequestBodyLimitAction ProcessPartial","#;
+        let limits = r#""SecRequestBodyLimit 8388608", "SecArgumentsLimit 100000000", "SecRequestBodyLimitAction ProcessPartial","#;
         // The host holds 16 MiB and the engine retains 8: with the host's buffer and the guest's copy that is 40 MiB,
         // where charging the whole body three times and a fourth for a copy asked for 64 and left nothing to parse.
         let body = xml_list(2 * LIMIT - 64);
@@ -4666,7 +4665,7 @@ mod scripted_host_tests {
     /// A custom body policy without the baseline, as a CRS-only policy is for `REQBODY_ERROR`: it denies `attack` in
     /// any argument and reads no body error.
     const NO_BASELINE: &str = r#"{"directives_map": {"p": ["SecRuleEngine On", "SecRequestBodyAccess On",
-        "SecRequestBodyLimit 16777216", "SecRequestBodyInMemoryLimit 16777216",
+        "SecRequestBodyLimit 16777216",
         "SecRule REQUEST_HEADERS:Content-Type \"^application/x-www-form-urlencoded\" \"id:10,phase:1,pass,nolog,ctl:requestBodyProcessor=URLENCODED\"",
         "SecRule REQUEST_HEADERS:Content-Type \"^application/json\" \"id:11,phase:1,pass,nolog,ctl:requestBodyProcessor=JSON\"",
         "SecRule ARGS \"@contains attack\" \"id:900,phase:2,deny,status:403\""]},
