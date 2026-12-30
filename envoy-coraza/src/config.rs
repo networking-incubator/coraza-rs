@@ -123,10 +123,9 @@
 //!   `directives_map` entry can therefore drop an entire policy's rules.
 //! * `serde_json` renders a number with its shortest round-trip form, where `gjson`'s `String()` re-renders floats
 //!   through `strconv.FormatFloat`, so exponent notation can differ. `1e30` is frozen as `1e+30`.
-//! * `SecIgnoreRuleCompilationErrors On` is accepted but ineffective: a policy that skips a rule directive, including
-//!   one skipped by an include budget, is rejected with the policy name and the first skipped diagnostic. Upstream
-//!   would compile the rest of the policy and serve it; a policy that silently loses a rule line is a fail-open, so
-//!   this build keeps strict compilation.
+//! * `SecIgnoreRuleCompilationErrors` is not a directive of this build: a policy that names it is rejected as unknown.
+//!   With it `On`, upstream compiles the rest of a policy with a broken rule and serves it; a policy that silently
+//!   loses a rule line is a fail-open, so this build keeps strict compilation.
 //! * A present `directives_map` or `per_authority_directives` that is not an object is rejected. Upstream's `ForEach`
 //!   on `null` iterates once and on an array iterates its elements, so such a document does something rather than
 //!   nothing; rejecting it is stricter, not "treating it as absent". A non-object `rule_data` is read as empty instead:

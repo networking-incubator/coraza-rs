@@ -108,6 +108,9 @@ const MAX_INCLUDE_RECURSION: usize = 100;
 /// Maximum files one top-level configuration parse may read, counting the entry file.
 const MAX_INCLUDED_FILES: usize = 1024;
 
+/// Starts the error of every call on a parser after a failed parse; the failure follows.
+const POISONED: &str = "a previous parse failed, create a new Parser";
+
 /// Error returned when a `SecLang` directive cannot be parsed or compiled.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParseError {
@@ -195,10 +198,6 @@ struct DirectiveOptions<'a> {
 
     /// Files that file-based operators read
     rule_data: &'a dyn RuleData,
-
-    /// Whether a directive that fails from now on is skipped rather than returned; see
-    /// [`Parser::skip_failed_directives`]
-    skip_failed: &'a mut bool,
 
     /// Whether a `SecResponseBodyMimeType` was already read
     response_mime_types_set: &'a mut bool,
@@ -310,6 +309,9 @@ pub struct Parser {
     /// Directives skipped because they failed, in parse order
     skipped: Vec<ParseError>,
 
+    /// The parse failure that poisoned this parser
+    failed: Option<ParseError>,
+
     /// Load-time warnings, in parse order
     warnings: Vec<String>,
 
@@ -356,6 +358,7 @@ impl Parser {
             budget_exhausted: false,
             dropping_chain: false,
             skipped: Vec::new(),
+            failed: None,
             warnings: Vec::new(),
             error_log: None,
             debug_logger: None,
@@ -455,7 +458,7 @@ impl Parser {
     /// [`Waf::activate`] or the first audit write, never while parsing.
     /// Register it before [`Parser::from_string`] parses a `SecAuditLogType` that selects
     /// it: selection is resolved while parsing. If parsing failed for an unknown name,
-    /// register the writer and re-parse those directives. Parser registrations are not
+    /// register the writer on a new [`Parser`] and parse again. Parser registrations are not
     /// part of [`WafConfig`] equality, so equal configurations can use different custom
     /// implementations.
     pub fn register_audit_log_writer(&mut self, name: &str, factory: AuditLogWriterFactory) {
@@ -468,8 +471,8 @@ impl Parser {
     /// selected formatter is frozen into the WAF at [`Parser::compile`]; registrations on
     /// another parser cannot change it. Register it before [`Parser::from_string`] parses
     /// a `SecAuditLogFormat` that selects it: selection is resolved while parsing. If
-    /// parsing failed for an unknown name, register the formatter and re-parse those
-    /// directives.
+    /// parsing failed for an unknown name, register the formatter on a new [`Parser`] and
+    /// parse again.
     pub fn register_audit_log_formatter(&mut self, name: &str, formatter: Arc<dyn AuditLogFormatter>) {
         self.audit_log_registry.register_formatter(name, formatter);
     }
@@ -505,8 +508,11 @@ impl Parser {
     ///
     /// # Errors
     ///
-    /// Returns an error when the parsed configuration is invalid for WAF construction.
+    /// Returns an error when a parse failed or the parsed configuration is invalid for WAF construction.
     pub fn compile(mut self) -> Result<Waf, ConfigError> {
+        if let Some(first) = &self.failed {
+            return Err(ConfigError(format!("{POISONED}: {first}")));
+        }
         self.rules.finalize(self.waf_config.multiphase_evaluation);
         Waf::with_rules(
             self.waf_config,
@@ -525,7 +531,7 @@ impl Parser {
     ///
     /// # Errors
     ///
-    /// Returns an error when the parsed configuration is invalid for WAF construction.
+    /// As [`Parser::compile`].
     pub fn into_waf(self) -> Result<Waf, ConfigError> {
         self.compile()
     }
@@ -570,9 +576,11 @@ impl Parser {
     ///
     /// Only `SecRule` failures are skipped, as Go Coraza does: a failing `SecAction`,
     /// `SecMarker`, configuration directive, `Include`, unknown directive, exhausted
-    /// budget or input that ends inside a directive still ends the parse. Use this to load a rule set the engine only
-    /// partly supports. Each skipped directive's error is kept, in order, and returned by
-    /// [`Parser::skipped`]. A chain with a skipped link is dropped whole.
+    /// budget or input that ends inside a directive still ends the parse, which poisons the parser (see
+    /// [`Parser::from_string`]). Use this to load a rule set the engine only partly supports. Each
+    /// skipped directive's error is kept, in order, and returned by [`Parser::skipped`]. A chain
+    /// with a skipped link is dropped whole. A configuration cannot turn this on:
+    /// `SecIgnoreRuleCompilationErrors` is not a directive of this engine.
     pub fn skip_failed_directives(&mut self) {
         self.skip_failed = true;
     }
@@ -605,6 +613,9 @@ impl Parser {
     /// Returns an error with the directive location if parsing or compilation fails. The include budget described
     /// on [`Parser::from_file`] applies to the files that `data` includes.
     ///
+    /// A failed call poisons the parser: every later `from_string`, `from_file`, [`Parser::compile`] or
+    /// [`Parser::into_waf`] returns an error.
+    ///
     /// # Example
     ///
     /// ```
@@ -616,13 +627,14 @@ impl Parser {
     /// ```
     #[expect(clippy::wrong_self_convention, reason = "Preserves the upstream Parser API name.")]
     pub fn from_string(&mut self, data: &str) -> ParseResult<()> {
+        self.refuse_after_failure()?;
         self.included_files = 0;
-        self.budget_exhausted = false;
         let old_file = std::mem::replace(&mut self.state.current_file, "_inline_".to_owned());
         let old_line = std::mem::take(&mut self.state.current_line);
         let result = self.parse_string(data);
         self.state.current_file = old_file;
         self.state.current_line = old_line;
+        self.failed = result.as_ref().err().cloned();
         result
     }
 
@@ -637,7 +649,7 @@ impl Parser {
     /// # Errors
     ///
     /// Returns an error with the file and directive location if reading, parsing, or
-    /// compilation fails.
+    /// compilation fails. A failed call poisons the parser, as for [`Parser::from_string`].
     ///
     /// A top-level parse reads at most 1024
     /// files through the source, including the entry file; files read by
@@ -665,15 +677,28 @@ impl Parser {
     /// ```
     #[expect(clippy::wrong_self_convention, reason = "Preserves the upstream Parser API name.")]
     pub fn from_file<P: AsRef<Path>>(&mut self, path: P) -> ParseResult<()> {
+        self.refuse_after_failure()?;
         let state = self.state.clone();
         // A top-level call starts a new budget; nested includes share it.
         if self.include_count == 0 {
             self.included_files = 0;
-            self.budget_exhausted = false;
         }
         let result = self.parse_file(path.as_ref());
         self.state = state;
+        self.failed = result.as_ref().err().cloned();
         result
+    }
+
+    /// A failed parse leaves a partial rule set and chain state that nothing may build on.
+    fn refuse_after_failure(&self) -> ParseResult<()> {
+        match &self.failed {
+            Some(first) => Err(ParseError::new(
+                format!("{POISONED}: {}", first.message),
+                first.line,
+                first.file.clone(),
+            )),
+            None => Ok(()),
+        }
     }
 
     fn parse_file(&mut self, path: &Path) -> ParseResult<()> {
@@ -762,16 +787,6 @@ impl Parser {
                     ActionCompileContext::default().with_actions(&self.custom_actions),
                 )
             {
-                if !self.skip_failed {
-                    // Go fails the whole configuration here: a rule that is a link of a
-                    // chain dropped for an ignored compilation error cannot load once
-                    // rule-error skipping is off, and silently consuming it would drop a
-                    // rule the operator never agreed to skip.
-                    self.dropping_chain = false;
-                    return Err(
-                        self.error("rule is a link of a chain dropped for an ignored compilation error".to_owned())
-                    );
-                }
                 self.skipped
                     .push(self.error("skipped because parsing failed while a rule chain was open".to_owned()));
                 self.dropping_chain = has_chain;
@@ -844,9 +859,9 @@ impl Parser {
         };
 
         let adds_rule = matches!(directive_lower.as_str(), "secrule" | "secaction" | "secmarker");
-        // Gate entry when an earlier parse already exhausted the budget: a reused parser
-        // with a lowered limit must not compile one more rule, or read its operator data,
-        // before the post-handler check rejects it.
+        // Gate entry for a limit lowered after an earlier parse: a reused parser must not
+        // compile one more rule, or read its operator data, before the post-handler check
+        // rejects it.
         if adds_rule
             && let Some(limit) = self.rule_limit
             && self.rules.total_count() > limit
@@ -874,7 +889,6 @@ impl Parser {
                     .with_body_processors(&self.custom_body_processors),
                 rule_observer: self.rule_observer.as_deref(),
                 rule_data: self.rule_data.as_ref(),
-                skip_failed: &mut self.skip_failed,
                 response_mime_types_set: &mut self.response_mime_types_set,
                 warnings: &mut self.warnings,
             }),
@@ -1050,7 +1064,6 @@ fn directive_handler(name: &str) -> Option<Directive> {
         "secdatadir" => WithArgument(directive_sec_data_dir),
         "seccollectiontimeout" => WithArgument(directive_sec_collection_timeout),
         "secdebuglog" => WithArgument(directive_sec_debug_log),
-        "secignorerulecompilationerrors" => WithArgument(directive_sec_ignore_rule_compilation_errors),
         "secremoterulesfailaction" => WithArgument(directive_sec_remote_rules_fail_action),
         "secresponsebodymimetypesclear" => WithoutArgument(directive_sec_response_body_mime_types_clear),
         "secremoterules" => WithArgument(directive_sec_remote_rules),
@@ -1671,17 +1684,6 @@ fn directive_sec_debug_log(options: &mut DirectiveOptions<'_>) -> Result<(), Str
     Ok(())
 }
 
-/// `SecIgnoreRuleCompilationErrors` On|Off
-///
-/// With `On`, later `SecRule` directives that fail are skipped, as with
-/// [`Parser::skip_failed_directives`]. Go Coraza acts on it for `SecRule`: a rule that
-/// fails to compile is skipped and its error logged
-/// (`internal/seclang/directives.go:186-206`, v3.8.1). `SecAction`, `SecMarker`,
-/// configuration and `Include` failures keep their errors.
-fn directive_sec_ignore_rule_compilation_errors(options: &mut DirectiveOptions<'_>) -> Result<(), String> {
-    *options.skip_failed = parse_boolean(&options.opts)?;
-    Ok(())
-}
 
 /// `SecRemoteRulesFailAction` Abort|Warn
 ///
@@ -2290,11 +2292,7 @@ SecRule ARGS:q "@rx \"q\"" "id:3,phase:1,pass""#,
                 ("c.conf".to_owned(), b"Include b.conf".to_vec()),
             ]))
         };
-        for before in [
-            "",
-            "SecIgnoreRuleCompilationErrors On",
-            "SecIgnoreRuleCompilationErrors On\nSecRule ARGS \"@nope\" \"id:4,chain\"",
-        ] {
+        for (skipping, before) in [(false, ""), (true, ""), (true, "SecRule ARGS \"@nope\" \"id:4,chain\"")] {
             for (text, file) in [
                 (open, "_inline_"),
                 ("Include b.conf", "b.conf"),
@@ -2302,6 +2300,9 @@ SecRule ARGS:q "@rx \"q\"" "id:3,phase:1,pass""#,
                 ("Include *.conf", "b.conf"),
             ] {
                 let mut parser = Parser::new().with_rule_data(source());
+                if skipping {
+                    parser.skip_failed_directives();
+                }
                 parser.from_string(before).unwrap();
                 let err = parser.from_string(text).unwrap_err();
                 assert_eq!(
@@ -2322,12 +2323,13 @@ SecRule ARGS:q "@rx \"q\"" "id:3,phase:1,pass""#,
         let metadata = parser.rules.find_by_id(1).unwrap().metadata();
         assert_eq!((metadata.line, metadata.raw.as_str()), (3, "SecAction \"id:1,pass\""));
 
-        let mut parser = Parser::new();
-        let err = parser.from_string("SecRuleEngine \\\n#\nInvalid\n").unwrap_err();
+        let err = Parser::new().from_string("SecRuleEngine \\\n#\nInvalid\n").unwrap_err();
         assert_eq!(err.line, 3);
-        let err = parser.from_string("SecRuleEngine \\\n\nInvalid\n").unwrap_err();
+        let err = Parser::new().from_string("SecRuleEngine \\\n\nInvalid\n").unwrap_err();
         assert_eq!(err.line, 2);
-        let err = parser.from_string("SecMarker A\nSecDataset d `\na\n\n").unwrap_err();
+        let err = Parser::new()
+            .from_string("SecMarker A\nSecDataset d `\na\n\n")
+            .unwrap_err();
         assert_eq!((err.line, err.message.as_str()), (4, "backticks left open"));
     }
 
@@ -2462,6 +2464,8 @@ UnknownDirective
             ("SecComponentSignature", "requires an argument"),
             ("SecUploadDir /var/uploads", "unknown directive"),
             ("SecUploadKeepFiles On", "unknown directive"),
+            ("SecIgnoreRuleCompilationErrors On", "unknown directive"),
+            ("SecIgnoreRuleCompilationErrors Off", "unknown directive"),
             ("SecResponseBodyMimeType \" \"", "expected a content type"),
             ("SecResponseBodyMimeType \"", "expected a content type"),
             ("SecResponseBodyMimeType ''", "expected a content type"),
@@ -2798,13 +2802,12 @@ UnknownDirective
     }
 
     #[test]
-    fn include_budget_resets_after_a_failure() {
-        let mut parser = fan_out_parser(10, "SecWebAppId after_failure\n");
+    fn each_top_level_parse_starts_a_new_include_budget() {
+        // 2^10 - 1 files: one parse fits the budget, two sharing it would not.
+        let mut parser = fan_out_parser(9, "SecWebAppId end\n");
 
-        assert!(parser.from_file("rules/0.conf").is_err());
-        // A new top-level parse starts a new budget.
-        parser.from_file("rules/10.conf").unwrap();
-        assert_eq!(parser.config().web_app_id, "after_failure");
+        parser.from_file("rules/0.conf").unwrap();
+        parser.from_file("rules/0.conf").unwrap();
     }
 
     #[test]
@@ -2837,20 +2840,22 @@ UnknownDirective
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("present.conf"), "SecWebAppId from_disk\n").unwrap();
         std::fs::write(dir.path().join("phrases.txt"), "attack\n").unwrap();
-        let mut parser = Parser::new().with_rule_data(Arc::new(Memory::default()));
         // The files exist on disk, but the resolved path is absolute, which the
         // memory source rejects instead of reading the filesystem.
-        parser.state.current_dir = dir.path().to_string_lossy().into_owned();
+        for (directive, file) in [
+            ("Include present.conf", "present.conf"),
+            (
+                r#"SecRule ARGS:q "@pmf phrases.txt" "id:1,phase:1,deny""#,
+                "phrases.txt",
+            ),
+        ] {
+            let mut parser = Parser::new().with_rule_data(Arc::new(Memory::default()));
+            parser.state.current_dir = dir.path().to_string_lossy().into_owned();
 
-        let error = parser.from_string("Include present.conf").unwrap_err();
-        assert!(error.message.contains("rule data path is absolute"), "{error:?}");
-        assert!(error.message.contains("present.conf"), "{error:?}");
-
-        let error = parser
-            .from_string(r#"SecRule ARGS:q "@pmf phrases.txt" "id:1,phase:1,deny""#)
-            .unwrap_err();
-        assert!(error.message.contains("rule data path is absolute"), "{error:?}");
-        assert!(error.message.contains("phrases.txt"), "{error:?}");
+            let error = parser.from_string(directive).unwrap_err();
+            assert!(error.message.contains("rule data path is absolute"), "{error:?}");
+            assert!(error.message.contains(file), "{error:?}");
+        }
     }
 
     #[test]
@@ -3063,7 +3068,7 @@ UnknownDirective
     }
 
     #[test]
-    fn parser_reuse_after_disruptive_chain_member_error_starts_a_top_level_rule() {
+    fn a_disruptive_chain_member_error_discards_the_chain() {
         let mut parser = Parser::new();
         let error = parser
             .from_string(
@@ -3074,19 +3079,6 @@ UnknownDirective
 
         assert_eq!(error.message, CHAIN_LINK_DISRUPTIVE);
         assert!(parser.rules.find_by_id(1).is_none());
-
-        parser
-            .from_string("SecRule ARGS:q \"@contains matched\" \"id:3,phase:1,pass\"")
-            .unwrap();
-        assert_eq!(parser.rule_count(), 1);
-        assert!(parser.rules.find_by_id(1).is_none());
-        assert!(parser.rules.find_by_id(3).is_some());
-
-        let waf = parser.compile().unwrap();
-        let mut tx = waf.new_transaction_with_id("parser-reuse-chain-rejection");
-        tx.add_get_argument("q", "matched");
-        tx.process_request_headers();
-        assert!(tx.matched_rules().iter().any(|matched| matched.rule.id == 3));
     }
 
     #[test]
@@ -3144,6 +3136,7 @@ UnknownDirective
     fn skip_failed_directives_does_not_swallow_a_configuration_error() {
         for directive in [
             "SecNoSuchDirective On",
+            "SecIgnoreRuleCompilationErrors On",
             "SecRuleEngine Maybe",
             "SecRequestBodyLimit abc",
             "SecDefaultAction \"phase:9\"",
@@ -3396,7 +3389,7 @@ UnknownDirective
             assert!(error.message.contains("misplaced quote"), "{directive}: {error:?}");
             assert!(parser.warnings().is_empty(), "{directive}: {:?}", parser.warnings());
             assert_eq!(parser.rule_count(), 1, "{directive}");
-            assert_eq!(interruption_of(parser, "/"), None, "{directive}");
+            assert!(parser.compile().is_err(), "{directive}");
         }
     }
 
@@ -3549,32 +3542,80 @@ UnknownDirective
         interruption_of(parser, uri)
     }
 
-    /// Directives that ignore compilation errors, `malformed`, then a rule denying `attack`.
-    fn ignoring_errors_then_denying_attack(malformed: &str) -> String {
+    /// `malformed`, then a rule denying `attack`.
+    fn then_denying_attack(malformed: &str) -> String {
         format!(
             "SecRuleEngine On\n\
-             SecIgnoreRuleCompilationErrors On\n\
              {malformed}\n\
              SecRule ARGS \"@contains attack\" \"id:200,phase:1,deny,status:403\""
         )
     }
 
+    /// A parser that read `directives`, skipping the rules that fail.
+    fn read_skipping(directives: &str) -> Parser {
+        let mut parser = Parser::new();
+        parser.skip_failed_directives();
+        parser.from_string(directives).unwrap();
+        parser
+    }
+
     #[test]
-    fn ignore_errors_drops_links_of_a_malformed_chain_starter() {
+    fn a_failed_parse_refuses_every_later_call() {
+        // The failed call leaves this chain open, so a later rule would join it.
+        let starter = "SecRule REQUEST_URI \"@beginsWith /partner/\" \"id:130,phase:2,pass,nolog,chain\"";
+        let link = "SecRule REQUEST_URI \"@beginsWith /partner/\" \"ctl:ruleEngine=Off\"";
+        for directive in ["SecIgnoreRuleCompilationErrors Off", "SecNoSuchDirective x"] {
+            let failing = format!("{starter}\n{directive}");
+            let data: Arc<dyn RuleData> = Arc::new(Memory::new([
+                ("failing.conf".to_owned(), failing.clone().into_bytes()),
+                ("link.conf".to_owned(), link.as_bytes().to_vec()),
+            ]));
+            for (skipping, from_file) in [(false, false), (false, true), (true, false), (true, true)] {
+                let case = format!("{directive}, skipping={skipping}, from_file={from_file}");
+                let mut parser = Parser::new().with_rule_data(Arc::clone(&data));
+                if skipping {
+                    parser.skip_failed_directives();
+                }
+                let first = if from_file {
+                    parser.from_file("failing.conf")
+                } else {
+                    parser.from_string(&failing)
+                }
+                .unwrap_err();
+                assert!(first.message.contains("unknown directive"), "{case}: {first}");
+
+                for later in [parser.from_string(link), parser.from_file("link.conf")] {
+                    let later = later.unwrap_err();
+                    let message = format!("a previous parse failed, create a new Parser: {}", first.message);
+                    assert_eq!(later.message, message, "{case}");
+                    assert_eq!((&later.file, later.line), (&first.file, first.line), "{case}");
+                }
+                assert_eq!(parser.total_rule_count(), 1, "{case}: the link was not read");
+                assert!(
+                    parser
+                        .into_waf()
+                        .is_err_and(|error| error.to_string().contains(&first.to_string())),
+                    "{case}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn skipping_drops_the_links_of_a_malformed_chain_starter() {
         let directives = "SecRuleEngine On\n\
-                          SecIgnoreRuleCompilationErrors On\n\
                           SecRule REQUEST_URI @beginsWith /partner/ \"id:130,phase:1,pass,nolog,chain\"\n\
                               SecRule REQUEST_URI \"@beginsWith /partner/\" \"ctl:ruleEngine=Off\"\n\
                           SecRule ARGS \"@contains attack\" \"id:200,phase:2,deny,status:403\"";
 
         assert_eq!(
-            interruption_after(directives, "/partner/orders?q=attack"),
+            interruption_of(read_skipping(directives), "/partner/orders?q=attack"),
             Some((200, 403))
         );
     }
 
     #[test]
-    fn ignore_errors_chain_detection_matches_go_quoting_and_spacing() {
+    fn skipped_chain_detection_matches_go_quoting_and_spacing() {
         let loads = Some((200, 403));
         for (malformed, expected) in [
             // Go leaves the action list empty when a malformed rule's options contain no
@@ -3634,7 +3675,7 @@ UnknownDirective
             ("SecRule 'ARGS id:1,phase:1,chain'", loads),
         ] {
             assert_eq!(
-                interruption_after(&ignoring_errors_then_denying_attack(malformed), "/?q=attack"),
+                interruption_of(read_skipping(&then_denying_attack(malformed)), "/?q=attack"),
                 expected,
                 "the rule after the malformed {malformed:?}"
             );
@@ -3660,7 +3701,7 @@ UnknownDirective
     }
 
     #[test]
-    fn ignore_errors_finds_the_chain_of_a_rule_with_text_after_its_actions() {
+    fn skipping_finds_the_chain_of_a_rule_with_text_after_its_actions() {
         for (list, chain) in [
             // `chain` counts on either side of an inner quote
             (r#""id:1,phase:1,pass,chain,msg:'a "b" c'""#, true),
@@ -3685,45 +3726,12 @@ UnknownDirective
                 // A link that loads on its own turns the engine off before the last rule
                 let link = "SecRule REQUEST_URI \"@rx /\" \"phase:1,ctl:ruleEngine=Off\"";
                 for (directives, denied) in [(format!("{refused}\n{link}"), chain), (refused, !chain)] {
-                    let mut parser = Parser::new();
-                    parser
-                        .from_string(&ignoring_errors_then_denying_attack(&directives))
-                        .unwrap();
+                    let parser = read_skipping(&then_denying_attack(&directives));
                     assert!(!parser.skipped().is_empty(), "{directives} is not refused");
                     assert_eq!(interruption_of(parser, "/?q=attack").is_some(), denied, "{directives}");
                 }
             }
         }
-    }
-
-    #[test]
-    fn a_link_of_a_dropped_chain_errors_once_skipping_is_off() {
-        // Go fails the whole configuration when a rule that is a link of a chain
-        // dropped for an ignored compilation error arrives after
-        // `SecIgnoreRuleCompilationErrors Off`: consuming it silently would drop a
-        // rule the operator never agreed to skip.
-        let mut parser = Parser::new();
-        let error = parser
-            .from_string(
-                "SecRuleEngine On\n\
-                 SecIgnoreRuleCompilationErrors On\n\
-                 SecRule REQUEST_URI @beginsWith /partner/ \"id:130,phase:1,pass,nolog,chain\"\n\
-                 SecIgnoreRuleCompilationErrors Off\n\
-                 SecRule REQUEST_URI \"@beginsWith /partner/\" \"ctl:ruleEngine=Off\"\n\
-                 SecRule ARGS \"@contains attack\" \"id:200,phase:2,deny,status:403\"",
-            )
-            .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("rule is a link of a chain dropped for an ignored compilation error"),
-            "unexpected error: {error}"
-        );
-        // The pending chain state is cleared, so a reused parser starts fresh.
-        parser
-            .from_string("SecRule ARGS \"@contains attack\" \"id:300,phase:2,deny,status:403\"")
-            .unwrap();
-        assert_eq!(interruption_of(parser, "/?q=attack"), Some((300, 403)));
     }
 
     #[test]
@@ -3739,10 +3747,10 @@ UnknownDirective
             ),
         ] {
             let mut parser = Parser::new();
+            parser.skip_failed_directives();
             let error = parser
                 .from_string(&format!(
                     "SecRuleEngine On\n\
-                     SecIgnoreRuleCompilationErrors On\n\
                      SecRule ARGS \"@missing x\" \"id:130,phase:1,pass,chain\"\n\
                      {line}",
                 ))
@@ -3755,16 +3763,15 @@ UnknownDirective
     }
 
     #[test]
-    fn secmarker_ends_a_chain_dropped_for_an_ignored_compile_error() {
+    fn secmarker_ends_a_chain_dropped_for_a_skipped_rule() {
         let directives = "SecRuleEngine On\n\
-                          SecIgnoreRuleCompilationErrors On\n\
                           SecRule REQUEST_URI \"@noSuchOperator /partner/\" \
                               \"id:130,phase:1,pass,nolog,chain\"\n\
                           SecMarker END\n\
                           SecRule ARGS \"@contains attack\" \"id:200,phase:2,deny,status:403\"";
 
         assert_eq!(
-            interruption_after(directives, "/partner/orders?q=attack"),
+            interruption_of(read_skipping(directives), "/partner/orders?q=attack"),
             Some((200, 403))
         );
     }
@@ -3921,8 +3928,6 @@ UnknownDirective
                 .is_err()
         );
         assert_eq!(parser.total_rule_count(), 1);
-        let error = parser.from_string("SecAction \"id:2,pass\"").unwrap_err();
-        assert!(error.message.contains("rule limit of 1 rules"), "{error:?}");
     }
 
     #[test]

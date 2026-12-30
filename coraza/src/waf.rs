@@ -38,7 +38,7 @@ static NEXT_TRANSACTION_ID: AtomicU64 = AtomicU64::new(1);
 
 /// An invalid WAF configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ConfigError(String);
+pub struct ConfigError(pub(crate) String);
 
 impl std::fmt::Display for ConfigError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

@@ -1708,21 +1708,6 @@
       },
       {
         "names": [
-          "SecIgnoreRuleCompilationErrors"
-        ],
-        "state": "implemented",
-        "requires_features": [],
-        "reference_revision": "d9cc9befc2721fd217ce1660a0e91aca1157221d",
-        "producer": "coraza/src/seclang/parser.rs:directive_handler",
-        "evaluator": "coraza/src/seclang/parser.rs:directive_sec_ignore_rule_compilation_errors",
-        "go_reference": null,
-        "fixtures": [],
-        "differences": [
-          "Rust skips any later directive that fails while enabled (coraza/src/seclang/parser.rs:432-443). Go ignores a failed SecRule only, both while parsing it and while adding it (internal/seclang/directives.go:186-206); a failing non-rule directive still aborts the configuration in Go."
-        ]
-      },
-      {
-        "names": [
           "SecMarker"
         ],
         "state": "implemented",

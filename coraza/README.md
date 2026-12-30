@@ -316,9 +316,10 @@ implementations with `Parser::register_audit_log_formatter` and
 `Parser::register_audit_log_writer`. Names are case-insensitive, and a custom
 registration wins over a built-in name. Register each name **before** calling
 `Parser::from_string` on directives that select it: `SecAuditLogType` and
-`SecAuditLogFormat` are resolved during parsing. If parsing fails because a name
-is unknown, register it and re-parse the selecting directives; later registration
-does not revise a failed or already-parsed selection. These registrations are
+`SecAuditLogFormat` are resolved during parsing. A failed parse poisons the
+`Parser`: every later parse or compile on it returns an error. So if parsing fails
+because a name is unknown, register it on a new `Parser` and parse again. Later
+registration does not revise an already-parsed selection. These registrations are
 parser state, not `WafConfig` fields: `WafConfig` equality compares configuration
 only, so two WAFs with equal configs can use different custom implementations.
 
