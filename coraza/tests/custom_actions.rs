@@ -360,16 +360,10 @@ fn failed_action_update_is_atomic_and_never_skipped() {
              SecRuleUpdateActionById 82 \"hostdeny,failsecond\"",
         );
         // Only rule directives are skippable, so this configuration failure is returned
-        // even with failed directives enabled, and the update stays atomic.
+        // even with failed directives enabled, and no WAF holds a partial update.
         assert!(result.unwrap_err().message.contains("second factory failed"));
         assert!(parser.skipped().is_empty());
-
-        let tx = matched_transaction(&parser.compile().unwrap());
-        assert_eq!(
-            tx.get_variable(RuleVariable::TX, Some("original")).as_deref(),
-            Some("kept")
-        );
-        assert_eq!(tx.interruption().unwrap().action, "deny");
+        assert!(parser.compile().is_err());
     }
 }
 

@@ -169,7 +169,7 @@ pub(super) fn valid_ip_literal(hostname: &[u8]) -> bool {
 }
 
 /// Whether `port` is empty or a colon followed by digits.
-fn valid_optional_port(port: &[u8]) -> bool {
+pub(super) fn valid_optional_port(port: &[u8]) -> bool {
     match port {
         [] => true,
         [b':', digits @ ..] => digits.iter().all(u8::is_ascii_digit),

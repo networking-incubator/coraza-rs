@@ -68,7 +68,12 @@ SecRule REQUEST_HEADERS:Content-Type "^[^a-z]*application/[^\s;,]*[+]json" \
 # Even when URI_PARSE_ERROR is flagged, QUERY_STRING/ARGS_GET are still
 # populated on a best-effort basis and REQUEST_URI_RAW always
 # holds the untouched URI regardless. The flag is also set for a "scheme:rest"
-# target (no slash after the colon, other than CONNECT).
+# target (no slash after the colon, other than CONNECT), and for a CONNECT
+# target without path or query that is not "host:port" (no port, an empty port,
+# userinfo, "[::1]", "*"). It is also set for a Host header, or a host given to
+# the engine as the server name, that is not a name or a bracketed address with
+# an optional numeric port: SERVER_NAME holds a.example for
+# "a.example:@b.example", which a URL parser reads as b.example.
 #
 SecRule URI_PARSE_ERROR "@eq 1" \
     "id:'200009',phase:1,t:none,log,deny,status:400,msg:'URI failed to parse.'"

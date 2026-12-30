@@ -92,6 +92,11 @@ struct Actual {
     interruption: Option<(i64, String, i64, String)>,
 }
 
+/// Profiles this crate deliberately refuses as written: they use `SecIgnoreRuleCompilationErrors`, which is not a
+/// directive here; see `conformance/difference-ledger.md`. The replay drops that line and compares the rest of their
+/// behaviour with `Parser::skip_failed_directives`.
+const REFUSED_PROFILES: &[&str] = &["chains_ignore_compilation_errors.yaml"];
+
 /// Profile, stage and detail of every mismatch the multiphase replay must give, in fixture order. Some chains run
 /// only in their own phase here (a `setvar`, `setenv` or custom non-disruptive action before the last link, a
 /// `SecAction` link, or no id); see `conformance/difference-ledger.md`.
@@ -177,7 +182,26 @@ fn replay_go_profiles(fixture_data: &str, inventory: FixtureInventory, multiphas
         // Go only warns about the quote this profile leaves open in its last rule; here it is a load error
         let rules = text(profile, "rules").replace("failed strict validation.\"", "failed strict validation.'\"");
         let logs = Arc::new(Mutex::new(Vec::new()));
-        let waf = match compile_profile(&name, &rules, Arc::clone(&logs), multiphase) {
+        let refused = REFUSED_PROFILES.contains(&name.as_str());
+        let rules = if refused {
+            let error = compile_profile(&name, &rules, Arc::clone(&logs), multiphase, false).err();
+            assert!(
+                error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("unknown directive \"SecIgnoreRuleCompilationErrors\"")),
+                "{name} is not refused for its directive: {error:?}"
+            );
+            let kept = rules.replace("SecIgnoreRuleCompilationErrors On\n", "");
+            assert_eq!(
+                kept.lines().count() + 1,
+                rules.lines().count(),
+                "{name}: one line is dropped"
+            );
+            kept
+        } else {
+            rules
+        };
+        let waf = match compile_profile(&name, &rules, Arc::clone(&logs), multiphase, refused) {
             Ok(waf) => waf,
             Err(error) => {
                 parse_failures.push((name.clone(), error));
@@ -292,10 +316,19 @@ fn fixture(document: &Value, inventory: FixtureInventory) -> &[Value] {
 }
 
 /// Compile one profile's rules with the data files its file-backed operators name.
-fn compile_profile(name: &str, rules: &str, logs: Arc<Mutex<Vec<String>>>, multiphase: bool) -> Result<Waf, String> {
+fn compile_profile(
+    name: &str,
+    rules: &str,
+    logs: Arc<Mutex<Vec<String>>>,
+    multiphase: bool,
+    skip_failed: bool,
+) -> Result<Waf, String> {
     let data = rules_dir::load(Path::new(DATA_DIR))?;
     let mut parser = Parser::new().with_rule_data(Arc::new(data));
     parser.config_mut().multiphase_evaluation = multiphase;
+    if skip_failed {
+        parser.skip_failed_directives();
+    }
     parser.on_error_log(move |matched| {
         logs.lock().expect("log lock").push(matched.error_log());
     });

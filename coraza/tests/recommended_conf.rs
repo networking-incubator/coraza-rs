@@ -448,6 +448,31 @@ fn uri_parse_errors_and_argument_limits_fail_closed() {
 }
 
 #[test]
+fn a_malformed_host_is_denied_before_a_host_exemption_reads_it() {
+    let waf = waf(
+        "SecRuleEngine On\nSecRule SERVER_NAME \"@streq static.example.com\" \"id:1,phase:1,allow\"\n\
+         SecRule REQUEST_URI \"@contains attack\" \"id:2,phase:1,deny,status:403\"",
+    );
+    for (host, expected) in [
+        ("static.example.com:80", None),
+        ("admin.example.com", Some((2, 403))),
+        ("static.example.com:@admin.example.com", Some((200_009, 400))),
+        ("static.example.com:80@admin.example.com", Some((200_009, 400))),
+    ] {
+        for server_name_only in [false, true] {
+            let mut tx = waf.new_transaction();
+            tx.process_uri("/attack", "GET", "HTTP/1.1");
+            tx.set_server_name(host);
+            if !server_name_only {
+                tx.add_request_header("Host", host);
+            }
+            let interruption = tx.process_request_headers().map(|stop| (stop.rule_id, stop.status));
+            assert_eq!(interruption, expected, "{host} {server_name_only}");
+        }
+    }
+}
+
+#[test]
 fn the_recommended_configuration_starts_in_detection_only() {
     // Upstream ships `SecRuleEngine DetectionOnly`: the rules match and log, but a
     // deployment must turn blocking on after loading the file.

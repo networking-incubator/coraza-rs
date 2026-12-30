@@ -66,7 +66,7 @@ which PHP reads as `user_id`:
 
 A file, an included file or a configuration string that ends while a directive is still
 continued with `\` is a load error that names the file and the continued line, also under
-`SecIgnoreRuleCompilationErrors On`. Go Coraza 3.9.0 evaluates what was read
+`Parser::skip_failed_directives`. Go Coraza 3.9.0 evaluates what was read
 (GHSA-wxqm-h544-5x9f), so a file cut inside a rule can load there with that rule changed.
 A comment after the `\` does not end the directive, and neither does blank space that the
 input ends in without a newline, such as a cut indentation, which does in 3.9.0. A blank line
@@ -536,6 +536,30 @@ adding them requires a shared-corpus fixture first.
   in `coraza/src/transaction.rs`; pinned by
   `process_uri_matches_go_on_connect_opaque_and_rejected_targets`). This is a
   deliberate change of reference with no engine case ID or fixture hash yet.
+- CONNECT target. Stricter than Go Coraza 3.9.0, a CONNECT target without path
+  or query that is not `host:port` (`host`, `host:`, `user@host:443`, `[::1]`,
+  `[::1]:`, `*`) sets `URI_PARSE_ERROR`. The host of a `host:port` target keeps Go's
+  grammar (`*:80`, `a,b:80` and a host outside ASCII are not flagged); the `Host` header is
+  stricter (`RequestTarget::split` in
+  `coraza/src/transaction.rs`; pinned by
+  `process_uri_matches_go_on_connect_opaque_and_rejected_targets`).
+- Host. Stricter than Go Coraza 3.9.0, a `Host` header or a `set_server_name` value
+  sets `URI_PARSE_ERROR` unless it is empty, or a name of ASCII letters, digits, `-`,
+  `.` and `_` or a bracketed IPv6 address without zone, with an optional `:` and
+  digits. A `set_server_name` value is read as given, so one with a space or tab at
+  an end is flagged. `SERVER_NAME` is unchanged: it holds `a.example` for `a.example:@b.example`,
+  `a@b` for `a@b:80` and the whole of `a%3a%40b`, which a URL parser may read as `b`,
+  so a host exemption (`!@streq`, `!@beginsWith`, `@endsWith` with `allow`) matches
+  the wrong host. Rule 200009 of the recommended configuration denies these when it
+  runs before the exemption. Also flagged: an unbracketed IPv6 address, an IPv6 zone,
+  a port without a name (`:443`), a name that is only dots or ends in two (`.`,
+  `a.example..`), brackets around what is not an IPv6 address (`[192.0.2.1]:80`) and
+  a name outside ASCII. A custom rule that reads the flag changes with this: a
+  `URI_PARSE_ERROR "@eq 0"` or `"!@eq 1"` rule denies fewer requests, and a
+  `skipAfter`, `allow` or `ctl:ruleEngine=Off` on `"@eq 1"` skips or turns off the
+  later rules for more requests, than on Go, which never sets the flag for a host (`well_formed_host` in `coraza/src/transaction.rs`; pinned by
+  `a_host_that_is_not_host_and_port_sets_uri_parse_error` and
+  `a_malformed_host_is_denied_before_a_host_exemption_reads_it`).
 
 - Error line match pairs and URI. Go Coraza's `MatchedRule.ErrorLog` appends a
   `[msg_match_N ...] [data_match_N ...]` pair for every match after the first
@@ -617,7 +641,7 @@ and is not split off as an action: 3.9.0 loads `msg:'a' log deny` and `msg:'a';d
 `deny`. This also refuses `msg:'don't log it',deny`, until its apostrophe is escaped. In an
 unquoted value, an action name after a blank (`tag:foo deny`) is a load warning, because it
 may be prose (`msg:Please log in,deny`); 3.9.0 says nothing. With
-`SecIgnoreRuleCompilationErrors On` a `SecRule` refused for its quotes is skipped, not
+`Parser::skip_failed_directives` a `SecRule` refused for its quotes is skipped, not
 loaded without its actions; `msg:'don't log it',deny`, which 3.9.0 keeps, then no longer
 denies. An escaped quote keeps its backslash in the value, which 3.9.0 removes.
 
@@ -655,8 +679,8 @@ not parity claims; no shared-corpus case IDs exist yet.
 The action list of a `SecRule` ends at its closing quote and only blanks may follow it,
 as in Go Coraza 3.9.0 and not in 3.8.1. Stricter than 3.9.0, this also holds for a
 `SecAction` list in double quotes: after a stray `\` Go loads the `SecAction` and loses
-the rule on the next line. With `SecIgnoreRuleCompilationErrors On`, Go looks for the
-`chain` of a refused `SecRule` only in its last quoted text; here all text from the
+the rule on the next line. When a refused `SecRule` is skipped, Go looks for its
+`chain` only in its last quoted text; here (`Parser::skip_failed_directives`) all text from the
 opening quote of the list to the last quote counts, a joined rule included. So the links
 of `"id:1,chain,msg:'a "b" c'"` are dropped with it, where Go loads them as rules of
 their own. One exception: a `SecAction` link with a blank between its double and single quotes
@@ -943,6 +967,17 @@ on every reading, as before.
 
 `SecRemoteRules` stays refused (`not supported`), as in Go Coraza: a control plane
 delivers the rules.
+
+## Removed rule compilation error directive
+
+Go Coraza has `SecIgnoreRuleCompilationErrors`; this engine does not, so a policy naming it
+fails to load. With it `On`, Go 3.9.0 skips a `SecRule` that fails to compile, so a rule that
+only this engine refuses would be gone and its requests would pass. An embedder that wants
+rules skipped calls `Parser::skip_failed_directives`.
+
+A `from_string` or `from_file` call that fails, with skipping or without, poisons the parser:
+every later parse or `compile` returns an error, so nothing is built on a partly read
+configuration. Go 3.9.0's parser stays usable after an error.
 
 ## Recommended configuration
 

@@ -246,7 +246,7 @@ could not parse is neither inspected nor blocked.
 | 200010, 200011 | Deny with 400 a `Content-Type` with a charset other than `utf-8`, `us-ascii`, `iso-8859-1`, `iso-8859-15` and `windows-1252`, or with two. |
 | 200012 | Denies with 500 when values of a parsed JSON response were dropped at `SecArgumentsLimit`. |
 | 200013 | Denies with 400 a request with several `Content-Type` headers. |
-| 200009 | Denies with 400 when the request target does not parse, holds a raw `#` or is `scheme:rest` (`URI_PARSE_ERROR`). |
+| 200009 | Denies with 400 when the request target does not parse, holds a raw `#` or is `scheme:rest` (`URI_PARSE_ERROR`). The filter itself answers 400 to an `:authority` that is not a valid authority (for example `a.example:`, `a@b:80`, `[10.0.0.1]:80`) before it selects a policy, so no rule runs for it, and 503 to a plain `CONNECT`, which carries no path (see below). |
 
 The file has a single source, the engine copy
 [`coraza/coraza.conf-recommended`](../coraza/coraza.conf-recommended), which has

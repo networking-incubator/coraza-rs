@@ -454,8 +454,8 @@ impl PolicyCompiler {
             }
             return Err(failure(error.to_string()));
         }
-        // `SecIgnoreRuleCompilationErrors On` can make a broken directive disappear.
-        // A policy that silently loses a rule line is a fail-open, so refuse it here.
+        // Nothing here turns skipping on; should that change, a policy that silently loses a
+        // rule line is a fail-open, so refuse it.
         if let Some(skipped) = parser.skipped().first() {
             return Err(failure(format!("directive was skipped instead of failing: {skipped}")));
         }
@@ -2479,65 +2479,25 @@ mod tests {
     }
 
     #[test]
-    fn sec_ignore_rule_compilation_errors_cannot_drop_a_rule() {
-        let error = compile_error(
-            r#"{
-                "directives_map": {
-                    "strict": [
-                        "SecIgnoreRuleCompilationErrors On",
-                        "SecRule REQUEST_URI \"@notAnOperator\" \"id:1,phase:1,deny\""
-                    ]
-                },
-                "default_directives": "strict"
-            }"#,
-        );
-        assert!(
-            error.starts_with("policy \"strict\": "),
-            "the error names the policy: {error:?}"
-        );
-        assert!(
-            error.contains("skipped instead of failing"),
-            "the error says the directive was skipped: {error:?}"
-        );
-        assert!(
-            error.contains("_inline_:2"),
-            "the error carries the file and line: {error:?}"
-        );
-        assert!(
-            error.contains("@notAnOperator"),
-            "the error names the skipped directive: {error:?}"
-        );
+    fn sec_ignore_rule_compilation_errors_is_an_unknown_directive() {
+        for value in ["On", "Off"] {
+            let error = compile_error(&format!(
+                r#"{{"directives_map": {{"p": ["SecIgnoreRuleCompilationErrors {value}"]}}, "default_directives": "p"}}"#
+            ));
+            assert_eq!(
+                error,
+                "policy \"p\": _inline_:1: unknown directive \"SecIgnoreRuleCompilationErrors\""
+            );
+        }
     }
 
     #[test]
-    fn sec_ignore_rule_compilation_errors_with_only_valid_rules_still_compiles() {
-        let generation = parse_generation(
-            r#"{
-                "directives_map": {
-                    "p": [
-                        "SecIgnoreRuleCompilationErrors On",
-                        "SecRule REQUEST_URI \"@contains attack\" \"id:1,phase:1,deny,status:403\""
-                    ]
-                },
-                "default_directives": "p"
-            }"#,
-        );
-        assert!(
-            generation.policies.contains_key("p"),
-            "no directive was skipped, so the policy compiles"
-        );
-    }
-
-    #[test]
-    fn a_skipped_include_budget_diagnostic_is_rejected() {
+    fn an_include_budget_error_is_rejected() {
         let mut config = parse_config(r#"{"directives_map": {}}"#);
-        let mut directives = vec!["SecIgnoreRuleCompilationErrors On".to_owned()];
         // The parser's per-top-level-parse budget is 1024 reads; the 1025th Include fails.
         // Re-including one file keeps the fixture under the rule-data file cap, which
         // also carries the embedded CRS files when that feature is on.
-        for _index in 0..=1024 {
-            directives.push("Include f0.conf".to_owned());
-        }
+        let directives = vec!["Include f0.conf".to_owned(); 1025];
         config.directives_map.insert("p".to_owned(), directives);
         config.default_directives = Some("p".to_owned());
         config
@@ -2551,7 +2511,7 @@ mod tests {
         );
         assert!(
             error.contains("cannot read more than 1024 files"),
-            "the first skipped diagnostic is the include budget: {error:?}"
+            "the diagnostic is the include budget: {error:?}"
         );
     }
 

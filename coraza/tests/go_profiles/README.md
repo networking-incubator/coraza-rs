@@ -109,4 +109,7 @@ the profile, test and stage counts of its fixture (the `FIXTURE_*` constants in
 `../go_profiles_replay.rs`). Each profile must compile, and every stage
 compares rule IDs, interruption details, and log text. The replay closes the quote
 that `multipart_error.yaml` leaves open in its last rule: Go only warns about it, and
-this crate refuses the rule.
+this crate refuses the rule. `chains_ignore_compilation_errors.yaml` uses
+`SecIgnoreRuleCompilationErrors`, which is not a directive of this crate: the replay
+checks that the profile is refused, then drops that line and loads the rest with
+`Parser::skip_failed_directives` (`REFUSED_PROFILES`).

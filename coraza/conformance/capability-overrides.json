@@ -939,15 +939,6 @@
           "Registered as an ignored directive. The inspected Go handler is also inactive or an explicit compatibility no-op."
         ]
       },
-      "SecIgnoreRuleCompilationErrors": {
-        "state": "implemented",
-        "evaluator": "coraza/src/seclang/parser.rs:directive_sec_ignore_rule_compilation_errors",
-        "go_reference": null,
-        "fixtures": [],
-        "differences": [
-          "Rust skips any later directive that fails while enabled (coraza/src/seclang/parser.rs:432-443). Go ignores a failed SecRule only, both while parsing it and while adding it (internal/seclang/directives.go:186-206); a failing non-rule directive still aborts the configuration in Go."
-        ]
-      },
       "SecMarker": {
         "state": "implemented",
         "evaluator": "coraza/src/seclang/parser.rs:directive_sec_marker",
@@ -2071,7 +2062,9 @@
         "go_reference": "internal/corazawaf/transaction.go:885",
         "fixtures": [],
         "differences": [
-          "Follows Go Coraza 3.9.0, not the pinned reference: also set for a raw # and a scheme:rest target (ledger, request target)."
+          "Follows Go Coraza 3.9.0, not the pinned reference: also set for a raw # and a scheme:rest target (ledger, request target).",
+          "Stricter than Go Coraza 3.9.0: also set for a CONNECT target without path or query that is not host:port (ledger, CONNECT target).",
+          "Stricter than Go Coraza 3.9.0: also set for a Host header or server name that is not a name or bracketed address with an optional numeric port, so a rule on URI_PARSE_ERROR @eq 0 matches fewer requests, and skipAfter, allow or ctl:ruleEngine=Off on @eq 1 act on more (ledger, Host)."
         ]
       },
       "URLENCODED_ERROR": {

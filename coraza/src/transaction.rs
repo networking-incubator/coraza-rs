@@ -43,7 +43,7 @@ use std::{
 
 use body_buffer::BodyBuffer;
 pub use body_buffer::BodyIngestionStats;
-use go_url::{EscapeMode, authority_host, split_scheme, unescape, valid_ip_literal};
+use go_url::{EscapeMode, authority_host, split_scheme, unescape, valid_ip_literal, valid_optional_port};
 use request_body::{decode_pair, split_urlencoded};
 use variables::BodyProcessor;
 pub use variables::VariableCollection;
@@ -2474,10 +2474,20 @@ impl Transaction {
     /// Set the server name from a host value supplied by the connector, such as the `Host` header.
     ///
     /// As in Go Coraza 3.9.0, `SERVER_NAME` holds it in ASCII lower case, without port or one trailing dot. An IPv6
-    /// literal keeps its brackets: `[::1]:8080` gives `[::1]`.
+    /// literal keeps its brackets: `[::1]:8080` gives `[::1]`. Unlike Go, a value that is not a name or a bracketed
+    /// IPv6 address with an optional numeric port sets `URI_PARSE_ERROR`, as such a `Host` header does.
     pub fn set_server_name(&mut self, value: impl AsRef<[u8]>) {
-        self.server_name.set(host_name(value.as_ref()));
+        let value = value.as_ref();
+        self.flag_malformed_host(value);
+        self.server_name.set(host_name(value));
         self.server_name.make_ascii_lowercase();
+    }
+
+    /// Set `URI_PARSE_ERROR` for a host value that [`well_formed_host`] refuses.
+    fn flag_malformed_host(&mut self, value: &[u8]) {
+        if !well_formed_host(value) {
+            self.set_single(RuleVariable::URIParseError, "1");
+        }
     }
 
     /// Set the response status supplied by the connector.
@@ -2491,9 +2501,10 @@ impl Transaction {
     /// authority, percent-decoded once with `+` kept; `REQUEST_FILENAME` is that path. `REQUEST_URI_RAW`,
     /// `REQUEST_LINE` and `QUERY_STRING` keep the bytes as sent. `URI_PARSE_ERROR` is set for a raw `#`, which is
     /// dropped from the path only, for a `scheme:rest` target and for a target Go's `net/url` rejects; the other
-    /// variables are filled either way. A CONNECT `host:port` stays as sent and has no path; a CONNECT target with a
-    /// path or query is read as `http://` plus the target, as Go's `net/http` reads it. A target that is not valid
-    /// UTF-8 keeps its exact bytes.
+    /// variables are filled either way. A CONNECT `host:port` stays as sent and has no path, and `URI_PARSE_ERROR` is
+    /// set for a CONNECT target without path or query that is not `host:port`; a CONNECT target with a path or query
+    /// is read as `http://` plus the target, as Go's `net/http` reads it. A target that is not valid UTF-8 keeps its
+    /// exact bytes.
     pub fn process_uri(&mut self, uri: impl AsRef<[u8]>, method: &str, protocol: &str) {
         let uri = uri.as_ref();
         let mut request_line =
@@ -2618,6 +2629,9 @@ impl Transaction {
         self.request_headers.add(key, value);
         if lowercases_to(key, "cookie") {
             self.parse_request_cookies(value);
+        // No character outside ASCII lower-cases into a letter of `host`.
+        } else if key.eq_ignore_ascii_case("host") {
+            self.flag_malformed_host(value);
         }
         if first_content_type && let Some(processor) = BodyProcessor::for_content_type(value) {
             self.set_request_body_processor(processor.name());
@@ -2800,6 +2814,29 @@ impl Transaction {
 fn host_name(value: &[u8]) -> &[u8] {
     let host = without_port(value).unwrap_or(value);
     host.strip_suffix(b".").unwrap_or(host)
+}
+
+/// Whether `value` is empty, or a name or a bracketed IPv6 address, then nothing or `:` and digits.
+///
+/// `SERVER_NAME` drops what follows the last `:` unread, keeps `@` and `%`, and drops the brackets around what is not
+/// an IPv6 address, so for `a.example:@b.example`, `a@b:80`, `a%3a%40b` or `[a.example]:80` it does not hold the host
+/// a URL parser reads, and a host exemption matches the wrong one.
+fn well_formed_host(value: &[u8]) -> bool {
+    if let Some(bracketed) = value.strip_prefix(b"[") {
+        let mut parts = bracketed.splitn(2, |&byte| byte == b']');
+        let (address, port) = (parts.next().unwrap_or_default(), parts.next());
+        // A zone is free text.
+        return !address.contains(&b'%') && valid_ip_literal(address) && port.is_some_and(valid_optional_port);
+    }
+    let end = value
+        .iter()
+        .position(|byte| !(byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_')))
+        .unwrap_or(value.len());
+    let name = value.get(..end).unwrap_or_default();
+    // `SERVER_NAME` drops one trailing dot: what is left must be a name, not nothing or one more dot.
+    let name = name.strip_suffix(b".").unwrap_or(name);
+    let named = !name.is_empty() && !name.ends_with(b".");
+    (named || value.is_empty()) && valid_optional_port(value.get(end..).unwrap_or_default())
 }
 
 /// How `SERVER_NAME` holds the host that a rule names with `text`, given that a `Host` header has an IPv6 address in
@@ -2991,9 +3028,15 @@ impl<'a> RequestTarget<'a> {
         let connect = connect && !head.starts_with(b"/");
         let authority_form = connect && query.is_none() && !head.contains(&b'/');
         let (path, accepted) = if authority_form {
-            // Go accepts `""`, `:443` and `@`, which name no host; Go Coraza flags them.
-            let named = |host: Vec<u8>| !host.is_empty() && host.iter().rposition(|&byte| byte == b':') != Some(0);
-            (head, authority_host(b"http", head).is_some_and(named))
+            // RFC 9112 authority-form is `host:port`. Go's parser also takes `host`, `user@host` and `:443`.
+            let mut parts = head.rsplitn(2, |&byte| byte == b':');
+            let (port, host) = (parts.next().unwrap_or_default(), parts.next().unwrap_or_default());
+            let accepted = !host.is_empty()
+                && !port.is_empty()
+                && port.iter().all(u8::is_ascii_digit)
+                && !head.contains(&b'@')
+                && authority_host(b"http", head).is_some();
+            (head, accepted)
         } else if connect {
             (path_after_authority(head), authority_host(b"http", head).is_some())
         } else {
@@ -5626,6 +5669,105 @@ payload\r\n\
     }
 
     #[test]
+    fn a_host_that_is_not_host_and_port_sets_uri_parse_error() {
+        let cases: &[(&[u8], &[u8])] = &[
+            (b"", b"0"),
+            (b"host", b"0"),
+            (b"host:", b"0"),
+            (b"host:80", b"0"),
+            (b"my_host-1.Example.:8080", b"0"),
+            (b"192.0.2.1:80", b"0"),
+            (b"[::1]", b"0"),
+            (b"[::1]:8080", b"0"),
+            (b"[::FFFF:192.0.2.1]:", b"0"),
+            (b"a.example.", b"0"),
+            (b"static.example.com..", b"1"),
+            (b".", b"1"),
+            (b"..", b"1"),
+            (b".:80", b"1"),
+            (b":443", b"1"),
+            (b":", b"1"),
+            (b"[10.0.0.1]:80", b"1"),
+            (b"[cafe.de]:80", b"1"),
+            (b"[]", b"1"),
+            (b"[]:80", b"1"),
+            (b"[:]:1", b"1"),
+            (b"[.]:80", b"1"),
+            (b"static.example.com:@admin.example.com", b"1"),
+            (b"a:x.b", b"1"),
+            (b"a:80/.b", b"1"),
+            (b"a:80.", b"1"),
+            (b"a:x:80", b"1"),
+            (b"a:80, b:80", b"1"),
+            (b"a:80\n", b"1"),
+            (b"a@b:80", b"1"),
+            (b"a%3a%40b", b"1"),
+            (b"a/.b", b"1"),
+            (b"a\\.b", b"1"),
+            (b"a?.b", b"1"),
+            (b"a#.b", b"1"),
+            (b"a b", b"1"),
+            (b"a\xff.example", b"1"),
+            (b"::1", b"1"),
+            (b"[::1", b"1"),
+            (b"[::1]x", b"1"),
+            (b"[::1]:x", b"1"),
+            (b"[::1]]", b"1"),
+            (b"[a/.b]:80", b"1"),
+            (b"[a.example]:@b", b"1"),
+            (b"[fe80::1%eth0]", b"1"),
+        ];
+        for (host, expected) in cases {
+            let mut named = Transaction::new("server-name");
+            named.set_server_name(host);
+            let mut header = Transaction::new("host-header");
+            header.add_request_header("hOst", host);
+            for tx in [named, header] {
+                assert_eq!(
+                    tx.computed.uri_parse_error.get_bytes(),
+                    *expected,
+                    "{}",
+                    host.escape_ascii()
+                );
+            }
+        }
+
+        // A header value loses the spaces and tabs at its ends; a server name is read as given.
+        for padded in [" host\t", "\tHOST:80 ", "admin.example.com "] {
+            let mut named = Transaction::new("padded-server-name");
+            named.set_server_name(padded);
+            assert_eq!(named.computed.uri_parse_error.get_bytes(), b"1", "{padded:?}");
+            let mut header = Transaction::new("padded-host-header");
+            header.add_request_header("Host", padded);
+            assert_eq!(header.computed.uri_parse_error.get_bytes(), b"0", "{padded:?}");
+        }
+
+        let mut tx = Transaction::new("two-hosts");
+        tx.add_request_header("Host", "a:@b");
+        tx.add_request_header("Host", "a");
+        tx.add_request_header("X-Host", "a:@b");
+        tx.set_server_name("a");
+        assert_eq!(
+            tx.computed.uri_parse_error.get_bytes(),
+            b"1",
+            "a later good value does not clear the flag"
+        );
+
+        let mut named = Transaction::new("name-before-uri");
+        named.set_server_name("a:@b");
+        let mut header = Transaction::new("header-before-uri");
+        header.add_request_header("Host", "a:@b");
+        for mut tx in [named, header] {
+            tx.process_uri("/", "GET", "HTTP/1.1");
+            assert_eq!(
+                tx.computed.uri_parse_error.get_bytes(),
+                b"1",
+                "a target that parses does not clear the flag"
+            );
+        }
+    }
+
+    #[test]
     fn header_values_lose_the_spaces_and_tabs_at_their_ends() {
         let cases: &[(&[u8], &[u8])] = &[
             (b" evil ", b"evil"),
@@ -8194,6 +8336,20 @@ payload\r\n\
             ("CONNECT", "", "", "", "1"),
             ("CONNECT", ":", ":", "", "1"),
             ("CONNECT", "@", "@", "", "1"),
+            // Unlike Go, only `host:port` is accepted.
+            ("CONNECT", ":443", ":443", "", "1"),
+            ("CONNECT", "host.example", "host.example", "", "1"),
+            ("CONNECT", "host.example:", "host.example:", "", "1"),
+            ("CONNECT", "user@host.example", "user@host.example", "", "1"),
+            ("CONNECT", "user@host.example:443", "user@host.example:443", "", "1"),
+            ("CONNECT", "[::1]", "[::1]", "", "1"),
+            ("CONNECT", "[::1]:", "[::1]:", "", "1"),
+            ("CONNECT", "*", "*", "", "1"),
+            // The host of `host:port` keeps Go's grammar.
+            ("CONNECT", "*:80", "*:80", "", "0"),
+            ("CONNECT", "a,b:80", "a,b:80", "", "0"),
+            ("CONNECT", "a\u{e9}:80", "a\u{e9}:80", "", "0"),
+            ("CONNECT", "[::1]:443", "[::1]:443", "", "0"),
             ("CONNECT", "shop.example:443?x=1", "/?x=1", "/", "0"),
             ("CONNECT", "shop.example:443/admin?x=1", "/admin?x=1", "/admin", "0"),
             ("GET", "http:", "/", "/", "0"),
