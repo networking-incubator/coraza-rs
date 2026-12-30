@@ -2222,7 +2222,9 @@ impl Transaction {
             }
             // `skip` counts the rules of this phase, as without multiphase evaluation.
             if self.skip > 0 && [phase, RulePhase::Unknown].contains(&rule.metadata().phase) {
-                self.skip -= 1;
+                if rule.metadata().sec_mark.is_none() {
+                    self.skip -= 1;
+                }
                 continue;
             }
             if (!self.removed_rule_ids.is_empty() || !self.removed_rule_id_ranges.is_empty())
@@ -2334,7 +2336,11 @@ impl Transaction {
 
     /// Skip rules through the named marker or rule ID.
     pub fn set_skip_after(&mut self, marker: &str) {
-        let id = self.rules.skip_after_id(marker);
+        // Only canonical decimal IDs match. Labels such as "03" and "+3" remain marker-only.
+        let id = marker
+            .parse::<i32>()
+            .ok()
+            .filter(|id| *id > 0 && !marker.starts_with(['0', '+']));
         self.skip_after = Some((marker.to_owned(), id));
     }
 
@@ -6359,18 +6365,24 @@ payload\r\n\
 
     #[test]
     fn skip_boundary_preserves_rule_order() {
-        for (actions, removal) in [
-            ("ctl:ruleRemoveById=3,skip:2", ""),
-            ("skipAfter:3", ""),
-            ("skipAfter:3", "SecRuleRemoveById 3"),
-            ("skipAfter:5", "SecRuleRemoveById 3"),
-            ("skipAfter:5", "SecRuleRemoveById 3 5"),
-            ("skipAfter:3", "SecRuleRemoveById 3\nSecRuleRemoveById 5"),
-            ("skip:1", "SecRuleRemoveById 3"),
-            ("skipAfter:3", "SecAction \"id:6,phase:1,deny\"\nSecMarker 3"),
+        for (actions, directives, expected) in [
+            ("ctl:ruleRemoveById=3,skip:2", "", 4),
+            ("skipAfter:3", "", 4),
+            ("ctl:ruleRemoveById=3,skipAfter:3", "", 4),
+            ("skipAfter:3", "SecRuleRemoveById 3", 4),
+            ("skipAfter:5", "SecRuleRemoveById 3", 4),
+            ("skipAfter:5", "SecRuleRemoveById 3 5", 4),
+            ("skipAfter:3", "SecRuleRemoveById 3\nSecRuleRemoveById 5", 4),
+            ("skip:1", "SecRuleRemoveById 3", 4),
+            ("skip:3", "SecMarker 6\nSecAction \"id:6,phase:1,deny\"", 4),
+            ("skipAfter:6", "SecMarker 6\nSecAction \"id:6,phase:1,deny\"", 6),
+            ("skipAfter:03", "SecAction \"id:6,phase:1,deny\"\nSecMarker 03", 4),
+            ("skipAfter:+3", "SecAction \"id:6,phase:1,deny\"\nSecMarker +3", 4),
+            ("skipAfter:3", "SecAction \"id:6,phase:1,deny\"\nSecMarker 3", 6),
             (
                 "skipAfter:3",
                 "SecRuleRemoveById 3\nSecAction \"id:6,phase:1,deny\"\nSecMarker 3",
+                6,
             ),
         ] {
             for multiphase in [false, true] {
@@ -6382,13 +6394,13 @@ payload\r\n\
                          SecAction \"id:2,phase:1,deny\"\n\
                          SecAction \"id:5,phase:2,pass\"\n\
                          SecAction \"id:3,phase:1,deny\"\n\
-                         {removal}\nSecAction \"id:4,phase:1,deny\""
+                         {directives}\nSecAction \"id:4,phase:1,deny\""
                     ))
                     .unwrap();
                 let mut tx = parser.into_waf().unwrap().new_transaction_with_id("skip-boundary");
-                assert_eq!(tx.process_request_headers().map(|i| i.rule_id), Some(4));
+                assert_eq!(tx.process_request_headers().map(|i| i.rule_id), Some(expected));
                 let ids: Vec<_> = tx.matched_rules().iter().map(MatchedRule::rule_id).collect();
-                assert_eq!(ids, [1, 4]);
+                assert_eq!(ids, [1, expected]);
             }
         }
     }
@@ -6407,16 +6419,24 @@ payload\r\n\
     }
 
     #[test]
-    fn a_missing_skip_after_marker_does_not_leak_into_the_next_phase() {
-        let waf = build_waf(
-            "SecAction \"id:20,phase:1,skipAfter:NO_MARKER,pass\"\n\
-             SecAction \"id:21,phase:1,deny\"\n\
-             SecAction \"id:22,phase:2,deny\"",
-        );
-        let mut tx = waf.new_transaction_with_id("skip-after-missing");
+    fn unfinished_skips_end_with_the_phase() {
+        for actions in ["skipAfter:NO_MARKER", "skip:2"] {
+            for multiphase in [false, true] {
+                let mut parser = crate::seclang::Parser::new();
+                parser.config_mut().multiphase_evaluation = multiphase;
+                parser
+                    .from_string(&format!(
+                        "SecAction \"id:20,phase:1,{actions},pass\"\n\
+                         SecAction \"id:21,phase:1,deny\"\n\
+                         SecAction \"id:22,phase:2,deny\""
+                    ))
+                    .unwrap();
+                let mut tx = parser.into_waf().unwrap().new_transaction_with_id("skip-after-missing");
 
-        assert!(tx.process_request_headers().is_none());
-        assert_eq!(tx.process_request_body(b"").unwrap().rule_id, 22);
+                assert!(tx.process_request_headers().is_none());
+                assert_eq!(tx.process_request_body(b"").unwrap().rule_id, 22);
+            }
+        }
     }
 
     #[test]

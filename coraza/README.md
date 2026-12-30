@@ -209,10 +209,11 @@ action runs in full. Later rules do not see its `MATCHED_VAR` or severity in
 `HIGHEST_SEVERITY`, which the audit entry still has. What a `skipAfter`, an
 `allow` or an interruption passes over in an earlier phase, a rule reads in its
 own, and `skip` counts the rules of its own phase, including those excluded at
-runtime. `skipAfter` resumes after the named marker or rule ID. An exact
-marker label takes precedence over a rule ID with the same name. A rule removed
-at load time retains its position as a `skipAfter` target in directive order
-without counting toward `skip`. An unresolved skip ends with the phase.
+runtime. Markers and rules removed at load time do not count toward `skip`.
+`skipAfter` resumes after the first matching marker or rule ID in directive
+order, even if the rule belongs to another phase or was removed at load time.
+The label must match exactly, so `03` can target a marker named `03` but
+cannot target rule 3. An unresolved skip ends with the phase.
 
 A phase 1 rule on body data, or a phase 2 rule on response data, reads it late
 and still blocks before an `allow`, a rule removal, a body `ctl` or its own
