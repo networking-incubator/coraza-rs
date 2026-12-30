@@ -472,8 +472,7 @@ no raw-part-header input, so `MULTIPART_PART_HEADERS` contains only
 transaction path, with no timeout and no panic catching. The zero-argument
 factory receives no body; the processor receives attacker-controlled body bytes.
 Both must not panic or block indefinitely, and processors must bound their own
-work and honor the supplied limits. File output is rejected on WASI until a
-connector supplies a memory-backed sink.
+work and honor the supplied limits.
 
 ## Rule observer
 
