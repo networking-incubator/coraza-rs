@@ -265,17 +265,21 @@ Configure audit logging through SecLang:
 
 ```text
 SecAuditEngine RelevantOnly
-SecAuditLog /var/log/coraza/audit.log
 SecAuditLogFormat JSON
 SecAuditLogParts ABFHKZ
 ```
 
-For `SecAuditLogType HTTPS`, `SecAuditLog` is the endpoint URL instead of a
-path, for example `SecAuditLog https://collector.example/audit`.
+This build has no built-in audit writers: `SecAuditLogType` accepts only
+`serial` and the name of a registered custom writer. `serial` selects no
+writer, so a policy with a `SecAuditLog` target is
+refused when the WAF is built unless a registered custom
+`SecAuditLogType` writer is selected; the writer decides how it uses the
+target. Audit entries reach embedder code
+through the `Parser::on_audit_log` callback or a registered custom writer.
 
 Parsing and compiling a policy does not activate its audit resources:
 `Parser::compile` validates the configuration and returns a `Waf` without
-creating or connecting audit files or sockets, so a candidate policy can be
+calling the audit writer factory, so a candidate policy can be
 discarded safely. `SecUploadDir` and `SecUploadKeepFiles` do not exist in this
 engine: a policy cannot confine or check an upload directory. With the default
 `WafConfig`, a native build writes uploads to the process' temporary directory
@@ -292,15 +296,18 @@ later transactions keep reporting it while the retry window is open, and the
 next attempt after the window retries. The window starts at 30 seconds and
 doubles after every failure up to five minutes, so a sink that stays down costs
 at most one attempt per window. `Waf::new_transaction` never opens a sink, so a
-connector's request path does not pay for a dial. `Waf::activation_error()`
+connector's request path does not pay for the open. `Waf::activation_error()`
 returns the last failure with its `io::ErrorKind`, and `Waf::activate` returns
-the dial error itself with its kind: a writer that cannot be opened is not a
+the open error itself with its kind: a writer that cannot be opened is not a
 configuration error. `Parser::into_waf` is an alias for `Parser::compile`.
 
-The supported formats are `Native`, `JSON`, `JSONLegacy`, and `OCSF`. The
-supported writers are serial files or standard output/error, concurrent
-files, syslog, and HTTP(S) endpoints. The formatted audit timestamps, the
-concurrent audit file names and the `TIME`, `TIME_DAY`, `TIME_HOUR`,
+The supported formats are `Native`, `JSON`, `JSONLegacy`, and `OCSF`. There is
+no built-in writer. The `Parser::on_audit_log` callback receives the
+structured `AuditLog` entry, whatever the configured format; a registered
+custom `AuditLogWriter` receives the entry serialized by the selected
+format. Selecting `SecAuditLogFormat JSON` alone does not make the
+callback deliver JSON bytes. The
+formatted audit timestamps and the `TIME`, `TIME_DAY`, `TIME_HOUR`,
 `TIME_MIN`, `TIME_MON`, `TIME_SEC`, `TIME_WDAY` and `TIME_YEAR` variables use
 the process local time zone, as in Go Coraza: the zone named by `TZ` at
 startup, or the one `/etc/localtime` records. The JSON `unix_timestamp`, the
@@ -326,37 +333,19 @@ The writer factory receives the resolved `WafConfig` and is called only on
 `Waf::activate` or the first audit write; it must not open a file or socket
 before then. Writers receive the `AuditLog`, its already-formatted bytes, and the
 MIME type declared by the formatter that produced those bytes.
-That MIME type must remain stable for the formatter's lifetime: built-in sinks
-capture it at activation and pair it with later bytes. A formatter that varies
+That MIME type must remain stable for the formatter's lifetime: the audit logger
+captures it at activation and pairs it with later bytes. A formatter that varies
 its MIME type violates the contract; debug builds check this for custom writers.
 The engine drops a writer with its audit logger and does not call fallible
 teardown; a host that needs fallible teardown must own the sink outside the
 `AuditLogWriter` trait. This crate supplies no custom writer for WASI; an embedder
 must provide one that avoids filesystem and socket calls.
 
-`SecAuditLogType HTTPS` requires the `https-audit` crate feature; without it the
-WAF is built with that writer rejected, never silently replaced by another one.
-With the feature, each entry is POSTed to `SecAuditLog` with a one-second
-timeout, as in Go Coraza. The target must be an absolute `http://` or
-`https://` URL with a host; anything else is rejected when the WAF is built.
-This is stricter than Go Coraza, which accepts such a target at init and only
-fails when the first entry is written. Entries sent to a plaintext `http://`
-target are not encrypted.
-
-The feature uses `rustls` with the compiled-in Mozilla root bundle
-(`webpki-roots`), not the host trust store. Certificates issued by a private CA
-that is installed only in the host trust store are therefore not trusted; use
-an endpoint with a public-CA certificate or terminate TLS at a local proxy.
-Redirects are followed as in Go Coraza, except that a 307 or 308 response fails
-the write instead of re-POSTing the entry.
-
 Call `Transaction::finish` after response processing when the caller needs to
 observe the terminal outcome. It writes the audit entry at most once: a
 successful write makes later calls return `Ok(())` without writing again, and a
 failed write is stored and returned by this and every later call; the
-transaction layer never retries it. The syslog writer below that layer still
-reconnects and re-sends one frame after a write failure, so such a sink may
-receive an entry twice. `Transaction::process_logging` remains as an alias, so
+transaction layer never retries it. `Transaction::process_logging` remains as an alias, so
 it also removes temporary upload files and returns their cleanup errors.
 Dropping a transaction calls `finish` and ignores its error.
 `Parser::on_error_log` provides a synchronous callback for matched rules with
@@ -370,22 +359,6 @@ also set `WafConfig::upload_dir`, as validation refuses retention without a
 directory. A removal failure is
 returned from `finish`, as Go Coraza's `Close` does, and cleanup is not retried
 on a later call. The default, `Off`, deletes every temporary file.
-
-`WafConfig::audit_log_connect_timeout` and `audit_log_write_timeout` are opt-in
-deadlines for the syslog writer, with no SecLang directive. The connect
-deadline covers TCP targets and their reconnect; the write deadline covers TCP,
-UDP, and Unix sockets where the platform supports a write deadline. DNS
-resolution is bounded by neither deadline: a resolver that never answers keeps
-the writer call blocked. File writes have no deadline, because a regular file
-write cannot time out, and neither Go nor this crate adds one. HTTPS keeps its
-one-second whole-request timeout regardless of these settings.
-
-An unset connect deadline means two different things. `Waf::activate` is the
-explicit path and keeps Go's unbounded dial. Activation triggered by
-`Transaction::finish` is on a request thread, so it applies five seconds when
-no deadline is configured: a blackholed syslog peer would otherwise park that
-thread for the kernel's SYN timeout, about two minutes. This is a deliberate
-safety deviation from Go Coraza, whose dial is unbounded.
 
 Body capture is bounded by the configured request and response body limits.
 Review the selected parts and storage permissions before enabling audit logging

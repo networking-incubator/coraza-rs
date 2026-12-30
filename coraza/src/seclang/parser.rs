@@ -76,9 +76,7 @@ use crate::{
         variable_parser::VariableList,
     },
     transformations::CustomTransformation,
-    types::{
-        AuditEngineStatus, AuditLogFormat, AuditLogType, BodyLimitAction, RuleEngineStatus, parse_audit_log_parts,
-    },
+    types::{AuditEngineStatus, AuditLogFormat, BodyLimitAction, RuleEngineStatus, parse_audit_log_parts},
     waf::{ConfigError, Waf},
 };
 
@@ -457,8 +455,7 @@ impl Parser {
 
     /// Register a custom audit writer factory under `name`, matched case-insensitively.
     ///
-    /// A custom name takes precedence over a built-in writer of the same name. The
-    /// factory is resolved while compiling this parser and called only by
+    /// The factory is resolved while compiling this parser and called only by
     /// [`Waf::activate`] or the first audit write, never while parsing.
     /// Register it before [`Parser::from_string`] parses a `SecAuditLogType` that selects
     /// it: selection is resolved while parsing. If parsing failed for an unknown name,
@@ -567,7 +564,7 @@ impl Parser {
     /// Set a connector-owned sink for audit entries selected by `SecAuditEngine`.
     ///
     /// The callback receives the same parts, relevance decision, and phase-5 effects as
-    /// the configured native audit writer. Native sinks remain active when configured.
+    /// a registered custom audit writer.
     pub fn on_audit_log(&mut self, log: impl Fn(&AuditLog) + Send + Sync + 'static) {
         self.audit_log = Some(AuditLogCallback::new(log));
     }
@@ -1059,9 +1056,6 @@ fn directive_handler(name: &str) -> Option<Directive> {
         "secdatadir" => WithArgument(directive_sec_data_dir),
         "seccollectiontimeout" => WithArgument(directive_sec_collection_timeout),
         "secdebuglog" => WithArgument(directive_sec_debug_log),
-        "secauditlogdirmode" => WithArgument(directive_sec_audit_log_dir_mode),
-        "secauditlogfilemode" => WithArgument(directive_sec_audit_log_file_mode),
-        "secauditlogstoragedir" => WithArgument(directive_sec_audit_log_storage_dir),
         "secignorerulecompilationerrors" => WithArgument(directive_sec_ignore_rule_compilation_errors),
         "secremoterulesfailaction" => WithArgument(directive_sec_remote_rules_fail_action),
         "secresponsebodymimetypesclear" => WithoutArgument(directive_sec_response_body_mime_types_clear),
@@ -1603,9 +1597,10 @@ fn directive_sec_audit_engine(options: &mut DirectiveOptions<'_>) -> Result<(), 
     Ok(())
 }
 
-/// `SecAuditLog path`
+/// `SecAuditLog` target
 ///
-/// Sets the path to the audit log file.
+/// Sets the audit log target. This build has no built-in writers; a registered
+/// custom `SecAuditLogType` writer decides what the target means.
 fn directive_sec_audit_log(options: &mut DirectiveOptions<'_>) -> Result<(), String> {
     options.waf_config.audit_log.clone_from(&options.opts);
     Ok(())
@@ -1630,15 +1625,15 @@ fn directive_sec_audit_log_parts(options: &mut DirectiveOptions<'_>) -> Result<(
     Ok(())
 }
 
-/// `SecAuditLogType` Serial|Concurrent|HTTPS|Syslog
+/// `SecAuditLogType` serial or the name of a registered custom writer
 fn directive_sec_audit_log_type(options: &mut DirectiveOptions<'_>) -> Result<(), String> {
     if options.audit_log_registry.writer(&options.opts).is_some() {
         options.waf_config.audit_log_custom_type = Some(options.opts.to_ascii_lowercase());
-        options.waf_config.audit_log_type = AuditLogType::Serial;
-    } else {
-        let log_type = AuditLogType::from_str(&options.opts).map_err(|e| e.to_string())?;
+    } else if options.opts.eq_ignore_ascii_case("serial") {
+        // This build has no built-in writer, so the built-in name selects nothing.
         options.waf_config.audit_log_custom_type = None;
-        options.waf_config.audit_log_type = log_type;
+    } else {
+        return Err(format!("invalid audit log type: {}", options.opts));
     }
     Ok(())
 }
@@ -1703,29 +1698,6 @@ fn directive_sec_response_body_mime_type(options: &mut DirectiveOptions<'_>) -> 
 /// `SecDebugLog` PATH
 fn directive_sec_debug_log(options: &mut DirectiveOptions<'_>) -> Result<(), String> {
     options.waf_config.debug_log.clone_from(&options.opts);
-    Ok(())
-}
-
-/// An octal permission mode, e.g. `0640`.
-fn parse_mode(opts: &str) -> Result<u32, String> {
-    u32::from_str_radix(opts, 8).map_err(|e| format!("invalid file mode (expected octal): {e}"))
-}
-
-/// `SecAuditLogDirMode` MODE
-fn directive_sec_audit_log_dir_mode(options: &mut DirectiveOptions<'_>) -> Result<(), String> {
-    options.waf_config.audit_log_dir_mode = parse_mode(&options.opts)?;
-    Ok(())
-}
-
-/// `SecAuditLogFileMode` MODE
-fn directive_sec_audit_log_file_mode(options: &mut DirectiveOptions<'_>) -> Result<(), String> {
-    options.waf_config.audit_log_file_mode = parse_mode(&options.opts)?;
-    Ok(())
-}
-
-/// `SecAuditLogStorageDir` DIRECTORY
-fn directive_sec_audit_log_storage_dir(options: &mut DirectiveOptions<'_>) -> Result<(), String> {
-    options.waf_config.audit_log_storage_dir.clone_from(&options.opts);
     Ok(())
 }
 
@@ -2022,7 +1994,7 @@ mod tests {
     }
 
     #[test]
-    fn compile_does_not_open_audit_or_debug_log_files() {
+    fn compile_refuses_a_builtin_audit_sink_but_not_the_debug_sink() {
         let dir = tempfile::tempdir().unwrap();
         let audit_path = dir.path().join("audit.log");
         let debug_path = dir.path().join("debug.log");
@@ -2035,50 +2007,44 @@ mod tests {
             ))
             .unwrap();
 
-        let waf = parser.compile().unwrap();
+        let error = parser.compile().unwrap_err().to_string();
+        assert!(
+            error.contains("SecAuditLog names a sink, but this build provides no built-in audit writers"),
+            "{error}"
+        );
         assert!(!audit_path.exists(), "compiling activated the audit writer");
         assert!(!debug_path.exists(), "compiling opened the debug writer");
-        let _transaction = waf.new_transaction_with_id("debug-activation");
-        assert!(
-            !audit_path.exists(),
-            "creating a transaction activated the audit writer"
-        );
-        let debug_log = std::fs::read_to_string(&debug_path).unwrap();
-        assert!(debug_log.contains("A new WAF instance was created"));
-        waf.activate().unwrap();
-        assert!(audit_path.exists(), "activation did not open the audit writer");
     }
 
     #[test]
-    fn compile_rejects_a_bad_syslog_audit_target() {
-        let mut parser = Parser::new();
-        parser
-            .from_string("SecAuditEngine On\nSecAuditLogType Syslog\nSecAuditLog unix://")
-            .unwrap();
-
-        let error = parser.compile().unwrap_err();
-        assert!(error.to_string().contains("invalid syslog target"), "{error}");
-    }
-
-    #[cfg(feature = "https-audit")]
-    #[test]
-    fn compile_does_not_connect_an_https_audit_target() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
+    fn activate_opens_the_debug_sink_of_a_configuration_without_an_audit_sink() {
+        let dir = tempfile::tempdir().unwrap();
+        let debug_path = dir.path().join("debug.log");
         let mut parser = Parser::new();
         parser
             .from_string(&format!(
-                "SecAuditEngine On\nSecAuditLogType HTTPS\nSecAuditLog http://{}/audit",
-                listener.local_addr().unwrap()
+                "SecAuditEngine On\nSecDebugLog {}\nSecDebugLogLevel 4",
+                debug_path.display()
             ))
             .unwrap();
 
         let waf = parser.compile().unwrap();
-        assert!(
-            listener.accept().is_err(),
-            "compiling connected to the HTTPS audit target"
-        );
-        drop(waf);
+        assert!(!debug_path.exists(), "compiling opened the debug writer");
+        waf.activate().unwrap();
+        let debug_log = std::fs::read_to_string(&debug_path).unwrap();
+        assert!(debug_log.contains("A new WAF instance was created"));
+    }
+
+    #[test]
+    fn removed_audit_writer_directives_do_not_parse() {
+        for directive in ["SecAuditLogType Syslog", "SecAuditLogStorageDir /var/audit"] {
+            let mut parser = Parser::new();
+            let error = parser.from_string(directive).unwrap_err().to_string();
+            assert!(
+                error.contains(directive.split_whitespace().next().unwrap()),
+                "{directive}: {error}"
+            );
+        }
     }
 
     #[test]

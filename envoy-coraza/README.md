@@ -204,8 +204,10 @@ outside 200 to 599 (for example 100), or a redirect whose target cannot form a
 using `deny,status:200` still keeps the request from the upstream but returns a
 2xx reply that can look successful to clients or success-based monitoring.
 
-Audit records are opt-in through `SecAuditEngine`, and native audit sinks are
-unavailable in the WASM filter. All serialized audit formats pass through the
+Audit records are opt-in through `SecAuditEngine`. The engine has no built-in
+audit writers, so a policy naming a `SecAuditLog` sink fails to compile; all
+audit output reaches the host through the Proxy-Wasm log callback. All
+serialized audit formats pass through the
 control-character sanitizer before Proxy-Wasm logging; literal line feeds are
 escaped as the two characters `\n`, so one audit entry stays on one log line.
 Native-format text appends ` [truncated]` when cut. The 16 KiB output bound and

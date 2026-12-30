@@ -324,6 +324,65 @@ mod tests {
     }
 
     #[test]
+    fn builtin_formatters_declare_their_mime_to_a_custom_writer() {
+        for (format_name, expected) in [
+            ("Native", "application/x-coraza-auditlog-native"),
+            ("JSON", "application/json; charset=utf-8"),
+            ("JsonLegacy", "application/json; charset=utf-8"),
+            ("OCSF", "application/json"),
+        ] {
+            let entries = CapturedEntries::default();
+            let mut parser = Parser::new();
+            parser.register_audit_log_writer("capture", capture_factory(Arc::clone(&entries)));
+            parser
+                .from_string(&format!(
+                    "SecAuditEngine On\nSecAuditLogType CAPTURE\nSecAuditLogFormat {format_name}\nSecAuditLog target\n\
+                     SecRule ARGS:q \"@streq attack\" \"id:1,phase:1,pass,log,auditlog\""
+                ))
+                .unwrap();
+            let waf = parser.compile().unwrap();
+            let mut tx = waf.new_transaction_with_id("mime");
+            tx.add_get_argument("q", "attack");
+            tx.process_request_headers();
+            tx.finish().unwrap();
+
+            let captured = entries.lock().unwrap();
+            assert_eq!(captured.len(), 1, "{format_name}: nothing reached the writer");
+            assert_eq!(captured[0].2, expected, "{format_name}: the writer saw the wrong MIME");
+        }
+    }
+
+    #[test]
+    fn a_later_formatter_registration_does_not_rewrite_the_parsed_format() {
+        let entries = CapturedEntries::default();
+        let mut parser = Parser::new();
+        parser.register_audit_log_writer("capture", capture_factory(Arc::clone(&entries)));
+        parser
+            .from_string("SecAuditEngine On\nSecAuditLogType CAPTURE\nSecAuditLogFormat Native\nSecAuditLog target")
+            .unwrap();
+        // The format resolved to the built-in Native before this registration ran.
+        parser.register_audit_log_formatter("native", Arc::new(TextAuditFormatter));
+
+        let waf = parser.compile().unwrap();
+        let mut tx = waf.new_transaction_with_id("format-sticks");
+        tx.finish().unwrap();
+
+        let (len, bytes) = {
+            let captured = entries.lock().unwrap();
+            (captured.len(), captured[0].1.clone())
+        };
+        assert_eq!(len, 1);
+        assert!(
+            bytes.windows(4).any(|window| window == b"-A--"),
+            "the built-in Native format was not retained: {bytes:?}"
+        );
+        assert!(
+            !bytes.starts_with(b"audit:"),
+            "the later registration rewrote the parsed format: {bytes:?}"
+        );
+    }
+
+    #[test]
     fn custom_type_and_format_names_override_builtins() {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("must-not-be-created.log");
@@ -342,10 +401,7 @@ mod tests {
         let mut transaction = waf.new_transaction_with_id("collision");
         transaction.finish().unwrap();
 
-        assert!(
-            !target.exists(),
-            "the built-in serial writer overrode the custom writer"
-        );
+        assert!(!target.exists(), "the custom writer did not receive the entries");
         assert_eq!(entries.lock().unwrap()[0].1, b"audit:collision");
     }
 
@@ -393,29 +449,46 @@ mod tests {
     }
 
     #[test]
+    fn a_later_builtin_type_clears_an_earlier_custom_selection() {
+        let entries = CapturedEntries::default();
+        let mut parser = Parser::new();
+        parser.register_audit_log_writer("capture", capture_factory(Arc::clone(&entries)));
+        parser
+            .from_string("SecAuditEngine On\nSecAuditLogType CAPTURE\nSecAuditLogType Serial\nSecAuditLog target")
+            .unwrap();
+
+        // The later `Serial` restored the built-in type, so the target is refused
+        // instead of reaching the earlier custom selection.
+        let error = parser.compile().unwrap_err().to_string();
+        assert!(
+            error.contains("no built-in audit writers"),
+            "the builtin selection was not restored: {error}"
+        );
+        assert!(entries.lock().unwrap().is_empty());
+    }
+
+    #[test]
     fn audit_directive_resolution_is_not_rewritten_by_later_registration() {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("builtin.log");
         let entries = CapturedEntries::default();
         let mut parser = Parser::new();
         parser
-        .from_string(&format!(
-            "SecAuditEngine On\nSecAuditLogType Serial\nSecAuditLogFormat Native\nSecAuditLog {}\nSecRule ARGS:q \"@contains x\" \"id:1,phase:1,pass\"",
-            target.display()
-        ))
-        .unwrap();
+            .from_string(&format!(
+                "SecAuditEngine On\nSecAuditLogType Serial\nSecAuditLog {}\nSecRule ARGS:q \"@contains x\" \"id:1,phase:1,pass\"",
+                target.display()
+            ))
+            .unwrap();
+        // The directive resolved to the built-in type before this registration ran.
         parser.register_audit_log_writer("serial", capture_factory(Arc::clone(&entries)));
-        parser.register_audit_log_formatter("native", Arc::new(TextAuditFormatter));
-        let waf = parser.compile().unwrap();
-        let mut transaction = waf.new_transaction_with_id("resolved-before-register");
-        transaction.finish().unwrap();
 
-        assert!(entries.lock().unwrap().is_empty());
-        let output = std::fs::read_to_string(target).unwrap();
+        let error = parser.compile().unwrap_err().to_string();
         assert!(
-            output.contains("-A--\n"),
-            "the built-in formatter was not retained: {output}"
+            error.contains("no built-in audit writers"),
+            "a later registration rewrote the parsed resolution: {error}"
         );
+        assert!(entries.lock().unwrap().is_empty());
+        assert!(!target.exists(), "nothing was written to the refused sink");
     }
 
     #[test]

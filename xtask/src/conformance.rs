@@ -65,15 +65,6 @@ enum Source {
         /// Function signature.
         signature: &'static str,
     },
-    /// Variants of a source enum, excluding non-capability variants.
-    EnumVariants {
-        /// Source file.
-        file: &'static str,
-        /// Enum signature.
-        signature: &'static str,
-        /// Variants that are implementation details rather than writer names.
-        excluded: &'static [&'static str],
-    },
     /// The `VARIABLES` lookup table.
     Variables,
 }
@@ -90,9 +81,7 @@ fn is_registry(spec: &GroupSpec) -> bool {
 fn registry_scopes(spec: &GroupSpec) -> Vec<(&'static str, &'static str)> {
     match &spec.source {
         Source::MatchArms { sources, .. } => sources.to_vec(),
-        Source::StringList { file, signature } | Source::EnumVariants { file, signature, .. } => {
-            vec![(*file, *signature)]
-        },
+        Source::StringList { file, signature } => vec![(*file, *signature)],
         Source::Variables => Vec::new(),
     }
 }
@@ -109,7 +98,7 @@ struct GroupSpec {
     source: Source,
 }
 
-const GROUPS: [GroupSpec; 8] = [
+const GROUPS: [GroupSpec; 7] = [
     GroupSpec {
         key: "operators",
         producer: "coraza/src/operators/mod.rs:OperatorEnum::with_context",
@@ -173,16 +162,6 @@ const GROUPS: [GroupSpec; 8] = [
             extra: &[],
         },
     },
-    GroupSpec {
-        key: "audit_writers",
-        producer: "coraza/src/audit_log.rs:AuditLogger::prepare",
-        evaluator: "coraza/src/audit_log.rs:Writer::write",
-        source: Source::EnumVariants {
-            file: "coraza/src/audit_log.rs",
-            signature: "enum WriterPlan",
-            excluded: &["Discard"],
-        },
-    },
 ];
 
 /// Explicit source gates for capabilities whose availability depends on a Cargo feature.
@@ -205,7 +184,7 @@ struct FeatureGate {
     item: &'static str,
 }
 
-const FEATURE_GATES: [FeatureGate; 4] = [
+const FEATURE_GATES: [FeatureGate; 3] = [
     FeatureGate {
         group: "operators",
         name: "inspectFile",
@@ -229,14 +208,6 @@ const FEATURE_GATES: [FeatureGate; 4] = [
         file: "coraza/src/operators/mod.rs",
         scope: "pub fn with_context",
         item: "\"validateschema\"",
-    },
-    FeatureGate {
-        group: "audit_writers",
-        name: "https",
-        feature: "https-audit",
-        file: "coraza/src/audit_log.rs",
-        scope: "enum WriterPlan",
-        item: "Https {",
     },
 ];
 
@@ -315,23 +286,6 @@ fn variable_names(source: &str) -> Result<Vec<String>, String> {
         .collect())
 }
 
-/// Reads the variant names of an enum, preserving source order.
-fn enum_variant_names(source: &str, signature: &str, excluded: &[&str]) -> Result<Vec<String>, String> {
-    let body = function_body(source, signature)?;
-    let mut names = Vec::new();
-    for line in body.lines() {
-        let token = line
-            .trim_start()
-            .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
-            .next()
-            .unwrap_or_default();
-        if token.chars().next().is_some_and(|ch| ch.is_ascii_uppercase()) && !excluded.contains(&token) {
-            names.push(token.to_ascii_lowercase());
-        }
-    }
-    Ok(names)
-}
-
 /// Returns true for an upper-case ASCII identifier.
 fn is_upper_identifier(value: &str) -> bool {
     !value.is_empty()
@@ -356,14 +310,6 @@ fn source_names(root: &Path, spec: &GroupSpec) -> Result<Vec<String>, String> {
             let source = read_source(root, file)?;
             let body = function_body(&source, signature)?;
             string_literals(body)
-        },
-        Source::EnumVariants {
-            file,
-            signature,
-            excluded,
-        } => {
-            let source = read_source(root, file)?;
-            enum_variant_names(&source, signature, excluded)?
         },
         Source::Variables => {
             let source = read_source(root, "coraza/src/types/variables.rs")?;
