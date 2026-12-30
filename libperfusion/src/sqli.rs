@@ -314,11 +314,8 @@ impl<'a, L: SqlLookup> State<'a, L> {
                 // case above does. Without that byte it is how a flag is
                 // quoted in text ("'--force' option"), so "admin'--x", a
                 // comment outside MySQL, stays suppressed as it is upstream.
-                // After a double quote the input is read as MySQL only, where
-                // the lexer opens the comment on white space alone, so the
-                // control-byte form is not seen there, except by the reading
-                // with `control_bytes_end_words` set: that reading also counts
-                // those control bytes as the white space of a blank body.
+                // The MySQL lexer accepts DEL directly and the other
+                // non-whitespace controls on the fallback pass.
                 if tokens[1].len > 2 && tokens[1].byte(0) == b'-' {
                     let body = self.eol_comment(&tokens[1]).get(2..).unwrap_or_default();
                     let closes_string = tokens[0].ty == TokenType::String && tokens[0].str_open.is_none();

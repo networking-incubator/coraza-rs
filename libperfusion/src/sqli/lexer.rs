@@ -377,18 +377,14 @@ impl<'a, L: SqlLookup> Lexer<'a, L> {
     fn parse_dash<const CONTROL: bool>(&mut self, pos: usize, cur: &mut Token) -> usize {
         let s = self.s;
 
-        // Five cases:
-        // 1) --[white]    always a SQL comment
-        // 2) --[EOF]      a comment
-        // 3) --[notwhite] in MySQL, not a comment but two unary operators
-        // 4) --[notwhite] a comment for everyone else
-        // 5) -[not dash]  '-' is a unary operator
-        // With `control_bytes_end_words` set, the unread control bytes are
-        // white here, as MySQL opens the comment on a control character too.
+        // MySQL accepts DEL after the dashes even though it is not a word separator.
         let double_dash = s.get(pos + 1) == Some(&b'-');
         if double_dash
-            && s.get(pos + 2)
-                .is_none_or(|&next| is_white(next) || (CONTROL && is_unread_control(next)))
+            && s.get(pos + 2).is_none_or(|&next| {
+                is_white(next)
+                    || (CONTROL && is_unread_control(next))
+                    || (next == 0x7F && self.dialect == Dialect::Mysql)
+            })
         {
             self.parse_eol_comment(pos, cur)
         } else if double_dash && self.dialect == Dialect::Ansi {

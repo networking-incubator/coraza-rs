@@ -134,6 +134,14 @@ mod tests {
             assert!(!out.take_captures().next().unwrap().1.is_empty());
         }
 
+        // DEL opens a MySQL comment without acting as a word separator.
+        let mut out = Outputs::new(true);
+        assert_eq!(
+            detect_sqli().evaluate_outcome(&tx, b"admin\"--\x7f", &mut out),
+            OperatorOutcome::Matched
+        );
+        assert_eq!(out.take_captures().next().unwrap(), (0, b"sc".to_vec()));
+
         // Nothing is copied, so a long value takes the same pass.
         let mut long = vec![b' '; 4096];
         long.extend_from_slice(b"1\x01or\x011=1");
@@ -157,7 +165,6 @@ mod tests {
             b"name\x1fvalue\x1eother\x1fthing\x1e",
             b"\x01",
             b"1\x7for\x7f1=1",
-            b"admin\"--\x7f",
         ] {
             assert_eq!(
                 detect_sqli().evaluate_outcome(&tx, benign, &mut Outputs::default()),

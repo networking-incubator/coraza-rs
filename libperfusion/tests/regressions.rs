@@ -385,13 +385,9 @@ fn sqli_dash_comment_opens_on_a_control_byte_as_in_mysql() {
     // Any other byte after the "--" still reads as a quoted flag.
     assert!(libperfusion::sqli(b"admin'---").is_none());
 
-    // Known gap: after a double quote the input is read as MySQL only, and
-    // there the lexer opens a "--" comment on white space alone, so `sqli()`
-    // does not see the control-byte form. `sqli_with_strict_fallback()`, behind
-    // `@detectSQLi`, reads a value that missed once
-    // more with 0x01 to 0x08 and 0x0E to 0x1F as blanks, which opens the
-    // comment there; 0x7F is a miss everywhere.
-    for known_miss in [b"admin\"--\x01".as_slice(), b"admin\"--\x01x", b"admin\"--\x7f"] {
+    // After a double quote only the MySQL reading applies. DEL opens a
+    // comment directly, while these other controls need the fallback.
+    for known_miss in [b"admin\"--\x01".as_slice(), b"admin\"--\x01x"] {
         assert!(
             libperfusion::sqli(known_miss).is_none(),
             "{}",
@@ -406,7 +402,10 @@ fn sqli_dash_comment_opens_on_a_control_byte_as_in_mysql() {
             payload.escape_ascii()
         );
     }
-    assert!(libperfusion::sqli_with_strict_fallback(b"admin\"--\x7f").is_none());
+    let del = b"admin\"--\x7f";
+    for result in [libperfusion::sqli(del), libperfusion::sqli_with_strict_fallback(del)] {
+        assert_eq!(result.unwrap().as_str(), "sc");
+    }
     assert_eq!(libperfusion::sqli(b"admin\"-- x").unwrap().as_str(), "sc");
 }
 
