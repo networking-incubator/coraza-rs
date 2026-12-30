@@ -42,9 +42,8 @@ pub use parser::{ParseError, Parser};
 /// charsets, `Content-Type` headers and part names that a backend may read differently. The CRS reads none of those
 /// flags, so without these rules a body that could not be parsed is neither inspected nor blocked.
 ///
-/// The file sets `SecRequestBodyInMemoryLimit` and `SecDataDir`, which need a
-/// filesystem. The envoy-coraza filter ships a copy without them as
-/// `@recommended-conf`.
+/// The file sets `SecDataDir`, which needs a filesystem. The envoy-coraza filter
+/// ships a copy without it as `@recommended-conf`.
 pub const RECOMMENDED_CONF: &str = include_str!("../coraza.conf-recommended");
 
 /// Error returned while compiling a SecLang value.

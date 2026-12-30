@@ -153,13 +153,6 @@ adding them requires a shared-corpus fixture first.
   the rest counted), sends it to the error-log callback and audit parts `H` and `K`, and, when
   `SecAuditLogRelevantStatus` is unset, lets it make a `RelevantOnly` audit relevant (a configured status filter
   alone decides otherwise).
-- Zero body limits. Go Coraza refuses `SecRequestBodyLimit 0`,
-  `SecRequestBodyInMemoryLimit 0` and `SecResponseBodyLimit 0` during configuration
-  validation; this port accepts zero, treats any non-empty body as over the limit while
-  an empty body bypasses the check, and uses `SecRequestBodyInMemoryLimit 0` as the
-  sentinel for "unset", where the effective memory limit follows `SecRequestBodyLimit`.
-  Go instead rejects an explicit zero and distinguishes unset only through its nullable
-  configuration value.
 - Empty types in `SecResponseBodyMimeType`. A directive that names no type, such as `" "`
   or `''`, is a load error, and an empty part next to a type is ignored. Go Coraza 3.9.0
   loads both and reads quotes alone as an empty type, so `text/html ""` also selects a
@@ -356,9 +349,8 @@ adding them requires a shared-corpus fixture first.
   again. `MATCHED_VAR`, `logdata`, `TX:0` and the captures are those of the
   first output that matched, so a value that matched before reports what it
   did, and one that is newly caught reports Go's or PowerShell's bytes, in
-  the debug log too. A value that a host operator refuses (`@rbl` and
-  `@inspectFile` when their in-flight cap is full, an operator of an embedder
-  that returns `NotInspected`) is not read again, and stops the request; an
+  the debug log too. A value that an operator of an embedder that returns
+  `NotInspected` has no verdict for is not read again, and does not match; an
   operator that gives a verdict is called once for each output it is given. A
   negated operator (`!@rx`, `!@pm`, `!@within`) matches when any output is
   outside the pattern, with or without `capture`. None of the 13 CRS rules that
@@ -831,12 +823,10 @@ connector refuses it with 503 rather than letting it through uninspected.
     blocks on its own, so a benign body of such fields (measured with 499 and 999) blocks at
     paranoia level 3 and above where 922120 is removed. A rule that counts `&ARGS` (920380,
     with `tx.max_num_args`) sees the second values too.
-  - a file part is two temporary uploads in `FILES_TMPNAMES`, the decoded one first,
-    and two values for each of its filenames in `FILES_SIZES`; the second upload does not count
-    against `SecUploadFileLimit` and is written when the first is. Files added later by a
-    custom body processor also count as one slot per upload. A transaction can therefore
-    write one temporary upload file beyond the limit for each quoted-printable file part
-    written twice, but never more than twice the limit in total.
+  - a file part is a size for each of its readings in `FILES_SIZES`, and
+    `FILES_TMPNAMES` does not exist (see [Removed upload storage](#removed-upload-storage));
+    both readings of a quoted-printable file still count as one slot against
+    `SecUploadFileLimit`, as do files added later by a custom body processor.
   - `FILES_COMBINED_SIZE` counts the part as it was sent, the larger of the two
     sizes, so a limit on it sees the larger size.
   A part that decoding does not change is published once, as Go publishes it.
@@ -881,11 +871,6 @@ renamed (no part decoded), and nothing else.
 from quoted-printable counts as it was sent, which is Go's number for the body
 with the header renamed. It is `0` when no part was read, where Go leaves it empty.
 
-If writing a temporary file fails, this engine includes the file in
-`FILES_COMBINED_SIZE` because it has already published it in `FILES`, and it keeps
-reading and publishing the parts after the failed one. Go returns before adding the
-file or updating the total (`internal/bodyprocessors/multipart.go`).
-
 ## Escapes in the error log line
 
 The message and the quoted fields of an error log line have the escapes of Go's
@@ -922,17 +907,42 @@ last two on a body that is not valid XML:
 
 The code is `joined.rs` and `mod.rs` in `coraza/src/body_processors/xml/`.
 
-## Removed upload directives
+## Removed upload storage
 
-Go Coraza has `SecUploadDir` and `SecUploadKeepFiles`; this engine has neither, so a
-policy naming either fails to load. A policy cannot confine or check an upload
-directory: with the default `WafConfig`, a native build writes uploads to the
-process' temporary directory and removes them when the transaction ends, while a
-WASI build with an empty `upload_dir` stores no files and flags every file part as
-a strict error. An embedder can keep the files only by setting both
-`WafConfig::upload_keep_files` and `WafConfig::upload_dir` together, as validation
-refuses retention without a directory; an embedder that needs another directory sets
-`WafConfig::upload_dir` itself.
+The engine stores no uploaded file: it reads multipart parts in memory and publishes
+the file names and sizes to rules, so no request makes it write to or read from the
+process filesystem. This is intentional (design `coraza-rs/002-engine-scope`,
+waf-planning#88): a slow disk can hold a request while it waits, and both Envoy
+connectors already refuse or lack the storage.
+
+- `SecUploadDir` and `SecUploadKeepFiles` do not exist, as before; `SecUploadFileMode`
+  and `WafConfig::upload_file_mode` are gone with the storage they configured.
+- `FILES_TMPNAMES` does not exist: a rule that names it fails to load, in a target and
+  in a macro, because without files on disk the variable is always empty and nobody
+  would notice. `FILES`, `FILES_NAMES`, `FILES_SIZES` and `FILES_COMBINED_SIZE` keep
+  working, and a custom body processor populates the same collections for the files it
+  reports without storing their content.
+- `SecRequestBodyInMemoryLimit` and `WafConfig::request_body_in_memory_limit` are gone:
+  request and response bodies stay in memory up to the body limit, and a `ctl` can no
+  longer reintroduce spill. `SecRequestBodyInMemoryLimit` is an unknown directive.
+- `FILES_SIZES` keeps one size for each reading of a quoted-printable file, as before.
+- A WASI host without the upload ban no longer sets `MULTIPART_STRICT_ERROR` for a
+  multipart file part: the engine stores no file on any host, so the old
+  no-directory strict error is gone. Envoy is unaffected, because it sets the ban.
+
+## Removed host operators
+
+`@inspectFile` and `@rbl` do not exist in this engine, feature or not: the engine
+starts no program and resolves no name while a request waits, so a rule that names
+either fails to load (`unknown operator`), and the `inspect-file`, `rbl` and
+`host-operators` crate features are gone. A connector that needs a virus scan or a
+DNS blocklist runs it before it calls the engine. The fail-closed interruption
+(`OperatorNotInspected`, status 500) that a saturated in-flight cap produced is gone
+with the operators; an embedder operator that returns `NotInspected` is a plain miss,
+on every reading, as before.
+
+`SecRemoteRules` stays refused (`not supported`), as in Go Coraza: a control plane
+delivers the rules.
 
 ## Recommended configuration
 
@@ -943,9 +953,11 @@ not select the multipart processor for `multipart/mixed` either; this engine doe
 
 - Rule 200003 does not log `MULTIPART_FILE_LIMIT_EXCEEDED`, which this engine never sets.
   Past `SecUploadFileLimit` it sets `MULTIPART_STRICT_ERROR`, so the rule denies as in Go.
-- The upload-handling block: `SecUploadDir` and `SecUploadKeepFiles` do not exist here,
-  and the comments describe the native temporary-directory default and the WASI
-  no-storage default instead.
+- The upload-handling block: `SecUploadDir`, `SecUploadKeepFiles` and
+  `SecUploadFileMode` do not exist here, and the comments say the engine stores no
+  uploaded file. `SecRequestBodyInMemoryLimit` is absent too: bodies stay in memory
+  up to `SecRequestBodyLimit`, so no in-memory limit applies (see
+  [Removed upload storage](#removed-upload-storage)).
 - The audit block: `SecAuditLogType Serial` is absent, as this engine has no built-in
   audit writers and `SecAuditLogType` accepts only `serial` or a registered custom
   writer name; the `SecAuditLog` comment says a target is refused unless a custom

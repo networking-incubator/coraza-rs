@@ -13,4 +13,4 @@ Go Coraza (`github.com/corazawaf/coraza/v3`, v3.9.0), Copyright 2022 Juan Pablo 
 OWASP Coraza contributors, licensed under the Apache License, Version 2.0, the
 license of this crate. envoy-coraza's `build.rs` derives its
 built-in `@recommended-conf` from this file, with its
-`SecRequestBodyInMemoryLimit` and `SecDataDir` directives commented out.
+`SecDataDir` directive commented out.

@@ -25,13 +25,9 @@
 //! these operators during request-phase evaluation.
 
 pub mod detection;
-#[cfg(feature = "inspect-file")]
-pub mod inspect_file;
 pub mod ip;
 mod macros;
 mod pattern;
-#[cfg(feature = "rbl")]
-pub mod rbl;
 mod restpath;
 mod simple;
 #[cfg(feature = "validate-schema")]
@@ -42,19 +38,11 @@ use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 pub(crate) use detection::detect_xss;
 pub use detection::{DetectSQLi, DetectXSS, detect_sqli};
-#[cfg(feature = "inspect-file")]
-pub use inspect_file::InspectFile;
-#[cfg(feature = "inspect-file")]
-pub(crate) use inspect_file::inspect_file;
 pub use ip::{IpMatch, IpMatchFromDataset, IpMatchFromFile};
 pub(crate) use ip::{ip_match, ip_match_from_dataset};
 pub use macros::{Macro, MacroError};
 pub(crate) use pattern::{DynamicPmMatcher, ascii_perl_classes, pm_from_dataset, strmatch};
 pub use pattern::{Pm, PmFromDataset, PmFromFile, Rx, StrMatch, Within, pm, rx, within};
-#[cfg(feature = "rbl")]
-pub use rbl::Rbl;
-#[cfg(feature = "rbl")]
-pub(crate) use rbl::rbl;
 pub use restpath::RestPath;
 pub(crate) use restpath::{SentTarget, rest_path};
 pub use simple::{BeginsWith, Contains, EndsWith, Eq, Ge, Gt, Le, Lt, StrEq, contains, streq};
@@ -82,10 +70,8 @@ pub enum OperatorOutcome {
     NotMatched,
     /// The operator could not inspect the input, so it has no verdict.
     ///
-    /// Rules normally treat this as not matched. A refused `inspectFile` or `rbl`
-    /// run uses it to trigger the engine's fail-closed interruption; other built-in
-    /// host-operator errors remain non-matches to preserve Go behavior. It is also
-    /// available to embedder-supplied operators that need three-valued logic.
+    /// Rules treat this as not matched. It is available to embedder-supplied
+    /// operators that need three-valued logic.
     NotInspected,
 }
 
@@ -337,12 +323,6 @@ pub enum OperatorEnum {
     NoMatch(NoMatch),
     /// An operator registered by an embedder's [`CustomOperatorFactory`].
     Custom(Registered),
-    /// Runs an external program over each value.
-    #[cfg(feature = "inspect-file")]
-    InspectFile(InspectFile),
-    /// Looks an address up in a DNS blocklist.
-    #[cfg(feature = "rbl")]
-    Rbl(Rbl),
     /// Validates a JSON document against a JSON Schema.
     #[cfg(feature = "validate-schema")]
     ValidateSchema(ValidateSchema),
@@ -415,10 +395,6 @@ impl OperatorEnum {
             "validatenid" => validate_nid(argument).map(Self::ValidateNid),
             "unconditionalmatch" | "geolookup" => Ok(Self::UnconditionalMatch(unconditional_match())),
             "nomatch" => Ok(Self::NoMatch(no_match())),
-            #[cfg(feature = "inspect-file")]
-            "inspectfile" => inspect_file(argument).map(Self::InspectFile),
-            #[cfg(feature = "rbl")]
-            "rbl" => rbl(argument).map(Self::Rbl),
             #[cfg(feature = "validate-schema")]
             "validateschema" => {
                 ValidateSchema::new(context.base_dir, argument, context.rule_data).map(Self::ValidateSchema)
@@ -449,17 +425,6 @@ impl OperatorEnum {
                 .map_err(|error| error.to_string()),
             Self::RestPath(operator) => Ok(Self::RestPath(operator.for_negated_rule())),
             operator => Ok(operator),
-        }
-    }
-
-    /// Whether this host operator must fail closed when it cannot inspect a value.
-    pub(crate) fn fails_closed_on_not_inspected(&self) -> bool {
-        match self {
-            #[cfg(feature = "inspect-file")]
-            Self::InspectFile(_) => true,
-            #[cfg(feature = "rbl")]
-            Self::Rbl(_) => true,
-            _ => false,
         }
     }
 
@@ -524,10 +489,6 @@ impl OperatorEnum {
             Self::UnconditionalMatch(operator) => operator.evaluate_outcome(tx, input, out),
             Self::NoMatch(operator) => operator.evaluate_outcome(tx, input, out),
             Self::Custom(operator) => operator.0.evaluate_outcome(tx, input, out),
-            #[cfg(feature = "inspect-file")]
-            Self::InspectFile(operator) => operator.evaluate_outcome(tx, input, out),
-            #[cfg(feature = "rbl")]
-            Self::Rbl(operator) => operator.evaluate_outcome(tx, input, out),
             #[cfg(feature = "validate-schema")]
             Self::ValidateSchema(operator) => operator.evaluate_outcome(tx, input, out),
         }
@@ -761,18 +722,16 @@ mod tests {
         );
     }
 
-    #[cfg(not(feature = "inspect-file"))]
     #[test]
-    fn inspect_file_is_unknown_without_its_feature() {
+    fn inspect_file_is_unknown() {
         assert_eq!(
             OperatorEnum::with_context("inspectFile", "argument", &OperatorContext::default()).unwrap_err(),
             "unknown operator: inspectFile"
         );
     }
 
-    #[cfg(not(feature = "rbl"))]
     #[test]
-    fn rbl_is_unknown_without_its_feature() {
+    fn rbl_is_unknown() {
         assert_eq!(
             OperatorEnum::with_context("rbl", "argument", &OperatorContext::default()).unwrap_err(),
             "unknown operator: rbl"

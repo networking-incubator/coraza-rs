@@ -77,25 +77,6 @@
         "fixtures": [],
         "differences": []
       },
-      "inspectFile": {
-        "state": "implemented",
-        "features": [
-          "inspect-file"
-        ],
-        "evaluator": "coraza/src/operators/inspect_file.rs:InspectFile::evaluate",
-        "go_reference": "internal/operators/inspect_file.go",
-        "fixtures": [],
-        "differences": [
-          "Registered only with the inspect-file crate feature, which host-operators also enables; the default build rejects the name.",
-          "On Unix both streams share one socket, so the combined output keeps the program's write order like Go's CombinedOutput. Non-Unix platforms use separate pipes and read stdout before stderr, which differs only when both carry output, and an over-cap verdict there can be decided from stderr, where Go reads the combined first byte.",
-          "The program runs directly, without a shell, and the 10 s deadline bounds the program and its exit wait: a killed program is reaped within a short grace, while one stuck in uninterruptible sleep is left to be reaped when the process exits rather than parking the caller.",
-          "Retained output is capped at 1 MiB. An over-cap run keeps the collected prefix and applies Go's first-byte verdict to it, then abandons the run, so a huge output still matches or misses by its first byte. Its exit status is not consulted, so a program that writes more than the cap and then exits non-zero still matches here, where Go reads the whole output and returns false on the failing status. A spawn failure, a read error, or a missed deadline reports OperatorOutcome::NotMatched, as Go returns false for every error, so a negated !@inspectFile matches on failure; a non-zero exit status stays a non-match for a run that stays within the cap, as in Go.",
-          "At most 64 runs execute at once in a process; a run above that cap reports NotMatched instead of queueing.",
-          "On Unix an abandoned reader is stopped and joined before the call returns. On other platforms a read on a pipe cannot be interrupted, so a reader a surviving descendant keeps blocked is detached and holds one descriptor and at most the cap until the last write end closes.",
-          "An empty or whitespace-only program is rejected when the rule loads, where Go accepts it and fails on every value.",
-          "The value is passed as raw bytes on Unix and converted lossily elsewhere, because other platforms have no byte path form."
-        ]
-      },
       "ipMatch": {
         "state": "implemented",
         "evaluator": "coraza/src/operators/ip.rs:IpMatch::evaluate",
@@ -169,22 +150,6 @@
         ],
         "aliases": [
           "pmf"
-        ]
-      },
-      "rbl": {
-        "state": "implemented",
-        "features": [
-          "rbl"
-        ],
-        "evaluator": "coraza/src/operators/rbl.rs:Rbl::evaluate",
-        "go_reference": "internal/operators/rbl.go",
-        "fixtures": [],
-        "differences": [
-          "Registered only with the rbl crate feature, which host-operators also enables; the default build rejects the name.",
-          "Only A/AAAA records are queried. Go also reads the TXT record, sets TX.httpbl_msg from its first entry, copies it into capture 0, and reports no match when the TXT lookup fails; without a DNS dependency this port matches on the address record alone.",
-          "A resolver failure is a plain miss, as in Go, where LookupHost returns an error and the rule does not match. A lookup past the 500 ms budget, above the 64-in-flight cap, or a failed thread spawn is also a plain miss (OperatorOutcome::NotMatched), because Go returns false on its timeout and the rule negates that result; a negated !@rbl therefore matches on failure.",
-          "The configured service is trimmed of surrounding whitespace and must not be empty, so an empty service is rejected when the rule loads; Go appends it verbatim and relies on the TXT lookup to reject the self-resolving name it would build.",
-          "The value is decoded with String::from_utf8_lossy before it is appended, where Go appends the raw bytes of its value string, so invalid UTF-8 reaches the resolver as U+FFFD here."
         ]
       },
       "restPath": {
@@ -314,7 +279,7 @@
         "go_reference": "internal/transformations/cmd_line.go",
         "fixtures": [],
         "differences": [
-          "Removes the backtick, which Go keeps, except one backtick of a run whose next byte that is not removed or a backtick is ~, or that is all that is between a written ( and the next written ), or a written [ and the next written ], or whose last byte written before it is %. A rule with the built-in t:cmdLine that misses on a value with a backtick is evaluated again on Go's output (every backtick kept), then on a PowerShell output (each escape that ends the word before it written as a space), and matches when any does, so its matches are those of the previous output and Go's, and PowerShell's besides; a negated operator matches when any output is outside it, with or without capture; a host operator that refuses a value is not read again; only a SecLang t:cmdLine has other outputs, not a cmdline registered by the embedder nor transformations::cmd_line added to a TransformationChain with add."
+          "Removes the backtick, which Go keeps, except one backtick of a run whose next byte that is not removed or a backtick is ~, or that is all that is between a written ( and the next written ), or a written [ and the next written ], or whose last byte written before it is %. A rule with the built-in t:cmdLine that misses on a value with a backtick is evaluated again on Go's output (every backtick kept), then on a PowerShell output (each escape that ends the word before it written as a space), and matches when any does, so its matches are those of the previous output and Go's, and PowerShell's besides; a negated operator matches when any output is outside it, with or without capture; an operator with no verdict for a value is not read again; only a SecLang t:cmdLine has other outputs, not a cmdline registered by the embedder nor transformations::cmd_line added to a TransformationChain with add."
         ]
       },
       "compressWhitespace": {
@@ -1031,14 +996,6 @@
         "fixtures": [],
         "differences": []
       },
-      "SecRequestBodyInMemoryLimit": {
-        "state": "implemented",
-        "go_reference": null,
-        "fixtures": [],
-        "differences": [
-          "Request body bytes stay in memory up to the configured limit and spill to a private temporary file above it (coraza/src/transaction/request_body.rs:64-74, coraza/src/transaction/body_buffer.rs:21-25). A configured 0 is an unset sentinel that follows SecRequestBodyLimit; Go rejects an explicit 0 and distinguishes unset through a nullable configuration value."
-        ]
-      },
       "SecRequestBodyJsonDepthLimit": {
         "state": "implemented",
         "evaluator": "coraza/src/seclang/parser.rs:directive_sec_request_body_json_depth_limit",
@@ -1238,14 +1195,6 @@
         "fixtures": [],
         "differences": []
       },
-      "SecUploadFileMode": {
-        "state": "accepted_without_effect",
-        "go_reference": null,
-        "fixtures": [],
-        "differences": [
-          "Parsed and validated, but upload storage uses private generated tempfile paths and does not apply the mode."
-        ]
-      },
       "SecWebAppId": {
         "state": "accepted_without_effect",
         "go_reference": null,
@@ -1393,14 +1342,6 @@
         "differences": [
           "No storage in Rust. Go allocates storage; meaningful automatic population was not established."
         ]
-      },
-      "FILES_TMPNAMES": {
-        "state": "implemented",
-        "producer": "coraza/src/transaction/variables.rs:variable_storage!",
-        "evaluator": "coraza/src/transaction/variables.rs:Transaction::get_variable",
-        "go_reference": "internal/variables/variables.go",
-        "fixtures": [],
-        "differences": []
       },
       "FULL_REQUEST": {
         "state": "accepted_without_effect",

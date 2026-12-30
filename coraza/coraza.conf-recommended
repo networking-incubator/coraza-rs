@@ -90,21 +90,19 @@ SecRequestBodyJsonDepthLimit 1024
 # parts, files included, always sets REQBODY_ERROR.
 SecArgumentsLimit 1000
 
-# Maximum number of file parts of a multipart request body that Coraza stores.
-# Past it, file parts are listed but not written to disk, and
-# MULTIPART_STRICT_ERROR is set, so rule 200003 rejects the request.
+# Maximum number of file parts of a multipart request body that Coraza reports
+# to rules. Past it, file parts are still listed and MULTIPART_STRICT_ERROR is
+# set, so rule 200003 rejects the request. The content of a file is never
+# stored: rules see names and sizes only.
 # If legitimate uploads send more files, raise this value, to 1000 at most (see
 # SecArgumentsLimit); 0 allows no file.
 SecUploadFileLimit 100
 
 # Maximum request body size (bytes) Coraza will accept for buffering. When
 # supporting file uploads, this value has to be as large as the largest
-# file that should be accepted.
+# file that should be accepted. Bodies stay in memory up to this limit;
+# SecRequestBodyInMemoryLimit does not exist in this engine.
 SecRequestBodyLimit 13107200
-
-# Maximum request body size (bytes) that Coraza will store in memory. If the body
-# size exceeds this value, it will be saved to a temporary file on disk.
-SecRequestBodyInMemoryLimit 131072
 
 # Maximum request body size (bytes) Coraza will accept for buffering, with files excluded.
 # This value should be kept as low as practical.
@@ -277,20 +275,10 @@ SecDataDir /tmp/
 
 # -- File uploads handling configuration -------------------------------------
 
-# With the default configuration, a native build stores uploaded files in
-# the process' temporary directory and removes them when the transaction
-# ends, and a WASI build with an empty WafConfig.upload_dir stores no files
-# and flags every file part as a strict error; an embedder can set
-# WafConfig.upload_dir to use another directory.
-# SecUploadDir and SecUploadKeepFiles do not exist in this engine: a policy
-# cannot confine or check an upload directory.
-
-# Uploaded files are by default created with permissions that do not allow
-# any other user to access them. This may need to be relaxed to
-# interface Coraza with an external program (e.g., an anti-virus).
-# Note: SecUploadFileMode is currently NOT supported by Coraza
-#
-#SecUploadFileMode 0600
+# The engine stores no uploaded file: it reads multipart parts in memory and
+# publishes the file names and sizes to rules, so no request makes it write to
+# or read from the process filesystem. SecUploadDir, SecUploadKeepFiles and
+# SecUploadFileMode do not exist in this engine.
 
 
 # -- Debug log configuration -------------------------------------------------

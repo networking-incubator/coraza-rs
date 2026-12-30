@@ -75,7 +75,7 @@ fn custom_operator_without_a_verdict_is_a_miss_even_when_negated() {
     assert_eq!(tx.matched_rules().first().map(|matched| matched.rule.id()), Some(3));
     assert!(
         tx.engine_events().is_empty(),
-        "embedder operators do not inherit the built-in host-operator fail-closed policy"
+        "an embedder operator with no verdict is a plain miss"
     );
 }
 
@@ -167,8 +167,7 @@ fn a_cmd_line_rule_calls_its_operator_once_per_reading_that_differs() {
     }
 }
 
-/// A host operator with no verdict is not read again, since the other reading would give it the value twice, and a
-/// fail-closed one must still stop the request.
+/// An operator with no verdict is not read again, since the other reading would give it the value twice.
 #[test]
 fn an_uninspected_value_is_not_read_again() {
     let (calls, _) = uninspected_calls(

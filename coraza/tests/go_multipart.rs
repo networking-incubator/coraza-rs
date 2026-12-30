@@ -25,8 +25,8 @@
 //!   for `FILES_SIZES` the file name and one size for all files of that name;
 //! - `MULTIPART_PART_HEADERS` are the part headers as sent, which is `raw`'s: Go removes the encoding header of a part
 //!   it decodes, this engine keeps it;
-//! - `ARGS_POST`, `FILES_SIZES` and the temporary uploads hold every row of `go` and every row of `raw`, and nothing
-//!   else, in no more rows than the two have together, `ARGS_POST` with the file of a case in `FIELD_TOO` as a field;
+//! - `ARGS_POST` and `FILES_SIZES` hold every row of `go` and every row of `raw`, and nothing else, in no more rows
+//!   than the two have together, `ARGS_POST` with the file of a case in `FIELD_TOO` as a field;
 //! - `FILES_COMBINED_SIZE` is `raw`'s (the part sizes as sent: the larger of the two);
 //! - the strict error is Go's, or the one `raw` has (a repeated encoding header is flagged here and not in Go), or set
 //!   for a case in `FOLDED` or `FIELD_TOO`, and the error is Go's;
@@ -42,7 +42,7 @@
     reason = "the fixture is trusted and a failed case is the test output"
 )]
 
-use std::{collections::BTreeSet, fmt::Write as _, path::Path};
+use std::{collections::BTreeSet, fmt::Write as _};
 
 use coraza::{
     seclang::Parser,
@@ -145,18 +145,17 @@ fn pairs(value: &Value) -> Vec<Row> {
 }
 
 /// A transaction that read `body` as a multipart body, cut by the request body limit when `cut`.
-fn process(upload_dir: &Path, body: &[u8], cut: bool) -> Transaction {
+fn process(body: &[u8], cut: bool) -> Transaction {
     let limit = if cut { body.len() } else { 134_217_728 };
     let mut parser = Parser::new();
     parser
         .from_string(&format!(
-            "SecRequestBodyAccess On\nSecRequestBodyLimit {limit}\nSecRequestBodyInMemoryLimit {limit}\n\
+            "SecRequestBodyAccess On\nSecRequestBodyLimit {limit}\n\
              SecRequestBodyLimitAction ProcessPartial\nSecUploadFileLimit 1000\n\
              SecRule REQUEST_HEADERS:Content-Type \"^multipart/\" \
              \"id:1,phase:1,pass,nolog,ctl:requestBodyProcessor=MULTIPART\"\n",
         ))
         .unwrap();
-    parser.config_mut().upload_dir = upload_dir.display().to_string();
     let waf = parser.into_waf().unwrap();
     let mut tx = waf.new_transaction();
     tx.add_request_header("Content-Type", "multipart/form-data; boundary=b");
@@ -288,18 +287,15 @@ fn check_file_keys(name: &str, tx: &Transaction) {
         rows(tx, RuleVariable::MultipartFilename),
         "{name}: files keys"
     );
-    for variable in [RuleVariable::FilesSizes, RuleVariable::FilesTmpNames] {
-        let keys = |rows: Vec<Row>| rows.into_iter().map(|(key, _)| key).collect::<BTreeSet<_>>();
-        assert_eq!(
-            keys(rows(tx, variable)),
-            keys(names.clone()),
-            "{name}: {} keys",
-            variable.name()
-        );
-    }
+    let keys = |rows: Vec<Row>| rows.into_iter().map(|(key, _)| key).collect::<BTreeSet<_>>();
+    assert_eq!(
+        keys(rows(tx, RuleVariable::FilesSizes)),
+        keys(names),
+        "{name}: FILES_SIZES keys"
+    );
 }
 
-/// Compares the collections and the contents of the temporary uploads.
+/// Compares the collections the engine publishes against the fixture.
 fn check_collections(name: &str, tx: &Transaction, case: &Value, go_stopped: bool) {
     let (go, raw) = (case.get("go").unwrap(), case.get("raw").unwrap());
     let same = |got: &[Row], want: &[Row]| if go_stopped { holds_all(got, want) } else { got == want };
@@ -363,38 +359,18 @@ fn check_collections(name: &str, tx: &Transaction, case: &Value, go_stopped: boo
             !go_stopped,
         );
     }
-
-    let uploads = |tx: &Transaction| -> Vec<Row> {
-        let mut uploads: Vec<Row> = rows(tx, RuleVariable::FilesTmpNames)
-            .into_iter()
-            .map(|(_, path)| {
-                let content = std::fs::read(String::from_utf8(unhex(&path)).unwrap()).unwrap();
-                (String::new(), hex(&content))
-            })
-            .collect();
-        uploads.sort();
-        uploads
-    };
-    check_both_values(
-        &format!("{name}: uploads"),
-        &uploads(tx),
-        &files(go),
-        &files(raw),
-        !go_stopped,
-    );
 }
 
 #[test]
 fn bodies_publish_what_go_s_multipart_processor_publishes() {
     let cases: Vec<Value> = serde_json::from_str(FIXTURE).expect("the fixture is JSON");
     assert!(cases.len() > 100, "{} cases", cases.len());
-    let upload_dir = tempfile::tempdir().unwrap();
     let (mut stopped_early, mut published_twice) = (0, 0);
 
     for case in &cases {
         let name = text(case, "name");
         let cut = case.get("cut").and_then(Value::as_bool).unwrap();
-        let tx = process(upload_dir.path(), &unhex(text(case, "body")), cut);
+        let tx = process(&unhex(text(case, "body")), cut);
 
         // Go's processor returned before it published the part whose body it could not read, or read no further part
         // after one that ended inside its body.

@@ -184,32 +184,14 @@ struct FeatureGate {
     item: &'static str,
 }
 
-const FEATURE_GATES: [FeatureGate; 3] = [
-    FeatureGate {
-        group: "operators",
-        name: "inspectFile",
-        feature: "inspect-file",
-        file: "coraza/src/operators/mod.rs",
-        scope: "pub fn with_context",
-        item: "\"inspectfile\"",
-    },
-    FeatureGate {
-        group: "operators",
-        name: "rbl",
-        feature: "rbl",
-        file: "coraza/src/operators/mod.rs",
-        scope: "pub fn with_context",
-        item: "\"rbl\"",
-    },
-    FeatureGate {
-        group: "operators",
-        name: "validateSchema",
-        feature: "validate-schema",
-        file: "coraza/src/operators/mod.rs",
-        scope: "pub fn with_context",
-        item: "\"validateschema\"",
-    },
-];
+const FEATURE_GATES: [FeatureGate; 1] = [FeatureGate {
+    group: "operators",
+    name: "validateSchema",
+    feature: "validate-schema",
+    file: "coraza/src/operators/mod.rs",
+    scope: "pub fn with_context",
+    item: "\"validateschema\"",
+}];
 
 /// Reads a workspace-relative source file.
 fn read_source(root: &Path, file: &str) -> Result<String, String> {
@@ -1716,10 +1698,6 @@ mod tests {
         let source_path = "coraza/src/operators/mod.rs";
         let source_file = r#"
             pub fn with_context() {
-                #[cfg(feature = "inspect-file")]
-                "inspectfile" => true,
-                #[cfg(feature = "rbl")]
-                "rbl" => true,
                 #[cfg(feature = "validate-schema")]
                 "validateschema" => true,
             }
@@ -1731,10 +1709,6 @@ mod tests {
         "#;
         let accounted_source = r#"
             pub fn with_context() {
-                #[cfg(feature = "inspect-file")]
-                "inspectfile" => true,
-                #[cfg(feature = "rbl")]
-                "rbl" => true,
                 #[cfg(feature = "validate-schema")]
                 "validateschema" => true,
             }

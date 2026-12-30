@@ -736,7 +736,6 @@ impl Rule {
                             id,
                             chain_level,
                             collective_matched_values,
-                            inspection_refused,
                             &mut matched_values,
                             variable,
                             outputs,
@@ -787,7 +786,6 @@ impl Rule {
                                     id,
                                     chain_level,
                                     collective_matched_values,
-                                    inspection_refused,
                                     &mut matched_values,
                                     value.variable,
                                     outputs,
@@ -817,7 +815,6 @@ impl Rule {
                                 id,
                                 chain_level,
                                 collective_matched_values,
-                                inspection_refused,
                                 &mut matched_values,
                                 value.variable,
                                 outputs,
@@ -855,7 +852,6 @@ impl Rule {
                             id,
                             chain_level,
                             collective_matched_values,
-                            inspection_refused,
                             &mut matched_values,
                             result.0,
                             result.1,
@@ -997,9 +993,8 @@ impl Rule {
     /// missed, and each only if it differs from the first. See [`Self::evaluate_readings`]. The value counts once: the
     /// result is that of the first reading that matched, or the first reading's when none did.
     ///
-    /// A result of [`OperatorOutcome::NotInspected`] is final, as a match is: the engine refuses the request where the
-    /// operator is a host operator that fails closed, and a second reading would give the host operator the value
-    /// twice.
+    /// A result of [`OperatorOutcome::NotInspected`] is final, as a match is: it has no verdict for the
+    /// value, and a second reading would give the operator the value twice.
     fn evaluate_single_value(
         &self,
         tx: &Transaction,
@@ -1157,7 +1152,6 @@ impl Rule {
         id: i32,
         chain_level: usize,
         collective_matched_values: &mut CollectiveMatches,
-        inspection_refused: &mut bool,
         matched_values: &mut Vec<MatchData>,
         variable: RuleVariable,
         mut outputs: Outputs,
@@ -1172,21 +1166,6 @@ impl Rule {
             return false;
         }
         Self::log_operator_outcome(tx, id, variable, outcome);
-        if outcome == OperatorOutcome::NotInspected
-            && self
-                .operator
-                .as_ref()
-                .is_some_and(RuleOperator::fails_closed_on_not_inspected)
-        {
-            tx.engine_stop(
-                id,
-                "OperatorNotInspected",
-                500,
-                "host operator refused to inspect input",
-            );
-            *inspection_refused = true;
-            return false;
-        }
         if outcome == OperatorOutcome::Matched {
             let Some(mut matched) = matched else {
                 // No match was made when the budget refused it, and the evaluation is over.
@@ -2058,37 +2037,6 @@ mod tests {
 
         rule.metadata_mut().phase = RulePhase::Unknown;
         assert!(rule.should_evaluate_in_phase(RulePhase::RequestHeaders, false));
-    }
-
-    #[cfg(feature = "inspect-file")]
-    #[test]
-    fn a_host_operator_that_cannot_run_is_a_miss() {
-        let waf =
-            build_waf("SecRule ARGS:q \"@inspectFile /nonexistent/coraza-inspect-file-test\" \"id:960,phase:1,pass\"");
-        let mut tx = waf.new_transaction_with_id("inspect-file-spawn-failure");
-        tx.add_get_argument("q", b"value");
-
-        assert!(
-            tx.process_request_headers().is_none(),
-            "a spawn failure is not a verdict, so it must not interrupt"
-        );
-        assert!(tx.matched_rules().is_empty());
-    }
-
-    #[cfg(feature = "rbl")]
-    #[test]
-    fn a_resolver_error_is_a_miss() {
-        let waf = build_waf("SecRule ARGS:q \"@rbl zen.spamhaus.org\" \"id:961,phase:1,pass\"");
-        let mut tx = waf.new_transaction_with_id("rbl-resolver-error");
-        // A NUL byte cannot be part of a resolver request, so this fails without
-        // reaching the network, as `LookupHost` does for the same value in Go.
-        tx.add_get_argument("q", b"192.0.2.1\0");
-
-        assert!(
-            tx.process_request_headers().is_none(),
-            "a not-listed value must not interrupt"
-        );
-        assert!(tx.matched_rules().is_empty());
     }
 
     #[test]

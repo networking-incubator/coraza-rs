@@ -1648,33 +1648,6 @@ fn uploads(count: usize) -> Vec<u8> {
 }
 
 #[test]
-fn the_paths_of_the_temporary_uploads_a_transaction_keeps_are_part_of_its_estimate() {
-    let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
-    // Long paths, so that the copy kept for cleanup, beside the one in `FILES_TMPNAMES`, is most of what is held.
-    let directory = tempfile::tempdir().unwrap();
-    let mut path = directory.path().to_path_buf();
-    for _ in 0..3 {
-        path.push("d".repeat(250));
-    }
-    std::fs::create_dir_all(&path).unwrap();
-    let mut parser = Parser::new();
-    parser
-        .from_string(
-            "SecRequestBodyAccess On\nSecRequestBodyLimit 134217728\nSecUploadFileLimit 1000\n\
-             SecAction \"id:1,phase:1,ctl:requestBodyProcessor=MULTIPART,pass,nolog\"",
-        )
-        .unwrap();
-    parser.config_mut().upload_dir = path.to_string_lossy().into_owned();
-    let waf = parser.into_waf().unwrap();
-    let mut tx = waf.new_transaction_with_id("measured");
-    tx.add_request_header("Content-Type", "multipart/form-data; boundary=b");
-    tx.process_request_headers();
-    let measured = measure_body(&mut tx, &uploads(1000), false);
-    assert!(!measured.errored, "{}", measured.message);
-    assert_accounting_is_conservative("1,000 uploads", &measured);
-}
-
-#[test]
 fn a_full_tx_table_is_estimated_as_held_when_a_key_is_rewritten_or_most_are_removed() {
     // 1,792 keys fill a table of 2,048 buckets, the eleven capture keys a transaction starts with among them.
     const FULL: usize = 1_792;
