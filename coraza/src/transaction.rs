@@ -251,12 +251,11 @@ pub struct TransactionInner {
     started: SystemTime,
     /// The last phase evaluated.
     last_phase: Option<RulePhase>,
-    /// Whether the audit write was attempted; an attempt is never repeated.
+    /// Whether `finish` already ran: the audit write and the body buffer release each
+    /// happen at most once.
     audit_attempted: bool,
     /// The terminal audit outcome, returned by every later `finish`.
     audit_error: Option<Failure>,
-    /// Whether the body buffer resets already ran.
-    finalized: bool,
     /// A disruptive action applied while the engine is on.
     interruption: Option<Interruption>,
     /// Whether `interruption` was raised in the logging phase, after the response was released, so it was
@@ -590,7 +589,6 @@ impl TransactionInner {
         self.last_phase = None;
         self.audit_attempted = false;
         self.audit_error = None;
-        self.finalized = false;
         self.interruption = None;
         self.interruption_after_release = false;
         self.would_be_interruption = None;
@@ -964,15 +962,14 @@ impl Transaction {
     ///
     /// This is the fallible form of [`Transaction::with_config`]. It applies the same
     /// configuration checks [`crate::Waf::new`] applies to a rule-less WAF: body and
-    /// collection limits, the debug log level, and the upload-directory requirement. It
-    /// does not validate audit-log sinks, which only a WAF that writes audit entries
-    /// prepares, and it pairs no compiled rules with the configuration.
+    /// collection limits and the debug log level. It does not validate audit-log sinks,
+    /// which only a WAF that writes audit entries prepares, and it pairs no compiled
+    /// rules with the configuration.
     ///
     /// # Errors
     ///
     /// Returns an error if the configuration has invalid limits, such as a zero or
-    /// negative body limit, a body limit above `1 GiB`, or an in-memory limit above the
-    /// body limit.
+    /// negative body limit or a body limit above `1 GiB`.
     pub fn try_with_config(id: impl Into<String>, config: Arc<WafConfig>) -> Result<Self, ConfigError> {
         crate::waf::validate_config(&config)?;
         Ok(Self::with_rules(config, Arc::new(RuleGroup::new()), id))
@@ -1040,7 +1037,6 @@ impl Transaction {
             last_phase: None,
             audit_attempted: false,
             audit_error: None,
-            finalized: false,
             interruption: None,
             interruption_after_release: false,
             would_be_interruption: None,
@@ -1284,7 +1280,7 @@ impl Transaction {
         &self.matched_rules
     }
 
-    /// Engine-originated stops (body limits, buffer failures, upload ban, memory budget, refused host operator).
+    /// Engine-originated stops (body limits, upload ban, memory budget).
     ///
     /// Each has rule ID 0 and is recorded in `On` and `DetectionOnly`, not `Off`. At most 16 are kept; later
     /// ones are only counted in [`Transaction::engine_events_omitted`].
@@ -1923,9 +1919,6 @@ impl Transaction {
             if let Err(error) = self.write_audit_log() {
                 self.audit_error = Some(Failure::new(&error));
             }
-        }
-        if !self.finalized {
-            self.finalized = true;
             // Go's `Transaction.Close` resets the request and then the response
             // body buffer (`internal/corazawaf/transaction.go:1712-1745`, v3.8.1).
             self.request_body_buffer.reset();
@@ -2013,8 +2006,8 @@ impl Transaction {
         // Go reads the retained body here, at log time, rather than when it was
         // ingested, so a phase 2/4/5 `ctl:auditLogParts=+C` still captures it
         // (`internal/corazawaf/transaction.go:1584-1592`, v3.8.1).
-        let request_body = has(AuditLogPart::RequestBody).then(|| self.request_body_buffer.retained());
-        let response_body = has(AuditLogPart::IntermediaryResponseBody).then(|| self.response_body_buffer.retained());
+        let request_body = has(AuditLogPart::RequestBody).then(|| self.request_body_buffer.contiguous());
+        let response_body = has(AuditLogPart::IntermediaryResponseBody).then(|| self.response_body_buffer.contiguous());
         self.audit_log_with(request_body, response_body)
     }
 
@@ -3047,11 +3040,8 @@ fn path_after_authority(part: &[u8]) -> &[u8] {
 impl Drop for Transaction {
     fn drop(&mut self) {
         if std::thread::panicking() {
-            // Go's deferred `Close` still finalizes during a panic; only the audit
-            // write is skipped.
-            self.finalized = true;
-            self.request_body_buffer.reset();
-            self.response_body_buffer.reset();
+            // Only the audit write is skipped during a panic; nothing left to release
+            // matters, as the buffers drop with the transaction.
             return;
         }
         // Best effort: the terminal outcome is observable through `finish`.

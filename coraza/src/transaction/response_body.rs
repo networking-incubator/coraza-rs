@@ -66,8 +66,7 @@ impl Transaction {
         }
 
         let held_before = self.processor_memory_before_body();
-        let processable = self.response_body_access && self.is_response_body_processable();
-        if processable {
+        if self.response_body_access && self.is_response_body_processable() {
             self.response_content_length.set(body.len().to_string());
             if !body.is_empty() {
                 // A conversion failure must not disable inspection: fail closed with the
@@ -86,18 +85,13 @@ impl Transaction {
                 }
                 self.response_body_buffer.accept(body);
             }
-        }
-
-        if processable {
             // Go runs the selected processor even for an empty response body
             // (`internal/corazawaf/transaction.go:1389-1423`).
             let truncated = self.response_body_buffer.stats().truncated;
-            let buffer = std::mem::take(&mut self.response_body_buffer);
-            let body = buffer.contiguous();
-            let length = body.len();
-            self.inspect_response_body(body, truncated);
+            let mut buffer = std::mem::take(&mut self.response_body_buffer);
+            self.inspect_response_body(buffer.contiguous(), truncated);
+            buffer.mark_inspected();
             self.response_body_buffer = buffer;
-            self.response_body_buffer.set_inspected(length);
         }
 
         self.arm_rule_budget(held_before, false);

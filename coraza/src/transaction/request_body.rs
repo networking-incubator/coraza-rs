@@ -103,12 +103,10 @@ impl Transaction {
                 // Go's multipart processor treats any >= limit hit as partial, even when
                 // no bytes were discarded. Keep that separate from the custom option.
                 let partial = stats.truncated || stats.supplied >= u64::try_from(self.request_body_limit).unwrap_or(0);
-                let buffer = std::mem::take(&mut self.request_body_buffer);
-                let body = buffer.contiguous();
-                let length = body.len();
-                self.inspect_request_body(body, truncated, partial);
+                let mut buffer = std::mem::take(&mut self.request_body_buffer);
+                self.inspect_request_body(buffer.contiguous(), truncated, partial);
+                buffer.mark_inspected();
                 self.request_body_buffer = buffer;
-                self.request_body_buffer.set_inspected(length);
             }
         }
 
@@ -281,14 +279,14 @@ impl Transaction {
         }
     }
 
-    /// Applies the host's ban on file uploads to a multipart body, where the policy has one. Returns `None` when
-    /// that has interrupted the transaction.
+    /// Applies the host's ban on file uploads to a multipart body, where the policy has one. Returns `false`
+    /// when that has interrupted the transaction.
     fn ban_multipart_uploads(
         &mut self,
         parts: &LinkedList<multipart::Part<'_>>,
         failure: Option<&multipart::ParseFailure>,
         may_miss_parts: bool,
-    ) -> Option<()> {
+    ) -> bool {
         let published_upload = self.config.reject_multipart_file_uploads
             && parts.iter().any(|part| part.published_filenames().next().is_some());
         if published_upload {
@@ -301,7 +299,7 @@ impl Transaction {
                 "multipart file uploads are unavailable on this host",
             );
             if self.interruption.is_some() {
-                return None;
+                return false;
             }
         }
         // A parser that stopped before the end of the body has not looked at what follows its last part, and a
@@ -316,7 +314,7 @@ impl Transaction {
         if self.config.reject_multipart_file_uploads && !published_upload && (may_miss_parts || parts_unread) {
             self.computed.unchecked_multipart_upload = true;
         }
-        Some(())
+        true
     }
 
     /// Populate multipart fields and metadata.
@@ -336,10 +334,7 @@ impl Transaction {
         // A body that ends exactly at the limit is read as cut by it, but nothing of it was left out, so no part
         // can be hiding past its end.
         let may_miss_parts = parsed.ambiguous || (parsed.cut_open && discarded);
-        if self
-            .ban_multipart_uploads(&parts, failure.as_ref(), may_miss_parts)
-            .is_none()
-        {
+        if !self.ban_multipart_uploads(&parts, failure.as_ref(), may_miss_parts) {
             return Ok(());
         }
         // Go's `NextPart` loop sets the strict error as soon as a part fails, but it
@@ -358,8 +353,6 @@ impl Transaction {
         let mut release_previous = 0_usize;
         while let Some(part) = parts.pop_front() {
             memory.refund(release_previous);
-            // Past the limit an upload is still recorded (as Go does) and flagged.
-            let over_limit = file_count >= self.config.upload_file_limit;
             // Everything the part adds is charged before any of it is, so a part that does not fit adds nothing.
             let php_name = PhpName::of(&part.name);
             if memory.is_limited() {
@@ -402,7 +395,7 @@ impl Transaction {
                 .checked_add(counted)
                 .ok_or_else(|| "multipart size overflow".to_owned())?;
 
-            // Before the file, as a file that is not written ends the turn of its part.
+            // Go publishes the field of a part before its file.
             if part.is_field() {
                 self.publish_multipart_field(&part, php_name, &mut repeated_fields);
             }
@@ -411,7 +404,8 @@ impl Transaction {
             // part with no non-empty filename as a field, which is what an empty file
             // input sends (`internal/bodyprocessors/multipart.go:106-115`, v3.8.1).
             if filenames.clone().next().is_some() {
-                if over_limit {
+                // Past the limit an upload is still recorded (as Go does) and flagged.
+                if file_count >= self.config.upload_file_limit {
                     self.multipart_strict_error.set("1");
                 }
                 self.publish_file(&part.name, php_name, filenames, (size, second.map(<[u8]>::len)));
@@ -828,7 +822,6 @@ fn add_response_body_argument(tx: &mut Transaction, name: &[u8], value: &[u8]) {
 }
 
 /// Publish a custom file's metadata into the same collections the multipart processor fills.
-/// Publish a custom file's metadata into the same collections the multipart processor fills.
 fn add_body_processor_file(tx: &mut Transaction, file: &BodyProcessorFile) -> Result<(), String> {
     let size = file.size;
     let current_size = std::str::from_utf8(tx.files_combined_size.get_bytes())
@@ -841,8 +834,8 @@ fn add_body_processor_file(tx: &mut Transaction, file: &BodyProcessorFile) -> Re
 
     tx.multipart_part_headers
         .add_bytes(&file.name, multipart::header_line("Content-Type", &file.content_type));
-    // Past the limit `FILES`, `FILES_SIZES` and `FILES_NAMES` still record the upload,
-    // as the built-in multipart processor does.
+    // Past the limit `FILES`, `FILES_SIZES` and `FILES_NAMES` still record the upload, as the built-in multipart
+    // processor does; the output's own capacity check flags it when the processor reports it.
     let php_name = PhpName::of(&file.name).map(PhpName::to_vec);
     let php_name = php_name.as_deref();
     let filenames = std::iter::once(file.filename.as_slice());
@@ -850,10 +843,6 @@ fn add_body_processor_file(tx: &mut Transaction, file: &BodyProcessorFile) -> Re
     tx.multipart_name.add_bytes(&file.name, &file.name);
     tx.multipart_filename.add_bytes(&file.name, &file.filename);
     tx.files_combined_size.set(total_size.to_string());
-
-    if tx.files_names.value_count() > tx.config.upload_file_limit {
-        tx.multipart_strict_error.set("1");
-    }
     Ok(())
 }
 
@@ -2916,8 +2905,9 @@ PAYLOAD\r\n\
     }
 
     #[test]
-    fn field_only_multipart_does_not_need_an_upload_directory() {
-        // A field-only body must not touch `std::env::temp_dir()`, which aborts on WASI.
+    fn field_only_multipart_never_touches_the_process_filesystem() {
+        // No body makes the engine write to or read from the process filesystem, which on
+        // WASI would abort the plugin.
         let mut tx = multipart_tx("SecRequestBodyAccess On", "X", |_config| {});
 
         assert_eq!(
@@ -2929,7 +2919,7 @@ PAYLOAD\r\n\
     }
 
     #[test]
-    fn host_policy_rejects_multipart_files_before_creating_a_temporary_upload() {
+    fn host_policy_rejects_multipart_files() {
         let mut tx = multipart_tx("SecRequestBodyAccess On", "b", |config| {
             config.reject_multipart_file_uploads = true;
         });
@@ -2947,7 +2937,7 @@ PAYLOAD\r\n\
     }
 
     #[test]
-    fn detection_only_host_rejection_publishes_parts_without_temporary_uploads() {
+    fn detection_only_host_rejection_publishes_parts_without_storing_uploads() {
         let body = b"--b\r\n\
 Content-Disposition: form-data; name=\"before\"\r\n\
 \r\n\
@@ -3481,8 +3471,8 @@ DATA\r\n\
 
     #[test]
     fn an_inbound_data_error_alone_does_not_make_a_body_partial() {
-        // INBOUND_DATA_ERROR also reports ingest and replay I/O failures, which do not
-        // cut the body, so only the limit counters decide whether a body is partial.
+        // INBOUND_DATA_ERROR is also set by stops that do not cut the body, such as the
+        // upload ban, so only the limit counters decide whether a body is partial.
         let body = b"--b\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\nv";
         let mut tx = multipart_tx("SecRequestBodyAccess On", "b", |_config| {});
         tx.inbound_data_error.set("1");

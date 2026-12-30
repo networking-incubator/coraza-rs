@@ -20,9 +20,8 @@
 
 //! Bounded retention of request and response body bytes.
 //!
-//! Bytes stay in memory, truncated to the body limit. The engine keeps no
-//! second copy of a body anywhere else: a body that does not fit the limit is
-//! cut, never written to a file.
+//! Bytes stay in memory, truncated to the body limit. A body is never written
+//! to a file.
 
 /// Counters describing the bytes offered to a transaction and what the engine did with them.
 ///
@@ -113,22 +112,16 @@ impl BodyBuffer {
 
     /// Return all retained bytes as one contiguous slice.
     ///
-    /// Repeated calls return the same retained bytes.
+    /// Repeated calls return the same retained bytes. Audit logging reads the
+    /// body this way after the body phase, so a later `ctl:auditLogParts` still
+    /// sees it.
     pub(super) fn contiguous(&self) -> &[u8] {
         &self.memory
     }
 
-    /// Return all retained bytes, for a caller that only has `&self`.
-    ///
-    /// Audit logging reads the body this way after the body phase, so a later
-    /// `ctl:auditLogParts` still sees it. Same bytes as [`Self::contiguous`].
-    pub(super) fn retained(&self) -> &[u8] {
-        &self.memory
-    }
-
-    /// Record how many retained bytes the body processor consumed.
-    pub(super) fn set_inspected(&mut self, bytes: usize) {
-        self.inspected = u64::try_from(bytes).unwrap_or(u64::MAX);
+    /// Record that the body processor consumed every retained byte.
+    pub(super) fn mark_inspected(&mut self) {
+        self.inspected = u64::try_from(self.memory.len()).unwrap_or(u64::MAX);
     }
 
     /// Return the counters for this buffer.
