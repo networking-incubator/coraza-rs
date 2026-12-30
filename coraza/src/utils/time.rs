@@ -50,8 +50,6 @@ pub(crate) struct LocalTime {
     pub second: i64,
     /// 0 (Sunday) to 6
     pub weekday: i64,
-    /// Seconds east of UTC at this instant
-    pub offset: i64,
 }
 
 impl LocalTime {
@@ -61,7 +59,7 @@ impl LocalTime {
     }
 
     /// The time `seconds` after the Unix epoch in a zone `offset` seconds east of UTC.
-    pub(crate) fn at_offset(seconds: i64, offset: i64) -> Self {
+    fn at_offset(seconds: i64, offset: i64) -> Self {
         let local = seconds.saturating_add(offset);
         let days = local.div_euclid(86_400);
         let second_of_day = local.rem_euclid(86_400);
@@ -75,42 +73,7 @@ impl LocalTime {
             second: second_of_day % 60,
             // 1970-01-01 was a Thursday
             weekday: (days + 4).rem_euclid(7),
-            offset,
         }
-    }
-
-    /// The time as Go's `time.Stamp` layout writes it, `Jan _2 15:04:05`, which is the
-    /// header of a message to the local syslog.
-    pub(crate) fn syslog_stamp(&self) -> String {
-        const MONTHS: [&str; 12] = [
-            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-        ];
-        let month = usize::try_from(self.month.saturating_sub(1))
-            .ok()
-            .and_then(|month| MONTHS.get(month))
-            .copied()
-            .unwrap_or("Jan");
-        format!(
-            "{month} {:>2} {:02}:{:02}:{:02}",
-            self.day, self.hour, self.minute, self.second
-        )
-    }
-
-    /// The time as Go's `time.RFC3339` layout writes it, `2006-01-02T15:04:05Z07:00`, which
-    /// is the header of a message to a remote syslog.
-    pub(crate) fn rfc3339(&self) -> String {
-        let zone = match self.offset {
-            0 => "Z".to_owned(),
-            offset => {
-                let sign = if offset < 0 { '-' } else { '+' };
-                let offset = offset.unsigned_abs();
-                format!("{sign}{:02}:{:02}", offset / 3600, offset / 60 % 60)
-            },
-        };
-        format!(
-            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}{zone}",
-            self.year, self.month, self.day, self.hour, self.minute, self.second
-        )
     }
 }
 
@@ -675,18 +638,6 @@ mod tests {
         assert_eq!(format(0, 32_400), "1970/01/01 09:00:00 4");
         assert_eq!(format(0, -18_000), "1969/12/31 19:00:00 3");
         assert_eq!(format(-86_400, 0), "1969/12/31 00:00:00 3");
-    }
-
-    #[test]
-    fn timestamps_use_go_layouts() {
-        let tokyo = LocalTime::at_offset(1_700_000_000, 32_400);
-        let india = LocalTime::at_offset(1_700_000_000, 19_800);
-        let new_york = LocalTime::at_offset(1_700_000_000, -18_000);
-        assert_eq!(tokyo.syslog_stamp(), "Nov 15 07:13:20");
-        assert_eq!(tokyo.rfc3339(), "2023-11-15T07:13:20+09:00");
-        assert_eq!(india.rfc3339(), "2023-11-15T03:43:20+05:30");
-        assert_eq!(new_york.rfc3339(), "2023-11-14T17:13:20-05:00");
-        assert_eq!(LocalTime::at_offset(1_700_000_000, 0).rfc3339(), "2023-11-14T22:13:20Z");
     }
 
     #[test]

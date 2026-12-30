@@ -19,9 +19,7 @@
 //!
 //! [`WafConfig`] holds settings for the separate Rust Coraza implementation.
 
-use crate::types::{
-    AuditEngineStatus, AuditLogFormat, AuditLogPart, AuditLogParts, AuditLogType, BodyLimitAction, RuleEngineStatus,
-};
+use crate::types::{AuditEngineStatus, AuditLogFormat, AuditLogPart, AuditLogParts, BodyLimitAction, RuleEngineStatus};
 
 /// Default maximum number of arguments per collection (`SecArgumentsLimit`), as in Go
 /// Coraza.
@@ -148,10 +146,10 @@ pub struct WafConfig {
     /// body at request time. This is a host setting, not a `SecLang` directive.
     pub audit_engine_locked: bool,
 
-    /// Target of the audit log, empty when unset (`SecAuditLog`): a file path for
-    /// `Serial` and `Concurrent`, a syslog target for `Syslog`, and an endpoint URL
-    /// for `HTTPS`, which accepts both `https://` and plaintext `http://` targets as
-    /// Go Coraza does and requires the `https-audit` crate feature.
+    /// Target of the audit log, empty when unset (`SecAuditLog`). This build has no
+    /// built-in audit writers: a non-empty target is refused at compile unless a
+    /// registered custom `SecAuditLogType` writer is selected; the writer decides
+    /// how it uses the target.
     pub audit_log: String,
 
     /// Format of audit log entries (`SecAuditLogFormat`).
@@ -160,10 +158,7 @@ pub struct WafConfig {
     /// Parts each audit log entry holds, `A` and `Z` included (`SecAuditLogParts`).
     pub audit_log_parts: AuditLogParts,
 
-    /// Where audit log entries are written (`SecAuditLogType`).
-    pub audit_log_type: AuditLogType,
-
-    /// Registered `SecAuditLogType` name, selected before the built-in enum.
+    /// Registered `SecAuditLogType` name; the only audit sink this build has.
     #[doc(hidden)]
     pub audit_log_custom_type: Option<String>,
 
@@ -174,40 +169,6 @@ pub struct WafConfig {
     /// Regular expression of the response statuses that make a transaction relevant to
     /// `SecAuditEngine RelevantOnly`; empty for none (`SecAuditLogRelevantStatus`).
     pub audit_log_relevant_status: String,
-
-    /// Permission bits for directories of `Concurrent` audit logs, e.g. `0o755`
-    /// (`SecAuditLogDirMode`).
-    pub audit_log_dir_mode: u32,
-
-    /// Permission bits for audit log files, e.g. `0o644` (`SecAuditLogFileMode`).
-    pub audit_log_file_mode: u32,
-
-    /// Directory of `Concurrent` audit logs; empty when unset (`SecAuditLogStorageDir`).
-    pub audit_log_storage_dir: String,
-
-    /// Deadline for connecting a TCP syslog audit writer; `None` (the default) leaves the
-    /// explicit [`activate`](crate::Waf::activate) dial unbounded, as Go Coraza does.
-    ///
-    /// There is no SecLang directive for this. The internal activation path, used by a
-    /// [`Transaction::finish`](crate::transaction::Transaction::finish) that writes an
-    /// entry, is bounded deliberately: without a configured deadline it applies five
-    /// seconds, because an unbounded dial to a blackholed peer parks a request thread for
-    /// the kernel's SYN timeout. The deadline applies to `SecAuditLogType Syslog` targets
-    /// with a `tcp` scheme, including the reconnect after a failed write. DNS resolution
-    /// is not bounded. File and HTTPS writers ignore it: file writes never connect, and
-    /// HTTPS keeps its one-second whole-request budget.
-    pub audit_log_connect_timeout: Option<std::time::Duration>,
-
-    /// Deadline for one audit log write.
-    ///
-    /// There is no SecLang directive for this. It applies to syslog writes over TCP,
-    /// UDP and, where the platform supports socket write deadlines, Unix sockets. When
-    /// unset, a stream syslog target (TCP or Unix stream) gets a 5-second deadline, so a
-    /// peer that stops reading cannot park every transaction on the syslog writer; a
-    /// datagram target keeps waiting indefinitely. File writes have no deadline, as a
-    /// regular file write cannot time out. HTTPS keeps its one-second whole-request
-    /// budget.
-    pub audit_log_write_timeout: Option<std::time::Duration>,
 
     /// Path of the debug log, empty when unset (`SecDebugLog`). The sink is opened by
     /// [`Waf::activate`](crate::Waf::activate) or on the first enabled debug event.
@@ -324,15 +285,9 @@ impl Default for WafConfig {
                 AuditLogPart::Trailer,
                 AuditLogPart::EndMarker,
             ],
-            audit_log_type: AuditLogType::Serial,
             audit_log_custom_type: None,
             audit_log_custom_format: None,
             audit_log_relevant_status: String::new(),
-            audit_log_dir_mode: 0o755,
-            audit_log_file_mode: 0o644,
-            audit_log_storage_dir: String::new(),
-            audit_log_connect_timeout: None,
-            audit_log_write_timeout: None,
             debug_log: String::new(),
             collection_timeout: 3600,
             debug_log_level: 0,
@@ -372,13 +327,10 @@ mod tests {
         assert!(!config.case_sensitive_args_keys);
         assert!(!config.multiphase_evaluation);
         assert_eq!(config.audit_log_format, AuditLogFormat::Native);
-        assert_eq!(config.audit_log_type, AuditLogType::Serial);
         assert!(!config.request_body_access);
         assert!(!config.response_body_access);
         assert_eq!(config.upload_file_mode, 0o600);
         assert_eq!(config.upload_keep_files, UploadKeepFiles::Off);
-        assert_eq!(config.audit_log_connect_timeout, None);
-        assert_eq!(config.audit_log_write_timeout, None);
         assert_eq!(
             config.audit_log_parts,
             [

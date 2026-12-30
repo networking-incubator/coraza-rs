@@ -946,6 +946,11 @@ not select the multipart processor for `multipart/mixed` either; this engine doe
 - The upload-handling block: `SecUploadDir` and `SecUploadKeepFiles` do not exist here,
   and the comments describe the native temporary-directory default and the WASI
   no-storage default instead.
+- The audit block: `SecAuditLogType Serial` is absent, as this engine has no built-in
+  audit writers and `SecAuditLogType` accepts only `serial` or a registered custom
+  writer name; the `SecAuditLog` comment says a target is refused unless a custom
+  writer is selected, and the selected writer decides how it uses the target; the
+  `SecAuditLogStorageDir` comment is gone with the directive.
 - Comments: a limit of 0 there allows no file, where Go has no limit; an XML body
   over `SecArgumentsLimit` and a multipart body of more than 1000 parts, whatever the
   limits, set `REQBODY_ERROR`, where Go sets it for every body over `SecArgumentsLimit`

@@ -1938,9 +1938,7 @@ impl Transaction {
     /// The transaction writes at most one audit entry, and only when one is due, so a
     /// `finish` with nothing to write activates no sink. The audit write is attempted
     /// **at most once by the transaction**: the first audit failure is stored and
-    /// returned by this and every later call and is never retried here. The syslog
-    /// writer inside the sink still reconnects and re-sends one frame after a write
-    /// failure, so that sink may see an entry twice. Temporary upload files are removed
+    /// returned by this and every later call and is never retried here. Temporary upload files are removed
     /// in the same call, unless [`WafConfig::upload_keep_files`] keeps them; Go Coraza
     /// calls `Close` once, so every removal failure is stored and reported here rather
     /// than retried.
@@ -2047,7 +2045,7 @@ impl Transaction {
     ///
     /// Alias for [`Transaction::finish`], kept for callers that only need the logging
     /// outcome. A failed audit write or finalization step is stored and not retried by
-    /// the transaction; the syslog writer may still reconnect and re-send one frame.
+    /// the transaction.
     ///
     /// # Errors
     ///
@@ -6967,9 +6965,11 @@ payload\r\n\
         let callback_lines = Arc::new(Mutex::new(Vec::new()));
         let callback_output = Arc::clone(&callback_lines);
         let mut parser = crate::seclang::Parser::new();
+        parser.register_audit_log_writer("file", file_sink_factory());
         *parser.config_mut() = WafConfig {
             audit_engine: AuditEngineStatus::On,
             audit_log: path.to_string_lossy().into_owned(),
+            audit_log_custom_type: Some("file".to_owned()),
             audit_log_format: crate::types::AuditLogFormat::Json,
             audit_log_parts: crate::types::parse_audit_log_parts("ABCEFHKZ").unwrap(),
             request_body_access: true,
@@ -7041,9 +7041,11 @@ payload\r\n\
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("audit.log");
         let mut parser = crate::seclang::Parser::new();
+        parser.register_audit_log_writer("file", file_sink_factory());
         *parser.config_mut() = WafConfig {
             audit_engine: AuditEngineStatus::RelevantOnly,
             audit_log: path.to_string_lossy().into_owned(),
+            audit_log_custom_type: Some("file".to_owned()),
             audit_log_parts: crate::types::parse_audit_log_parts("ABFHKZ").unwrap(),
             ..WafConfig::default()
         };
@@ -7067,7 +7069,6 @@ payload\r\n\
         assert!(log.contains("tx-evil"), "{log}");
         assert!(log.contains("[id \"81\"]"), "{log}");
     }
-
     #[test]
     fn logging_phase_runs_after_a_disruptive_request_match() {
         let waf = build_waf(
@@ -7323,20 +7324,72 @@ payload\r\n\
         }
     }
 
-    #[cfg(target_os = "linux")]
+    /// An append-only custom audit sink, standing in for the removed built-in file sink.
+    struct FileSink(Mutex<std::fs::File>);
+
+    impl crate::audit_log::AuditLogWriter for FileSink {
+        fn write(
+            &self,
+            _entry: &crate::audit_log::AuditLog,
+            formatted: &[u8],
+            _mime: &'static str,
+        ) -> std::io::Result<()> {
+            use std::io::Write as _;
+            self.0.lock().unwrap().write_all(formatted)
+        }
+    }
+
+    /// A custom-writer factory that appends formatted audit entries to the path in
+    /// `config.audit_log`.
+    fn file_sink_factory() -> crate::audit_log::AuditLogWriterFactory {
+        Arc::new(|config: &WafConfig| {
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&config.audit_log)?;
+            let writer: Box<dyn crate::audit_log::AuditLogWriter> = Box::new(FileSink(Mutex::new(file)));
+            Ok(writer)
+        })
+    }
+
+    /// A Waf whose custom audit writer opens but fails every write with `StorageFull`,
+    /// as a full disk does, plus the count of writes the sink received.
+    fn waf_with_failing_write_sink() -> (Waf, Arc<AtomicUsize>) {
+        struct FullSink(Arc<AtomicUsize>);
+
+        impl crate::audit_log::AuditLogWriter for FullSink {
+            fn write(
+                &self,
+                _entry: &crate::audit_log::AuditLog,
+                _formatted: &[u8],
+                _mime: &'static str,
+            ) -> std::io::Result<()> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::StorageFull,
+                    "custom sink write failed",
+                ))
+            }
+        }
+
+        let writes = Arc::new(AtomicUsize::new(0));
+        let sink_writes = Arc::clone(&writes);
+        let mut parser = crate::seclang::Parser::new();
+        parser.config_mut().audit_engine = AuditEngineStatus::On;
+        parser.register_audit_log_writer(
+            "full",
+            Arc::new(move |_config: &WafConfig| {
+                let writer: Box<dyn crate::audit_log::AuditLogWriter> = Box::new(FullSink(Arc::clone(&sink_writes)));
+                Ok(writer)
+            }),
+        );
+        parser.from_string("SecAuditLogType full\nSecAuditLog sink").unwrap();
+        (parser.into_waf().unwrap(), writes)
+    }
+
     #[test]
     fn finish_reports_a_failed_audit_write_and_does_not_retry_it() {
-        // /dev/full accepts the open and fails every write.
-        if !std::path::Path::new("/dev/full").exists() {
-            return;
-        }
-        let mut parser = crate::seclang::Parser::new();
-        *parser.config_mut() = WafConfig {
-            audit_engine: AuditEngineStatus::On,
-            audit_log: "/dev/full".to_owned(),
-            ..WafConfig::default()
-        };
-        let waf = parser.into_waf().unwrap();
+        let (waf, writes) = waf_with_failing_write_sink();
         let mut tx = waf.new_transaction_with_id("finish-at-most-once");
 
         let first = tx.finish().unwrap_err();
@@ -7350,6 +7403,11 @@ payload\r\n\
             second.kind(),
             std::io::ErrorKind::StorageFull,
             "the stored write failure must stay observable: {second}"
+        );
+        assert_eq!(
+            writes.load(Ordering::Relaxed),
+            1,
+            "the failed audit write was attempted again"
         );
     }
 
@@ -7950,20 +8008,9 @@ payload\r\n\
         assert!(first < second, "removal failures keep their order: {error}");
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn finish_reports_a_stored_audit_failure_before_the_finalization_failure() {
-        // /dev/full accepts the open and fails every write.
-        if !std::path::Path::new("/dev/full").exists() {
-            return;
-        }
-        let mut parser = crate::seclang::Parser::new();
-        *parser.config_mut() = WafConfig {
-            audit_engine: AuditEngineStatus::On,
-            audit_log: "/dev/full".to_owned(),
-            ..WafConfig::default()
-        };
-        let waf = parser.into_waf().unwrap();
+        let (waf, _writes) = waf_with_failing_write_sink();
         let mut tx = waf.new_transaction_with_id("finish-audit-and-close");
         let dir = tempfile::tempdir().unwrap();
         tx.uploaded_paths.push(dir.path().join("missing"));

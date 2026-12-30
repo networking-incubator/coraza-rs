@@ -19,19 +19,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Audit logging, as Go Coraza does it: what a transaction's entry holds ([`AuditLog`],
-//! built by [`crate::transaction::Transaction::audit_log`]), how it is written out
-//! ([`AuditLogFormat`]) and where to ([`AuditLogType`]).
+//! built by [`crate::transaction::Transaction::audit_log`]), which reaches the embedder
+//! directly through [`crate::seclang::Parser::on_audit_log`], and how a registered custom
+//! writer receives it serialized ([`AuditLogFormat`]).
 
 use std::{
     collections::BTreeMap,
     fmt::{self, Write as _},
-    fs::{self, File, OpenOptions},
-    io::{self, Write},
-    path::{Path, PathBuf},
-    sync::{
-        Arc, Mutex, RwLock,
-        atomic::{AtomicU64, Ordering},
-    },
+    io,
+    sync::{Arc, Mutex, RwLock},
     time::{Duration, Instant},
 };
 
@@ -42,15 +38,10 @@ use crate::{
     actions::RuleMetadata,
     collection::MatchData,
     config::WafConfig,
-    types::{AuditLogFormat, AuditLogPart, AuditLogParts, AuditLogType},
-    utils::{
-        strings::{go_quote, push_go_quoted},
-        time::LocalTime,
-    },
+    types::{AuditLogFormat, AuditLogPart, AuditLogParts},
+    utils::strings::{go_quote, push_go_quoted},
 };
 
-/// Next process-local suffix for concurrent audit log filenames.
-static NEXT_AUDIT_FILE_ID: AtomicU64 = AtomicU64::new(1);
 
 /// How long an internal caller waits before retrying a failed audit activation.
 ///
@@ -64,12 +55,6 @@ const ACTIVATION_RETRY_BACKOFF: Duration = Duration::from_secs(30);
 /// at most one bounded attempt every five minutes.
 const ACTIVATION_RETRY_BACKOFF_MAX: Duration = Duration::from_secs(300);
 
-/// Deadline an internal activation attempt applies when the configuration sets none.
-///
-/// A deliberate safety deviation: Go Coraza's syslog dial is unbounded, so a blackholed
-/// peer parks a request thread for the kernel's SYN timeout (about two minutes). The
-/// explicit [`AuditLogger::activate`] path keeps the unbounded default.
-const ACTIVATION_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A transaction's audit log entry.
 #[derive(Debug, Clone, Default)]
@@ -95,8 +80,8 @@ pub trait AuditLogFormatter: Send + Sync {
 
     /// MIME type associated with the serialized entry.
     ///
-    /// This must remain stable for the formatter's lifetime: built-in sinks capture it
-    /// at activation and pair it with later bytes. Varying it violates the contract.
+    /// This must remain stable for the formatter's lifetime: the audit logger captures
+    /// it at activation and pairs it with later bytes. Varying it violates the contract.
     fn mime(&self) -> &'static str;
 }
 
@@ -1951,8 +1936,8 @@ impl SelectedFormatter {
     }
 }
 
-/// Writes audit log entries in `SecAuditLogFormat` where `SecAuditLogType` says, and
-/// knows which transactions `SecAuditEngine RelevantOnly` keeps.
+/// Serializes audit log entries in `SecAuditLogFormat` for the registered custom
+/// writer, and knows which transactions `SecAuditEngine RelevantOnly` keeps.
 #[derive(Debug)]
 pub(crate) struct AuditLogger {
     /// Format used for each audit entry.
@@ -1961,8 +1946,6 @@ pub(crate) struct AuditLogger {
     relevant_status: Option<Regex>,
     /// Custom writer factory selected from the parser registry, if any.
     custom_writer: Option<CustomWriterPlan>,
-    /// How the writer is built when first needed, validated without opening it.
-    plan: WriterPlan,
     /// Serialises writer construction, so concurrent first uses open exactly one writer.
     gate: Mutex<()>,
     /// The opened writer and the memoised activation failure.
@@ -1997,7 +1980,7 @@ impl Failure {
 #[derive(Debug)]
 struct ActivationState {
     /// The opened writer, shared so a write never holds an activation lock.
-    writer: Option<Arc<Writer>>,
+    writer: Option<Arc<OpenedWriter>>,
     /// The last activation failure, cleared by a successful attempt.
     failure: Option<Failure>,
     /// Earliest time an internal caller may retry after `failure`; `None` when any
@@ -2028,65 +2011,8 @@ fn next_backoff(current: Duration) -> Duration {
     current.saturating_mul(2).min(ACTIVATION_RETRY_BACKOFF_MAX)
 }
 
-/// The connect deadline one attempt applies: the configured one, else the internal default.
-fn connect_deadline(configured: Option<Duration>, internal: bool) -> Option<Duration> {
-    configured.or_else(|| internal.then_some(ACTIVATION_CONNECT_TIMEOUT))
-}
 
-/// How to build the audit writer once, without opening or connecting anything yet.
-enum WriterPlan {
-    /// Nowhere: without `SecAuditLog`, as in Go Coraza
-    Discard,
-    /// One after the other, into one file or stream
-    Serial {
-        /// File path or standard stream.
-        target: SerialTarget,
-        /// Permission bits for a created file.
-        file_mode: u32,
-    },
-    /// One file each, under `dir`, listed in an index
-    Concurrent {
-        /// Append-only index path.
-        index: String,
-        /// Root directory containing dated entry directories.
-        dir: PathBuf,
-        /// Permission bits for created directories.
-        dir_mode: u32,
-        /// Permission bits for each created entry.
-        file_mode: u32,
-    },
-    /// One message each, to syslog
-    Syslog {
-        /// Configured target.
-        target: String,
-        /// Deadline for connecting, `None` for no deadline.
-        connect_timeout: Option<Duration>,
-        /// Deadline for each write, `None` for no deadline.
-        write_timeout: Option<Duration>,
-    },
-    /// One POST each, to an HTTP endpoint
-    #[cfg(feature = "https-audit")]
-    Https {
-        /// Configured target.
-        target: String,
-    },
-}
-
-impl fmt::Debug for WriterPlan {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Discard => f.write_str("Discard"),
-            Self::Serial { .. } => f.write_str("Serial"),
-            Self::Concurrent { .. } => f.write_str("Concurrent"),
-            Self::Syslog { .. } => f.write_str("Syslog"),
-            #[cfg(feature = "https-audit")]
-            Self::Https { .. } => f.write_str("Https"),
-        }
-    }
-}
-
-/// A custom writer factory and its configuration, kept separate from built-in plans so
-/// the source-derived audit-writer manifest remains limited to built-ins.
+/// A custom writer factory and its configuration.
 struct CustomWriterPlan {
     /// Factory selected while the parser's registry was frozen into the WAF.
     factory: AuditLogWriterFactory,
@@ -2102,275 +2028,63 @@ impl fmt::Debug for CustomWriterPlan {
 
 impl CustomWriterPlan {
     /// Construct the custom sink only when the audit logger activates it.
-    fn open(&self, activation_mime: &'static str) -> io::Result<Writer> {
-        (self.factory)(self.config.as_ref()).map(|writer| Writer::Custom {
+    fn open(&self, activation_mime: &'static str) -> io::Result<OpenedWriter> {
+        (self.factory)(self.config.as_ref()).map(|writer| OpenedWriter {
             writer,
             activation_mime,
         })
     }
 }
 
-/// Where a serial audit writer sends its entries.
-#[derive(Debug)]
-enum SerialTarget {
-    /// Standard output.
-    Stdout,
-    /// Standard error.
-    Stderr,
-    /// A file opened for append.
-    File(String),
+/// The opened custom writer and the MIME captured when activation opened it.
+struct OpenedWriter {
+    /// The embedder's writer.
+    writer: Box<dyn AuditLogWriter>,
+    /// Formatter MIME declared when activation opened the writer.
+    activation_mime: &'static str,
 }
 
-impl WriterPlan {
-    /// Open the planned writer, creating files and connecting sockets as needed.
-    ///
-    /// `internal` selects the connect default: an internal activation attempt bounds a
-    /// syslog dial the configuration left unbounded.
-    fn open(&self, mime: &'static str, internal: bool) -> io::Result<Writer> {
-        #[cfg(not(feature = "https-audit"))]
-        let _ = mime;
-        Ok(match self {
-            Self::Discard => Writer::Discard,
-            Self::Serial { target, file_mode } => Writer::Serial(Mutex::new(match target {
-                SerialTarget::Stdout => Box::new(io::stdout()),
-                SerialTarget::Stderr => Box::new(io::stderr()),
-                SerialTarget::File(path) => Box::new(open_append(path, *file_mode)?),
-            })),
-            Self::Concurrent {
-                index,
-                dir,
-                dir_mode,
-                file_mode,
-            } => Writer::Concurrent {
-                index: Mutex::new(open_append(index, *file_mode)?),
-                dir: dir.clone(),
-                dir_mode: *dir_mode,
-                file_mode: *file_mode,
-            },
-            Self::Syslog {
-                target,
-                connect_timeout,
-                write_timeout,
-            } => {
-                // Keep the dial error's kind, like the file and index paths above.
-                let syslog = Syslog::connect(target, connect_deadline(*connect_timeout, internal), *write_timeout)
-                    .map_err(|error| io::Error::new(error.kind(), format!("syslog dial failure: {error}")))?;
-                Writer::Syslog(Mutex::new(syslog))
-            },
-            #[cfg(feature = "https-audit")]
-            Self::Https { target } => Writer::Https(https::HttpsWriter::open(target, mime).map_err(io::Error::other)?),
-        })
-    }
-}
-
-/// Where audit log entries go.
-enum Writer {
-    /// Nowhere: without `SecAuditLog`, as in Go Coraza
-    Discard,
-    /// One after the other, into one file or stream
-    Serial(Mutex<Box<dyn Write + Send>>),
-    /// One file each, under `dir`, listed in an index
-    Concurrent {
-        /// Append-only index file.
-        index: Mutex<File>,
-        /// Root directory containing dated entry directories.
-        dir: PathBuf,
-        /// Permission bits for created directories.
-        dir_mode: u32,
-        /// Permission bits for each created entry.
-        file_mode: u32,
-    },
-    /// One message each, to syslog
-    Syslog(Mutex<Syslog>),
-    /// One POST each, to an HTTP endpoint
-    #[cfg(feature = "https-audit")]
-    Https(https::HttpsWriter),
-    /// An embedder-provided sink and the MIME captured when it was activated.
-    Custom {
-        /// The embedder's writer.
-        writer: Box<dyn AuditLogWriter>,
-        /// Formatter MIME declared when activation opened the writer.
-        activation_mime: &'static str,
-    },
-}
-
-impl fmt::Debug for Writer {
+impl fmt::Debug for OpenedWriter {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Discard => f.write_str("Discard"),
-            Self::Serial(_) => f.write_str("Serial"),
-            Self::Concurrent { dir, .. } => f.debug_struct("Concurrent").field("dir", dir).finish(),
-            Self::Syslog(_) => f.write_str("Syslog"),
-            #[cfg(feature = "https-audit")]
-            Self::Https(_) => f.write_str("Https"),
-            Self::Custom { .. } => f.write_str("Custom"),
-        }
+        f.write_str("OpenedWriter")
     }
 }
 
-impl Writer {
+impl OpenedWriter {
     /// Write one formatted entry to this writer.
-    fn write(&self, formatted: &FormattedAudit, entry: &AuditLog, mime: &'static str) -> io::Result<()> {
-        let bytes = formatted.as_bytes();
-        match self {
-            Self::Discard => Ok(()),
-            #[cfg(feature = "https-audit")]
-            Self::Https(https) => https.write(bytes),
-            Self::Syslog(syslog) => {
-                let mut syslog = syslog.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                syslog.send(bytes, entry.transaction.is_interrupted)
-            },
-            Self::Serial(output) => {
-                let mut output = output.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                output.write_all(bytes)?;
-                output.write_all(b"\n")?;
-                output.flush()
-            },
-            Self::Concurrent {
-                index,
-                dir,
-                dir_mode,
-                file_mode,
-            } => {
-                let tx = &entry.transaction;
-                let at = LocalTime::from_unix(tx.unix_timestamp / 1_000_000_000);
-                let day = format!("{:04}{:02}{:02}", at.year, at.month, at.day);
-                let minute = format!("{day}-{:02}{:02}", at.hour, at.minute);
-                let entry_dir = dir.join(&day).join(&minute);
-                create_dir_all(&entry_dir, *dir_mode)?;
-                let sequence = NEXT_AUDIT_FILE_ID.fetch_add(1, Ordering::Relaxed);
-                let id = safe_file_component(&tx.id);
-                let path = entry_dir.join(format!(
-                    "{minute}{:02}-{id}-{}-{sequence}",
-                    at.second,
-                    std::process::id()
-                ));
-                write_new(&path, bytes, *file_mode)?;
-
-                // The index lines, as Go Coraza's logger writes them
-                let mut index = index.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                writeln!(
-                    index,
-                    "{} {} - - [{}]",
-                    index_field(&tx.client_ip),
-                    index_field(&tx.host_ip),
-                    index_field(&tx.timestamp)
-                )?;
-                let request = &tx.request;
-                writeln!(
-                    index,
-                    " \"{} {} {}\"",
-                    index_field(&request.method),
-                    index_field(&request.uri),
-                    index_field(&request.http_version)
-                )?;
-                if let Some(response) = &tx.response {
-                    writeln!(index, " {}", response.status)?;
-                }
-                writeln!(
-                    index,
-                    "{} - {}",
-                    index_field(&tx.id),
-                    index_field(&path.display().to_string())
-                )?;
-                index.flush()
-            },
-            Self::Custom {
-                writer,
-                activation_mime,
-            } => {
-                debug_assert_eq!(
-                    mime, *activation_mime,
-                    "AuditLogFormatter::mime() must remain stable for its lifetime"
-                );
-                writer.write(entry, bytes, mime)
-            },
-        }
+    fn write(&self, entry: &AuditLog, formatted: &[u8], mime: &'static str) -> io::Result<()> {
+        debug_assert_eq!(
+            mime, self.activation_mime,
+            "AuditLogFormatter::mime() must remain stable for its lifetime"
+        );
+        self.writer.write(entry, formatted, mime)
     }
 }
 
-/// Resolve the custom or built-in sink plan without opening it.
+/// Resolve the custom sink `config` selects, if any.
 ///
 /// # Errors
 ///
-/// Returns a configuration error for an unregistered custom writer name.
-fn prepare_writer_plan(
-    config: &WafConfig,
-    registry: &AuditLogRegistry,
-) -> Result<(Option<CustomWriterPlan>, WriterPlan), String> {
+/// Returns a configuration error for an unregistered custom writer name, and for a
+/// built-in type with a `SecAuditLog` target: this build has no built-in audit sinks.
+fn prepare_writer_plan(config: &WafConfig, registry: &AuditLogRegistry) -> Result<Option<CustomWriterPlan>, String> {
     let Some(name) = &config.audit_log_custom_type else {
-        return Ok((None, prepare_builtin_writer_plan(config)?));
+        if config.audit_log.is_empty() {
+            return Ok(None);
+        }
+        return Err(
+            "SecAuditLog names a sink, but this build provides no built-in audit writers; \
+             register a custom SecAuditLogType writer"
+                .to_owned(),
+        );
     };
     let factory = registry
         .writer(name)
         .ok_or_else(|| format!("invalid audit log type: {name}"))?;
-    Ok((
-        Some(CustomWriterPlan {
-            factory: Arc::clone(factory),
-            config: Box::new(config.clone()),
-        }),
-        WriterPlan::Discard,
-    ))
-}
-
-/// Build a built-in sink plan without opening its target.
-///
-/// # Errors
-///
-/// Returns configuration errors for invalid syslog or HTTPS targets and missing
-/// concurrent storage directories.
-fn prepare_builtin_writer_plan(config: &WafConfig) -> Result<WriterPlan, String> {
-    let target = config.audit_log.as_str();
-    if config.audit_log_type == AuditLogType::Concurrent
-        && !target.is_empty()
-        && config.audit_log_storage_dir.is_empty()
-    {
-        return Err("SecAuditLogStorageDir is required for concurrent audit logs".to_owned());
-    }
-    let plan = match (config.audit_log_type, target) {
-        #[cfg(feature = "https-audit")]
-        (AuditLogType::Https, target) => {
-            https::validate_target(target)?;
-            WriterPlan::Https {
-                target: target.to_owned(),
-            }
-        },
-        #[cfg(not(feature = "https-audit"))]
-        (AuditLogType::Https, _) => {
-            return Err(
-                "audit log type HTTPS is not supported in this build; enable the \"https-audit\" crate feature"
-                    .to_owned(),
-            );
-        },
-        (AuditLogType::Syslog, target) => {
-            validate_syslog_target(target)?;
-            WriterPlan::Syslog {
-                target: target.to_owned(),
-                connect_timeout: config.audit_log_connect_timeout,
-                write_timeout: syslog_write_timeout(target, config.audit_log_write_timeout),
-            }
-        },
-        (_, "") => WriterPlan::Discard,
-        (AuditLogType::Serial, "/dev/stdout") => WriterPlan::Serial {
-            target: SerialTarget::Stdout,
-            file_mode: config.audit_log_file_mode,
-        },
-        (AuditLogType::Serial, "/dev/stderr") => WriterPlan::Serial {
-            target: SerialTarget::Stderr,
-            file_mode: config.audit_log_file_mode,
-        },
-        (AuditLogType::Serial, path) => WriterPlan::Serial {
-            target: SerialTarget::File(path.to_owned()),
-            file_mode: config.audit_log_file_mode,
-        },
-        (AuditLogType::Concurrent, path) => WriterPlan::Concurrent {
-            index: path.to_owned(),
-            dir: PathBuf::from(&config.audit_log_storage_dir),
-            dir_mode: config.audit_log_dir_mode,
-            file_mode: config.audit_log_file_mode,
-        },
-    };
-    Ok(plan)
+    Ok(Some(CustomWriterPlan {
+        factory: Arc::clone(factory),
+        config: Box::new(config.clone()),
+    }))
 }
 
 impl AuditLogger {
@@ -2380,23 +2094,21 @@ impl AuditLogger {
             formatter: SelectedFormatter::Builtin(AuditLogFormat::Native),
             relevant_status: None,
             custom_writer: None,
-            plan: WriterPlan::Discard,
             gate: Mutex::new(()),
             state: RwLock::new(ActivationState::default()),
         }
     }
 
-    /// Build the audit log `config` describes without opening or connecting its writer.
+    /// Build the audit log `config` describes without opening its writer.
     ///
-    /// The target syntax is validated here; files and sockets are only created or
-    /// connected by [`AuditLogger::activate`].
+    /// The custom writer factory is not called here; that happens only in
+    /// [`AuditLogger::activate`].
     ///
     /// # Errors
     ///
-    /// If `SecAuditLogRelevantStatus` isn't a regular expression, the storage directory
-    /// of a concurrent log is missing, a syslog target has an unsupported scheme or an
-    /// empty address, or the writer is `HTTPS` and the `https-audit` feature is disabled
-    /// or the target isn't a valid URI.
+    /// If `SecAuditLogRelevantStatus` isn't a regular expression, a custom writer or
+    /// format name is not registered, or `SecAuditLog` names a built-in sink this build
+    /// does not provide.
     pub(crate) fn prepare(config: &WafConfig, registry: &AuditLogRegistry) -> Result<Self, String> {
         let relevant_status = match config.audit_log_relevant_status.as_str() {
             "" => None,
@@ -2412,50 +2124,43 @@ impl AuditLogger {
             )),
             None => SelectedFormatter::Builtin(config.audit_log_format),
         };
-        let (custom_writer, plan) = prepare_writer_plan(config, registry)?;
+        let custom_writer = prepare_writer_plan(config, registry)?;
         Ok(Self {
             formatter,
             relevant_status,
             custom_writer,
-            plan,
             gate: Mutex::new(()),
             state: RwLock::new(ActivationState::default()),
         })
     }
 
-    /// Open or connect the planned writer once, retrying a memoised failure.
+    /// Open the custom writer once, retrying a memoised failure.
     ///
     /// Explicit activation is the only path that retries immediately: after a failure,
     /// internal callers keep reporting the memoised error until the backoff has passed.
-    /// A configured connect deadline applies as it does internally; without one, this
-    /// path leaves a syslog dial unbounded, as Go Coraza does.
     ///
     /// # Errors
     ///
-    /// If the file, syslog socket or HTTP client cannot be opened.
+    /// If the configured custom writer cannot be opened.
     pub(crate) fn activate(&self) -> io::Result<()> {
         let _gate = self.gate.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if self.writer().is_some() {
             return Ok(());
         }
-        self.install(false)
+        self.install()
     }
 
     /// Open the writer if it was never activated, retrying a failure after its backoff.
     ///
-    /// A syslog dial the configuration left unbounded gets
-    /// [`ACTIVATION_CONNECT_TIMEOUT`], so one failing attempt cannot park a request
-    /// thread for the kernel's SYN timeout.
-    ///
     /// The activation gate is only tried, never waited for: a concurrent explicit
-    /// activation may be inside an unbounded dial, and a request thread must not join it.
+    /// activation may be opening the writer, and a request thread must not join it.
     ///
     /// # Errors
     ///
     /// If an activation is due and fails, a previous failure is still inside its retry
     /// backoff, or another activation is in progress before this logger has a writer.
     /// The last case reports [`io::ErrorKind::WouldBlock`], so the caller's audit write is
-    /// not attempted instead of waiting for an activation that may take an unbounded dial.
+    /// not attempted instead of waiting for an activation that is still opening the writer.
     pub(crate) fn ensure_activated(&self) -> io::Result<()> {
         if let Some(result) = self.activated_or_in_backoff() {
             return result;
@@ -2468,7 +2173,7 @@ impl AuditLogger {
         if let Some(result) = self.activated_or_in_backoff() {
             return result;
         }
-        self.install(true)
+        self.install()
     }
 
     /// `Some` when no attempt is needed now: a writer exists, or a failure is inside its
@@ -2510,13 +2215,13 @@ impl AuditLogger {
         state.retry_at.is_some_and(|retry_at| Instant::now() < retry_at)
     }
 
-    /// Open the planned writer outside the state lock; the activation gate is held.
-    fn install(&self, internal: bool) -> io::Result<()> {
-        let activation_mime = self.formatter.mime();
-        let opened = match &self.custom_writer {
-            Some(custom_writer) => custom_writer.open(activation_mime),
-            None => self.plan.open(activation_mime, internal),
+    /// Open the custom writer outside the state lock; the activation gate is held.
+    fn install(&self) -> io::Result<()> {
+        let Some(custom_writer) = &self.custom_writer else {
+            // No custom writer is configured: there is nothing to open or activate.
+            return Ok(());
         };
+        let opened = custom_writer.open(self.formatter.mime());
         let mut state = self.state.write().unwrap_or_else(std::sync::PoisonError::into_inner);
         #[cfg(test)]
         {
@@ -2543,7 +2248,7 @@ impl AuditLogger {
 
     /// The failure from the last activation attempt, unless a later attempt succeeded.
     ///
-    /// The kind is kept so a caller can tell a dial failure from a configuration one.
+    /// The kind is kept so a caller can tell an open failure from a configuration one.
     pub(crate) fn activation_error(&self) -> Option<(io::ErrorKind, String)> {
         self.state
             .read()
@@ -2581,7 +2286,7 @@ impl AuditLogger {
     }
 
     /// The opened writer, if activation succeeded.
-    fn writer(&self) -> Option<Arc<Writer>> {
+    fn writer(&self) -> Option<Arc<OpenedWriter>> {
         self.state
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2611,896 +2316,49 @@ impl AuditLogger {
         }
     }
 
+    /// Whether a registered custom writer is configured to receive entries.
+    pub(crate) fn has_custom_writer(&self) -> bool {
+        self.custom_writer.is_some()
+    }
+
     /// Write `entry`, activating the writer first if it is not open.
     ///
     /// # Errors
     ///
     /// If the writer cannot be activated or writing fails.
     pub(crate) fn write(&self, entry: &AuditLog) -> io::Result<()> {
-        // A discard plan with no custom writer has nothing to format or activate.
-        if self.custom_writer.is_none() && matches!(&self.plan, WriterPlan::Discard) {
+        // Without a custom writer there is nothing to format or activate.
+        if self.custom_writer.is_none() {
             return Ok(());
         }
         let formatted = self.formatter.format(entry);
-        if formatted.as_bytes().is_empty() {
+        let bytes = formatted.as_bytes();
+        if bytes.is_empty() {
             return Ok(());
         }
         self.ensure_activated()?;
         let Some(writer) = self.writer() else {
             return Err(io::Error::other("audit log writer is not activated"));
         };
-        writer.write(&formatted, entry, self.formatter.mime())
+        writer.write(entry, bytes, self.formatter.mime())
     }
 }
 
-/// Validate a syslog target's syntax without dialing it.
-///
-/// An empty target selects the local syslog, which only exists on Unix, and a target
-/// without `scheme://` is a TCP address, as [`Syslog::connect`] reads it. Only syntax is
-/// checked: reachability is deferred to activation.
-fn validate_syslog_target(target: &str) -> Result<(), String> {
-    if target.is_empty() {
-        return if cfg!(unix) {
-            Ok(())
-        } else {
-            Err("invalid syslog target \"\": the local syslog is only available on Unix".to_owned())
-        };
-    }
-    let Some((network, address)) = target.split_once("://") else {
-        return Ok(());
-    };
-    match network {
-        "udp" | "udp4" | "udp6" | "tcp" | "tcp4" | "tcp6" => {
-            if address.is_empty() {
-                return Err(format!("invalid syslog target {target:?}: {network} needs an address"));
-            }
-        },
-        #[cfg(unix)]
-        "unix" | "unixgram" => {
-            if address.is_empty() {
-                return Err(format!(
-                    "invalid syslog target {target:?}: {network} needs a socket path"
-                ));
-            }
-        },
-        other => {
-            return Err(format!(
-                "invalid syslog target {target:?}: unsupported network {other:?}"
-            ));
-        },
-    }
-    Ok(())
-}
-
-/// Default deadline for a write to a stream syslog socket.
-///
-/// A `write_all` on a full TCP or Unix-stream send buffer parks the writer's mutex, and
-/// every transaction waiting on it, until the peer reads. A few seconds bounds that; a
-/// configured `SecAuditLogWriteTimeout` stays authoritative.
-const DEFAULT_SYSLOG_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// The write deadline for `target`: the configured one, or a default for a stream socket,
-/// whose writes can block until the peer reads.
-///
-/// Only TCP and Unix-stream targets default: a datagram write does not block on the peer,
-/// and the empty target resolves to whichever local socket answers, so its type is not
-/// known before the dial.
-fn syslog_write_timeout(target: &str, configured: Option<Duration>) -> Option<Duration> {
-    if configured.is_some() || target.is_empty() {
-        return configured;
-    }
-    let stream = match target.split_once("://") {
-        // A bare address is a TCP address, as `Syslog::connect` reads it.
-        None | Some(("tcp" | "tcp4" | "tcp6" | "unix", _)) => true,
-        Some(_) => false,
-    };
-    stream.then_some(DEFAULT_SYSLOG_WRITE_TIMEOUT)
-}
-
-/// A connection to syslog, as Go's `log/syslog` dials it with facility `local0` and tag
-/// `com.coraza.waf`.
-struct Syslog {
-    /// Connected socket.
-    socket: SyslogSocket,
-    /// Original target, used if the socket needs to reconnect.
-    target: String,
-    /// Whether it is the local syslog, which takes a shorter header
-    local: bool,
-    /// Deadline for a TCP connection attempt. `None` only on an explicit initial dial,
-    /// which may leave it unbounded; every reconnect stores the internal default instead.
-    connect_timeout: Option<Duration>,
-    /// Deadline for each write, `None` for no deadline.
-    write_timeout: Option<Duration>,
-}
-
-/// Socket types supported by the Go-compatible syslog target syntax.
-enum SyslogSocket {
-    /// UDP datagram socket.
-    Udp(std::net::UdpSocket),
-    /// TCP stream socket.
-    Tcp(std::net::TcpStream),
-    #[cfg(unix)]
-    /// Unix domain stream socket.
-    UnixStream(std::os::unix::net::UnixStream),
-    #[cfg(unix)]
-    /// Unix domain datagram socket.
-    UnixDatagram(std::os::unix::net::UnixDatagram),
-}
-
-impl SyslogSocket {
-    /// Apply `timeout` to writes on this socket; `None` restores the default.
-    fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
-        match self {
-            Self::Udp(socket) => socket.set_write_timeout(timeout),
-            Self::Tcp(stream) => stream.set_write_timeout(timeout),
-            #[cfg(unix)]
-            Self::UnixStream(stream) => stream.set_write_timeout(timeout),
-            #[cfg(unix)]
-            Self::UnixDatagram(socket) => socket.set_write_timeout(timeout),
-        }
-    }
-
-    /// Write one already-framed syslog message to this socket.
-    fn write_frame(&mut self, framed: &[u8]) -> io::Result<()> {
-        match self {
-            Self::Udp(socket) => socket.send(framed).map(|_| ()),
-            Self::Tcp(stream) => stream.write_all(framed),
-            #[cfg(unix)]
-            Self::UnixStream(stream) => stream.write_all(framed),
-            #[cfg(unix)]
-            Self::UnixDatagram(socket) => socket.send(framed).map(|_| ()),
-        }
-    }
-}
-
-impl Syslog {
-    /// Connects to `target` as Go Coraza reads it: `scheme://address`, where the scheme
-    /// is `udp`, `tcp`, `unix` or `unixgram`; an address alone, over TCP; or, empty, the
-    /// local syslog.
-    ///
-    /// `connect_timeout` bounds a TCP connection attempt and is stored for reconnects;
-    /// `write_timeout` is applied to the connected socket. An explicit caller may pass
-    /// `None`, but [`Self::send`] reconnects with [`ACTIVATION_CONNECT_TIMEOUT`] when the
-    /// stored deadline is unset, so a dropped socket cannot block a request thread.
-    fn connect(target: &str, connect_timeout: Option<Duration>, write_timeout: Option<Duration>) -> io::Result<Self> {
-        let unsupported =
-            |network: &str| io::Error::new(io::ErrorKind::Unsupported, format!("unsupported network {network:?}"));
-        let (network, address) = match target.split_once("://") {
-            Some((network, address)) => (network, address),
-            None => ("tcp", target),
-        };
-        let socket = match (network, address) {
-            #[cfg(unix)]
-            (_, "") => return Self::connect_local(target, write_timeout),
-            ("udp" | "udp4" | "udp6", address) => {
-                let socket = std::net::UdpSocket::bind(if address.starts_with('[') {
-                    "[::]:0"
-                } else {
-                    "0.0.0.0:0"
-                })?;
-                socket.connect(address)?;
-                SyslogSocket::Udp(socket)
-            },
-            ("tcp" | "tcp4" | "tcp6", address) => SyslogSocket::Tcp(connect_tcp(address, connect_timeout)?),
-            #[cfg(unix)]
-            ("unix", path) => SyslogSocket::UnixStream(std::os::unix::net::UnixStream::connect(path)?),
-            #[cfg(unix)]
-            ("unixgram", path) => {
-                let socket = std::os::unix::net::UnixDatagram::unbound()?;
-                socket.connect(path)?;
-                SyslogSocket::UnixDatagram(socket)
-            },
-            (network, _) => return Err(unsupported(network)),
-        };
-        socket.set_write_timeout(write_timeout)?;
-        Ok(Self {
-            socket,
-            target: target.to_owned(),
-            local: false,
-            connect_timeout,
-            write_timeout,
-        })
-    }
-
-    /// The local syslog, at the first of Go's known socket paths that answers.
-    ///
-    /// Local connections are not bounded: [`Self::connect`]'s `connect_timeout` applies
-    /// to TCP only, and a local reconnect ignores it.
-    #[cfg(unix)]
-    fn connect_local(target: &str, write_timeout: Option<Duration>) -> io::Result<Self> {
-        let mut last_error = io::Error::new(io::ErrorKind::NotFound, "no local syslog");
-        for path in ["/dev/log", "/var/run/syslog", "/var/run/log"] {
-            let datagram =
-                std::os::unix::net::UnixDatagram::unbound().and_then(|socket| socket.connect(path).map(|()| socket));
-            let socket = match datagram {
-                Ok(socket) => SyslogSocket::UnixDatagram(socket),
-                Err(_) => match std::os::unix::net::UnixStream::connect(path) {
-                    Ok(stream) => SyslogSocket::UnixStream(stream),
-                    Err(e) => {
-                        last_error = e;
-                        continue;
-                    },
-                },
-            };
-            // Applied only after a candidate answered, so a timeout error cannot abort
-            // the search through the remaining paths.
-            socket.set_write_timeout(write_timeout)?;
-            return Ok(Self {
-                socket,
-                target: target.to_owned(),
-                local: true,
-                connect_timeout: None,
-                write_timeout,
-            });
-        }
-        Err(last_error)
-    }
-
-    /// Sends `message` at severity `err` if `error`, `info` otherwise, framed as Go's
-    /// `log/syslog` does.
-    fn send(&mut self, message: &[u8], error: bool) -> io::Result<()> {
-        // shortcut: syslog validates UTF-8 for each audit entry and that added pass is
-        // unmeasured; revisit if audit throughput becomes a target.
-        if let Ok(message) = std::str::from_utf8(message) {
-            return self.send_text(message, error);
-        }
-
-        // Custom formatters may emit arbitrary bytes; preserve those without lossy UTF-8 conversion.
-        let priority = 16 * 8 + if error { 3 } else { 6 };
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |since| i64::try_from(since.as_secs()).unwrap_or(i64::MAX));
-        let at = LocalTime::from_unix(now);
-        let tag = format!("com.coraza.waf[{}]", std::process::id());
-        let prefix = if self.local {
-            format!("<{priority}>{} {tag}: ", at.syslog_stamp())
-        } else {
-            format!("<{priority}>{} {} {tag}: ", at.rfc3339(), hostname())
-        };
-        let mut framed = Vec::with_capacity(prefix.len() + message.len() + 1);
-        framed.extend_from_slice(prefix.as_bytes());
-        framed.extend_from_slice(message);
-        if !message.ends_with(b"\n") {
-            framed.push(b'\n');
-        }
-        self.send_frame(&framed)
-    }
-
-    /// Frames UTF-8 messages after `send` has validated their bytes.
-    fn send_text(&mut self, message: &str, error: bool) -> io::Result<()> {
-        // local0 (16) times 8, plus the severity
-        let priority = 16 * 8 + if error { 3 } else { 6 };
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |since| i64::try_from(since.as_secs()).unwrap_or(i64::MAX));
-        let at = LocalTime::from_unix(now);
-        let tag = format!("com.coraza.waf[{}]", std::process::id());
-        let newline = if message.ends_with('\n') { "" } else { "\n" };
-        let framed = if self.local {
-            format!("<{priority}>{} {tag}: {message}{newline}", at.syslog_stamp())
-        } else {
-            format!("<{priority}>{} {} {tag}: {message}{newline}", at.rfc3339(), hostname())
-        };
-        self.send_frame(framed.as_bytes())
-    }
-
-    /// Send one framed message, reconnecting once when the original socket fails.
-    fn send_frame(&mut self, framed: &[u8]) -> io::Result<()> {
-        if self.socket.write_frame(framed).is_err() {
-            // A reconnect happens on the request path, so it is always bounded even when
-            // the explicit initial dial was not; the new socket stores that deadline.
-            let connect_timeout = connect_deadline(self.connect_timeout, true);
-            *self = Self::connect(&self.target, connect_timeout, self.write_timeout)?;
-            self.socket.write_frame(framed)?;
-        }
-        Ok(())
-    }
-}
-
-/// Connects to a TCP syslog address, bounding the whole attempt when `timeout` is set.
-///
-/// DNS resolution is not bounded. Go's `net.DialTimeout` includes it, but bounding it
-/// needs a resolver thread; the deadline starts once addresses are known.
-fn connect_tcp(address: &str, timeout: Option<Duration>) -> io::Result<std::net::TcpStream> {
-    use std::net::{TcpStream, ToSocketAddrs as _};
-    let Some(timeout) = timeout else {
-        return TcpStream::connect(address);
-    };
-    let deadline = Instant::now()
-        .checked_add(timeout)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "TCP connect timeout overflows the clock"))?;
-    let mut last_error = io::Error::new(io::ErrorKind::TimedOut, "TCP connect timed out");
-    for address in address.to_socket_addrs()? {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            break;
-        }
-        match TcpStream::connect_timeout(&address, remaining) {
-            Ok(stream) => return Ok(stream),
-            Err(error) => last_error = error,
-        }
-    }
-    Err(last_error)
-}
-
-/// This host's name, as the kernel has it; `localhost` if unknown.
-fn hostname() -> String {
-    ["/proc/sys/kernel/hostname", "/etc/hostname"]
-        .into_iter()
-        .find_map(|path| fs::read_to_string(path).ok())
-        .map(|name| name.trim().to_owned())
-        .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| "localhost".to_owned())
-}
-
-/// The writer Go Coraza selects for `SecAuditLogType HTTPS`: one blocking POST per
-/// entry, with the Go writer's headers, MIME type and one-second client timeout.
-#[cfg(feature = "https-audit")]
-mod https {
-    use std::{io, time::Duration};
-
-    #[cfg(test)]
-    use super::audit_log_mime;
-    #[cfg(test)]
-    use crate::types::AuditLogFormat;
-
-    /// `User-Agent` Go Coraza's HTTPS writer sends with every entry.
-    const USER_AGENT: &str = "Coraza+v3";
-
-    /// Whole-request timeout Go Coraza's HTTPS client applies, in seconds.
-    const TIMEOUT: Duration = Duration::from_secs(1);
-
-    /// One audit entry POST, as Go Coraza's HTTPS writer sends it.
-    struct HttpPost<'a> {
-        /// The method; always `POST`, as in Go Coraza.
-        method: &'static str,
-        /// The configured target.
-        url: &'a str,
-        /// The `User-Agent` header value.
-        user_agent: &'static str,
-        /// The formatter's MIME type, sent as `Content-Type`.
-        content_type: &'a str,
-        /// The formatted audit entry.
-        body: &'a [u8],
-        /// The whole-request timeout, as Go Coraza's client applies it.
-        timeout: Duration,
-    }
-
-    /// Performs the HTTP exchange for one audit entry, so tests need no network.
-    trait HttpExchange: Send + Sync {
-        /// POSTs `post` and returns the response status, draining the response body.
-        fn post(&self, post: &HttpPost<'_>) -> Result<u16, String>;
-    }
-
-    /// The writer selected by `SecAuditLogType HTTPS`.
-    pub(super) struct HttpsWriter {
-        /// The configured target.
-        url: String,
-        /// The `Content-Type` of entries, from the configured format.
-        content_type: &'static str,
-        /// The HTTP client, or a test double.
-        exchange: Box<dyn HttpExchange>,
-    }
-
-    impl HttpsWriter {
-        /// Opens the writer `target` describes.
-        ///
-        /// `http` targets are accepted and send entries unencrypted, as Go Coraza
-        /// accepts them. The target is parsed here, as Go Coraza parses it at
-        /// `Init`.
-        ///
-        /// # Errors
-        ///
-        /// If `target` isn't a valid URI, or if it isn't an absolute `http` or
-        /// `https` URL with a host and a port that parses as a `u16`. Go Coraza
-        /// only parses the target at `Init` and fails on the first write; this
-        /// writer is built with the WAF, and a dropped transaction ignores audit
-        /// writer errors, so a target that cannot be posted to would silently
-        /// lose entries.
-        pub(super) fn open(target: &str, content_type: &'static str) -> Result<Self, String> {
-            validate_target(target)?;
-            Ok(Self::with_exchange(target, content_type, Box::new(UreqExchange::new())))
-        }
-
-        /// A writer sending through `exchange`.
-        fn with_exchange(target: &str, content_type: &'static str, exchange: Box<dyn HttpExchange>) -> Self {
-            Self {
-                url: target.to_owned(),
-                content_type,
-                exchange,
-            }
-        }
-
-        /// POSTs one formatted entry, as Go Coraza's HTTPS writer does.
-        ///
-        /// # Errors
-        ///
-        /// If the request fails or the response status isn't 2xx.
-        pub(super) fn write(&self, body: &[u8]) -> io::Result<()> {
-            let post = HttpPost {
-                method: "POST",
-                url: &self.url,
-                user_agent: USER_AGENT,
-                content_type: self.content_type,
-                body,
-                timeout: TIMEOUT,
-            };
-            let status = self.exchange.post(&post).map_err(io::Error::other)?;
-            if (200..300).contains(&status) {
-                Ok(())
-            } else {
-                Err(io::Error::other(format!("unexpected status code {status}")))
-            }
-        }
-    }
-
-    /// Whether `target` is an absolute `http` or `https` URL with a host and a valid
-    /// explicit port, as Go Coraza's HTTPS writer requires.
-    pub(super) fn validate_target(target: &str) -> Result<(), String> {
-        let uri = target
-            .parse::<ureq::http::Uri>()
-            .map_err(|error| format!("invalid HTTPS audit log target {target:?}: {error}"))?;
-        if !is_http_target(&uri) {
-            return Err(format!(
-                "invalid HTTPS audit log target {target:?}: expected an absolute http:// or https:// URL with a host and a valid port"
-            ));
-        }
-        Ok(())
-    }
-
-    /// Whether `uri` is an absolute `http` or `https` URL with a host and a valid
-    /// explicit port.
-    fn is_http_target(uri: &ureq::http::Uri) -> bool {
-        let scheme = uri.scheme_str().unwrap_or_default();
-        let is_http = scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https");
-        is_http && uri.host().is_some_and(|host| !host.is_empty()) && !has_invalid_port(uri)
-    }
-
-    /// Whether `uri` carries an explicit port that is not a valid `u16`.
-    ///
-    /// [`ureq::http::Uri::port_u16`] is `None` both without a port and for a port
-    /// it cannot parse, so the authority text is inspected instead.
-    fn has_invalid_port(uri: &ureq::http::Uri) -> bool {
-        let Some(authority) = uri.authority() else {
-            return false;
-        };
-        // Userinfo may contain colons; host and port follow the last `@`.
-        let host_port = authority
-            .as_str()
-            .rsplit_once('@')
-            .map_or(authority.as_str(), |(_, host_port)| host_port);
-        if host_port.ends_with(']') {
-            return false; // An IPv6 literal with no port.
-        }
-        match host_port.rsplit_once(':') {
-            // Go accepts an empty port and resolves it to the scheme default. Any
-            // other port must be ASCII digits only, which `parse` alone doesn't
-            // enforce: it accepts a leading `+`.
-            Some((_, port)) => {
-                !port.is_empty() && (port.bytes().any(|byte| !byte.is_ascii_digit()) || port.parse::<u16>().is_err())
-            },
-            None => false,
-        }
-    }
-
-    /// [`HttpExchange`] backed by the `ureq` blocking client with rustls.
-    struct UreqExchange(ureq::Agent);
-
-    impl UreqExchange {
-        /// The client Go Coraza's HTTPS writer uses, except that statuses are
-        /// returned instead of turned into errors, so every non-2xx status fails the
-        /// write.
-        fn new() -> Self {
-            let config = ureq::Agent::config_builder().http_status_as_error(false).build();
-            Self(ureq::Agent::new_with_config(config))
-        }
-    }
-
-    impl HttpExchange for UreqExchange {
-        fn post(&self, post: &HttpPost<'_>) -> Result<u16, String> {
-            let request = ureq::http::Request::builder()
-                .method(post.method)
-                .uri(post.url)
-                .header("User-Agent", post.user_agent)
-                .header("Content-Type", post.content_type)
-                .body(post.body)
-                .map_err(|error| format!("invalid HTTPS audit log request: {error}"))?;
-            // Go Coraza sets the budget on its client; ureq applies it per request.
-            let request = self
-                .0
-                .configure_request(request)
-                .timeout_global(Some(post.timeout))
-                .build();
-            let response = self
-                .0
-                .run(request)
-                .map_err(|error| format!("HTTPS audit log request failed: {error}"))?;
-            let status = response.status().as_u16();
-            // As in Go, a response body that fails to drain does not fail the write.
-            let mut body = response.into_body().into_reader();
-            drop(io::copy(&mut body, &mut io::sink()));
-            Ok(status)
-        }
-    }
-
-    /// The `Content-Type` of entries in `format`, as Go Coraza's formatters report it.
-    ///
-    /// Only the HTTPS writer tests need it; without the gate an all-features build reports it as dead code.
-    #[cfg(test)]
-    fn format_mime(format: AuditLogFormat) -> &'static str {
-        audit_log_mime(format)
-    }
-
-    #[cfg(test)]
-    #[expect(clippy::unwrap_used, reason = "HTTPS audit log tests use scripted exchanges")]
-    mod tests {
-        use std::{
-            collections::VecDeque,
-            sync::{Arc, Mutex},
-            time::Duration,
-        };
-
-        use super::{HttpExchange, HttpPost, HttpsWriter, format_mime};
-        use crate::types::AuditLogFormat;
-
-        /// An [`HttpExchange`] that records requests and returns scripted responses.
-        #[derive(Clone, Default)]
-        struct ScriptedExchange {
-            /// Responses to return, in order; success when empty.
-            responses: Arc<Mutex<VecDeque<Result<u16, String>>>>,
-            /// Requests received, in order.
-            requests: Arc<Mutex<Vec<RecordedPost>>>,
-        }
-
-        /// A request recorded by [`ScriptedExchange`].
-        #[derive(Clone, Debug)]
-        struct RecordedPost {
-            /// The request method.
-            method: String,
-            /// The target URL.
-            url: String,
-            /// The `User-Agent` header.
-            user_agent: String,
-            /// The `Content-Type` header.
-            content_type: String,
-            /// The request body.
-            body: Vec<u8>,
-            /// The whole-request timeout.
-            timeout: Duration,
-        }
-
-        impl ScriptedExchange {
-            /// An exchange returning `responses`, in order.
-            fn new(responses: impl IntoIterator<Item = Result<u16, String>>) -> Self {
-                Self {
-                    responses: Arc::new(Mutex::new(responses.into_iter().collect())),
-                    requests: Arc::new(Mutex::new(Vec::new())),
-                }
-            }
-
-            /// The requests received so far.
-            fn recorded(&self) -> Vec<RecordedPost> {
-                self.requests.lock().unwrap().clone()
-            }
-        }
-
-        impl HttpExchange for ScriptedExchange {
-            fn post(&self, post: &HttpPost<'_>) -> Result<u16, String> {
-                let request = RecordedPost {
-                    method: post.method.to_owned(),
-                    url: post.url.to_owned(),
-                    user_agent: post.user_agent.to_owned(),
-                    content_type: post.content_type.to_owned(),
-                    body: post.body.to_vec(),
-                    timeout: post.timeout,
-                };
-                self.requests.lock().unwrap().push(request);
-                self.responses.lock().unwrap().pop_front().unwrap_or(Ok(200))
-            }
-        }
-
-        /// A writer using an exchange scripted with `responses`, and that exchange.
-        fn scripted_writer(
-            target: &str,
-            format: AuditLogFormat,
-            responses: impl IntoIterator<Item = Result<u16, String>>,
-        ) -> (HttpsWriter, ScriptedExchange) {
-            let exchange = ScriptedExchange::new(responses);
-            (
-                HttpsWriter::with_exchange(target, format_mime(format), Box::new(exchange.clone())),
-                exchange,
-            )
-        }
-
-        #[test]
-        fn writer_posts_the_entry_as_go_does() {
-            let (writer, exchange) = scripted_writer("http://127.0.0.1:8080/audit", AuditLogFormat::Json, [Ok(200)]);
-            writer.write(b"{\"transaction\":{}}").unwrap();
-
-            let requests = exchange.recorded();
-            assert_eq!(requests.len(), 1);
-            let request = requests.first().unwrap();
-            assert_eq!(request.method, "POST");
-            assert_eq!(request.url, "http://127.0.0.1:8080/audit");
-            assert_eq!(request.user_agent, "Coraza+v3");
-            assert_eq!(request.content_type, "application/json; charset=utf-8");
-            assert_eq!(request.body.as_slice(), b"{\"transaction\":{}}");
-            assert_eq!(request.timeout, Duration::from_secs(1));
-        }
-
-        #[test]
-        fn content_type_is_the_go_formatter_mime() {
-            for (format, mime) in [
-                (AuditLogFormat::Native, "application/x-coraza-auditlog-native"),
-                (AuditLogFormat::Json, "application/json; charset=utf-8"),
-                (AuditLogFormat::JsonLegacy, "application/json; charset=utf-8"),
-                (AuditLogFormat::Ocsf, "application/json"),
-            ] {
-                let (writer, exchange) = scripted_writer("https://example.com/audit", format, [Ok(200)]);
-                writer.write(b"entry").unwrap();
-                let requests = exchange.recorded();
-                let request = requests.first().unwrap();
-                assert_eq!(request.content_type, mime);
-            }
-        }
-
-        #[test]
-        fn success_is_only_2xx() {
-            for status in [200, 201, 204, 299] {
-                let (writer, _exchange) =
-                    scripted_writer("https://example.com/audit", AuditLogFormat::Native, [Ok(status)]);
-                writer.write(b"entry").unwrap();
-            }
-        }
-
-        #[test]
-        fn non_2xx_statuses_fail_as_in_go() {
-            for status in [199, 300, 301, 400, 404, 500] {
-                let (writer, _exchange) =
-                    scripted_writer("https://example.com/audit", AuditLogFormat::Native, [Ok(status)]);
-                let error = writer.write(b"entry").unwrap_err();
-                assert_eq!(error.to_string(), format!("unexpected status code {status}"));
-            }
-        }
-
-        #[test]
-        fn transport_errors_propagate() {
-            let (writer, _exchange) = scripted_writer(
-                "https://example.com/audit",
-                AuditLogFormat::Native,
-                [Err("connection refused".to_owned())],
-            );
-            let error = writer.write(b"entry").unwrap_err();
-            assert!(error.to_string().contains("connection refused"), "{error}");
-        }
-
-        #[test]
-        fn open_accepts_https_and_plaintext_http_targets() {
-            for target in [
-                "https://example.com/audit",
-                "http://127.0.0.1:8080/audit",
-                "http://collector.example:65535/audit",
-                "https://example.com:/audit",
-                "http://[::1]:8080/audit",
-                "http://[::1]/audit",
-                "http://user:pass@collector.example/audit",
-            ] {
-                assert!(
-                    HttpsWriter::open(target, format_mime(AuditLogFormat::Json)).is_ok(),
-                    "{target}"
-                );
-            }
-        }
-
-        #[test]
-        fn open_accepts_an_uppercase_scheme() {
-            assert!(HttpsWriter::open("HTTP://example.com/audit", format_mime(AuditLogFormat::Json)).is_ok());
-            assert!(HttpsWriter::open("HtTpS://example.com/audit", format_mime(AuditLogFormat::Json)).is_ok());
-        }
-
-        #[test]
-        fn open_rejects_non_http_targets() {
-            for target in [
-                "/var/log/audit.log",
-                "ftp://example.com/audit",
-                "htps://example.com/audit",
-                "//example.com/audit",
-                "https://:8080/audit",
-            ] {
-                let error = HttpsWriter::open(target, format_mime(AuditLogFormat::Json))
-                    .err()
-                    .unwrap();
-                assert!(
-                    error.starts_with(&format!("invalid HTTPS audit log target {target:?}:")),
-                    "{error}"
-                );
-                assert!(
-                    error.contains("expected an absolute http:// or https:// URL with a host"),
-                    "{error}"
-                );
-            }
-        }
-
-        #[test]
-        fn open_rejects_malformed_ports() {
-            for target in [
-                "http://collector.example:abc/audit",
-                "https://collector.example:65536/audit",
-                "http://collector.example:+80/audit",
-                "http://[::1]:abc/audit",
-                "http://user:pass@collector.example:abc/audit",
-            ] {
-                let error = HttpsWriter::open(target, format_mime(AuditLogFormat::Json))
-                    .err()
-                    .unwrap();
-                assert!(
-                    error.starts_with(&format!("invalid HTTPS audit log target {target:?}:")),
-                    "{error}"
-                );
-                assert!(
-                    error.contains("expected an absolute http:// or https:// URL with a host and a valid port"),
-                    "{error}"
-                );
-            }
-        }
-
-        #[test]
-        fn open_rejects_an_invalid_target() {
-            let error = HttpsWriter::open("http://exa mple.com/audit", format_mime(AuditLogFormat::Json))
-                .err()
-                .unwrap();
-            assert!(error.contains("invalid HTTPS audit log target"), "{error}");
-        }
-    }
-}
-
-/// Open `path` for append, creating it with `mode` when needed.
-///
-/// The error keeps its kind so a caller can tell a missing directory from a permission
-/// failure; the message names the path.
-fn open_append(path: &str, mode: u32) -> io::Result<File> {
-    let mut options = OpenOptions::new();
-    options.create(true).append(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, mode);
-    #[cfg(not(unix))]
-    let _ = mode;
-    options
-        .open(path)
-        .map_err(|error| io::Error::new(error.kind(), format!("cannot open audit log {path}: {error}")))
-}
-
-/// Recursively create `dir` with the configured permission bits.
-fn create_dir_all(dir: &Path, mode: u32) -> io::Result<()> {
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, mode);
-    #[cfg(not(unix))]
-    let _ = mode;
-    builder.create(dir)
-}
-
-/// Create a new file without following or replacing an existing path.
-fn write_new(path: &Path, contents: &[u8], mode: u32) -> io::Result<()> {
-    let mut options = OpenOptions::new();
-    options.create_new(true).write(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, mode);
-    #[cfg(not(unix))]
-    let _ = mode;
-    options.open(path)?.write_all(contents)
-}
-
-/// Return a transaction ID that is safe for use as one filename component.
-fn safe_file_component(id: &str) -> &str {
-    if !id.is_empty()
-        && id.len() <= 64
-        && id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-    {
-        id
-    } else {
-        "transaction"
-    }
-}
-
-/// Escape fields written to the concurrent audit index.
-fn index_field(value: &str) -> String {
-    let mut escaped = String::with_capacity(value.len());
-    for character in value.chars() {
-        match character {
-            '\\' => escaped.push_str("\\\\"),
-            '"' => escaped.push_str("\\\""),
-            '\r' => escaped.push_str("\\r"),
-            '\n' => escaped.push_str("\\n"),
-            character if character.is_control() => {
-                write!(escaped, "\\u{{{:x}}}", character as u32).unwrap_or(());
-            },
-            character => escaped.push(character),
-        }
-    }
-    escaped
-}
 
 #[cfg(test)]
 #[expect(clippy::unwrap_used, reason = "audit log tests use fixed temporary paths")]
 pub(crate) mod tests {
     use super::{
-        ACTIVATION_CONNECT_TIMEOUT, ACTIVATION_RETRY_BACKOFF, ACTIVATION_RETRY_BACKOFF_MAX, AuditCopyBudget, AuditLog,
-        AuditLogger, AuditMessage, AuditMessageData, AuditRequest, AuditTransaction, DEFAULT_SYSLOG_WRITE_TIMEOUT,
-        FormattedAudit, MAX_LOG_URI, Syslog, SyslogSocket, Writer, WriterPlan, connect_deadline, connect_tcp,
-        index_field, next_backoff, prepare_builtin_writer_plan, safe_file_component, syslog_write_timeout, write_new,
+        ACTIVATION_RETRY_BACKOFF, ACTIVATION_RETRY_BACKOFF_MAX, AuditCopyBudget, AuditLog, AuditLogger, AuditMessage,
+        AuditMessageData, AuditRequest, AuditTransaction, MAX_LOG_URI, OpenedWriter, next_backoff,
     };
     use crate::{
         actions::RuleMetadata,
         collection::MatchData,
         config::WafConfig,
-        types::{AuditEngineStatus, AuditLogFormat, AuditLogType, RulePhase, parse_audit_log_parts},
+        types::{AuditEngineStatus, AuditLogFormat, RulePhase, parse_audit_log_parts},
         utils::strings::go_quote,
     };
-
-    #[test]
-    fn stream_syslog_targets_get_a_default_write_timeout() {
-        let default = Some(DEFAULT_SYSLOG_WRITE_TIMEOUT);
-        for target in [
-            "tcp://127.0.0.1:514",
-            "tcp4://127.0.0.1:514",
-            "tcp6://[::1]:514",
-            // A bare address is a TCP address.
-            "127.0.0.1:514",
-        ] {
-            assert_eq!(syslog_write_timeout(target, None), default, "{target}");
-        }
-        for target in ["udp://127.0.0.1:514", "udp6://[::1]:514", "unixgram:///dev/log"] {
-            assert_eq!(syslog_write_timeout(target, None), None, "{target}");
-        }
-        assert_eq!(syslog_write_timeout("", None), None, "the local syslog type is unknown");
-
-        #[cfg(unix)]
-        assert_eq!(syslog_write_timeout("unix:///dev/log", None), default);
-
-        let configured = Some(std::time::Duration::from_secs(1));
-        for target in ["tcp://127.0.0.1:514", "udp://127.0.0.1:514"] {
-            assert_eq!(
-                syslog_write_timeout(target, configured),
-                configured,
-                "{target}: an explicit value stays authoritative"
-            );
-        }
-
-        let plan = prepare_builtin_writer_plan(&WafConfig {
-            audit_log_type: AuditLogType::Syslog,
-            audit_log: "tcp://127.0.0.1:514".to_owned(),
-            ..WafConfig::default()
-        })
-        .unwrap();
-        assert!(
-            matches!(plan, WriterPlan::Syslog { write_timeout, .. } if write_timeout == default),
-            "the prepared plan carries the default"
-        );
-    }
-
-    #[test]
-    fn default_internal_connect_timeout_is_finite() {
-        assert_eq!(connect_deadline(None, true), Some(ACTIVATION_CONNECT_TIMEOUT));
-        assert!(
-            connect_deadline(None, true).is_some_and(|timeout| timeout <= std::time::Duration::from_secs(5)),
-            "an internal dial must never be unbounded"
-        );
-        // The explicit activation path keeps Go's unbounded default, and a configured
-        // deadline wins on both paths.
-        assert_eq!(connect_deadline(None, false), None);
-        assert_eq!(
-            connect_deadline(Some(std::time::Duration::from_millis(7)), false),
-            Some(std::time::Duration::from_millis(7))
-        );
-        assert_eq!(
-            connect_deadline(Some(std::time::Duration::from_millis(7)), true),
-            Some(std::time::Duration::from_millis(7))
-        );
-    }
 
     /// Run `run` on another thread, giving up after `timeout` instead of hanging the suite.
     fn within<T: Send + 'static>(timeout: std::time::Duration, run: impl FnOnce() -> T + Send + 'static) -> Option<T> {
@@ -3511,9 +2369,48 @@ pub(crate) mod tests {
         receiver.recv_timeout(timeout).ok()
     }
 
+    /// A custom audit writer that accepts every entry without storing it.
+    struct NoopWriter;
+
+    impl super::AuditLogWriter for NoopWriter {
+        fn write(&self, _entry: &AuditLog, _formatted: &[u8], _mime: &'static str) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A registry whose custom writer always fails to open.
+    fn failing_writer_registry() -> super::AuditLogRegistry {
+        let mut registry = super::AuditLogRegistry::default();
+        registry.register_writer(
+            "broken",
+            std::sync::Arc::new(|_config: &WafConfig| {
+                Err(std::io::Error::new(std::io::ErrorKind::NotFound, "the sink is gone"))
+            }),
+        );
+        registry
+    }
+
+    /// A logger whose custom writer is `name` from `registry`, with the engine on.
+    fn custom_logger(name: &str, registry: &super::AuditLogRegistry) -> std::sync::Arc<AuditLogger> {
+        let config = WafConfig {
+            audit_engine: AuditEngineStatus::On,
+            audit_log_custom_type: Some(name.to_owned()),
+            ..WafConfig::default()
+        };
+        std::sync::Arc::new(AuditLogger::prepare(&config, registry).unwrap())
+    }
+
     #[test]
     fn a_held_gate_does_not_block_an_installed_writer() {
-        let logger = std::sync::Arc::new(AuditLogger::discard());
+        let mut registry = super::AuditLogRegistry::default();
+        registry.register_writer(
+            "noop",
+            std::sync::Arc::new(|_config: &WafConfig| {
+                let writer: Box<dyn super::AuditLogWriter> = Box::new(NoopWriter);
+                Ok(writer)
+            }),
+        );
+        let logger = custom_logger("noop", &registry);
         logger.ensure_activated().unwrap();
         let gate = logger.gate.lock().unwrap();
         let result = within(std::time::Duration::from_secs(1), {
@@ -3555,13 +2452,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_held_gate_reports_a_memoised_failure_instead_of_would_block() {
-        let config = WafConfig {
-            audit_engine: AuditEngineStatus::On,
-            audit_log_type: AuditLogType::Syslog,
-            audit_log: "unix:///nonexistent/coraza-audit.sock".to_owned(),
-            ..WafConfig::default()
-        };
-        let logger = std::sync::Arc::new(AuditLogger::prepare(&config, &super::AuditLogRegistry::default()).unwrap());
+        let logger = custom_logger("broken", &failing_writer_registry());
         assert!(logger.ensure_activated().is_err());
         logger.expire_backoff();
         let gate = logger.gate.lock().unwrap();
@@ -3607,13 +2498,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_failed_activation_schedules_an_exponentially_longer_window() {
-        let config = WafConfig {
-            audit_engine: AuditEngineStatus::On,
-            audit_log_type: AuditLogType::Syslog,
-            audit_log: "unix:///nonexistent/coraza-audit.sock".to_owned(),
-            ..WafConfig::default()
-        };
-        let logger = AuditLogger::prepare(&config, &super::AuditLogRegistry::default()).unwrap();
+        let logger = custom_logger("broken", &failing_writer_registry());
         assert_eq!(
             logger.next_backoff_window(),
             ACTIVATION_RETRY_BACKOFF,
@@ -3642,18 +2527,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn concurrent_file_components_reject_paths_and_long_ids() {
-        assert_eq!(safe_file_component("request-1"), "request-1");
-        assert_eq!(safe_file_component("../../audit"), "transaction");
-        assert_eq!(safe_file_component(&"x".repeat(65)), "transaction");
-    }
-
-    #[test]
-    fn index_fields_escape_log_delimiters_and_controls() {
-        assert_eq!(index_field("a\"b\\c\r\n\u{0001}"), "a\\\"b\\\\c\\r\\n\\u{1}");
-    }
-
-    #[test]
     fn relevant_status_overrides_match_audit_flags_when_configured() {
         let logger = AuditLogger::open(&WafConfig::default()).unwrap();
         assert!(!logger.is_relevant(false, "403"));
@@ -3666,29 +2539,6 @@ pub(crate) mod tests {
         let logger = AuditLogger::open(&config).unwrap();
         assert!(logger.is_relevant(false, "403"));
         assert!(!logger.is_relevant(true, "200"));
-    }
-
-    #[cfg(not(feature = "https-audit"))]
-    #[test]
-    fn https_audit_log_requires_the_https_audit_feature() {
-        let config = WafConfig {
-            audit_log_type: AuditLogType::Https,
-            audit_log: "https://127.0.0.1:8080/audit".to_owned(),
-            ..WafConfig::default()
-        };
-        let error = AuditLogger::open(&config).unwrap_err();
-        assert!(error.contains("https-audit"), "{error}");
-    }
-
-    #[cfg(feature = "https-audit")]
-    #[test]
-    fn https_audit_log_opens_with_the_https_audit_feature() {
-        let config = WafConfig {
-            audit_log_type: AuditLogType::Https,
-            audit_log: "http://127.0.0.1:8080/audit".to_owned(),
-            ..WafConfig::default()
-        };
-        assert!(AuditLogger::open(&config).is_ok());
     }
 
     #[test]
@@ -4621,334 +3471,14 @@ pub(crate) mod tests {
         );
     }
 
-    #[test]
-    fn concurrent_writer_uses_safe_unique_names_and_escapes_index_fields() {
-        let dir = tempfile::tempdir().unwrap();
-        let index = dir.path().join("index.log");
-        let storage = dir.path().join("entries");
-        let config = WafConfig {
-            audit_engine: AuditEngineStatus::On,
-            audit_log: index.to_string_lossy().into_owned(),
-            audit_log_type: AuditLogType::Concurrent,
-            audit_log_storage_dir: storage.to_string_lossy().into_owned(),
-            ..WafConfig::default()
-        };
-        let logger = AuditLogger::open(&config).unwrap();
-        let entry = AuditLog {
-            parts: parse_audit_log_parts("AZ").unwrap(),
-            transaction: AuditTransaction {
-                timestamp: "2023/11/14 22:13:20".to_owned(),
-                unix_timestamp: 1_700_000_000_000_000_000,
-                id: "../../unsafe\nid".to_owned(),
-                client_ip: "192.0.2.1\r\nforged".to_owned(),
-                ..AuditTransaction::default()
-            },
-            ..AuditLog::default()
-        };
-
-        logger.write(&entry).unwrap();
-        logger.write(&entry).unwrap();
-
-        // Go names the entry's directory and file after the local time of its instant.
-        let at = crate::utils::time::LocalTime::from_unix(1_700_000_000);
-        let day = format!("{:04}{:02}{:02}", at.year, at.month, at.day);
-        let minute = format!("{day}-{:02}{:02}", at.hour, at.minute);
-        let mut files = std::fs::read_dir(storage.join(day).join(&minute))
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-            .collect::<Vec<_>>();
-        files.sort();
-        assert_eq!(files.len(), 2);
-        assert!(files.iter().all(|name| name.contains("-transaction-")));
-        assert!(files.iter().all(|name| name.starts_with(&minute)));
-        assert_eq!(std::fs::read_to_string(index).unwrap().lines().count(), 6);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn concurrent_file_creation_does_not_follow_symlinks_or_truncate() {
-        let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join("target");
-        let link = dir.path().join("entry");
-        std::fs::write(&target, b"preserve").unwrap();
-        std::os::unix::fs::symlink(&target, &link).unwrap();
-
-        assert!(write_new(&link, b"replace", 0o600).is_err());
-        assert_eq!(std::fs::read(target).unwrap(), b"preserve");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn syslog_reconnects_to_its_original_target_after_a_write_failure() {
-        use std::{
-            io::{self, Read as _},
-            os::unix::net::UnixListener,
-            sync::mpsc,
-            thread,
-            time::Duration,
-        };
-
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("syslog.sock");
-        let listener = UnixListener::bind(&path).unwrap();
-        let target = format!("unix://{}", path.display());
-        let (closed_tx, closed_rx) = mpsc::channel();
-        let server = thread::spawn(move || -> io::Result<Vec<u8>> {
-            let (connection, _) = listener.accept()?;
-            drop(connection);
-            closed_tx
-                .send(())
-                .map_err(|error| io::Error::other(error.to_string()))?;
-
-            listener.set_nonblocking(true).unwrap();
-            let deadline = std::time::Instant::now() + Duration::from_secs(2);
-            let (mut retry, _) = loop {
-                match listener.accept() {
-                    Ok(connection) => break connection,
-                    Err(error) if error.kind() == io::ErrorKind::WouldBlock && std::time::Instant::now() < deadline => {
-                        thread::sleep(Duration::from_millis(10));
-                    },
-                    Err(error) => return Err(error),
-                }
-            };
-            let mut message = Vec::new();
-            let mut byte = [0; 1];
-            loop {
-                if retry.read(&mut byte)? == 0 {
-                    break;
-                }
-                let Some(value) = byte.first().copied() else {
-                    break;
-                };
-                message.push(value);
-                if value == b'\n' {
-                    break;
-                }
-            }
-            Ok(message)
-        });
-
-        let mut syslog = Syslog::connect(&target, None, None).unwrap();
-        closed_rx.recv_timeout(Duration::from_secs(1)).unwrap();
-        syslog.send(b"reconnected", false).unwrap();
-
-        let message = server.join().unwrap().unwrap();
-        assert!(message.ends_with(b"reconnected\n"));
-    }
-
-    #[test]
-    fn syslog_builtin_text_keeps_framing_and_custom_bytes_are_preserved() {
-        use std::{net::UdpSocket, time::Duration};
-
-        fn payload(frame: &[u8]) -> &[u8] {
-            let delimiter = frame.windows(2).position(|window| window == b": ").unwrap();
-            frame.get(delimiter + 2..).unwrap_or_default()
-        }
-
-        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
-        receiver.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
-        let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
-        sender.connect(receiver.local_addr().unwrap()).unwrap();
-        let syslog = Syslog {
-            socket: SyslogSocket::Udp(sender),
-            target: "udp://127.0.0.1:0".to_owned(),
-            local: false,
-            connect_timeout: None,
-            write_timeout: None,
-        };
-        let writer = Writer::Syslog(std::sync::Mutex::new(syslog));
-        let entry = AuditLog::default();
-        let mut received = [0; 512];
-
-        writer
-            .write(&FormattedAudit::Text("formatted π\n".to_owned()), &entry, "")
-            .unwrap();
-        let text_len = receiver.recv(&mut received).unwrap();
-        let text_frame = received.get(..text_len).unwrap_or_default().to_vec();
-        writer
-            .write(&FormattedAudit::Bytes("formatted π\n".as_bytes().to_vec()), &entry, "")
-            .unwrap();
-        let bytes_len = receiver.recv(&mut received).unwrap();
-        let bytes_frame = received.get(..bytes_len).unwrap_or_default();
-        assert_eq!(payload(&text_frame), payload(bytes_frame));
-
-        writer
-            .write(&FormattedAudit::Bytes(b"raw\xff\n".to_vec()), &entry, "")
-            .unwrap();
-        let raw_len = receiver.recv(&mut received).unwrap();
-        assert_eq!(payload(received.get(..raw_len).unwrap_or_default()), b"raw\xff\n");
-    }
-
     #[cfg(debug_assertions)]
     #[test]
     #[should_panic(expected = "AuditLogFormatter::mime() must remain stable for its lifetime")]
     fn custom_writer_checks_mime_stability() {
-        struct NoopWriter;
-
-        impl super::AuditLogWriter for NoopWriter {
-            fn write(&self, _entry: &AuditLog, _formatted: &[u8], _mime: &'static str) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-
-        let writer = Writer::Custom {
+        let writer = OpenedWriter {
             writer: Box::new(NoopWriter),
             activation_mime: "application/activation",
         };
-        writer
-            .write(
-                &FormattedAudit::Bytes(Vec::new()),
-                &AuditLog::default(),
-                "application/later",
-            )
-            .unwrap();
-    }
-
-    #[test]
-    fn an_unbounded_explicit_dial_still_reconnects_with_the_internal_deadline() {
-        use std::{
-            net::{Shutdown, TcpListener},
-            time::Duration,
-        };
-
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let target = format!("tcp://{}", listener.local_addr().unwrap());
-        let mut syslog = Syslog::connect(&target, None, None).unwrap();
-        let (connection, _) = listener.accept().unwrap();
-        assert_eq!(
-            syslog.connect_timeout, None,
-            "an explicit activation keeps Go's unbounded initial dial"
-        );
-        connection.shutdown(Shutdown::Both).unwrap();
-        drop(connection);
-
-        // The reset may reach the writer after a frame already fit in the send buffer, so
-        // send until the failure triggers the reconnect; the listener keeps accepting.
-        let mut result = Ok(());
-        for _ in 0..50 {
-            result = syslog.send(b"reconnect", false);
-            if syslog.connect_timeout.is_some() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        assert!(
-            syslog.connect_timeout.is_some(),
-            "the writer did not reconnect: {result:?}"
-        );
-        assert_eq!(syslog.connect_timeout, Some(ACTIVATION_CONNECT_TIMEOUT));
-    }
-
-    #[test]
-    fn tcp_connect_uses_the_configured_deadline() {
-        use std::time::{Duration, Instant};
-
-        // TEST-NET-1 is not routed, so the attempt has to wait for its whole budget. A host
-        // without a default route rejects it at once instead; either way the attempt stays
-        // bounded, so only the upper bound is asserted.
-        let started = Instant::now();
-        let result = connect_tcp("192.0.2.1:9", Some(Duration::from_millis(10)));
-        let elapsed = started.elapsed();
-
-        assert!(result.is_err(), "a non-routable target must not connect");
-        assert!(
-            elapsed < Duration::from_secs(2),
-            "the deadline was not applied: {elapsed:?}"
-        );
-    }
-
-    #[test]
-    fn tcp_connect_rejects_a_deadline_that_overflows_the_clock() {
-        let error = connect_tcp("127.0.0.1:1", Some(std::time::Duration::MAX)).unwrap_err();
-        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{error}");
-    }
-
-    #[test]
-    fn tcp_syslog_write_times_out_against_a_peer_that_does_not_read() {
-        use std::{
-            io,
-            net::TcpListener,
-            time::{Duration, Instant},
-        };
-
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let target = format!("tcp://{}", listener.local_addr().unwrap());
-        let mut syslog = Syslog::connect(
-            &target,
-            Some(Duration::from_millis(200)),
-            Some(Duration::from_millis(100)),
-        )
-        .unwrap();
-        // Hold the accepted connection without reading it, and drop the listener so a
-        // reconnect fails instead of draining a fresh socket buffer.
-        let (_connection, _) = listener.accept().unwrap();
-        drop(listener);
-
-        let bound = Duration::from_secs(3);
-        let started = Instant::now();
-        let chunk = "x".repeat(64 * 1024);
-        let mut result: io::Result<()> = Ok(());
-        // Bounded chunks keep the test independent of the platform's socket buffers.
-        while started.elapsed() < bound {
-            result = syslog.send(chunk.as_bytes(), false);
-            if result.is_err() {
-                break;
-            }
-        }
-        let elapsed = started.elapsed();
-
-        assert!(result.is_err(), "a blocked write must fail instead of hanging");
-        let error = result.unwrap_err();
-        assert!(
-            matches!(
-                error.kind(),
-                io::ErrorKind::WouldBlock
-                    | io::ErrorKind::TimedOut
-                    | io::ErrorKind::BrokenPipe
-                    | io::ErrorKind::ConnectionRefused
-            ),
-            "{error}"
-        );
-        assert!(elapsed < bound, "{elapsed:?}");
-    }
-
-    #[test]
-    fn syslog_target_syntax_is_validated_without_dialing() {
-        for target in [
-            "tcp://",
-            "udp://",
-            "unix://",
-            "unixgram://",
-            "kafka://broker:9092",
-            "http://collector:514",
-        ] {
-            let config = WafConfig {
-                audit_log_type: AuditLogType::Syslog,
-                audit_log: target.to_owned(),
-                ..WafConfig::default()
-            };
-            let error = AuditLogger::prepare(&config, &super::AuditLogRegistry::default())
-                .err()
-                .unwrap();
-            assert!(error.contains("invalid syslog target"), "{target}: {error}");
-        }
-    }
-
-    #[test]
-    fn syslog_target_syntax_accepts_the_documented_forms() {
-        let targets = ["", "127.0.0.1:514", "tcp://127.0.0.1:514", "udp://127.0.0.1:514"];
-        #[cfg(unix)]
-        let targets = targets.into_iter().chain(["unix:///dev/log", "unixgram:///dev/log"]);
-        for target in targets {
-            let config = WafConfig {
-                audit_log_type: AuditLogType::Syslog,
-                audit_log: target.to_owned(),
-                ..WafConfig::default()
-            };
-            assert!(
-                AuditLogger::prepare(&config, &super::AuditLogRegistry::default()).is_ok(),
-                "{target}"
-            );
-        }
+        writer.write(&AuditLog::default(), &[], "application/later").unwrap();
     }
 }

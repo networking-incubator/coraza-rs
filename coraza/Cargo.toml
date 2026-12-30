@@ -36,9 +36,6 @@ tokio = { version = "1", features = [
   "rt-multi-thread",
   "time",
 ], optional = true }
-ureq = { version = "3.5", default-features = false, features = [
-  "rustls",
-], optional = true }
 winnow = "1.0.4"
 
 [dev-dependencies]
@@ -60,8 +57,6 @@ async-server = [
   "dep:hyper-util",
   "dep:tokio",
 ]
-# `SecAuditLogType HTTPS` writer, via ureq's blocking client with rustls.
-https-audit = ["dep:ureq"]
 # `@inspectFile`, which runs a local program over each value.
 inspect-file = []
 # `@rbl`, which resolves a DNS blocklist. Split from `inspect-file` so an

@@ -36,7 +36,7 @@ use coraza::{
     config::WafConfig,
     rule_data::{Memory, RuleData},
     seclang::Parser,
-    types::{AuditLogType, RuleEngineStatus},
+    types::RuleEngineStatus,
     Waf,
 };
 
@@ -799,22 +799,13 @@ pub(crate) fn split_port(authority: &str) -> Option<(&str, &str)> {
 
 /// Rejects an effective WAF configuration that cannot run on a WASM host.
 ///
-/// The WASI host has no usable filesystem, and native audit targets cannot be
-/// opened there. Selected audit entries use the bounded Proxy-Wasm log callback.
-/// Body buffers also have to stay within the memory a filtered stream can afford.
+/// Body buffers have to stay within the memory a filtered stream can afford. Audit
+/// sinks cannot reach this check: the engine has no built-in audit writers, so a
+/// policy naming one fails to compile, and audit output reaches the host only through
+/// the bounded Proxy-Wasm log callback.
 fn check_wasm_safety(config: &WafConfig) -> Result<(), String> {
     // `SecUploadDir` and `SecUploadKeepFiles` do not exist in this engine, so no policy can
     // configure upload storage and this check sees none of it.
-    // Audit output is sent through the connector callback; native transports remain unavailable.
-    if !config.audit_log.is_empty() {
-        return Err("SecAuditLog names a sink, which this build does not provide".to_owned());
-    }
-    if !config.audit_log_storage_dir.is_empty() {
-        return Err("SecAuditLogStorageDir names a directory, which this build does not provide".to_owned());
-    }
-    if config.audit_log_type != AuditLogType::Serial {
-        return Err("SecAuditLogType needs a sink, which this build does not provide".to_owned());
-    }
     if config.request_body_in_memory_limit != 0 && config.request_body_in_memory_limit < config.request_body_limit {
         return Err(
             "SecRequestBodyInMemoryLimit is below SecRequestBodyLimit, so the body would spill to a file".to_owned(),
@@ -2253,28 +2244,32 @@ mod tests {
     }
 
     #[test]
-    fn directives_the_host_cannot_provide_are_rejected_by_name() {
+    fn audit_sink_directives_are_refused_by_the_engine() {
         type Row<'a> = (&'a [&'a str], &'a [&'a str]);
-        // The directives, and what the error names. An audit sink is rejected whether or not the engine is on.
-        // The upload directives are absent: `SecUploadDir` and `SecUploadKeepFiles` do not
-        // exist in this engine, so no policy can configure upload storage.
-        let rows: [Row<'_>; 6] = [
+        // The directives, and what the compile error names. The engine has no built-in
+        // audit writers, so a policy naming a sink fails before the host check runs,
+        // whether or not the audit engine is on. The upload directives are absent:
+        // `SecUploadDir` and `SecUploadKeepFiles` do not exist in this engine, so no
+        // policy can configure upload storage.
+        let rows: [Row<'_>; 5] = [
             (
                 &[
                     "SecAuditEngine On",
                     "SecAuditLog /tmp/audit.log",
                     "SecAuditLogType Serial",
                 ],
-                &["SecAuditLog", "sink"],
+                &["SecAuditLog", "no built-in audit writers"],
             ),
-            (&["SecAuditLog /tmp/audit.log"], &["SecAuditLog"]),
-            (&["SecAuditLogStorageDir /tmp/audit"], &["SecAuditLogStorageDir"]),
-            (&["SecAuditLogType Syslog"], &["SecAuditLogType"]),
-            (&["SecAuditLogType Concurrent"], &["SecAuditLogType"]),
             (
-                &["SecRequestBodyLimit 1000", "SecRequestBodyInMemoryLimit 100"],
-                &["SecRequestBodyInMemoryLimit", "spill"],
+                &["SecAuditLog /tmp/audit.log"],
+                &["SecAuditLog", "no built-in audit writers"],
             ),
+            (
+                &["SecAuditLogStorageDir /tmp/audit"],
+                &["unknown directive", "SecAuditLogStorageDir"],
+            ),
+            (&["SecAuditLogType Syslog"], &["invalid audit log type"]),
+            (&["SecAuditLogType Concurrent"], &["invalid audit log type"]),
         ];
         for (directives, expected) in rows {
             let error = compile_error(&single_policy(directives));
@@ -2282,17 +2277,31 @@ mod tests {
                 assert!(error.contains(name), "{directives:?}: {name} is missing from {error:?}");
             }
             assert!(
-                error.starts_with("policy \"p\" cannot run on this host: "),
-                "{directives:?}: message was {error:?}"
+                !error.contains("cannot run on this host"),
+                "{directives:?}: the engine refusal came after the host check: {error:?}"
             );
         }
-        // The engine's own validation refuses an HTTPS sink before the host check runs.
+        // The writer types this build removed do not parse either.
         let error = compile_error(&single_policy(&["SecAuditLogType Https"]));
-        assert!(error.contains("HTTPS"), "message was {error:?}");
+        assert!(error.contains("invalid audit log type"), "message was {error:?}");
         let generation = parse_generation(&single_policy(&["SecAuditEngine Off"]));
         assert!(
             generation.policies.contains_key("p"),
             "the all-Off default audit configuration is accepted"
+        );
+    }
+
+    #[test]
+    fn body_limit_directives_are_rejected_on_the_host() {
+        let error = compile_error(&single_policy(&[
+            "SecRequestBodyLimit 1000",
+            "SecRequestBodyInMemoryLimit 100",
+        ]));
+        assert!(error.contains("SecRequestBodyInMemoryLimit"), "{error}");
+        assert!(error.contains("spill"), "{error}");
+        assert!(
+            error.starts_with("policy \"p\" cannot run on this host: "),
+            "message was {error:?}"
         );
     }
 
