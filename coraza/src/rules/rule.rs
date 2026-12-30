@@ -26,7 +26,7 @@ use crate::{
     actions::{ActionImplementation, ActionType, CompiledAction, Effect, RuleMetadata},
     collection::{MATCH_SLOT_BYTES, MatchData, MatchLocation, allocation_bytes, match_key_bytes},
     debug_log::{DebugEvent, DebugField, DebugLevel},
-    operators::{OperatorOutcome, Outputs},
+    operators::{Macro, OperatorOutcome, Outputs},
     rules::{
         CmdLineReading, RuleOperator, TransformationValue, VariableSpec,
         multiphase::{
@@ -241,7 +241,31 @@ impl Rule {
                 .flat_map(|link| &link.actions)
                 .all(|action| matches!(action.effect(), Effect::Logs | Effect::Skips));
         // `ARGS` and `ARGS_NAMES`, which are split later, hold the path arguments too.
-        let reads_path_arguments = reads(&[Args, ArgsNames, ArgsPath, ArgsCombinedSize]);
+        let path_arguments = [Args, ArgsNames, ArgsPath, ArgsCombinedSize];
+        // `msg` and `logdata` are not among the actions: the rule reads what they hold back through `RULE`.
+        let logs_them = links()
+            .flat_map(|link| [&link.metadata.msg, &link.metadata.log_data])
+            .flatten()
+            .any(|text| text.variables().any(|(variable, _)| path_arguments.contains(&variable)));
+        // A macro reads them as a target does, in the operator or an action of any link. A text that does not parse
+        // whole counts too: `setenv` expands its value alone, which may still read them.
+        let names_them = |text: &String| {
+            text.contains("%{")
+                && Macro::new(text).map_or(true, |parsed| {
+                    parsed.variables().any(|(variable, key)| {
+                        let reads_back = variable == RuleVariable::Rule && matches!(key, Some("msg" | "logdata"));
+                        path_arguments.contains(&variable) || logs_them && reads_back
+                    })
+                })
+        };
+        let operators = links().map(|link| &link.operator_text);
+        let arguments = links().flat_map(|link| &link.actions).map(|action| &action.argument);
+        // The head's targets count too: they read what an earlier rule captured.
+        let reads_path_arguments = links()
+            .flat_map(|link| &link.variables)
+            .map(VariableSpec::variable)
+            .any(|target| path_arguments.contains(&target) || logs_them && target == RuleVariable::Rule)
+            || operators.chain(arguments).any(names_them);
         let links = self.chain.iter_mut().filter_map(|link| link.operator.as_mut());
         for operator in self.operator.iter_mut().chain(links) {
             operator.set_deciding(only_skips, reads_path_arguments);
@@ -894,7 +918,8 @@ impl Rule {
 
     /// Whether this link of a rule that can let a request through reads the request two ways: Go's answer for a value
     /// differs from the one the rule gives, the path as sent and the decoded one disagree, a transformation changes
-    /// what Go reads in a path with an escape, or a later link reads path arguments that Go and we capture differently.
+    /// what Go reads in a path with an escape, or a target or a macro reads path arguments that Go and we capture
+    /// differently.
     fn restpath_refuses(&self, tx: &Transaction, id: i32, phase: RulePhase, top_level: bool) -> bool {
         let Some((operator, as_go, reads_path_arguments)) =
             self.operator.as_ref().and_then(RuleOperator::deciding_rest_path)
@@ -1087,7 +1112,7 @@ impl Rule {
     /// audit log's part `K` and `matched_rules()` report, and every match keeps its own. The matched value
     /// (`MatchData::value`) is not cut: the multiphase duplicate check compares it by equality.
     fn describe_match(&self, tx: &Transaction) -> (String, String) {
-        let expand = |value: &Option<crate::operators::Macro>| {
+        let expand = |value: &Option<Macro>| {
             value
                 .as_ref()
                 .map(|value| value.expand_capped(tx, MAX_MATCH_TEXT_BYTES).into_owned())

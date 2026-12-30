@@ -261,14 +261,15 @@ impl CompiledAction {
                     _ => Effect::Loosens,
                 }
             },
-            // Adding to a score, as CRS does with a number or a macro of its own.
+            // Adding to a score, as CRS does with a number or a macro of its own. The runtime stores a number past
+            // `i64` as text.
             "setvar" => {
                 let added = self
                     .argument
                     .split_once('=')
                     .and_then(|(_, value)| value.strip_prefix('+'));
                 let adds = added.is_some_and(|added| {
-                    added.parse::<u64>().is_ok()
+                    added.parse::<u64>().is_ok_and(|number| i64::try_from(number).is_ok())
                         || added
                             .strip_prefix("%{")
                             .and_then(|name| name.strip_suffix('}'))
