@@ -2568,10 +2568,13 @@ UnknownDirective
     #[test]
     fn a_rule_that_names_files_tmpnames_is_a_load_error() {
         // The engine stores no uploaded file, so the variable can hold nothing: a rule
-        // that names it is refused at load, as a target and inside a macro.
+        // that names it is refused at load in every form that can name a variable: as a
+        // target, inside a macro, in a `ctl` target removal, and in a rule update.
         for rules in [
             "SecRule FILES_TMPNAMES \".\" \"id:1,phase:2,pass\"",
             "SecRule ARGS \".\" \"id:2,phase:1,pass,setvar:tx.seen=%{FILES_TMPNAMES.x}\"",
+            "SecRule ARGS \".\" \"id:4,phase:1,pass\"\nSecRuleUpdateTargetById 4 FILES_TMPNAMES",
+            "SecRule ARGS \".\" \"id:5,phase:1,pass\"\nSecRuleUpdateTargetByTag tag FILES_TMPNAMES",
         ] {
             let mut parser = Parser::new();
             let error = parser.from_string(rules).unwrap_err();
@@ -2580,6 +2583,16 @@ UnknownDirective
                 "{rules}: {error:?}"
             );
         }
+        // The `ctl` form is refused by the same name check, behind the generic ctl error.
+        let mut parser = Parser::new();
+        let error = parser
+            .from_string("SecRule ARGS \".\" \"id:3,phase:1,pass,ctl:ruleRemoveTargetById=2;FILES_TMPNAMES\"")
+            .unwrap_err();
+        assert!(
+            error.message.contains("invalid ctl command: ruleRemoveTargetById"),
+            "{}",
+            error.message
+        );
     }
 
     #[test]

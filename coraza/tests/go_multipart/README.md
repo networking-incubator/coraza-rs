@@ -20,9 +20,11 @@ This engine publishes a part Go decodes from quoted-printable twice, decoded as 
 publishes it and as it was sent, and keeps the encoding header Go removes, so the
 replay does not ask for Go's collections to be this engine's. It asks for what
 `../../conformance/difference-ledger.md` ("Multipart quoted-printable parts") says
-differs, and nothing more: `ARGS_POST`, `FILES_SIZES` and the uploads hold every row of
+differs, and nothing more: `ARGS_POST` and `FILES_SIZES` hold every row of
 `go` and every row of `raw` and no other row, in no more rows than the two have
-together; `MULTIPART_PART_HEADERS` are `raw`'s with the header named again;
+together (the fixture's `tmp_files` feed the expected `FILES_SIZES` and the
+`FIELD_TOO` fields; their contents are not compared, as the engine stores no
+upload); `MULTIPART_PART_HEADERS` are `raw`'s with the header named again;
 `FILES_COMBINED_SIZE` is `raw`'s; the other collections, the error and the strict
 error are Go's, the strict error also where `raw` has it (a repeated encoding header)
 or a part header line is folded (`FOLDED` in the test). A file named only by `filename*`

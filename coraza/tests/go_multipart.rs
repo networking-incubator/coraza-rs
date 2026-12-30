@@ -290,9 +290,8 @@ fn check_file_keys(name: &str, tx: &Transaction) {
     let keys = |rows: Vec<Row>| rows.into_iter().map(|(key, _)| key).collect::<BTreeSet<_>>();
     assert_eq!(
         keys(rows(tx, RuleVariable::FilesSizes)),
-        keys(names.clone()),
-        "{name}: {} keys",
-        RuleVariable::FilesSizes.name()
+        keys(names),
+        "{name}: FILES_SIZES keys"
     );
 }
 
