@@ -25,10 +25,11 @@ use coraza::{
     seclang::{Parser, RECOMMENDED_CONF},
 };
 
-/// The rules the recommended configuration ships, in file order.
-const RECOMMENDED_RULE_IDS: [i32; 14] = [
+/// The rules the recommended configuration ships, in file order: Go's, then 200100, which Go does not have, as this
+/// engine also denies a `Content-Type` holding a control or non-ASCII byte.
+const RECOMMENDED_RULE_IDS: [i32; 15] = [
     200_013, 200_000, 200_001, 200_006, 200_009, 200_004, 200_005, 200_002, 200_010, 200_011, 200_003, 200_007,
-    200_016, 200_012,
+    200_016, 200_012, 200_100,
 ];
 
 /// A complete multipart body with one benign field.
@@ -126,8 +127,114 @@ fn body_processor_rules_select_json_and_xml() {
 }
 
 #[test]
+fn a_content_type_with_a_control_or_non_ascii_byte_is_denied() {
+    let baseline = enforcing();
+    let denied = Some((200_100, 400));
+    let (json, form) = (&b"{\"a\":1}"[..], &b"a=1"[..]);
+    let multipart = &b"------x\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nv\r\n------x--\r\n"[..];
+    for (content_types, body, expected) in [
+        // A backend that lower-cases the media type reads U+0130 as `i`, which the body processor rules do not.
+        (&["appl\u{130}cation/json".as_bytes()][..], json, denied),
+        (
+            &["mult\u{130}part/form-data; boundary=----x".as_bytes()],
+            multipart,
+            denied,
+        ),
+        (&["\u{a0}application/json".as_bytes()], json, denied),
+        (&[b"application/json\xa0"], json, denied),
+        (&[b"text/plain; a\xff=1"], form, denied),
+        (&[b"text/plain; name=r\xc3\xa9sum\xc3\xa9"], form, denied),
+        // Only a parameter value is quoted, so not in the media type, after the string or without its end.
+        (&["appl=\"\u{130}\"cation/json".as_bytes()], json, denied),
+        (&[b"text/plain; a=\"b\"\xc3\xa9"], form, denied),
+        (&[b"text/plain; a=\"\xc3\xa9"], form, denied),
+        // Every quote pairs, so a stray one cannot make a later byte look quoted.
+        (&["text/plain; a=\";b=\"\u{130}\"".as_bytes()], form, denied),
+        (
+            &["text/plain; a=\";b=\"; char\u{130}set=x; c=\"x\"".as_bytes()],
+            form,
+            denied,
+        ),
+        (&["\";a=\"appl\u{130}cation/json\"".as_bytes()], json, denied),
+        (
+            &["a=\";b=\"mult\u{130}part/form-data; boundary=----x;c=\"".as_bytes()],
+            multipart,
+            denied,
+        ),
+        (&[b"text/plain; a=\";b=\"\xe9=1;c=\""], form, denied),
+        (&[b"text/plain; a=\"abc"], form, denied),
+        // Only the quoted value of a `;name=` may hold non-ASCII, and a quoted-pair's backslash escapes its quote.
+        (&[b"text/plain;=\"\xe9\""], form, denied),
+        (&[b"text/plain;a/b=\"\xe9\""], form, denied),
+        (&["text/plain;char\u{130}set=\"x\"".as_bytes()], form, denied),
+        (&[b"text/plain; a = \"\xe9\""], form, denied),
+        (&[b"\"\\\xe9\""], form, denied),
+        (&[b"text/plain;a=\"\xe9\\\""], form, denied),
+        (&[b"text/plain;a b=\"\xe9\""], form, denied),
+        (&[b"text/plain;a==\"\xe9\""], form, denied),
+        (&[b"text/plain; a\"\xe9\""], form, denied),
+        (&[b"text/plain; a =\"\xe9\""], form, denied),
+        (&[b"text/plain; a= \"\xe9\""], form, denied),
+        (&[b"text/plain; a=\"x\\\""], form, denied),
+        // Control bytes, which no part of a field value allows.
+        (&[b"text/plain\x08"], form, denied),
+        (&[b"text/plain\x1f"], form, denied),
+        (&[b"text/plain;\x0ba=\"\xe9\""], form, denied),
+        (&[b"text/plain; a=\"\0\""], form, denied),
+        (&[b"text/plain; a=\"\x0b\""], form, denied),
+        (&[b"text/plain; a=\"\x0c\""], form, denied),
+        (&[b"text/plain; a=\"\x1f\""], form, denied),
+        (&[b"text/plain; a=\"\x7f\""], form, denied),
+        (&[b"text/plain; a=\"\\\0\""], form, denied),
+        (&[b"text/plain; a=\"\\\n\""], form, denied),
+        (&[b"text/plain; a=\"\\\r\""], form, denied),
+        (&[b"text/plain; a=\"\\\x7f\""], form, denied),
+        (&[b"text/plain; a=\"\\\x0b\""], form, denied),
+        (&[b"text/plain; a=\"\\\x0c\""], form, denied),
+        (&[b"text/plain; a=\"\\\x1f\""], form, denied),
+        (&[b"application/json\0"], json, denied),
+        (&[b"application/json\n"], json, denied),
+        (&[b"application/json\x0b"], json, denied),
+        (&[b"application/json\x0c"], json, denied),
+        (&[b"application/json\r"], json, denied),
+        (&[b"application/json\x7f"], json, denied),
+        (&["\nappl\u{130}cation/json".as_bytes()], json, denied),
+        (&[b"text/plain; a=\"\n\""], form, denied),
+        (&[b"text/plain; a=\"\r\""], form, denied),
+        (&[b"text/plain; a=\"\n\xe9\""], form, denied),
+        (&[b"text/plain; a=\"\r\xe9\""], form, denied),
+        (&[b"text/plain; a=\"\x01\""], form, denied),
+        (&[b"text/plain; a=\"\\\x01\""], form, denied),
+        (&[b"application/json; charset=utf-8"], json, None),
+        (&[b"application/json\t;\tcharset=utf-8"], json, None),
+        (&[b"multipart/form-data; boundary=----x"], multipart, None),
+        (&[b"text/plain; charset=\"us-ascii\""], form, None),
+        (&[b"text/plain; a = \"x\""], form, None),
+        (&[b"text/plain; \"x\""], form, None),
+        (&[b"text/plain; name=\"r\xc3\xa9sum\xc3\xa9\xff.txt\""], form, None),
+        (&[b"text/plain;\ta=\"\t\\\"\\\xff\xff\""], form, None),
+        (&[], b"", None),
+    ] {
+        let types: Vec<_> = content_types
+            .iter()
+            .map(|value| String::from_utf8_lossy(value))
+            .collect();
+        assert_eq!(
+            interruption_of(&baseline, "/", content_types, body),
+            expected,
+            "{types:?}"
+        );
+    }
+    // Every header is checked, not only the first.
+    let without_single = waf("SecRuleEngine On\nSecRuleRemoveById 200013");
+    let two = [b"text/plain".as_slice(), "appl\u{130}cation/json".as_bytes()];
+    assert_eq!(interruption_of(&without_single, "/", &two, json), denied);
+}
+
+#[test]
 fn a_content_type_a_backend_may_read_differently_is_parsed_or_denied() {
-    let waf = enforcing();
+    // Without 200100, which denies the non-ASCII rows first: the other rules must still handle them.
+    let waf = waf("SecRuleEngine On\nSecRuleRemoveById 200100");
     let (bad_json, bad_xml, form) = (&b"{\"a\":"[..], &b"<a>"[..], &b"a=1"[..]);
     let (parsed, charset, two_charsets) = (Some((200_002, 400)), Some((200_010, 400)), Some((200_011, 400)));
     for (content_types, body, expected) in [

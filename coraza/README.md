@@ -9,8 +9,8 @@ logging. It is not the upstream Go implementation. The `exec`, `initcol`, and
 
 [`coraza.conf-recommended`](coraza.conf-recommended) is the recommended engine
 configuration of Go Coraza v3.9.0 (Copyright 2022 Juan Pablo Tosso and the OWASP
-Coraza contributors, Apache-2.0), with the same rules and the differences the
-[ledger](conformance/difference-ledger.md#recommended-configuration) lists. The
+Coraza contributors, Apache-2.0), with Go's rules, rule 200100 and the differences
+the [ledger](conformance/difference-ledger.md#recommended-configuration) lists. The
 text is also available as `coraza::seclang::RECOMMENDED_CONF`:
 
 ```rust
@@ -42,6 +42,9 @@ baseline a body the engine could not parse is neither inspected nor blocked:
   with two. **Forms sent as `shift_jis`, `gb2312` or `windows-1251`, say, need
   their charset added to rule 200010.**
 - 200013 denies several `Content-Type` headers.
+- 200100 denies a `Content-Type` with a control byte other than a tab, a
+  non-ASCII byte outside a quoted parameter value, or a quote that is not closed.
+  **Clients that send non-ASCII unquoted, as in `name=résumé.pdf`, are refused.**
 - 200012 denies with 500 a response whose JSON values were dropped at
   `SecArgumentsLimit`.
 - 200004 and 200005 deny a request whose arguments or cookies were dropped at

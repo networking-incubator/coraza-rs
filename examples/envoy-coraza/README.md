@@ -16,8 +16,9 @@ starts Envoy and the backend, then removes its containers, image, and temporary
 files. Both configurations have a `recommended.local` policy that loads the
 built-in `@recommended-conf` baseline before a `@detectSQLi` rule; the runner
 checks that a multipart part with an empty header block is denied by baseline
-rule 200003, and that a multipart body without its
-final delimiter is denied by baseline rule 200002 before it reaches the backend.
+rule 200003, that a multipart body without its final delimiter is denied by
+baseline rule 200002 before it reaches the backend, and that a non-ASCII
+`Content-Type` is denied by baseline rule 200100.
 Set `ENVOY_CORAZA_MAKE_TARGET=build-envoy-wasm-crs` to build the
 embedded-CRS artifact; that run uses `envoy-crs.yaml` — the same fixture
 configuration plus a `crs.local` policy that includes `@recommended-conf`,

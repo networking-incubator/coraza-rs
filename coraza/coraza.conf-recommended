@@ -1,6 +1,7 @@
 # The recommended configuration of Go Coraza v3.9.0, changed for coraza-rs: the
-# comments describe this engine, and rule 200003 does not log
-# MULTIPART_FILE_LIMIT_EXCEEDED, which this engine does not set.
+# comments describe this engine, rule 200003 does not log
+# MULTIPART_FILE_LIMIT_EXCEEDED, which this engine does not set, and rule 200100
+# is added.
 
 # -- Rule engine initialization ----------------------------------------------
 
@@ -231,6 +232,17 @@ SecRule ARGUMENTS_LIMIT_REACHED "@eq 1" \
     "id:'200012',phase:4,t:none,log,deny,status:500, \
     msg:'Argument limit reached; response rejected (RESPONSE_ARGS)',chain"
     SecRule &RESPONSE_ARGS "@gt 0" "t:none"
+
+# Rejects a Content-Type with a control byte other than a tab, a non-ASCII byte
+# outside a quoted parameter value, the only place a media type allows one (RFC
+# 9110), or a quote that is not closed. A backend may lower-case a non-ASCII
+# letter to an ASCII one (U+0130 to "i") and so read a media type that rules
+# 200000, 200001 and 200006 did not select, leaving its body unparsed. Quotes
+# must pair, so that a stray one cannot make such a byte look quoted.
+#
+SecRule REQUEST_HEADERS:Content-Type "!@rx ^(?:[\t\x20\x21\x23-\x7e]|\x22(?:[\t\x20\x21\x23-\x5b\x5d-\x7e]|\x5c[\t\x20-\x7e])*\x22|;[\t ]*[!#$%&'*+.^_`|~0-9A-Za-z-]+=\x22(?:[^\x00-\x08\x0a-\x1f\x22\x5c\x7f]|\x5c[^\x00-\x08\x0a-\x1f\x7f])*\x22)*$" \
+    "id:'200100',phase:1,t:none,log,deny,status:400, \
+    msg:'Content-Type holds a control or non-ASCII byte, or an unclosed quote'"
 
 
 # -- Response body handling --------------------------------------------------
