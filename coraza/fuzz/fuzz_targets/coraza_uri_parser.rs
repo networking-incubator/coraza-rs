@@ -31,5 +31,7 @@ fuzz_target!(|data: &[u8]| {
         _ => ("GET", "HTTP/2.0"),
     };
     tx.process_uri(target, method, protocol);
+    tx.add_request_header("Host", target);
+    tx.set_server_name(target);
     let _ = std::hint::black_box(tx.last_phase());
 });

@@ -2062,7 +2062,9 @@
         "go_reference": "internal/corazawaf/transaction.go:885",
         "fixtures": [],
         "differences": [
-          "Follows Go Coraza 3.9.0, not the pinned reference: also set for a raw # and a scheme:rest target (ledger, request target)."
+          "Follows Go Coraza 3.9.0, not the pinned reference: also set for a raw # and a scheme:rest target (ledger, request target).",
+          "Stricter than Go Coraza 3.9.0: also set for a CONNECT target without path or query that is not host:port (ledger, CONNECT target).",
+          "Stricter than Go Coraza 3.9.0: also set for a Host header or server name that is not a name or bracketed address with an optional numeric port, so a rule on URI_PARSE_ERROR @eq 0 matches fewer requests, and skipAfter, allow or ctl:ruleEngine=Off on @eq 1 act on more (ledger, Host)."
         ]
       },
       "URLENCODED_ERROR": {
