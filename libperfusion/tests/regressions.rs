@@ -411,7 +411,7 @@ fn sqli_dash_comment_opens_on_a_control_byte_as_in_mysql() {
         ),
     ] {
         assert_eq!(
-            result.as_ref().map(|fingerprint| fingerprint.as_str()),
+            result.as_ref().map(libperfusion::Fingerprint::as_str),
             Some("sc"),
             "{api}"
         );
