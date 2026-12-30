@@ -2600,6 +2600,54 @@ UnknownDirective
     }
 
     #[test]
+    fn a_rule_that_names_the_removed_validate_nid_or_md5_is_a_load_error() {
+        for (rules, expected) in [
+            (
+                "SecRule ARGS \"@validateNid cl [0-9]+\" \"id:1,phase:2,pass\"",
+                "unknown operator: validateNid",
+            ),
+            (
+                "SecRule ARGS \"@VALIDATENID us [0-9]+\" \"id:1,phase:2,pass\"",
+                "unknown operator: VALIDATENID",
+            ),
+            (
+                "SecRule ARGS \"!@validateNid us [0-9]+\" \"id:1,phase:2,pass\"",
+                "unknown operator: validateNid",
+            ),
+            (
+                "SecRule ARGS \".\" \"id:1,phase:2,pass,chain\"\nSecRule ARGS \"@validateNid us [0-9]+\"",
+                "unknown operator: validateNid",
+            ),
+            (
+                "SecRule ARGS \".\" \"id:1,phase:2,pass,t:md5\"",
+                "unknown transformation: md5",
+            ),
+            (
+                "SecRule ARGS \".\" \"id:1,phase:2,pass,t:MD5\"",
+                "unknown transformation: MD5",
+            ),
+            ("SecAction \"id:1,phase:2,pass,t:md5\"", "unknown transformation: md5"),
+            (
+                "SecRule ARGS \".\" \"id:1,phase:2,pass,chain\"\nSecRule ARGS \".\" \"t:md5\"",
+                "unknown transformation: md5",
+            ),
+            (
+                "SecRule ARGS \".\" \"id:1,phase:2,pass\"\nSecRuleUpdateActionById 1 \"t:md5\"",
+                "unknown transformation: md5",
+            ),
+            // `SecDefaultAction` takes no transformation at all.
+            (
+                "SecDefaultAction \"phase:2,pass,t:md5\"",
+                "SecDefaultAction must not contain transformations",
+            ),
+        ] {
+            let mut parser = Parser::new();
+            let error = parser.from_string(rules).unwrap_err();
+            assert!(error.message.contains(expected), "{rules}: {error:?}");
+        }
+    }
+
+    #[test]
     fn from_file_applies_a_directive_and_the_file_it_includes() {
         let data = Memory::new([
             ("included.conf".to_owned(), b"SecWebAppId from_included\n".to_vec()),

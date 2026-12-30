@@ -183,6 +183,18 @@ fn registration_on_another_parser_does_not_rewrite_a_compiled_waf() {
 }
 
 #[test]
+fn an_embedder_may_register_md5_which_is_not_built_in() {
+    let mut parser = Parser::new();
+    parser.register_transformation("md5", Arc::new(Fixed(b"digest")));
+    parser
+        .from_string("SecRule ARGS \"@streq digest\" \"id:13,phase:1,t:MD5,pass\"")
+        .unwrap();
+
+    let waf = parser.compile().unwrap();
+    assert_eq!(process_arg(&waf, b"original"), [13]);
+}
+
+#[test]
 fn unknown_transformation_still_fails_rule_compilation() {
     let mut parser = Parser::new();
     let error = parser

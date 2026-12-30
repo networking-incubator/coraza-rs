@@ -353,19 +353,6 @@
       },
       {
         "names": [
-          "validateNid"
-        ],
-        "state": "implemented",
-        "requires_features": [],
-        "reference_revision": "d9cc9befc2721fd217ce1660a0e91aca1157221d",
-        "producer": "coraza/src/operators/mod.rs:OperatorEnum::with_context",
-        "evaluator": "coraza/src/operators/validation.rs:ValidateNid::evaluate",
-        "go_reference": "internal/operators/validate_nid.go",
-        "fixtures": [],
-        "differences": []
-      },
-      {
-        "names": [
           "validateSchema"
         ],
         "state": "implemented",
@@ -602,21 +589,6 @@
       },
       {
         "names": [
-          "md5"
-        ],
-        "state": "implemented",
-        "requires_features": [],
-        "reference_revision": "d9cc9befc2721fd217ce1660a0e91aca1157221d",
-        "producer": "coraza/src/actions/mod.rs:transformation_by_name",
-        "evaluator": "coraza/src/transformations/encoding.rs:md5_hash",
-        "go_reference": "internal/transformations/md5.go",
-        "fixtures": [],
-        "differences": [
-          "Go returns the input unchanged with an error under FIPS 140-3 mode; the Rust `fips` Cargo profile mirrors that, and `--no-default-features --features fips` also drops the digest crates. The entry stays available in the default build, so no `requires_features` is claimed."
-        ]
-      },
-      {
-        "names": [
           "none"
         ],
         "state": "implemented",
@@ -752,7 +724,7 @@
         "go_reference": "internal/transformations/sha1.go",
         "fixtures": [],
         "differences": [
-          "Go returns the input unchanged with an error under FIPS 140-3 mode; the Rust `fips` Cargo profile mirrors that, and `--no-default-features --features fips` also drops the digest crates. The entry stays available in the default build, so no `requires_features` is claimed."
+          "Go returns the input unchanged with an error under FIPS 140-3 mode; the Rust `fips` Cargo profile mirrors that, and `--no-default-features --features fips` also drops the digest crate. The entry stays available in the default build, so no `requires_features` is claimed."
         ]
       },
       {

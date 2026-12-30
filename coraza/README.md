@@ -121,18 +121,17 @@ custom code.
 
 ## FIPS build profile
 
-The `hash-transformations` feature (enabled by default) provides the `t:md5`
-and `t:sha1` transformations. The `fips` Cargo feature makes both return their
-input unchanged, with `changed == false` and an error (`md5 transformation is
-unavailable in FIPS 140-3 mode` or `sha1 transformation is unavailable in FIPS
-140-3 mode`) that is reported at the debug logger's warning level for each
-argument evaluation. It is a build profile, not runtime `GODEBUG=fips140`
-detection. Use `--no-default-features --features fips` for a digest-free FIPS
-build (for example,
+The `hash-transformations` feature (enabled by default) provides the `t:sha1`
+transformation; there is no `t:md5`. The `fips` Cargo feature makes `t:sha1`
+return its input unchanged, with `changed == false` and an error (`sha1
+transformation is unavailable in FIPS 140-3 mode`) that is reported at the debug
+logger's warning level for each argument evaluation. It is a build profile, not
+runtime `GODEBUG=fips140` detection. Use `--no-default-features --features fips`
+for a digest-free FIPS build (for example,
 `cargo test -p coraza --no-default-features --features fips`). Cargo features
-are additive, so plain `--features fips` keeps the default hash dependencies
+are additive, so plain `--features fips` keeps the default hash dependency
 but still selects FIPS behavior. Disabling default features without `fips` also
-omits the hashes, which then return a build-feature error.
+omits the hash, which then returns a build-feature error.
 
 ## Multiphase evaluation profile
 

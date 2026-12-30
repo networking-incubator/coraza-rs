@@ -53,9 +53,9 @@ mod rules_dir;
 const FIXTURE_FILES: usize = 29;
 /// Number of `type == "op"` cases those 29 files hold.
 const FIXTURE_CASES: usize = 3934;
-/// Cases that must stay unexecuted: the five operators the factory does not implement, plus the
+/// Cases that must stay unexecuted: the six operators the factory does not implement, plus the
 /// five schema cases Go's testdata cannot load either.
-const FIXTURE_SKIPPED: usize = 98;
+const FIXTURE_SKIPPED: usize = 102;
 /// Skip reason for a name [`OperatorEnum::with_context`] does not know.
 const UNKNOWN_OPERATOR: &str = "operator name is unknown to the factory";
 

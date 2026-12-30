@@ -21,9 +21,7 @@
 //! Byte-oriented encoding transformations.
 
 #[cfg(all(not(feature = "fips"), feature = "hash-transformations"))]
-use md5::{Digest as _, Md5};
-#[cfg(all(not(feature = "fips"), feature = "hash-transformations"))]
-use sha1::Sha1;
+use sha1::{Digest as _, Sha1};
 
 use crate::{
     transformations::{TransformationError, TransformationResult},
@@ -149,34 +147,6 @@ pub(crate) fn base64_encode(input: &[u8]) -> TransformationResult {
     (transformed, true, None)
 }
 
-/// Hashes input to raw MD5 bytes, or returns it unchanged in the FIPS profile.
-pub(crate) fn md5_hash(input: &[u8]) -> TransformationResult {
-    #[cfg(feature = "fips")]
-    {
-        (
-            input.to_vec(),
-            false,
-            Some(TransformationError::new(
-                "md5 transformation is unavailable in FIPS 140-3 mode",
-            )),
-        )
-    }
-    #[cfg(all(not(feature = "fips"), feature = "hash-transformations"))]
-    {
-        (Md5::digest(input).to_vec(), true, None)
-    }
-    #[cfg(not(any(feature = "fips", feature = "hash-transformations")))]
-    {
-        (
-            input.to_vec(),
-            false,
-            Some(TransformationError::new(
-                "md5 transformation requires the hash-transformations feature",
-            )),
-        )
-    }
-}
-
 /// Hashes input to raw SHA-1 bytes, or returns it unchanged in the FIPS profile.
 pub(crate) fn sha1_hash(input: &[u8]) -> TransformationResult {
     #[cfg(feature = "fips")]
@@ -292,7 +262,7 @@ mod tests {
     #[cfg(any(feature = "fips", not(feature = "hash-transformations")))]
     use super::TransformationError;
     use super::{
-        base64_decode, base64_decode_ext, base64_encode, hex_decode, hex_encode, length, md5_hash, none, remove_nulls,
+        base64_decode, base64_decode_ext, base64_encode, hex_decode, hex_encode, length, none, remove_nulls,
         replace_nulls, sha1_hash, url_encode,
     };
 
@@ -349,17 +319,14 @@ mod tests {
     #[cfg(feature = "hash-transformations")]
     #[cfg(not(feature = "fips"))]
     fn hashes_return_raw_binary_digests() {
-        assert_eq!(hex_encode(&md5_hash(b"hello").0).0, b"5d41402abc4b2a76b9719d911017c592");
         assert_eq!(
             hex_encode(&sha1_hash(b"hello").0).0,
             b"aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d"
         );
-        assert_eq!(hex_encode(&md5_hash(b"").0).0, b"d41d8cd98f00b204e9800998ecf8427e");
         assert_eq!(
             hex_encode(&sha1_hash(b"").0).0,
             b"da39a3ee5e6b4b0d3255bfef95601890afd80709"
         );
-        assert!(md5_hash(b"hello").1);
         assert!(sha1_hash(b"hello").1);
     }
 
@@ -378,27 +345,19 @@ mod tests {
             }
         }
 
-        assert_unavailable(md5_hash, "md5 transformation is unavailable in FIPS 140-3 mode");
         assert_unavailable(sha1_hash, "sha1 transformation is unavailable in FIPS 140-3 mode");
     }
 
     #[cfg(not(any(feature = "fips", feature = "hash-transformations")))]
     #[test]
     fn hashes_are_unavailable_when_hash_feature_is_disabled() {
-        type TransformationFn = fn(&[u8]) -> crate::transformations::TransformationResult;
-        let transformations: [(TransformationFn, &str); 2] = [
-            (md5_hash, "md5 transformation requires the hash-transformations feature"),
-            (
-                sha1_hash,
-                "sha1 transformation requires the hash-transformations feature",
-            ),
-        ];
-        for (transform, expected_message) in transformations {
-            let (output, changed, error) = transform(b"hello");
-            assert_eq!(output.as_slice(), b"hello");
-            assert!(!changed);
-            assert_eq!(error.as_ref().map(TransformationError::message), Some(expected_message));
-        }
+        let (output, changed, error) = sha1_hash(b"hello");
+        assert_eq!(output.as_slice(), b"hello");
+        assert!(!changed);
+        assert_eq!(
+            error.as_ref().map(TransformationError::message),
+            Some("sha1 transformation requires the hash-transformations feature")
+        );
     }
 
     #[test]

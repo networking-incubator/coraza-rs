@@ -926,7 +926,6 @@ fn transformation_by_name(name: &str) -> Option<transformations::Transformation>
         "jsdecode" => Some(transformations::js_decode),
         "length" => Some(transformations::length),
         "lowercase" => Some(transformations::lowercase),
-        "md5" => Some(transformations::md5_hash),
         "none" => Some(transformations::none),
         "normalisepath" | "normalizepath" => Some(transformations::normalise_path),
         "normalisepathwin" | "normalizepathwin" => Some(transformations::normalise_path_win),

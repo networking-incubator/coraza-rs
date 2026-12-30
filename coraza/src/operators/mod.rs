@@ -49,11 +49,9 @@ pub use simple::{BeginsWith, Contains, EndsWith, Eq, Ge, Gt, Le, Lt, StrEq, cont
 pub(crate) use simple::{begins_with, ends_with, eq, ge, gt, le, lt};
 #[cfg(feature = "validate-schema")]
 pub use validate_schema::ValidateSchema;
-pub use validation::{
-    NoMatch, UnconditionalMatch, ValidateByteRange, ValidateNid, ValidateUrlEncoding, ValidateUtf8Encoding,
-};
+pub use validation::{NoMatch, UnconditionalMatch, ValidateByteRange, ValidateUrlEncoding, ValidateUtf8Encoding};
 pub(crate) use validation::{
-    no_match, unconditional_match, validate_byte_range, validate_nid, validate_url_encoding, validate_utf8_encoding,
+    no_match, unconditional_match, validate_byte_range, validate_url_encoding, validate_utf8_encoding,
 };
 
 use crate::{
@@ -315,8 +313,6 @@ pub enum OperatorEnum {
     ValidateUrlEncoding(ValidateUrlEncoding),
     /// Invalid UTF-8 detection.
     ValidateUtf8Encoding(ValidateUtf8Encoding),
-    /// National ID validation.
-    ValidateNid(ValidateNid),
     /// Unconditional match.
     UnconditionalMatch(UnconditionalMatch),
     /// Unconditional non-match.
@@ -392,7 +388,6 @@ impl OperatorEnum {
             "validatebyterange" => validate_byte_range(argument).map(Self::ValidateByteRange),
             "validateurlencoding" => Ok(Self::ValidateUrlEncoding(validate_url_encoding())),
             "validateutf8encoding" => Ok(Self::ValidateUtf8Encoding(validate_utf8_encoding())),
-            "validatenid" => validate_nid(argument).map(Self::ValidateNid),
             "unconditionalmatch" | "geolookup" => Ok(Self::UnconditionalMatch(unconditional_match())),
             "nomatch" => Ok(Self::NoMatch(no_match())),
             #[cfg(feature = "validate-schema")]
@@ -485,7 +480,6 @@ impl OperatorEnum {
             Self::ValidateByteRange(operator) => operator.evaluate_outcome(tx, input, out),
             Self::ValidateUrlEncoding(operator) => operator.evaluate_outcome(tx, input, out),
             Self::ValidateUtf8Encoding(operator) => operator.evaluate_outcome(tx, input, out),
-            Self::ValidateNid(operator) => operator.evaluate_outcome(tx, input, out),
             Self::UnconditionalMatch(operator) => operator.evaluate_outcome(tx, input, out),
             Self::NoMatch(operator) => operator.evaluate_outcome(tx, input, out),
             Self::Custom(operator) => operator.0.evaluate_outcome(tx, input, out),
@@ -735,6 +729,14 @@ mod tests {
         assert_eq!(
             OperatorEnum::with_context("rbl", "argument", &OperatorContext::default()).unwrap_err(),
             "unknown operator: rbl"
+        );
+    }
+
+    #[test]
+    fn validate_nid_is_unknown() {
+        assert_eq!(
+            OperatorEnum::with_context("validateNid", "us [0-9]+", &OperatorContext::default()).unwrap_err(),
+            "unknown operator: validateNid"
         );
     }
 
