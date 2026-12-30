@@ -22,7 +22,7 @@
 
 use std::{borrow::Cow, mem::size_of, sync::Arc};
 
-use super::{TX_CAPTURE_KEYS, Transaction, TransactionInner, request_body::SIZE_TEXT};
+use super::{Transaction, TransactionInner, request_body::SIZE_TEXT};
 use crate::{
     body_processors::budget,
     collection::{Map, MatchData, MatchLocation, MatchRef, Single, allocation_bytes},
@@ -454,22 +454,12 @@ impl Transaction {
     /// Store captures and path arguments produced by an operator.
     pub(crate) fn store_operator_outputs(&mut self, outputs: &mut Outputs) {
         {
-            let mut captures = outputs.take_captures();
-            if let Some((index, value)) = captures.next() {
-                let removed = self.computed.rule_budget.take_removed_captures();
-                if removed != 0 && !self.make_removed_capture_keys(removed) {
-                    return;
-                }
-                // Clear the captures of the value matched previously in this rule. Go leaves
-                // them alone: its `resetCaptures` is only used by its tests, so this is a
-                // deliberate deviation, and the seeded keys make it allocation-free.
-                for key in TX_CAPTURE_KEYS.iter().take(10) {
-                    self.tx.set_index(key, 0, "");
-                }
+            let captures = outputs.take_captures();
+            if captures.len() != 0 {
+                self.clear_captures();
+            }
+            for (index, value) in captures {
                 self.set_tx_variable_in_rule(&index.to_string(), value);
-                for (index, value) in captures {
-                    self.set_tx_variable_in_rule(&index.to_string(), value);
-                }
             }
         }
         // A capture the budget refused ended the evaluation: nothing the operator made is written after it, and no
@@ -600,28 +590,6 @@ impl Transaction {
             inner.matched_var.set(&matched.value);
             Some(entry)
         };
-    }
-
-    /// Makes the capture keys of `removed` (one bit for each, lowest for `TX:0`) that are not there, which a rule
-    /// removed and a later capture or `reset_matched_vars` may need to make again: each is charged first, what it takes
-    /// is the key and its list of one empty value, and a key the budget has no room for is not made. Returns whether
-    /// they all were. Kept out of line, as the other charges of a write are.
-    #[inline(never)]
-    pub(super) fn make_removed_capture_keys(&mut self, removed: u16) -> bool {
-        let mut bit = 1_u16;
-        for key in TX_CAPTURE_KEYS.iter().take(10) {
-            if removed & bit != 0 && self.tx.first(key).is_none() {
-                let growth = budget::set_growth(&self.tx, key.as_bytes(), 0);
-                let budget = &self.computed.rule_budget;
-                if !budget.charge(growth.grown) {
-                    return false;
-                }
-                budget.refund(growth.freed);
-                self.tx.set_index(key, 0, "");
-            }
-            bit = bit.wrapping_shl(1);
-        }
-        true
     }
 
     /// Update `RULE` values before evaluating a compiled rule.
