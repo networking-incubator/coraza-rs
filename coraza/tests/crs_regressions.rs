@@ -459,8 +459,9 @@ fn crs_942100_sees_an_injection_split_by_a_byte_that_is_not_utf8() {
 }
 
 /// Control bytes that SQL Server reads as blanks did not end a word in the detector, so `1<0x01>or<0x01>1=1`
-/// passed every CRS rule at PL1. The detector's lexer reads a missed value again with them ending words, and
-/// `@detectSQLi` gets that from `libperfusion::sqli_with_strict_fallback`; the operator no longer retries itself.
+/// passed every CRS rule at PL1. The detector's lexer reads a missed value again with them ending words, then
+/// with them blank in backtick identifiers too, and `@detectSQLi` gets that from
+/// `libperfusion::sqli_with_strict_fallback`; the operator no longer retries itself.
 #[test]
 fn crs_942100_sees_control_bytes_used_as_blanks() {
     for value in [
@@ -468,6 +469,7 @@ fn crs_942100_sees_control_bytes_used_as_blanks() {
         "admin'\u{1}or\u{1}1=1--",
         "1\u{1}or\u{1}1=1",
         "1;drop\u{1f}table\u{1f}users",
+        "1 or `if\u{1}exists`(1)",
     ] {
         for paranoia in 1..=3 {
             assert_blocked_by(paranoia, 942_100, &query(value), None, b"");

@@ -59,8 +59,11 @@ in every pass, and never cause a retry on their own. An input that still
 misses and holds `0x01` to `0x08` or `0x0E` to `0x1F`, control bytes SQL
 Server is reported to read as blanks, is read the same two ways once more with
 those bytes ending words, so `1<0x01>or<0x01>1=1` is caught; upstream reads it
-as one word. It scans the input at most four times (twice without such a byte)
-and has no bounded variant, so callers that need a work limit must pre-slice.
+as one word. If that misses and the input holds a backtick, it is read once
+more with the bytes as blanks in backtick identifiers too, so
+`` 1 or `if<0x01>exists`(1) `` is caught. It scans the input at most six times
+(four without a backtick, twice without such a byte) and has no bounded
+variant, so callers that need a work limit must pre-slice.
 Coraza's `@detectSQLi` uses this function.
 
 Run the usual checks from the repository root. The parity target needs Go

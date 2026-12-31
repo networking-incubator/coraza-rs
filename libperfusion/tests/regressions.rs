@@ -718,8 +718,9 @@ fn sqli_strict_fallback_retries_with_dialect_identifiers() {
 /// token starts: a word or a variable reads on through them, so
 /// `1<0x01>or<0x01>1=1` is `1` and the one word `or<0x01>1`.
 /// `sqli_with_strict_fallback()` reads a value that still misses once more with
-/// them as blanks, so outside backtick identifiers it gives the verdict and
-/// fingerprint of the value with spaces; `sqli()` keeps upstream's reading.
+/// them as blanks, and then with them blank inside backtick identifiers too, so
+/// it flags whatever the value with spaces flags; `sqli()` keeps upstream's
+/// reading.
 #[test]
 fn sqli_strict_fallback_reads_control_bytes_as_blanks_after_a_miss() {
     let shapes: [&[&[u8]]; 9] = [
@@ -764,31 +765,51 @@ fn sqli_strict_fallback_reads_control_bytes_as_blanks_after_a_miss() {
         "nc"
     );
 
-    // Known gap: inside a backtick identifier the bytes stay part of it, and
-    // the lexer looks the identifier up whole, so `if<0x01>exists` stays a
-    // bareword. With spaces it is the function `IF EXISTS`, so the copy
-    // `@detectSQLi` used to read again flagged these. No database reads a
-    // control byte inside a quoted identifier as a blank, so it is no bypass.
-    for (input, with_spaces) in [
-        (b"1 or `if\x01exists`(1)".as_slice(), "1&f(1"),
-        (b"select `if\x01exists`(1) from x", "Ef(1)"),
-    ] {
-        assert!(
-            libperfusion::sqli_with_strict_fallback(input).is_none(),
-            "flagged {}",
-            input.escape_ascii()
-        );
-        let spaced: Vec<u8> = input
-            .iter()
-            .map(|&byte| if byte == 0x01 { b' ' } else { byte })
-            .collect();
-        assert_eq!(
-            libperfusion::sqli_with_strict_fallback(&spaced).map(|fingerprint| fingerprint.as_str().to_owned()),
-            Some(with_spaces.to_owned()),
-            "{}",
-            spaced.escape_ascii()
-        );
+    // A backtick identifier is looked up whole, so a last reading makes the
+    // bytes blanks inside it too, and the function phrases of the table are
+    // found: in each quote context, with one such byte or several. `~` stands
+    // for the byte.
+    for byte in (0x01..=0x08).chain(0x0E..=0x1F) {
+        for (shape, expected) in [
+            (b"1 or `IF~EXISTS`(1".as_slice(), "1&f(1"),
+            (b"1 or `if~exists`(1)", "1&f(1"),
+            (b"1 or `if~not`(1)", "1&f(1"),
+            (b"1 or `if~not~exists`(1)", "1&f(1"),
+            (b"1 or `PROCEDURE~ANALYSE`(1)", "1&f(1"),
+            (b"select `if~exists`(1) from x", "Ef(1)"),
+            (b"x' or `if~exists`(1)--", "s&f(1"),
+            (b"x\" or `procedure~analyse`(1)--", "s&f(1"),
+        ] {
+            let input: Vec<u8> = shape.iter().map(|&b| if b == b'~' { byte } else { b }).collect();
+            let spaced: Vec<u8> = shape.iter().map(|&b| if b == b'~' { b' ' } else { b }).collect();
+            for value in [&input, &spaced] {
+                assert_eq!(
+                    libperfusion::sqli_with_strict_fallback(value)
+                        .as_ref()
+                        .map(libperfusion::Fingerprint::as_str),
+                    Some(expected),
+                    "{}",
+                    value.escape_ascii()
+                );
+            }
+            assert!(
+                libperfusion::sqli(&input).is_none(),
+                "upstream reading flagged {}",
+                input.escape_ascii()
+            );
+        }
     }
+    // The second reading keeps its hit where the last one would hide it: the
+    // identifier is a bareword there (`1&n`), and a function would give `1&f`,
+    // which is not listed.
+    let input = b"1\x01or\x01`if\x01exists`";
+    assert_eq!(
+        libperfusion::sqli_with_strict_fallback(input)
+            .as_ref()
+            .map(libperfusion::Fingerprint::as_str),
+        Some("1&n")
+    );
+    assert!(libperfusion::sqli_with_strict_fallback(b"1 or `if exists`").is_none());
 
     // A control byte alone does not make a value SQL, and prose stays prose.
     for benign in [
@@ -801,6 +822,12 @@ fn sqli_strict_fallback_reads_control_bytes_as_blanks_after_a_miss() {
         b"see\x01attach\x01copy\x01for\x01details",
         // 0x7F is not a blank: no database is known to read it as one.
         b"1\x7for\x7f1=1",
+        b"1 or `if\x7fexists`(1)",
+        // A backtick identifier that is no phrase with blanks, two of them
+        // included, stays one identifier.
+        b"1 or `a\x01b`(1)",
+        b"1 or `if\x01\x01exists`(1)",
+        b"hello `a\x01b` world",
     ] {
         assert!(
             libperfusion::sqli_with_strict_fallback(benign).is_none(),

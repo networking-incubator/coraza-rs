@@ -107,15 +107,17 @@ pub fn sqli(input: &[u8]) -> Option<Fingerprint> {
 /// An input that still misses and holds `0x01` to `0x08` or `0x0E` to `0x1F`
 /// is read once more, the same two ways, with those bytes as blanks: SQL Server
 /// is reported to read them so, but upstream's lexer reads on through them
-/// inside a word, so `1<0x01>or<0x01>1=1` is one word there. Inside a string or
-/// a backtick identifier they stay bytes of its value, so `` `if<0x01>exists` ``
-/// is not the function `` `if exists` `` would be. That reading
-/// scans the same bytes again without copying them, and it runs only after a
-/// miss, so it can turn a miss into a hit but never a hit into a miss. One call
-/// runs at most four detector passes, and an input without such a byte at most
-/// two. This function has no bounded variant: callers that need a work bound
-/// must pre-slice the input. [`sqli()`] does not use these retries. Its lookup is
-/// unchanged, but it scans inputs of any length (see [`MAX_INPUT_LEN`]).
+/// inside a word, so `1<0x01>or<0x01>1=1` is one word there. Inside a quoted
+/// token they stay bytes of its value. If that misses too and the input holds a
+/// backtick, it is read a third time with them as blanks in backtick identifiers
+/// as well, so `` `if<0x01>exists` `` reads as the function `IF EXISTS`. These
+/// readings scan the same bytes again without copying them, and they run only
+/// after a miss, so they can turn a miss into a hit but never a hit into a miss.
+/// One call runs at most six detector passes, an input without a backtick at
+/// most four, and one without such a byte at most two. This function has no
+/// bounded variant: callers that need a work bound must pre-slice the input.
+/// [`sqli()`] does not use these retries. Its lookup is unchanged, but it scans
+/// inputs of any length (see [`MAX_INPUT_LEN`]).
 #[must_use]
 pub fn sqli_with_strict_fallback(input: &[u8]) -> Option<Fingerprint> {
     sqli::detect_with_strict_fallback(input)
