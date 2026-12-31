@@ -47,7 +47,6 @@ pub(crate) const fn starts_with_headers(variable: RuleVariable) -> bool {
             | V::ArgsNames
             | V::ArgsPath
             | V::ArgsCombinedSize
-            | V::Env
             | V::Geo
             | V::Time
             | V::TimeDay
@@ -278,8 +277,8 @@ impl<'a> Order<'a> {
                 let selector = target.map_or(value, |(selector, _)| selector);
                 let plain = !selector.starts_with('0') && selector.bytes().all(|digit| digit.is_ascii_digit());
                 let (used, name) = match action.name.as_str() {
-                    // Path arguments, `ENV` and what a host action does, which is anything, any later rule may read.
-                    _ if host || action.name == "setenv" => (Use::Removes, ""),
+                    // What a host action does is anything, and any later rule may read it.
+                    _ if host => (Use::Removes, ""),
                     // What is read of a body is as written only when the `ctl` acts in its own phase.
                     "ctl" if command.contains("Body") => (Use::Binds, ""),
                     // Only rules after a `skip` on request data, which ran early until now, keep their place.
@@ -1451,7 +1450,6 @@ mod tests {
             case("reset, then sum", format!("SecAction \"id:2,phase:2,pass,setvar:tx.s=0\"\n{P} \"id:3,phase:2,pass,setvar:tx.s=+5\"\n{READ}"), DENY, DENY),
             case("sum, then reset", format!("{P} \"id:3,phase:2,pass,setvar:tx.s=+5\"\nSecAction \"id:2,phase:2,pass,setvar:tx.s=0\"\n{READ}"), PASS, PASS),
             case("a text is not a sum", format!("{P} \"id:2,phase:2,pass,{SET},setvar:tx.x=+a\"\n{P} \"id:3,phase:2,pass,setvar:tx.x=+b\"\n{}", rule("TX:x", "@streq +b", 2)), DENY, DENY),
-            case("setenv", format!("{P} \"id:2,phase:2,pass,{SET},setenv:k=safe\"\n{P} \"id:3,phase:2,pass,setenv:k=attack\"\n{}", rule("ENV:k", "@streq attack", 2)), DENY, DENY),
             case("removal of a value before its phase", format!("SecAction \"id:2,phase:1,pass,setvar:tx.s=5\"\n{P} \"id:3,phase:2,pass,setvar:!tx.s\"\n{early}"), DENY, DENY),
             case("removed by a rule that cannot run early", format!("SecRule REQBODY_PROCESSOR \"@streq URLENCODED\" \"id:2,phase:2,pass,ctl:ruleRemoveById=1\"\n{deny}"), PASS, PASS),
             case("removed by a range of ids", format!("SecRule REQBODY_PROCESSOR \"@streq URLENCODED\" \"id:2,phase:2,pass,ctl:ruleRemoveById=1-3\"\n{deny}"), PASS, PASS),
@@ -1999,9 +1997,7 @@ mod tests {
 
         let chain = |starter: &str, link: &str| {
             format!(
-                "SecAction \"id:4,phase:1,pass,setenv:x=yes\"\n\
-                 SecAction \"id:5,phase:2,pass,setenv:x=no\"\n\
-                 SecRule {starter} \"id:1,phase:2,deny,chain\"\n\
+                "SecRule {starter} \"id:1,phase:2,deny,chain\"\n\
                  SecRule {link} \"t:none\""
             )
         };
@@ -2048,9 +2044,7 @@ mod tests {
                 "SecAction \"id:4,phase:2,pass,setvar:tx.f=yes\"\n{}", rule("TX:f|ARGS_POST", "@streq yes", 1)), "/", "", 0, PASS, DENY),
             ("phase 1 rule, argument limit of the body", format!(
                 "SecArgumentsLimit 1\n{}", rule("ARGUMENTS_LIMIT_REACHED|ARGS_POST:none", "@streq 1", 1)), "/", "a=2&b=3", 0, PASS, DENY),
-            ("phase 1 rule, env set in phase 2", format!(
-                "SecAction \"id:4,phase:2,pass,setenv:x=yes\"\n{}", rule("ENV:x|ARGS_POST", "@streq yes", 1)), "/", "", 0, PASS, PASS),
-            ("chain link read with the headers", chain("REQUEST_METHOD \"@streq POST\"", "ENV:x|ARGS_POST \"@streq yes\""), "/", "", 0, PASS, PASS),
+            ("phase 1 rule, combined size of the body", rule("ARGS_COMBINED_SIZE|ARGS_POST:none", "@gt 0", 1), "/", "a=1", 0, PASS, PASS),
             ("chain starter count read with the headers",
                 "SecRule &ARGS \"@eq 1\" \"id:1,phase:2,deny,chain\"\n\
                  SecRule REQUEST_METHOD \"@streq POST\" \"t:none\"".to_owned(), "/?a=1", "b=2", 0, PASS, PASS),
@@ -2061,15 +2055,12 @@ mod tests {
                 "SecRule REQUEST_METHOD \"@streq POST\" \"id:1,phase:2,deny,chain\"\n\
                  SecRule REQUEST_HEADERS:x-n|ARGS_COMBINED_SIZE \"@lt 1\" \"t:none\"".to_owned(), "/", "b=2", 0, PASS, PASS),
             ("combined size with a body", rule("ARGS_COMBINED_SIZE", "@gt 256", 2), "/", &format!("a={}", "x".repeat(300)), 0, DENY, DENY),
-            ("env set in phase 2", format!(
-                "SecAction \"id:4,phase:2,pass,setenv:x=yes\"\n{}", rule("ENV:x", "@streq yes", 2)), "/", "", 0, DENY, DENY),
             ("tx is read once", once("TX:x|ARGS_GET"), "/", "", 0, PASS, PASS),
-            ("env is read once", format!("SecAction \"id:6,phase:1,pass,setenv:x=yes\"\n{}", once("ENV:x|ARGS_GET")), "/", "", 0, PASS, PASS),
+            ("a path argument is read once", format!("SecRule REQUEST_URI \"@restpath /{{x}}\" \"id:6,phase:1,pass\"\n{}", once("ARGS_PATH:x|ARGS_GET")), "/yes", "", 0, PASS, PASS),
             // What a rule writes outside `TX`, and what rules leave behind: no rule runs early past them.
             ("path argument count, summed into an allow", sum(restpath, "&ARGS_PATH:user"), "/u/x", "", 0, DENY, DENY),
             ("path argument count in a chain", chained(restpath, "&ARGS_PATH:user \"@eq 0\""), "/u/x", "", 0, PASS, PASS),
             ("count of names before a later path argument", format!("{}\n{restpath}", rule("&ARGS_NAMES", "@eq 0", 3)), "/u/x", "", 0, PASS, PASS),
-            ("env, summed into an allow", sum("SecAction \"id:2,phase:2,pass,setenv:x=yes\"", "&ENV:x"), "/", "", 0, DENY, DENY),
             ("highest severity in a chain", chained("SecAction \"id:2,phase:2,pass,severity:2\"", "HIGHEST_SEVERITY \"@gt 2\""), "/", "", 0, PASS, PASS),
             ("matched value of the rule written before", format!(
                 "SecRule REQUEST_METHOD \"@streq POST\" \"id:2,phase:2,pass,setvar:tx.a=1\"\n\
@@ -2095,16 +2086,13 @@ mod tests {
     fn multiphase_reads_late_targets_in_their_phase_without_using_a_phase_1_skip() {
         let targets = [
             ("&ARGS", "@gt 0"),
-            ("ENV:x", "@streq yes"),
+            ("TIME_YEAR", "@gt 0"),
             ("ARGS_PATH", "@streq attack"),
             ("ARGS_COMBINED_SIZE", "@gt 0"),
         ];
         for (target, operator) in targets {
             for phase in [1, 2, 3] {
-                let alone = format!(
-                    "SecAction \"id:4,phase:1,pass,setenv:x=yes\"\n{}",
-                    rule(target, operator, phase)
-                );
+                let alone = rule(target, operator, phase);
                 // A phase 2 rule that ran with the headers would use up the `skip` of a phase 1 rule.
                 let skipped = format!(
                     "SecRule REQUEST_METHOD \"@streq POST\" \"id:2,phase:1,pass,skip:1\"\n\
@@ -2283,7 +2271,6 @@ mod tests {
             ("a count scores once", chain(&[("&ARGS \"@gt 0\"", ADD), (METHOD, "t:none")], "TX:s \"@gt 5\""), "/?a=1", "b=1", 0, PASS, PASS),
             ("starter sets before the last link, with two values", chain(&[(EVIL, "setvar:tx.f=0"), (METHOD, "setvar:tx.f=1")], "TX:f \"@eq 1\""), "/?a=evil", "b=evil", 0, DENY, DENY),
             ("starter sets again after a reset", reset("setvar:tx.a", "TX:a", &[(uri, true), (METHOD, false)]), "/", "", 0, DENY, DENY),
-            ("starter sets again after a reset of ENV", reset("setenv:a", "ENV:a", &[(uri, true), (METHOD, false)]), "/", "", 0, DENY, DENY),
             ("middle link sets again after a reset", reset("setvar:tx.a", "TX:a", &[(uri, false), (METHOD, true), (uri, false)]), "/", "", 0, DENY, DENY),
             ("chain without id is not repeated", format!(
                 "SecRule {uri} \"phase:2,pass,chain\"\nSecRule {METHOD} \"{ADD}\"\n\

@@ -2648,6 +2648,59 @@ UnknownDirective
     }
 
     #[test]
+    fn a_rule_that_names_setenv_or_env_is_a_load_error() {
+        // `ENV` held only what `setenv` wrote, which `setvar:tx.*` does: a rule that names either is refused at load.
+        const ACTION: &str = "unknown action: setenv";
+        const TARGET: &str = "unknown variable: ENV";
+        const MACRO: &str = "unknown variable \"ENV\"";
+        for (rules, reason) in [
+            ("SecRule ARGS \".\" \"id:1,phase:1,pass,setenv:x=1\"", ACTION),
+            ("SecRule ARGS \".\" \"id:1,phase:1,pass,SETENV:x=1\"", ACTION),
+            (
+                "SecRule ARGS \".\" \"id:1,phase:1,pass,chain\"\nSecRule ARGS \".\" \"setenv:x=1\"",
+                ACTION,
+            ),
+            ("SecAction \"id:1,phase:1,pass,setenv:x=1\"", ACTION),
+            ("SecDefaultAction \"phase:1,pass,setenv:x=1\"", ACTION),
+            (
+                "SecRule ARGS \".\" \"id:1,phase:1,pass\"\nSecRuleUpdateActionById 1 \"setenv:x=1\"",
+                ACTION,
+            ),
+            ("SecRule ENV \".\" \"id:1,phase:1,pass\"", TARGET),
+            ("SecRule ENV:x \".\" \"id:1,phase:1,pass\"", TARGET),
+            ("SecRule env:x \".\" \"id:1,phase:1,pass\"", "unknown variable: env"),
+            ("SecRule &ENV:x \"@eq 0\" \"id:1,phase:1,pass\"", TARGET),
+            ("SecRule ARGS|!ENV:x \".\" \"id:1,phase:1,pass\"", TARGET),
+            ("SecRule ARGS \"@streq %{ENV.x}\" \"id:1,phase:1,pass\"", MACRO),
+            ("SecRule ARGS \".\" \"id:1,phase:1,pass,msg:'%{ENV.x}'\"", MACRO),
+            ("SecRule ARGS \".\" \"id:1,phase:1,pass,setvar:tx.a=%{ENV.x}\"", MACRO),
+            (
+                "SecRule ARGS \".\" \"id:1,phase:1,pass\"\nSecRuleUpdateTargetById 1 ENV:x",
+                TARGET,
+            ),
+            (
+                "SecRule ARGS \".\" \"id:1,phase:1,pass,tag:t\"\nSecRuleUpdateTargetByTag t ENV:x",
+                TARGET,
+            ),
+            (
+                "SecRule ARGS \".\" \"id:1,phase:1,pass,ctl:ruleRemoveTargetById=2;ENV:x\"",
+                "invalid ctl command: ruleRemoveTargetById",
+            ),
+            (
+                "SecRule ARGS \".\" \"id:1,phase:1,pass,ctl:ruleRemoveTargetByTag=t;ENV:x\"",
+                "invalid ctl command: ruleRemoveTargetByTag",
+            ),
+            (
+                "SecRule ARGS \".\" \"id:1,phase:1,pass,ctl:ruleRemoveTargetByMsg=m;ENV:x\"",
+                "invalid ctl command: ruleRemoveTargetByMsg",
+            ),
+        ] {
+            let error = Parser::new().from_string(rules).unwrap_err();
+            assert!(error.message.contains(reason), "{rules}: {error:?}");
+        }
+    }
+
+    #[test]
     fn from_file_applies_a_directive_and_the_file_it_includes() {
         let data = Memory::new([
             ("included.conf".to_owned(), b"SecWebAppId from_included\n".to_vec()),

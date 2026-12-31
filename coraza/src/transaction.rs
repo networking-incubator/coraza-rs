@@ -350,8 +350,6 @@ pub struct TransactionInner {
     response_headers: Map,
     /// Transaction variables set by rule actions or the caller.
     tx: Map,
-    /// Variables set by `setenv` for this transaction.
-    env: Map,
     /// Latest matched input value.
     matched_var: Single,
     /// Name of the latest matched variable.
@@ -613,7 +611,6 @@ impl TransactionInner {
             request_headers,
             request_cookies,
             response_headers,
-            env,
             rule,
         );
         // Body processor output and `matched_vars`: `body_memory_bytes` counts their capacity, so it is released.
@@ -755,7 +752,6 @@ impl TransactionInner {
             self.request_cookies.allocated_bytes(),
             self.response_headers.allocated_bytes(),
             self.tx.allocated_bytes(),
-            self.env.allocated_bytes(),
             self.matched_vars.allocated_bytes(),
             self.rule.allocated_bytes(),
         ]
@@ -1083,7 +1079,6 @@ impl Transaction {
             unquoted_count: 0,
             response_headers: map(RuleVariable::ResponseHeaders),
             tx: map(RuleVariable::TX),
-            env: map(RuleVariable::Env),
             matched_var: Single::new(RuleVariable::MatchedVar),
             matched_var_name: Single::new(RuleVariable::MatchedVarName),
             matched_vars: map(RuleVariable::MatchedVars),
@@ -1521,7 +1516,6 @@ impl Transaction {
         [
             self.processor_memory_bytes(),
             self.tx.allocated_bytes(),
-            self.env.allocated_bytes(),
             self.matched_vars.allocated_bytes(),
             self.matched_var.allocated_bytes(),
             self.matched_var_name.allocated_bytes(),
@@ -1604,13 +1598,13 @@ impl Transaction {
     ///
     /// The rules of the body phase draw on what is left of the budget once the body is parsed. Rule evaluation
     /// retains what it matches: each match keeps the value it matched, its expanded `msg` and `logdata`, and an
-    /// entry in `MATCHED_VARS`, and `setvar`, `setenv` and `capture` write into `TX` and `ENV`, and an operator
-    /// that writes path arguments into `ARGS_PATH` and `ARGS`. With a budget set these are charged before they are
-    /// allocated, the matches of a rule that is recorded, the entries of `TX` and `ENV`, the path arguments, and the
-    /// buffers of `MATCHED_VAR` and `MATCHED_VAR_NAME` until the transaction ends, the rest until the rule or the next
-    /// one is done. The list of the values a rule selects is
-    /// charged before each growth of the list, so a collection of any number of values cannot make one larger than
-    /// the budget has left, and the list holds references to the collection's own values and names, with none copied.
+    /// entry in `MATCHED_VARS`, and `setvar` and `capture` write into `TX`, and an operator that writes path arguments
+    /// into `ARGS_PATH` and `ARGS`. With a budget set these are charged before they are allocated, the matches of a
+    /// rule that is recorded, the entries of `TX`, the path arguments, and the buffers of `MATCHED_VAR` and
+    /// `MATCHED_VAR_NAME` until the transaction ends, the rest until the rule or the next one is done. The list of the
+    /// values a rule selects is charged before each growth of the list, so a collection of any number of values cannot
+    /// make one larger than the budget has left, and the list holds references to the collection's own values and
+    /// names, with none copied.
     /// A charge that does not fit ends rule evaluation for the transaction, including the phase 5
     /// logging rules: the transaction is interrupted with status 503 and the message `rule evaluation memory budget
     /// exhausted` (in `DetectionOnly` that is the recorded would-be interruption, unless an earlier rule recorded
@@ -1633,9 +1627,8 @@ impl Transaction {
     /// short ones together, in a copy made only if the budget has room for it. A `capture` rule takes up to
     /// `G + min(G, 10)` copies of the value, one per group of its pattern (`G` counts the whole match) and the first
     /// ten again in the operator's outputs; a `multiMatch` rule one per transformation that changes the value. `setvar`
-    /// expands its key and value and `setenv` expands its value before checking the write budget, even if the write is
-    /// refused. Each field's temporary size depends on its expanded length: repeated references append the same value
-    /// once per reference.
+    /// expands its key and value before checking the write budget, even if the write is refused. Each field's temporary
+    /// size depends on its expanded length: repeated references append the same value once per reference.
     /// `msg` and `logdata` are cut before they are copied (a value that is not UTF-8 is converted only as far as
     /// the cut, three source bytes past it at most; its temporary text can be up to three times that prefix, then is
     /// cut and freed). Nothing is charged without a budget, and the scores a rule sets below the budget are the same
@@ -2419,18 +2412,6 @@ impl Transaction {
         self.set_tx_variable_in_rule(&key, value.as_bytes());
     }
 
-    /// Set a transaction-scoped `ENV` value without changing the process environment.
-    pub(crate) fn apply_setenv(&mut self, expression: &str) {
-        let Some((key, value)) = expression.split_once('=').filter(|_| !self.after_own_phase) else {
-            return;
-        };
-        let Ok(value) = Macro::new(value) else {
-            return;
-        };
-        let value = value.expand_cow(self);
-        self.set_env_variable_in_rule(key.trim(), value.as_bytes());
-    }
-
     /// The readings of the target as sent, derived when first asked for.
     pub(crate) fn sent_target(&self) -> &SentTarget {
         self.computed.sent_target.get_or_init(|| {
@@ -3167,7 +3148,7 @@ mod tests {
         RESPONSE_BODY RESPONSE_CONTENT_LENGTH RESPONSE_PROTOCOL RESPONSE_STATUS SERVER_ADDR SERVER_NAME
         SERVER_PORT HIGHEST_SEVERITY STATUS_LINE DURATION ARGS ARGS_GET ARGS_POST ARGS_PATH FILES_SIZES
         FILES_NAMES MULTIPART_FILENAME MULTIPART_NAME MATCHED_VARS FILES REQUEST_COOKIES REQUEST_HEADERS
-        RESPONSE_HEADERS RES_BODY_PROCESSOR TX RULE ENV URLENCODED_ERROR RESPONSE_ARGS
+        RESPONSE_HEADERS RES_BODY_PROCESSOR TX RULE URLENCODED_ERROR RESPONSE_ARGS
         RESPONSE_XML REQUEST_XML MULTIPART_PART_HEADERS MULTIPART_INVALID_QUOTING MULTIPART_STRICT_ERROR
         RES_BODY_ERROR RES_BODY_ERROR_MSG RES_BODY_PROCESSOR_ERROR RES_BODY_PROCESSOR_ERROR_MSG
         ARGUMENTS_LIMIT_REACHED MULTIPART_DUPLICATE_PART_HEADER MULTIPART_FILENAME_CHARSET
@@ -3179,7 +3160,7 @@ mod tests {
         SecResponseBodyAccess On\n\
         SecResponseBodyMimeType application/json\n\
         SecArgumentsLimit 3\n\
-        SecRule REQUEST_HEADERS:X-Dirty \"@rx (d)(i)(r)(t)(y)\" \"id:1,phase:1,pass,capture,setvar:tx.score=+5,setenv:dirty=1,ctl:ruleRemoveById=99,ctl:requestBodyProcessor=JSON,ctl:responseBodyProcessor=JSON,ctl:auditLogParts=+E,severity:2\"\n\
+        SecRule REQUEST_HEADERS:X-Dirty \"@rx (d)(i)(r)(t)(y)\" \"id:1,phase:1,pass,capture,setvar:tx.score=+5,ctl:ruleRemoveById=99,ctl:requestBodyProcessor=JSON,ctl:responseBodyProcessor=JSON,ctl:auditLogParts=+E,severity:2\"\n\
         SecRule ARGS \"@contains x\" \"id:2,phase:2,pass,log\"\n\
         SecRule RESPONSE_ARGS \"@contains y\" \"id:3,phase:4,pass,log\"\n\
         SecRule REQUEST_URI \"@unconditionalMatch\" \"id:4,phase:5,pass,setvar:tx.late=1\"\n";
@@ -6114,18 +6095,6 @@ payload\r\n\
         let mut tx = waf.new_transaction_with_id("rule-removals");
 
         assert_eq!(tx.process_request_headers(), None);
-    }
-
-    #[test]
-    fn setenv_writes_macro_expanded_values_to_env_collection() {
-        let waf = build_waf("SecAction \"id:100,phase:1,setvar:TX.user=alice,setenv:request.user=%{TX.user},pass\"");
-        let mut tx = waf.new_transaction_with_id("setenv");
-
-        assert_eq!(tx.process_request_headers(), None);
-        assert_eq!(
-            tx.get_variable(RuleVariable::Env, Some("request.user")).as_deref(),
-            Some("alice")
-        );
     }
 
     #[test]

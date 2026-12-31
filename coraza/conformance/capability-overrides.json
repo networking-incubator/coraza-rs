@@ -643,13 +643,6 @@
         "fixtures": [],
         "differences": []
       },
-      "setenv": {
-        "state": "implemented",
-        "evaluator": "coraza/src/transaction.rs:Transaction::apply_setenv",
-        "go_reference": null,
-        "fixtures": [],
-        "differences": []
-      },
       "setvar": {
         "state": "implemented",
         "evaluator": "coraza/src/transaction.rs:Transaction::apply_setvar",
@@ -1268,14 +1261,6 @@
         "producer": "coraza/src/transaction/variables.rs:variable_storage!",
         "evaluator": "coraza/src/transaction/variables.rs:Transaction::get_variable",
         "go_reference": "internal/corazawaf/waf.go:283",
-        "fixtures": [],
-        "differences": []
-      },
-      "ENV": {
-        "state": "implemented",
-        "producer": "coraza/src/transaction/variables.rs:variable_storage!",
-        "evaluator": "coraza/src/transaction/variables.rs:Transaction::get_variable",
-        "go_reference": "internal/variables/variables.go",
         "fixtures": [],
         "differences": []
       },

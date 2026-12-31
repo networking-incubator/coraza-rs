@@ -111,9 +111,20 @@ const MD5_AS_SHA1: [(&str, &str); 3] = [
     ("\"@eq 32\"", "\"@eq 40\""),
 ];
 
+/// Profiles refused as written for `setenv`, which is not an action here; see the same ledger. The replay runs them
+/// with `setvar` and `TX`, so that each of their rules keeps its assertion.
+const SETENV_PROFILES: &[&str] = &["direcenvstives.yaml", "variables.yaml"];
+/// What the replay changes in them: the action, the variable and the macro that reads it. `env_` keeps the names apart
+/// from the `TX` names of the profile.
+const SETENV_AS_SETVAR: [(&str, &str); 3] = [
+    ("setenv:", "setvar:tx.env_"),
+    ("ENV:", "TX:env_"),
+    ("%{env.", "%{tx.env_"),
+];
+
 /// Profile, stage and detail of every mismatch the multiphase replay must give, in fixture order. Some chains run
-/// only in their own phase here (a `setvar`, `setenv` or custom non-disruptive action before the last link, a
-/// `SecAction` link, or no id); see `conformance/difference-ledger.md`.
+/// only in their own phase here (a `setvar` or custom non-disruptive action before the last link, a `SecAction`
+/// link, or no id); see `conformance/difference-ledger.md`.
 const KNOWN_MULTIPHASE_MISMATCHES: &[(&str, &str, &str)] = &[
     // The starter's counter is added once, not once per phase, so the catch-all rule 20 denies instead of rule 11.
     (
@@ -197,29 +208,7 @@ fn replay_go_profiles(fixture_data: &str, inventory: FixtureInventory, multiphas
         let rules = text(profile, "rules").replace("failed strict validation.\"", "failed strict validation.'\"");
         let logs = Arc::new(Mutex::new(Vec::new()));
         let refused = REFUSED_PROFILES.contains(&name.as_str());
-        let rules = if refused {
-            assert_refused(
-                &name,
-                &rules,
-                multiphase,
-                "unknown directive \"SecIgnoreRuleCompilationErrors\"",
-            );
-            let kept = rules.replace("SecIgnoreRuleCompilationErrors On\n", "");
-            assert_eq!(
-                kept.lines().count() + 1,
-                rules.lines().count(),
-                "{name}: one line is dropped"
-            );
-            kept
-        } else if name == MD5_PROFILE {
-            assert_refused(&name, &rules, multiphase, "unknown transformation: md5");
-            MD5_AS_SHA1.iter().fold(rules, |rules, (md5, sha1)| {
-                assert!(rules.contains(md5), "{name}: no {md5}");
-                rules.replace(md5, sha1)
-            })
-        } else {
-            rules
-        };
+        let rules = replayed_rules(&name, rules, multiphase);
         let waf = match compile_profile(&name, &rules, Arc::clone(&logs), multiphase, refused) {
             Ok(waf) => waf,
             Err(error) => {
@@ -332,6 +321,38 @@ fn fixture(document: &Value, inventory: FixtureInventory) -> &[Value] {
         "the fixture stage inventory changed; regenerate it"
     );
     profiles
+}
+
+/// The rules the replay loads for a profile, after checking that one it rewrites is refused as written.
+fn replayed_rules(name: &str, rules: String, multiphase: bool) -> String {
+    if REFUSED_PROFILES.contains(&name) {
+        assert_refused(
+            name,
+            &rules,
+            multiphase,
+            "unknown directive \"SecIgnoreRuleCompilationErrors\"",
+        );
+        let kept = rules.replace("SecIgnoreRuleCompilationErrors On\n", "");
+        assert_eq!(
+            kept.lines().count() + 1,
+            rules.lines().count(),
+            "{name}: one line is dropped"
+        );
+        kept
+    } else if name == MD5_PROFILE {
+        assert_refused(name, &rules, multiphase, "unknown transformation: md5");
+        MD5_AS_SHA1.iter().fold(rules, |rules, (md5, sha1)| {
+            assert!(rules.contains(md5), "{name}: no {md5}");
+            rules.replace(md5, sha1)
+        })
+    } else if SETENV_PROFILES.contains(&name) {
+        assert_refused(name, &rules, multiphase, "unknown action: setenv");
+        SETENV_AS_SETVAR
+            .iter()
+            .fold(rules, |rules, (env, tx)| rules.replace(env, tx))
+    } else {
+        rules
+    }
 }
 
 /// Assert that a profile does not load as it is written, with an error that holds `reason`.

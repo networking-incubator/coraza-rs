@@ -172,7 +172,6 @@ macro_rules! variable_storage {
             }
             RuleVariable::ResponseArgs => Some(Map($($borrow)+ $tx.response_args)),
             RuleVariable::ResponseXML => Some(Map($($borrow)+ $tx.response_xml)),
-            RuleVariable::Env => Some(Map($($borrow)+ $tx.env)),
             _ => None,
         }
     }};
@@ -537,22 +536,13 @@ impl Transaction {
         let Some(inner) = self.inner.as_deref_mut() else {
             return;
         };
-        if set_within_budget(&mut inner.tx, &inner.computed.rule_budget, key, value) {
+        let budget = &inner.computed.rule_budget;
+        let growth = budget::set_growth(&inner.tx, key.as_bytes(), value.len());
+        if budget.charge(growth.grown) {
+            let replaced = inner.tx.set(key, [value]);
+            budget.refund(growth.freed.saturating_add(replaced));
             inner.matched_vars_dirty = true;
         }
-    }
-
-    /// Write one `ENV` value for `setenv`: with a budget in force it is charged as the write of a `TX` entry is, and
-    /// nothing is written when the charge does not fit.
-    pub(crate) fn set_env_variable_in_rule(&mut self, key: &str, value: &[u8]) {
-        if !self.computed.rule_budget.is_armed() {
-            self.env.set(key, [value]);
-            return;
-        }
-        let Some(inner) = self.inner.as_deref_mut() else {
-            return;
-        };
-        set_within_budget(&mut inner.env, &inner.computed.rule_budget, key, value);
     }
 
     /// Record the value and variable name matched by an operator.
@@ -643,19 +633,6 @@ impl Transaction {
         }
         self.rule.set_index("severity", 0, severity);
     }
-}
-
-/// [`Map::set`] of one value for a rule under a budget: the list that replaces the key's values, the value and the
-/// key's entry are charged first, and the list and values they replace given back once they are gone. Nothing is
-/// written when the charge does not fit.
-fn set_within_budget(map: &mut Map, budget: &budget::RuleBudget, key: &str, value: &[u8]) -> bool {
-    let growth = budget::set_growth(map, key.as_bytes(), value.len());
-    if !budget.charge(growth.grown) {
-        return false;
-    }
-    let replaced = map.set(key, [value]);
-    budget.refund(growth.freed.saturating_add(replaced));
-    true
 }
 
 /// What a buffer of `held` bytes allocates to hold `needed`: nothing when it does, and otherwise what it grows to,
