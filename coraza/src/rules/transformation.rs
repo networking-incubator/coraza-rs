@@ -32,7 +32,8 @@ use crate::{
     rules::PlainNames,
     transformations::{
         CustomTransformation, Transformation, TransformationError, TransformationResult, cmd_line, cmd_line_go,
-        cmd_line_powershell, cmd_line_primary,
+        cmd_line_powershell, cmd_line_primary, normalise_path, normalise_path_as_go, normalise_path_win,
+        normalise_path_win_as_go, path_can_differ, win_path_can_differ,
     },
 };
 
@@ -44,23 +45,61 @@ pub(crate) enum TransformationFunction {
     /// The built-in `t:cmdLine`, which a rule reads again where a backtick makes its output ambiguous. An embedder
     /// that registers its own `cmdline` gets [`Self::Custom`] and no second reading.
     CmdLine,
+    /// The built-in `t:normalizePath`, which a rule whose match ends the request reads again as Go Coraza does, where
+    /// that output can differ.
+    NormalisePath,
+    /// The built-in `t:normalizePathWin`, read again the same way.
+    NormalisePathWin,
     /// An embedder-supplied transformation.
     Custom(Arc<dyn CustomTransformation>),
 }
 
-/// A reading of `t:cmdLine` besides [`cmd_line`], which a rule evaluates when its first reading missed on a value
-/// with a backtick, in this order.
+/// A reading of a chain besides the first, which a rule evaluates when the first missed, in this order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum CmdLineReading {
-    /// Go Coraza's: every backtick is kept.
-    Go,
+pub(crate) enum Reading {
+    /// Go Coraza's `t:cmdLine`, which keeps every backtick.
+    CmdLineGo,
     /// `PowerShell`'s: an escape that is whitespace or ends a statement is a space.
     PowerShell,
+    /// Go Coraza's `t:cmdLine`, `t:normalizePath` and `t:normalizePathWin`.
+    Go,
 }
 
-impl CmdLineReading {
+impl Reading {
     /// The readings, in the order a rule tries them: the order of a slot's alternates.
-    pub(crate) const ALL: [Self; 2] = [Self::Go, Self::PowerShell];
+    pub(crate) const ALL: [Self; 3] = [Self::CmdLineGo, Self::PowerShell, Self::Go];
+}
+
+/// Which other readings a value has, as the steps of a chain found it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Others {
+    /// `t:cmdLine` was given a backtick.
+    backtick: bool,
+    /// Go Coraza's path steps can give another output.
+    path: bool,
+}
+
+impl Others {
+    /// Whether `reading` can differ from the first.
+    pub(crate) fn has(self, reading: Reading) -> bool {
+        match reading {
+            Reading::CmdLineGo | Reading::PowerShell => self.backtick,
+            Reading::Go => self.path,
+        }
+    }
+
+    /// Whether any reading can differ from the first.
+    pub(crate) fn any(self) -> bool {
+        self.backtick || self.path
+    }
+
+    /// The readings without Go's, unless `keep`.
+    pub(crate) fn keep_path(self, keep: bool) -> Self {
+        Self {
+            path: self.path && keep,
+            ..self
+        }
+    }
 }
 
 impl TransformationFunction {
@@ -70,28 +109,60 @@ impl TransformationFunction {
         match self {
             Self::Builtin(function) => function(input),
             Self::CmdLine => cmd_line(input),
+            Self::NormalisePath => normalise_path(input),
+            Self::NormalisePathWin => normalise_path_win(input),
             Self::Custom(transformation) => transformation.transform(input),
         }
     }
 
-    /// [`Self::apply`], and whether `t:cmdLine` found a backtick in the value.
+    /// [`Self::apply`], and which other readings the step finds in the value.
     #[inline]
-    fn apply_primary(&self, input: &[u8]) -> (TransformationResult, bool) {
+    fn apply_primary(&self, input: &[u8]) -> (TransformationResult, Others) {
         match self {
-            Self::CmdLine => {
-                let (transformed, changed, saw_backtick) = cmd_line_primary(input);
-                ((transformed, changed, None), saw_backtick)
-            },
-            Self::Builtin(_) | Self::Custom(_) => (self.apply(input), false),
+            Self::Builtin(function) => (function(input), Others::default()),
+            Self::Custom(transformation) => (transformation.transform(input), Others::default()),
+            _ => self.apply_read_again(input),
         }
     }
 
-    /// [`Self::apply`] with `t:cmdLine` read as `reading`. `None` when this is the `PowerShell` reading, which has
-    /// nothing to say about the value: it reads as the first one does.
-    fn apply_reading(&self, input: &[u8], reading: CmdLineReading) -> Option<TransformationResult> {
+    /// The steps a rule reads again.
+    #[inline(never)]
+    fn apply_read_again(&self, input: &[u8]) -> (TransformationResult, Others) {
+        match self {
+            Self::CmdLine => {
+                let (transformed, changed, saw_backtick) = cmd_line_primary(input);
+                let others = Others {
+                    backtick: saw_backtick,
+                    path: false,
+                };
+                ((transformed, changed, None), others)
+            },
+            Self::NormalisePath => (
+                self.apply(input),
+                Others {
+                    backtick: false,
+                    path: path_can_differ(input),
+                },
+            ),
+            Self::NormalisePathWin => (
+                self.apply(input),
+                Others {
+                    backtick: false,
+                    path: win_path_can_differ(input),
+                },
+            ),
+            Self::Builtin(_) | Self::Custom(_) => (self.apply(input), Others::default()),
+        }
+    }
+
+    /// [`Self::apply`] read as `reading`. `None` when this is the `PowerShell` reading, which has nothing to say about
+    /// the value: it reads as the first one does.
+    fn apply_reading(&self, input: &[u8], reading: Reading) -> Option<TransformationResult> {
         match (self, reading) {
-            (Self::CmdLine, CmdLineReading::Go) => Some(cmd_line_go(input)),
-            (Self::CmdLine, CmdLineReading::PowerShell) => cmd_line_powershell(input),
+            (Self::CmdLine, Reading::CmdLineGo | Reading::Go) => Some(cmd_line_go(input)),
+            (Self::CmdLine, Reading::PowerShell) => cmd_line_powershell(input),
+            (Self::NormalisePath, Reading::Go) => Some(normalise_path_as_go(input)),
+            (Self::NormalisePathWin, Reading::Go) => Some(normalise_path_win_as_go(input)),
             _ => Some(self.apply(input)),
         }
     }
@@ -132,13 +203,16 @@ impl TransformationValue<'_> {
     }
 }
 
-/// One value of a `multiMatch` rule: what the chain gave at one step, and the other readings of `t:cmdLine` at that
-/// step, in the order of [`CmdLineReading::ALL`], that differ from it.
+/// One value of a `multiMatch` rule: what the chain gave at one step, and the other readings at that step that differ
+/// from it, each at its reading's place in [`Reading::ALL`].
 pub(crate) struct MultiMatchSlot<'a> {
     /// The value the first reading gives, or the first other reading when only that one changed at this step.
     pub(crate) primary: TransformationValue<'a>,
     /// What the rule evaluates when `primary` does not match, each only if it differs from the ones before it.
-    pub(crate) alternates: [Option<Vec<u8>>; 2],
+    pub(crate) alternates: [Option<Vec<u8>>; Reading::ALL.len()],
+    /// Whether only [`Reading::Go`] changed at this step, so that `primary` is its value. As with an alternate, a miss
+    /// of it keeps nothing.
+    pub(crate) go_only: bool,
 }
 
 /// A transformation in the chain with its name for identification.
@@ -168,6 +242,8 @@ pub struct TransformationChain {
     transformations: Vec<NamedTransformation>,
     /// Whether one of them is the built-in `t:cmdLine`.
     has_cmd_line: bool,
+    /// Whether the rule also reads Go Coraza's output of a built-in path step.
+    go_paths: bool,
     /// What the chain makes of a plain name.
     plain_names: PlainNames,
 }
@@ -178,6 +254,7 @@ impl TransformationChain {
         Self {
             transformations: Vec::new(),
             has_cmd_line: false,
+            go_paths: false,
             plain_names: PlainNames::Kept,
         }
     }
@@ -185,7 +262,8 @@ impl TransformationChain {
     /// Add a transformation to the chain.
     ///
     /// Transformations are applied in the order they are added. A chain built with `add` reads a value once, whatever
-    /// the function: the other readings of `t:cmdLine` belong to a rule's SecLang `t:cmdLine` (`add_cmd_line`).
+    /// the function: the other readings belong to a rule's SecLang `t:cmdLine`, `t:normalizePath` and
+    /// `t:normalizePathWin` (`add_read_again`).
     ///
     /// # Errors
     ///
@@ -204,27 +282,42 @@ impl TransformationChain {
         Ok(())
     }
 
-    /// Add the built-in `t:cmdLine`, which a rule reads again on Go's and `PowerShell`'s readings when the first misses
-    /// on a value with a backtick (see `coraza/conformance/difference-ledger.md`). Only a SecLang `t:cmdLine` is added
-    /// this way: a chain that [`Self::add`]s [`cmd_line`] by its function gets the first reading only, and so does an
-    /// embedder's own `cmdline`.
+    /// Add the built-in `t:cmdLine`, `t:normalizePath` or `t:normalizePathWin` as `function`, which a rule reads again
+    /// when the first reading misses (see `coraza/conformance/difference-ledger.md`). Only a SecLang `t:` is added this
+    /// way: a chain that [`Self::add`]s their functions, such as [`cmd_line`], gets the first reading only, and so does
+    /// an embedder's own `cmdline`.
     ///
     /// # Errors
     ///
     /// Returns an error when `name` is empty.
-    pub(crate) fn add_cmd_line(&mut self, name: impl Into<String>) -> Result<(), String> {
+    pub(crate) fn add_read_again(
+        &mut self,
+        name: impl Into<String>,
+        function: TransformationFunction,
+    ) -> Result<(), String> {
         let name = name.into();
         if name.is_empty() {
             return Err("transformation name cannot be empty".to_owned());
         }
 
-        self.has_cmd_line = true;
-        self.plain_names = self.plain_names.max(PlainNames::Lowered);
-        self.transformations.push(NamedTransformation {
-            name,
-            function: TransformationFunction::CmdLine,
-        });
+        let is_cmd_line = matches!(function, TransformationFunction::CmdLine);
+        self.has_cmd_line |= is_cmd_line;
+        self.go_paths |= !is_cmd_line;
+        // `t:cmdLine` only lowercases a plain name.
+        let plain_names = if is_cmd_line {
+            PlainNames::Lowered
+        } else {
+            PlainNames::after(&name)
+        };
+        self.plain_names = self.plain_names.max(plain_names);
+        self.transformations.push(NamedTransformation { name, function });
         Ok(())
+    }
+
+    /// Read a path one way only, as the first reading gives it: for a link whose match on a second reading would not
+    /// end the request.
+    pub(crate) fn read_paths_once(&mut self) {
+        self.go_paths = false;
     }
 
     /// Add a custom transformation to the chain.
@@ -272,6 +365,7 @@ impl TransformationChain {
     pub fn clear(&mut self) {
         self.transformations.clear();
         self.has_cmd_line = false;
+        self.go_paths = false;
         self.plain_names = PlainNames::Kept;
     }
 
@@ -312,25 +406,27 @@ impl TransformationChain {
     /// Each transformation's output becomes the next transformation's input.
     /// Errors are collected but don't stop execution.
     pub fn apply(&self, input: &[u8]) -> (Vec<u8>, Vec<TransformationError>) {
-        let (value, _saw_backtick, errors) = self.apply_primary_cow(input);
+        let (value, _others, errors) = self.apply_primary_cow(input);
         (value.into_owned(), errors)
     }
 
-    /// Apply the chain while borrowing the input until a step produces output, and report whether a `t:cmdLine` step
-    /// found a backtick in the value it was given, which can be one an earlier step made (`t:urlDecodeUni` of `%60`).
-    /// That is when a rule that missed reads the value again with [`Self::apply_cmd_line_fallback`].
-    pub(crate) fn apply_primary_cow<'a>(&self, input: &'a [u8]) -> (Cow<'a, [u8]>, bool, Vec<TransformationError>) {
+    /// Apply the chain while borrowing the input until a step produces output, and report which other readings the
+    /// value has: a `t:cmdLine` step found a backtick in the value it was given, which can be one an earlier step made
+    /// (`t:urlDecodeUni` of `%60`), or a path step can give another output as Go Coraza. A rule that missed reads
+    /// the value again with [`Self::apply_reading_fallback`].
+    pub(crate) fn apply_primary_cow<'a>(&self, input: &'a [u8]) -> (Cow<'a, [u8]>, Others, Vec<TransformationError>) {
+        let mut others = Others::default();
         if self.transformations.is_empty() {
-            return (Cow::Borrowed(input), false, Vec::new());
+            return (Cow::Borrowed(input), others, Vec::new());
         }
 
         let mut value = Cow::Borrowed(input);
-        let mut saw_backtick = false;
         let mut errors = Vec::new();
 
         for t in &self.transformations {
-            let ((transformed, _changed, err), saw) = t.function.apply_primary(value.as_ref());
-            saw_backtick |= saw;
+            let ((transformed, _changed, err), found) = t.function.apply_primary(value.as_ref());
+            others.backtick |= found.backtick;
+            others.path |= found.path;
             if let Some(e) = err {
                 errors.push(e);
                 continue;
@@ -338,34 +434,48 @@ impl TransformationChain {
             value = Cow::Owned(transformed);
         }
 
-        (value, saw_backtick, errors)
+        (value, self.readings_of(others), errors)
     }
 
-    /// Apply the chain to `input` with `t:cmdLine` read as `reading`, which a rule does only after the first reading
-    /// ([`Self::apply_primary_cow`]) of a value with a backtick did not match. The rest of the chain runs on that
-    /// output, as `t:normalizePath` after `t:cmdLine` does.
+    /// What the chain reads again of what a step `found`: Go's path reading is Go's `t:cmdLine` too.
+    fn readings_of(&self, found: Others) -> Others {
+        Others {
+            backtick: found.backtick,
+            path: self.go_paths && (found.path || found.backtick),
+        }
+    }
+
+    /// Apply the chain to `input` as `reading`, which a rule does only after the first reading
+    /// ([`Self::apply_primary_cow`]) of a value that has one did not match. The rest of the chain runs on that output,
+    /// as `t:normalizePath` after `t:cmdLine` does.
     ///
     /// Returns `None` when this reading is the first one's: nothing to evaluate again. Errors are those of the steps
-    /// after the first `t:cmdLine`, since the steps before it gave theirs on the first reading.
-    pub(crate) fn apply_cmd_line_fallback(
+    /// from the first one that the reading reads another way, since the steps before it gave theirs on the first
+    /// reading.
+    pub(crate) fn apply_reading_fallback(
         &self,
         input: &[u8],
         primary: &[u8],
-        reading: CmdLineReading,
+        reading: Reading,
     ) -> (Option<Vec<u8>>, Vec<TransformationError>) {
         let mut errors = Vec::new();
-        if !self.has_cmd_line {
+        if !(self.has_cmd_line || self.go_paths) {
             return (None, errors);
         }
 
         let mut value = Cow::Borrowed(input);
-        let mut seen_cmd_line = false;
-        // Whether the value has become one the first reading does not give: Go's does at once, and `PowerShell`'s with
+        let mut seen_other = false;
+        // Whether the value has become one the first reading does not give: Go's do at once, and `PowerShell`'s with
         // the first escape it writes as a space.
-        let mut diverged = reading == CmdLineReading::Go;
+        let mut diverged = reading != Reading::PowerShell;
         for t in &self.transformations {
             let is_cmd_line = matches!(t.function, TransformationFunction::CmdLine);
-            seen_cmd_line |= is_cmd_line;
+            seen_other |= is_cmd_line
+                || reading == Reading::Go
+                    && matches!(
+                        t.function,
+                        TransformationFunction::NormalisePath | TransformationFunction::NormalisePathWin
+                    );
             let result = match t.function.apply_reading(value.as_ref(), reading) {
                 Some(result) => {
                     diverged |= is_cmd_line;
@@ -376,7 +486,7 @@ impl TransformationChain {
             };
             let (transformed, _changed, err) = result;
             if let Some(e) = err {
-                if seen_cmd_line {
+                if seen_other {
                     errors.push(e);
                 }
                 continue;
@@ -394,33 +504,40 @@ impl TransformationChain {
     /// were changed by transformations. This allows operators to match against
     /// both the original value and all transformed values.
     pub fn apply_multimatch(&self, input: &[u8]) -> (Vec<Vec<u8>>, Vec<TransformationError>) {
-        let (slots, errors) = self.multimatch(input, false);
+        let (slots, errors) = self.multimatch(input, false, false);
         (
             slots.into_iter().map(|slot| slot.primary.into_owned()).collect(),
             errors,
         )
     }
 
-    /// [`Self::apply_multimatch`] without copying the original input, with the other readings of `t:cmdLine` kept
-    /// beside the first, step by step: from the step where a `t:cmdLine` finds a backtick, each reading goes on through
-    /// the rest of the chain, and a step that changes any of them makes a slot. A rule evaluates a slot's other
-    /// readings only when the first misses, so a step matches at most once.
+    /// [`Self::apply_multimatch`] without copying the original input, with the other readings kept beside the first,
+    /// step by step: from the step that finds a reading, it goes on through the rest of the chain, and a step that
+    /// changes any of them makes a slot. A rule evaluates a slot's other readings only when the first misses, so a step
+    /// matches at most once.
     ///
     /// Unlike a single value's, these readings are built whether or not the first one matches, since each step is
     /// evaluated in order and the rule cannot come back for one. They are built only for a `multiMatch` rule, on a
-    /// value with a backtick: of CRS, 930110.
+    /// value that has one: of CRS, a backtick in 930110.
     pub(crate) fn apply_multimatch_slots<'a>(
         &self,
         input: &'a [u8],
     ) -> (Vec<MultiMatchSlot<'a>>, Vec<TransformationError>) {
-        self.multimatch(input, true)
+        self.multimatch(input, true, true)
     }
 
     /// The slots of [`Self::apply_multimatch_slots`], or with `readings` false, those of [`Self::apply_multimatch`].
-    fn multimatch<'a>(&self, input: &'a [u8], readings: bool) -> (Vec<MultiMatchSlot<'a>>, Vec<TransformationError>) {
+    /// With `go` false, a path is not read as Go does.
+    pub(crate) fn multimatch<'a>(
+        &self,
+        input: &'a [u8],
+        readings: bool,
+        go: bool,
+    ) -> (Vec<MultiMatchSlot<'a>>, Vec<TransformationError>) {
         let mut slots = vec![MultiMatchSlot {
             primary: TransformationValue::Borrowed(input),
-            alternates: [None, None],
+            alternates: Default::default(),
+            go_only: false,
         }];
         let mut errors = Vec::new();
 
@@ -428,15 +545,17 @@ impl TransformationChain {
             return (slots, errors);
         }
 
-        let readings = readings && self.has_cmd_line;
+        let go = go && self.go_paths;
+        let readings = readings && (self.has_cmd_line || go);
         // The slot with the value the first reading has now. It is not always the last: a slot can hold another
         // reading.
         let mut current = 0;
         // The value each other reading has now, or `None` while it is the first reading's.
-        let mut streams: [Option<Vec<u8>>; 2] = [None, None];
+        let mut streams: [Option<Vec<u8>>; Reading::ALL.len()] = Default::default();
         for t in &self.transformations {
             let value = slots.get(current).map_or(input, |slot| slot.primary.as_bytes());
-            let ((transformed, mut changed, err), saw_backtick) = t.function.apply_primary(value);
+            let ((transformed, mut changed, err), found) = t.function.apply_primary(value);
+            let others = self.readings_of(found).keep_path(go);
             // A step that fails leaves the first reading where it was, as it does for a single value, and the other
             // readings take the step on their own.
             if let Some(e) = err {
@@ -445,17 +564,13 @@ impl TransformationChain {
             }
 
             // What each other reading has after this step, and whether the step changed it.
-            let mut reads: [Option<(Vec<u8>, bool)>; 2] = [None, None];
+            let mut reads: [Option<(Vec<u8>, bool)>; Reading::ALL.len()] = Default::default();
             if readings {
-                for (reading, (stream, read)) in CmdLineReading::ALL
-                    .into_iter()
-                    .zip(streams.iter().zip(reads.iter_mut()))
-                {
-                    // A reading starts at the step where `t:cmdLine` finds a backtick, from the value that step is
-                    // given.
+                for (reading, (stream, read)) in Reading::ALL.into_iter().zip(streams.iter().zip(reads.iter_mut())) {
+                    // A reading starts at the step that finds it, from the value that step is given.
                     let from = match stream.as_deref() {
                         Some(from) => from,
-                        None if saw_backtick => value,
+                        None if others.has(reading) => value,
                         None => continue,
                     };
                     let result = match t.function.apply_reading(from, reading) {
@@ -473,7 +588,7 @@ impl TransformationChain {
             }
 
             let first = if changed { transformed.as_slice() } else { value };
-            let mut candidates: [Option<Vec<u8>>; 2] = [None, None];
+            let mut candidates: [Option<Vec<u8>>; Reading::ALL.len()] = Default::default();
             for (index, read) in reads.into_iter().enumerate() {
                 let (Some((reading_value, reading_changed)), Some(stream)) = (read, streams.get_mut(index)) else {
                     continue;
@@ -497,16 +612,38 @@ impl TransformationChain {
                 slots.push(MultiMatchSlot {
                     primary: TransformationValue::Owned(transformed),
                     alternates: candidates,
+                    go_only: false,
                 });
                 current = slots.len().saturating_sub(1);
             } else {
-                // The first reading did not change, so one that did is the value of the slot, and the other follows it.
-                let mut rest = candidates.into_iter().flatten();
-                if let Some(primary) = rest.next() {
+                // The first reading did not change, so one that did is the value of the slot, and the others follow it.
+                let promoted = Reading::ALL
+                    .into_iter()
+                    .zip(&mut candidates)
+                    .find_map(|(reading, candidate)| Some((reading, candidate.take()?)));
+                if let Some((reading, primary)) = promoted {
                     slots.push(MultiMatchSlot {
                         primary: TransformationValue::Owned(primary),
-                        alternates: [rest.next(), None],
+                        alternates: candidates,
+                        go_only: reading == Reading::Go,
                     });
+                }
+            }
+        }
+
+        // The operator is given every first reading, so a chain that reads Go's paths drops a Go reading that is one.
+        // A reading of `t:cmdLine` stays in its place: an operator that reads captures can answer it another way there.
+        if go {
+            let (firsts, alternates): (Vec<_>, Vec<_>) = slots
+                .iter_mut()
+                .map(|slot| (slot.primary.as_bytes(), &mut slot.alternates))
+                .unzip();
+            let by_reading = alternates
+                .into_iter()
+                .flat_map(|of_slot| Reading::ALL.into_iter().zip(of_slot));
+            for (reading, alternate) in by_reading {
+                if reading == Reading::Go && alternate.as_deref().is_some_and(|value| firsts.contains(&value)) {
+                    *alternate = None;
                 }
             }
         }
@@ -527,7 +664,7 @@ mod tests {
 
     use super::*;
     use crate::transformations::{
-        CustomTransformation, TransformationResult, cmd_line, hex_encode, lowercase, normalise_path, sha1_hash,
+        CustomTransformation, TransformationResult, cmd_line, hex_encode, lowercase, normalise_path, sha1_hash, trim,
         uppercase, url_decode, url_decode_uni,
     };
 
@@ -786,7 +923,7 @@ mod tests {
     const CMD_LINE: Step<'static> = ("cmdLine", None);
 
     /// What a slot holds: its first value and its other readings.
-    type SlotValue = (Vec<u8>, [Option<Vec<u8>>; 2]);
+    type SlotValue = (Vec<u8>, [Option<Vec<u8>>; 3]);
 
     /// Changes the text of a value that holds a backtick, and nothing else.
     fn hash_for_backtick(input: &[u8]) -> TransformationResult {
@@ -805,7 +942,7 @@ mod tests {
             match function {
                 Some(function) => add(&mut chain, name, function),
                 None => assert!(
-                    chain.add_cmd_line(name).is_ok(),
+                    chain.add_read_again(name, TransformationFunction::CmdLine).is_ok(),
                     "valid test transformation was rejected"
                 ),
             }
@@ -822,9 +959,9 @@ mod tests {
         }
     }
 
-    fn fallback(chain: &TransformationChain, input: &[u8], reading: CmdLineReading) -> Option<Vec<u8>> {
-        let (primary, _saw_backtick, _errors) = chain.apply_primary_cow(input);
-        chain.apply_cmd_line_fallback(input, &primary, reading).0
+    fn fallback(chain: &TransformationChain, input: &[u8], reading: Reading) -> Option<Vec<u8>> {
+        let (primary, _others, _errors) = chain.apply_primary_cow(input);
+        chain.apply_reading_fallback(input, &primary, reading).0
     }
 
     #[test]
@@ -839,8 +976,8 @@ mod tests {
             (b"a%61b", false),
             (b"", false),
         ] {
-            let (value, saw, errors) = chain.apply_primary_cow(input);
-            assert_eq!(saw, saw_backtick, "input: {input:?}");
+            let (value, others, errors) = chain.apply_primary_cow(input);
+            assert_eq!(others.backtick, saw_backtick, "input: {input:?}");
             assert!(errors.is_empty());
             // The first reading is what `apply` gives.
             assert_eq!(value.as_ref(), chain.apply(input).0, "input: {input:?}");
@@ -848,10 +985,10 @@ mod tests {
 
         // A chain without `t:cmdLine`, or whose step comes before the backtick is made, reports none.
         let chain = chain_of(&[("lowercase", Some(lowercase))]);
-        assert!(!chain.apply_primary_cow(b"A`B").1);
+        assert!(!chain.apply_primary_cow(b"A`B").1.any());
         let chain = chain_of(&[CMD_LINE, ("urlDecodeUni", Some(url_decode_uni))]);
-        assert!(!chain.apply_primary_cow(b"a%60b").1);
-        assert!(!TransformationChain::new().apply_primary_cow(b"a`b").1);
+        assert!(!chain.apply_primary_cow(b"a%60b").1.any());
+        assert!(!TransformationChain::new().apply_primary_cow(b"a`b").1.any());
     }
 
     #[test]
@@ -859,25 +996,25 @@ mod tests {
         // The step a SecLang `t:cmdLine` adds, whatever the name it is given.
         let chain = chain_of(&[("anything", None)]);
         assert!(chain.has_cmd_line);
-        assert!(chain.apply_primary_cow(b"a`b").1);
-        assert_eq!(fallback(&chain, b"A`b", CmdLineReading::Go), Some(b"a`b".to_vec()));
+        assert!(chain.apply_primary_cow(b"a`b").1.backtick);
+        assert_eq!(fallback(&chain, b"A`b", Reading::CmdLineGo), Some(b"a`b".to_vec()));
 
         // A caller of the public `add` that passes the function gets the first reading only, as does any other function
         // under the name `cmdLine`.
         for function in [cmd_line, lowercase] {
             let chain = chain_of(&[("cmdLine", Some(function))]);
             assert!(!chain.has_cmd_line);
-            assert!(!chain.apply_primary_cow(b"A`b").1);
-            assert_eq!(fallback(&chain, b"A`b", CmdLineReading::Go), None);
+            assert!(!chain.apply_primary_cow(b"A`b").1.any());
+            assert_eq!(fallback(&chain, b"A`b", Reading::CmdLineGo), None);
         }
 
         // An embedder that registers its own `cmdline` is read by it and nothing else.
         let mut chain = TransformationChain::new();
         assert!(chain.add_custom("cmdLine", Arc::new(OwnCmdLine)).is_ok());
         assert!(!chain.has_cmd_line);
-        let (value, saw_backtick, _) = chain.apply_primary_cow(b"A`B");
-        assert_eq!((value.as_ref(), saw_backtick), (b"a`b".as_slice(), false));
-        for reading in CmdLineReading::ALL {
+        let (value, others, _) = chain.apply_primary_cow(b"A`B");
+        assert_eq!((value.as_ref(), others.any()), (b"a`b".as_slice(), false));
+        for reading in Reading::ALL {
             assert_eq!(fallback(&chain, b"A`B\nc", reading), None);
         }
         assert!(
@@ -885,7 +1022,7 @@ mod tests {
                 .apply_multimatch_slots(b"A`B")
                 .0
                 .iter()
-                .all(|slot| slot.alternates == [None, None])
+                .all(|slot| slot.alternates == [None, None, None])
         );
     }
 
@@ -895,13 +1032,13 @@ mod tests {
         assert!(chain.has_cmd_line);
         chain.clear();
         assert!(!chain.has_cmd_line);
-        assert_eq!(fallback(&chain, b"A`b", CmdLineReading::Go), None);
-        assert!(!chain.apply_primary_cow(b"A`b").1);
+        assert_eq!(fallback(&chain, b"A`b", Reading::CmdLineGo), None);
+        assert!(!chain.apply_primary_cow(b"A`b").1.any());
 
         // A step added after it is another chain: `t:none,t:lowercase` reads no second output.
         add(&mut chain, "lowercase", lowercase);
-        assert!(!chain.apply_primary_cow(b"A`b").1);
-        assert_eq!(fallback(&chain, b"A`b", CmdLineReading::PowerShell), None);
+        assert!(!chain.apply_primary_cow(b"A`b").1.any());
+        assert_eq!(fallback(&chain, b"A`b", Reading::PowerShell), None);
     }
 
     #[test]
@@ -910,13 +1047,13 @@ mod tests {
         // The first reading removes the backtick: the path is `/whoami`; Go's keeps it.
         assert_eq!(chain.apply(b"/a/../`WhoAmI").0, b"/whoami");
         assert_eq!(
-            fallback(&chain, b"/a/../`WhoAmI", CmdLineReading::Go),
+            fallback(&chain, b"/a/../`WhoAmI", Reading::CmdLineGo),
             Some(b"/`whoami".to_vec())
         );
         // A chain that reads the value first: `t:normalizePath,t:cmdLine`, as 932190 does.
         let chain = chain_of(&[("normalizePath", Some(normalise_path)), CMD_LINE]);
         assert_eq!(
-            fallback(&chain, b"/a/../`WhoAmI", CmdLineReading::Go),
+            fallback(&chain, b"/a/../`WhoAmI", Reading::CmdLineGo),
             Some(b"/`whoami".to_vec())
         );
 
@@ -924,7 +1061,7 @@ mod tests {
         let chain = chain_of(&[CMD_LINE]);
         for input in [b"`~".as_slice(), b"a`~+", b"$(`)", b"for %` in (x)", b"a b"] {
             let (primary, ..) = chain.apply_primary_cow(input);
-            let (go, _) = chain.apply_cmd_line_fallback(input, &primary, CmdLineReading::Go);
+            let (go, _) = chain.apply_reading_fallback(input, &primary, Reading::CmdLineGo);
             assert_eq!(go.is_some(), go_differs(input), "input: {input:?}");
         }
     }
@@ -938,36 +1075,32 @@ mod tests {
     fn the_powershell_reading_exists_only_where_an_escape_is_whitespace_or_ends_a_statement() {
         let chain = chain_of(&[CMD_LINE, ("normalizePath", Some(normalise_path))]);
         assert_eq!(
-            fallback(&chain, b"1`nWrite-Output RAN", CmdLineReading::PowerShell),
+            fallback(&chain, b"1`nWrite-Output RAN", Reading::PowerShell),
             Some(b"1 write-output ran".to_vec())
         );
         // The chain after `t:cmdLine` runs on it.
         assert_eq!(
-            fallback(&chain, b"/a/..`n/b", CmdLineReading::PowerShell),
+            fallback(&chain, b"/a/..`n/b", Reading::PowerShell),
             Some(b"/b".to_vec())
         );
         for input in [b"Wr`ite-Out`put".as_slice(), b"a`eb", b"a``nb", b"plain", b""] {
-            assert_eq!(
-                fallback(&chain, input, CmdLineReading::PowerShell),
-                None,
-                "input: {input:?}"
-            );
+            assert_eq!(fallback(&chain, input, Reading::PowerShell), None, "input: {input:?}");
         }
         // A second `t:cmdLine` carries on from the first one's reading, and with none of its own to make
         // there is no reading either.
         let chain = chain_of(&[CMD_LINE, ("lowercase", Some(lowercase)), CMD_LINE]);
         assert_eq!(
-            fallback(&chain, b"A`nB`xC", CmdLineReading::PowerShell),
+            fallback(&chain, b"A`nB`xC", Reading::PowerShell),
             Some(b"a bxc".to_vec())
         );
-        assert_eq!(fallback(&chain, b"A`xB", CmdLineReading::PowerShell), None);
+        assert_eq!(fallback(&chain, b"A`xB", Reading::PowerShell), None);
     }
 
     #[test]
     fn a_reading_gives_the_errors_of_the_steps_after_t_cmd_line_only() {
         let chain = chain_of(&[("errorA", Some(error_a)), CMD_LINE, ("errorB", Some(error_b))]);
-        let (value, saw_backtick, errors) = chain.apply_primary_cow(b"A`b");
-        assert!(saw_backtick);
+        let (value, others, errors) = chain.apply_primary_cow(b"A`b");
+        assert!(others.backtick);
         assert_eq!(value.as_ref(), b"ab");
         let messages = |errors: &[TransformationError]| {
             errors
@@ -978,10 +1111,10 @@ mod tests {
         assert_eq!(messages(&errors), ["errorA", "errorB"]);
 
         // The step before `t:cmdLine` gave its error when the first reading ran; it is not given twice.
-        let (go, errors) = chain.apply_cmd_line_fallback(b"A`b", &value, CmdLineReading::Go);
+        let (go, errors) = chain.apply_reading_fallback(b"A`b", &value, Reading::CmdLineGo);
         assert_eq!(go, Some(b"a`b".to_vec()));
         assert_eq!(messages(&errors), ["errorB"]);
-        let (powershell, errors) = chain.apply_cmd_line_fallback(b"A`nb", &value, CmdLineReading::PowerShell);
+        let (powershell, errors) = chain.apply_reading_fallback(b"A`nb", &value, Reading::PowerShell);
         assert_eq!(powershell, Some(b"a b".to_vec()));
         assert_eq!(messages(&errors), ["errorB"]);
     }
@@ -995,13 +1128,13 @@ mod tests {
             ("fails", Some(fail_without_backtick)),
             ("hash", Some(hash_for_backtick)),
         ]);
-        let (value, saw_backtick, errors) = chain.apply_primary_cow(b"a`B");
+        let (value, others, errors) = chain.apply_primary_cow(b"a`B");
         assert_eq!(
-            (value.as_ref(), saw_backtick, errors.len()),
+            (value.as_ref(), others.backtick, errors.len()),
             (b"ab".as_slice(), true, 1)
         );
         // Go's reading keeps its backtick, so the step does not fail on it, and the next one changes it.
-        let (go, errors) = chain.apply_cmd_line_fallback(b"a`B", &value, CmdLineReading::Go);
+        let (go, errors) = chain.apply_reading_fallback(b"a`B", &value, Reading::CmdLineGo);
         assert_eq!((go, errors.len()), (Some(b"a#b".to_vec()), 0));
         // The same through `multiMatch`: the step fails once, on the first reading.
         let (slots, errors) = chain.apply_multimatch_slots(b"a`B");
@@ -1009,9 +1142,9 @@ mod tests {
         assert_eq!(
             slot_values(&slots),
             [
-                (b"a`B".to_vec(), [None, None]),
-                (b"ab".to_vec(), [Some(b"a`b".to_vec()), None]),
-                (b"a#b".to_vec(), [None, None]),
+                (b"a`B".to_vec(), [None, None, None]),
+                (b"ab".to_vec(), [Some(b"a`b".to_vec()), None, None]),
+                (b"a#b".to_vec(), [None, None, None]),
             ]
         );
     }
@@ -1044,9 +1177,9 @@ mod tests {
         assert_eq!(
             slot_values(&slots),
             [
-                (b"A%60B".to_vec(), [None, None]),
-                (b"A`B".to_vec(), [None, None]),
-                (b"ab".to_vec(), [Some(b"a`b".to_vec()), None]),
+                (b"A%60B".to_vec(), [None, None, None]),
+                (b"A`B".to_vec(), [None, None, None]),
+                (b"ab".to_vec(), [Some(b"a`b".to_vec()), None, None]),
             ]
         );
 
@@ -1055,24 +1188,27 @@ mod tests {
         assert_eq!(
             slot_values(&slots),
             [
-                (b"A%60".to_vec(), [None, None]),
-                (b"A`".to_vec(), [None, None]),
-                (b"a".to_vec(), [Some(b"a`".to_vec()), None]),
+                (b"A%60".to_vec(), [None, None, None]),
+                (b"A`".to_vec(), [None, None, None]),
+                (b"a".to_vec(), [Some(b"a`".to_vec()), None, None]),
             ]
         );
         let (slots, _) = chain.apply_multimatch_slots(b"AB");
         assert_eq!(
             slot_values(&slots),
-            [(b"AB".to_vec(), [None, None]), (b"ab".to_vec(), [None, None])]
+            [
+                (b"AB".to_vec(), [None, None, None]),
+                (b"ab".to_vec(), [None, None, None])
+            ]
         );
         // The Go reading that is the value `t:cmdLine` was given, unchanged, was a slot before.
         let (slots, _) = chain.apply_multimatch_slots(b"a%60b");
         assert_eq!(
             slot_values(&slots),
             [
-                (b"a%60b".to_vec(), [None, None]),
-                (b"a`b".to_vec(), [None, None]),
-                (b"ab".to_vec(), [None, None]),
+                (b"a%60b".to_vec(), [None, None, None]),
+                (b"a`b".to_vec(), [None, None, None]),
+                (b"ab".to_vec(), [None, None, None]),
             ]
         );
     }
@@ -1084,8 +1220,8 @@ mod tests {
         assert_eq!(
             slot_values(&slots),
             [
-                (b"A`nB".to_vec(), [None, None]),
-                (b"anb".to_vec(), [Some(b"a`nb".to_vec()), Some(b"a b".to_vec())]),
+                (b"A`nB".to_vec(), [None, None, None]),
+                (b"anb".to_vec(), [Some(b"a`nb".to_vec()), Some(b"a b".to_vec()), None]),
             ]
         );
         // With no escape of its own, `PowerShell` reads as the first reading does.
@@ -1093,8 +1229,8 @@ mod tests {
         assert_eq!(
             slot_values(&slots),
             [
-                (b"A`xB".to_vec(), [None, None]),
-                (b"axb".to_vec(), [Some(b"a`xb".to_vec()), None]),
+                (b"A`xB".to_vec(), [None, None, None]),
+                (b"axb".to_vec(), [Some(b"a`xb".to_vec()), None, None]),
             ]
         );
     }
@@ -1107,11 +1243,111 @@ mod tests {
         assert_eq!(
             slot_values(&slots),
             [
-                (b"a`B".to_vec(), [None, None]),
-                (b"ab".to_vec(), [Some(b"a`b".to_vec()), None]),
-                (b"a#b".to_vec(), [None, None]),
+                (b"a`B".to_vec(), [None, None, None]),
+                (b"ab".to_vec(), [Some(b"a`b".to_vec()), None, None]),
+                (b"a#b".to_vec(), [None, None, None]),
             ]
         );
+    }
+
+    #[test]
+    fn a_slot_of_only_other_readings_keeps_each_alternate_at_its_reading_s_place() {
+        fn hash_breaks(input: &[u8]) -> TransformationResult {
+            let transformed: Vec<u8> = input
+                .iter()
+                .map(|&byte| if matches!(byte, b' ' | b'`') { b'#' } else { byte })
+                .collect();
+            let changed = transformed != input;
+            (transformed, changed, None)
+        }
+        let chain = chain_of(&[CMD_LINE, ("hash", Some(hash_breaks))]);
+        let (slots, _) = chain.apply_multimatch_slots(b"A`nb");
+        assert_eq!(
+            slot_values(&slots),
+            [
+                (b"A`nb".to_vec(), [None, None, None]),
+                (b"anb".to_vec(), [Some(b"a`nb".to_vec()), Some(b"a b".to_vec()), None]),
+                (b"a#nb".to_vec(), [None, Some(b"a#b".to_vec()), None]),
+            ]
+        );
+        assert!(slots.iter().all(|slot| !slot.go_only));
+    }
+
+    // An operator that reads captures can tell the order of its calls apart, so a chain that reads Go's paths keeps
+    // each reading of `t:cmdLine` in its place, and marks a slot that only Go's reading made.
+    #[test]
+    fn a_chain_that_reads_go_s_paths_keeps_the_readings_of_t_cmd_line_and_marks_the_slots_of_go_s() {
+        let mut chain = chain_of(&[("uppercase", Some(uppercase)), CMD_LINE]);
+        let added = chain.add_read_again("normalizePath", TransformationFunction::NormalisePath);
+        assert!(added.is_ok());
+        // Go's `t:cmdLine` gives the value as sent, which was the first slot.
+        let (slots, _) = chain.apply_multimatch_slots(b"aa`aa`aa");
+        assert_eq!(
+            slot_values(&slots),
+            [
+                (b"aa`aa`aa".to_vec(), [None, None, None]),
+                (b"AA`AA`AA".to_vec(), [None, None, None]),
+                (b"aaaaaa".to_vec(), [Some(b"aa`aa`aa".to_vec()), None, None]),
+            ]
+        );
+
+        let mut chain = TransformationChain::new();
+        let added = chain.add_read_again("normalizePath", TransformationFunction::NormalisePath);
+        assert!(added.is_ok());
+        add(&mut chain, "trim", trim);
+        // Only Go's path keeps the space, which `t:trim` then removes.
+        let (slots, _) = chain.apply_multimatch_slots(b"x /.");
+        assert_eq!(
+            slot_values(&slots),
+            [
+                (b"x /.".to_vec(), [None, None, None]),
+                (b"x /".to_vec(), [None, None, Some(b"x ".to_vec())]),
+                (b"x".to_vec(), [None, None, None]),
+            ]
+        );
+        assert_eq!(
+            slots.iter().map(|slot| slot.go_only).collect::<Vec<_>>(),
+            [false, false, true]
+        );
+    }
+
+    #[test]
+    fn a_path_step_is_read_as_go_reads_it_until_the_chain_reads_paths_once() {
+        let mut chain = TransformationChain::new();
+        assert!(
+            chain
+                .add_read_again("normalizePath", TransformationFunction::NormalisePath)
+                .is_ok()
+        );
+        assert_eq!(chain.apply(b"Admin/.").0, b"Admin/");
+        assert_eq!(fallback(&chain, b"Admin/.", Reading::Go), Some(b"Admin".to_vec()));
+        // Only where Go's output can differ.
+        assert!(!chain.apply_primary_cow(b"/admin/.").1.any());
+        let (slots, errors) = chain.apply_multimatch_slots(b"a/.");
+        assert!(errors.is_empty());
+        assert_eq!(
+            slot_values(&slots),
+            [
+                (b"a/.".to_vec(), [None, None, None]),
+                (b"a/".to_vec(), [None, None, Some(b"a".to_vec())]),
+            ]
+        );
+
+        chain.read_paths_once();
+        assert!(!chain.apply_primary_cow(b"Admin/.").1.any());
+        assert_eq!(fallback(&chain, b"Admin/.", Reading::Go), None);
+        let (slots, _) = chain.apply_multimatch_slots(b"a/.");
+        assert_eq!(
+            slot_values(&slots),
+            [
+                (b"a/.".to_vec(), [None, None, None]),
+                (b"a/".to_vec(), [None, None, None])
+            ]
+        );
+
+        // `t:none` clears it too.
+        chain.clear();
+        assert!(!chain.go_paths);
     }
 
     #[test]
@@ -1123,9 +1359,9 @@ mod tests {
         assert_eq!(
             slot_values(&slots),
             [
-                (b"a`B".to_vec(), [None, None]),
-                (b"ab".to_vec(), [Some(b"a`b".to_vec()), None]),
-                (b"a#b".to_vec(), [None, None]),
+                (b"a`B".to_vec(), [None, None, None]),
+                (b"ab".to_vec(), [Some(b"a`b".to_vec()), None, None]),
+                (b"a#b".to_vec(), [None, None, None]),
             ]
         );
     }

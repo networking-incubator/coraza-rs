@@ -113,7 +113,10 @@ const GROUPS: [GroupSpec; 7] = [
         producer: "coraza/src/actions/mod.rs:transformation_by_name",
         evaluator: "coraza/src/rules/transformation.rs:TransformationChain::apply",
         source: Source::MatchArms {
-            sources: &[("coraza/src/actions/mod.rs", "fn transformation_by_name")],
+            sources: &[
+                ("coraza/src/actions/mod.rs", "fn transformation_by_name"),
+                ("coraza/src/actions/mod.rs", "fn read_again_by_name"),
+            ],
             extra: &[],
         },
     },

@@ -35,5 +35,5 @@ pub(crate) use operator::RuleOperator;
 pub(crate) use plain_names::{PlainNames, plain_names_missed};
 pub(crate) use rule::Rule;
 pub use transformation::TransformationChain;
-pub(crate) use transformation::{CmdLineReading, TransformationValue};
+pub(crate) use transformation::{Reading, TransformationFunction, TransformationValue};
 pub(crate) use variable::{CollectionView, VariableException, VariableKey, VariableSpec};

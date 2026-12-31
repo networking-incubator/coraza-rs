@@ -280,6 +280,17 @@ adding them requires a shared-corpus fixture first.
   a last element that names a directory index stream: `/etc/.::$INDEX_ALLOCATION/passwd` becomes `/etc/passwd` and
   `/.git::$INDEX_ALLOCATION` becomes `/.git/`. Go Coraza v3.9.0 gives `/etc/./passwd` and `/.git`, which CRS 930120
   and 930130 do not match.
+- A rule that denies, drops or redirects (a `block` that the phase default makes a `deny` too) also reads
+  `t:normalizePath` and `t:normalizePathWin` as Go Coraza v3.9.0 does, when its own output missed and only where Go's
+  can differ: `admin` for `admin/.`, `../windows` for `C:\..\..\windows`, the outputs the four cases above give for Go.
+  With `t:cmdLine`, that reading is Go's whole chain. A negated operator matches when either output is outside its
+  pattern. Such a rule reads Go's output only where its match ends the request: with the engine `On` when it evaluates
+  and not in phase 5, only if no `ctl:ruleEngine` of its own turns blocking off and no link before its last can let a
+  request through, in a chain only in its last link, and only if no link has a host action, which could run code that
+  disarms the `deny`. Everything else reads ours only, log-only, scoring, flag and
+  body processor rules and any rule in `DetectionOnly` included: what a match leaves behind, as `TX`, `MATCHED_VAR` or
+  a severity, can let a later rule let the request through. So a `pass,setvar` rule whose flag a later rule denies on
+  misses `admin/.` against `^admin$`, which Go Coraza v3.9.0 matches.
 - `t:utf8toUnicode` escapes a byte that is not UTF-8 as `%uffHH`; Go Coraza v3.9.0 keeps the byte. Both decode an
   overlong form to the character it stands for: `\xc0\xaf` gives `%u002f`. `t:urlDecodeUni`, which follows in every CRS
   rule, gives the same bytes in both. With `multiMatch` the escaped form is inspected too, so CRS 942100 (PL1) still
@@ -356,10 +367,11 @@ adding them requires a shared-corpus fixture first.
     last of an odd run starts an escape. Not tested: Windows PowerShell 5.1,
     which has no `` `e `` and no `` `u{...} ``.
 
-  The rule matches when any output does, so what it matches is the union of the
+  A rule that denies and also has a path transformation reads Go's whole chain
+  too (see `t:normalizePath` above). The rule matches when any output does, so what it matches is the union of the
   matches of this engine's output above and Go's, and PowerShell's besides.
   A value counts once (`setvar` runs once, and a step of a `multiMatch` rule
-  matches once), and a reading that is the one before it is not evaluated
+  matches once), and a reading equal to an earlier one is not evaluated
   again. `MATCHED_VAR`, `logdata`, `TX:0` and the captures are those of the
   first output that matched, so a value that matched before reports what it
   did, and one that is newly caught reports Go's or PowerShell's bytes, in

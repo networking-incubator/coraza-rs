@@ -165,6 +165,18 @@ fn a_cmd_line_rule_calls_its_operator_once_per_reading_that_differs() {
     ] {
         assert_eq!(calls_for(rule, value), (calls, matched), "{value:?}");
     }
+    // Go's reading of the whole chain is Go's `t:cmdLine` here, with `PowerShell`'s reading between them.
+    let rule = "SecRule ARGS:q \"@contains\" \"id:1,phase:1,deny,t:none,t:cmdLine,t:normalizePathWin\"";
+    assert_eq!(calls_for(rule, "C:/a`n"), (3, false));
+}
+
+/// Under `multiMatch`, Go's reading of one step can be the value of a later one, which the operator is given once.
+#[test]
+fn a_multi_match_path_rule_calls_its_operator_once_per_value() {
+    let rule =
+        "SecRule ARGS:q \"@contains\" \"id:1,phase:1,deny,multiMatch,t:none,t:normalizePathWin,t:normalizePath\"";
+    // The value, `a//` and `a/`.
+    assert_eq!(calls_for(rule, "a/:::$INDEX_ALLOCATION"), (3, false));
 }
 
 /// An operator with no verdict is not read again, since the other reading would give it the value twice.
