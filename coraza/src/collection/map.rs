@@ -20,7 +20,7 @@
 
 //! Map collection implementation.
 //!
-//! Provides key-value storage with optional case-insensitive keys.
+//! Provides key-value storage with case-insensitive keys.
 //! Multiple values per key are supported, and iteration follows insertion order.
 //!
 //! Keys are byte strings, so decoded names stay distinct even when they are not valid
@@ -49,20 +49,10 @@ use crate::{transformations::text_of, types::RuleVariable, utils::strings::is_pl
 
 /// A key-value collection that supports multiple values per key.
 ///
-/// # Case Sensitivity
-///
-/// By default, keys are case-insensitive (useful for HTTP headers).
-/// Use `new_case_sensitive()` for case-sensitive keys (useful for query parameters).
-///
-/// # Original Key Preservation
-///
-/// Even when using case-insensitive mode, the original key bytes are preserved
-/// and returned in `MatchData` results.
+/// Keys are case-insensitive. The original key bytes are preserved and returned in `MatchData` results.
 pub struct Map {
-    /// Whether keys are case-sensitive
-    case_sensitive: bool,
     /// Internal storage from `lookup_key` to `Vec<KeyValue>`, in insertion order.
-    /// Keys are lowercase for case-insensitive maps.
+    /// Keys are lowercase.
     ///
     /// [`Map::allocated_bytes`] counts it from its capacity, which every change to it must keep true, see
     /// [`index_table_bytes`].
@@ -72,7 +62,7 @@ pub struct Map {
     /// Total values across all keys, kept in step with `data` by every mutator so that
     /// [`Map::value_count`] is O(1). Argument-limit checks call it once per added argument.
     ///
-    /// A `u32` fills the padding after the two small fields, so `Map` and the transaction that embeds
+    /// A `u32` fills the padding beside `variable`, so `Map` and the transaction that embeds
     /// dozens of them do not grow: a full word per map measurably slowed short requests. It saturates, which
     /// four billion values of memory would never reach.
     values: u32,
@@ -89,7 +79,7 @@ pub struct Map {
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(
     size_of::<Map>() <= size_of::<IndexMap<Key, Vec<KeyValue>, ahash::RandomState>>() + 2 * size_of::<usize>(),
-    "the value counter must fit the padding after the map's small fields, and the PHP names one word"
+    "the value counter must fit the padding after `variable`, and the PHP names one word"
 );
 
 /// The most a heap allocator keeps beyond the bytes asked for, for charging an allocation whose size is not
@@ -232,10 +222,10 @@ impl std::borrow::Borrow<[u8]> for Key {
 
 /// The original spelling of the key a value was added under, kept beside the value.
 ///
-/// A value almost always carries the same bytes as the key its map files it under (always, in a case-sensitive
-/// map), and a repeated key such as `/*` or an array's path is added once per value, so storing the spelling
-/// again for each one made keys cost as much as the data. `Bytes(None)` therefore means "the map key". Only a
-/// key that a case-insensitive map files under other bytes is stored, and it is the only case that allocates.
+/// A value almost always carries the same bytes as the key its map files it under, and a repeated key such as
+/// `/*` or an array's path is added once per value, so storing the spelling again for each one made keys cost as
+/// much as the data. `Bytes(None)` therefore means "the map key". Only a key that the map files under other bytes
+/// is stored, and it is the only case that allocates.
 ///
 /// Values added in a row under one spelling share it: a client sends a multipart part name once, and it is the key of
 /// every header of the part, so a copy for each would cost the name's length times the number of headers.
@@ -323,9 +313,9 @@ const _: () = assert!(
 
 /// Internal storage for a key-value pair.
 ///
-/// Preserves the original key bytes and casing even when the map is case-insensitive. Values
-/// are read and written as bytes; only this type knows how they are stored. The key is the map's own unless
-/// it differs, see [`Spelling`], so resolving it takes the key the pair is filed under.
+/// Preserves the original key bytes and casing. Values are read and written as bytes; only this type knows how
+/// they are stored. The key is the map's own unless it differs, see [`Spelling`], so resolving it takes the key
+/// the pair is filed under.
 #[derive(Debug, Clone)]
 struct KeyValue {
     /// Original key (with original casing), unless it is the map key.
@@ -518,7 +508,7 @@ fn lower_bytes_by_character(key: &[u8]) -> Vec<u8> {
     }
 }
 
-/// The bytes of the lowercase copy that a case-insensitive map makes of `key` while it looks the key up or files it
+/// The bytes of the lowercase copy that a map makes of `key` while it looks the key up or files it
 /// (see [`Map::lookup_scratch_bytes`]), none for a key that is its own lowercase form. A folded character can take
 /// more bytes than the one it came from, so the copy of a name that is not ASCII can outgrow the vector sized for
 /// it: that vector doubles, and the old one is held beside the new while the bytes move, three times its size.
@@ -547,11 +537,8 @@ fn push_lowercase(out: &mut Vec<u8>, text: &str) {
 )]
 impl Map {
     /// Create a new map with case-insensitive keys.
-    ///
-    /// This is the default for collections like `REQUEST_HEADERS`.
     pub(crate) fn new(variable: RuleVariable) -> Self {
         Self {
-            case_sensitive: false,
             data: IndexMap::with_hasher(ahash::RandomState::new()),
             variable,
             values: 0,
@@ -559,28 +546,19 @@ impl Map {
         }
     }
 
-    /// Create a new map with case-sensitive keys.
-    ///
-    /// This is used for collections like `ARGS`, `ARGS_GET`, and `ARGS_POST`.
-    pub(crate) fn new_case_sensitive(variable: RuleVariable) -> Self {
-        Self {
-            case_sensitive: true,
-            data: IndexMap::with_hasher(ahash::RandomState::new()),
-            variable,
-            values: 0,
-            php_names: None,
-        }
-    }
-
-    /// The key `key` is stored under: as it is in a case-sensitive map, lowercase otherwise.
-    /// Borrowed when that is `key` itself, which spares lookups an allocation.
+    /// The key `key` is stored under, lowercase. Borrowed when that is `key` itself, which spares lookups an
+    /// allocation.
+    #[expect(
+        clippy::unused_self,
+        reason = "callers ask the map they read or write how it files a key"
+    )]
     pub(crate) fn lookup_key<'k>(&self, key: &'k [u8]) -> Cow<'k, [u8]> {
         #[cfg(test)]
         note_key_read(key.len());
-        if self.case_sensitive || !key.iter().any(|b| b.is_ascii_uppercase() || !b.is_ascii()) {
-            Cow::Borrowed(key)
-        } else {
+        if key.iter().any(|b| b.is_ascii_uppercase() || !b.is_ascii()) {
             Cow::Owned(lower_bytes(key))
+        } else {
+            Cow::Borrowed(key)
         }
     }
 
@@ -621,7 +599,7 @@ impl Map {
             })
     }
 
-    /// The keys and values stored under `key` (whatever its case, in a case-insensitive map).
+    /// The keys and values stored under `key`, whatever its case.
     ///
     /// The returned keys are the lossy text view described on [`Map::iter`].
     pub fn iter_key(&self, key: impl AsRef<[u8]>) -> impl Iterator<Item = (&str, &[u8])> + '_ {
@@ -648,8 +626,7 @@ impl Map {
 
     /// The keys and values stored under the exact `key` bytes, without folding.
     ///
-    /// A case-insensitive map is keyed by the folded bytes and a case-sensitive map by the
-    /// raw bytes, so one exact lookup covers both. Nothing is allocated on this path.
+    /// Nothing is allocated on this path.
     #[cfg(test)]
     pub(crate) fn iter_key_exact(&self, key: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> + '_ {
         self.data
@@ -992,16 +969,13 @@ impl Map {
         }
     }
 
-    /// The bytes the lowercase copy of `key` takes while a lookup or an insertion works with it: a case-insensitive
-    /// map folds a name with a capital or a non-ASCII byte into a vector that lives as long as the call, and a
-    /// folded character can take more bytes than the one it came from, which can double the vector. None when the
-    /// key is looked up as it is.
+    /// The bytes the lowercase copy of `key` takes while a lookup or an insertion works with it: a map folds a name
+    /// with a capital or a non-ASCII byte into a vector that lives as long as the call, and a folded character can
+    /// take more bytes than the one it came from, which can double the vector. None when the key is looked up as it
+    /// is.
+    #[expect(clippy::unused_self, reason = "callers charge for the maps they hold")]
     pub(crate) fn lookup_scratch_bytes(&self, key: &[u8]) -> usize {
-        if self.case_sensitive {
-            0
-        } else {
-            fold_scratch_bytes(key)
-        }
+        fold_scratch_bytes(key)
     }
 
     /// What adding one key that the map does not hold takes from its table, see [`index_growth`].
@@ -1039,8 +1013,7 @@ impl Map {
         self.data.len()
     }
 
-    /// Every key, lowercase in a case-insensitive map, with its values as text (as
-    /// [`Map::get`] gives them), sorted by key.
+    /// Every key, lowercase, with its values as text (as [`Map::get`] gives them), sorted by key.
     ///
     /// This is a lossy text projection: distinct byte keys that share a lossy text view
     /// share one entry here. `Map::iter_bytes` keeps them apart.
@@ -1350,34 +1323,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn lookups_scans_and_counts_follow_the_case_rule_of_the_map() {
-        // (label, map, key, second key, regex over both keys, the key in upper case, the values that spelling finds)
+    fn lookups_scans_and_counts_ignore_case() {
+        // (label, map, key, second key, regex over both keys, the key in upper case)
         let cases = [
             (
-                "case-insensitive",
+                "headers",
                 Map::new(RuleVariable::RequestHeaders),
                 "user",
                 "user-agent",
                 "user.*",
                 "USER",
-                vec!["value"],
             ),
             (
-                "case-sensitive",
-                Map::new_case_sensitive(RuleVariable::ArgsPost),
+                "arguments",
+                Map::new(RuleVariable::ArgsPost),
                 "key",
                 "key2",
                 "k.*",
                 "KEY",
-                vec![],
             ),
         ];
-        for (label, mut map, key, second, pattern, upper, upper_values) in cases {
+        for (label, mut map, key, second, pattern, upper) in cases {
             map.set_index(key, 1, "value");
             map.set(second, vec!["value2".to_owned()]);
 
             assert_eq!(map.get(key), vec!["value"], "{label}: the key as it was set");
-            assert_eq!(map.get(upper), upper_values, "{label}: the key in upper case");
+            assert_eq!(map.get(upper), vec!["value"], "{label}: the key in upper case");
             assert!(map.iter().next().is_some(), "{label}: iter");
             assert!(map.iter_key("a").next().is_none(), "{label}: iter_key of an absent key");
 
@@ -1396,7 +1367,7 @@ mod tests {
 
     #[test]
     fn test_map_set_index_beyond_size() {
-        let mut map = Map::new_case_sensitive(RuleVariable::Args);
+        let mut map = Map::new(RuleVariable::Args);
         map.set_index("key", 0, "value0");
         map.set_index("key", 5, "value5");
 
@@ -1440,11 +1411,6 @@ mod tests {
         folded.add("X-Foo", "value");
         assert_eq!(folded.iter_key_exact(b"x-foo").count(), 1);
         assert_eq!(folded.iter_key_exact(b"X-Foo").count(), 0);
-
-        let mut raw = Map::new_case_sensitive(RuleVariable::Args);
-        raw.add("Id", "value");
-        assert_eq!(raw.iter_key_exact(b"Id").count(), 1);
-        assert_eq!(raw.iter_key_exact(b"id").count(), 0);
     }
 
     #[test]
@@ -1470,7 +1436,7 @@ mod tests {
 
     #[test]
     fn iter_follows_insertion_order() {
-        let mut map = Map::new_case_sensitive(RuleVariable::Args);
+        let mut map = Map::new(RuleVariable::Args);
         map.add("f0", "a");
         map.add("f1", "b");
         map.add("f0", "c");
@@ -1509,7 +1475,7 @@ mod tests {
 
     #[test]
     fn remove_keeps_the_remaining_keys_in_order() {
-        let mut map = Map::new_case_sensitive(RuleVariable::Args);
+        let mut map = Map::new(RuleVariable::Args);
         for key in ["a", "b", "c", "d"] {
             map.add(key, key);
         }
@@ -1521,7 +1487,7 @@ mod tests {
 
     #[test]
     fn set_keeps_an_existing_keys_position() {
-        let mut map = Map::new_case_sensitive(RuleVariable::Args);
+        let mut map = Map::new(RuleVariable::Args);
         map.add("a", "1");
         map.add("b", "2");
         map.add("c", "3");
@@ -1543,7 +1509,7 @@ mod tests {
 
     #[test]
     fn map_keeps_invalid_utf8_bytes_and_text_views_replace_them() {
-        let mut map = Map::new_case_sensitive(RuleVariable::Args);
+        let mut map = Map::new(RuleVariable::Args);
         map.add("id", b"\xff");
 
         assert_eq!(map.first("id"), Some(&b"\xff"[..]));
@@ -1554,7 +1520,7 @@ mod tests {
     #[test]
     fn decoded_argument_names_keep_byte_identity() {
         // The decoded names of `/?%ff=a&%fe=b`, as Go's query parser produces them.
-        let mut map = Map::new_case_sensitive(RuleVariable::ArgsGet);
+        let mut map = Map::new(RuleVariable::ArgsGet);
         map.add_bytes(b"\xff", b"a");
         map.add_bytes(b"\xfe", b"b");
 
@@ -1572,7 +1538,7 @@ mod tests {
 
     #[test]
     fn nul_names_and_lossy_equal_names_stay_distinct() {
-        let mut map = Map::new_case_sensitive(RuleVariable::Args);
+        let mut map = Map::new(RuleVariable::Args);
         map.add_bytes(b"a\0b", b"nul-b");
         map.add_bytes(b"a\0c", b"nul-c");
         map.add_bytes(b"a\xff", b"ff");
@@ -1697,7 +1663,7 @@ mod tests {
     fn a_repeated_key_costs_less_than_its_own_length_per_value() {
         // The value's key is the map's own, so a long key repeated for every value is stored once.
         let key = "k".repeat(200);
-        let mut map = Map::new_case_sensitive(RuleVariable::ArgsPost);
+        let mut map = Map::new(RuleVariable::ArgsPost);
         for _ in 0..1000 {
             map.add(&key, "v");
         }
@@ -1727,7 +1693,7 @@ mod tests {
         assert_eq!(map.len(), 1, "one folded key");
         assert_eq!(map.values(b"X\xFF").count(), 3, "lookups fold the valid bytes only");
 
-        let mut exact = Map::new_case_sensitive(RuleVariable::Args);
+        let mut exact = Map::new(RuleVariable::Args);
         exact.add_bytes(b"a\xff", "1");
         exact.add_bytes(b"a\xff", "2");
         exact.add_bytes(b"a\xfe", "3");
@@ -1827,7 +1793,7 @@ mod tests {
 
     #[test]
     fn an_owned_value_is_taken_and_trimmed_to_its_length() {
-        let mut map = Map::new_case_sensitive(RuleVariable::RequestXML);
+        let mut map = Map::new(RuleVariable::RequestXML);
         let mut value = Vec::with_capacity(4096);
         value.extend_from_slice(b"abc");
         map.add_owned(b"/*", value);
@@ -1844,7 +1810,7 @@ mod tests {
 
     #[test]
     fn truncating_values_keeps_the_prefix_and_the_count() {
-        let mut map = Map::new_case_sensitive(RuleVariable::RequestXML);
+        let mut map = Map::new(RuleVariable::RequestXML);
         for value in ["a", "b", "c", "d"] {
             map.add("k", value);
         }
@@ -1864,7 +1830,7 @@ mod tests {
 
     #[test]
     fn a_key_is_moved_before_another_only_when_it_comes_after_it() {
-        let mut map = Map::new_case_sensitive(RuleVariable::RequestXML);
+        let mut map = Map::new(RuleVariable::RequestXML);
         map.add("first", "1");
         map.add("/*", "text");
         map.add("//@*", "attribute");
@@ -1884,7 +1850,7 @@ mod tests {
 
     #[test]
     fn long_value_lists_grow_by_a_quarter_and_short_ones_double() {
-        let mut map = Map::new_case_sensitive(RuleVariable::ArgsPost);
+        let mut map = Map::new(RuleVariable::ArgsPost);
         for _ in 0..5000_usize {
             map.add("k", "v");
             let values = map.data.get(&b"k"[..]).unwrap();
@@ -1908,7 +1874,7 @@ mod tests {
             assert_eq!(allocation_bytes(capacity), chunk, "a request of {capacity}");
         }
         // A one-byte value is held in thirty-two: counting its capacity alone undercounts it.
-        let mut map = Map::new_case_sensitive(RuleVariable::Args);
+        let mut map = Map::new(RuleVariable::Args);
         map.add("k", "v");
         assert!(map.allocated_bytes() >= 32 + 32 + size_of::<KeyValue>());
     }
@@ -1984,7 +1950,7 @@ mod tests {
         use super::{Growth, Map, map_capacity_bytes};
         use crate::types::RuleVariable;
 
-        let mut map = Map::new_case_sensitive(RuleVariable::Args);
+        let mut map = Map::new(RuleVariable::Args);
         for index in 0..2_000 {
             let growth = map.new_key_table_growth();
             let capacity = map.key_table_capacity();
@@ -2036,7 +2002,7 @@ mod tests {
         use crate::types::RuleVariable;
 
         // A full table of 2048 buckets, where removals leave tombstones unless the index is rebuilt.
-        let mut map = Map::new_case_sensitive(RuleVariable::TX);
+        let mut map = Map::new(RuleVariable::TX);
         for index in 0..1_792 {
             map.add(&format!("key{index}"), "v");
         }
@@ -2052,15 +2018,13 @@ mod tests {
         use super::{Map, fold_scratch_bytes};
         use crate::types::RuleVariable;
 
-        let insensitive = Map::new(RuleVariable::Args);
-        let sensitive = Map::new_case_sensitive(RuleVariable::Args);
-        assert_eq!(insensitive.lookup_scratch_bytes(b"lower"), 0);
-        assert!(insensitive.lookup_scratch_bytes(b"Upper") >= 5);
+        let map = Map::new(RuleVariable::Args);
+        assert_eq!(map.lookup_scratch_bytes(b"lower"), 0);
+        assert!(map.lookup_scratch_bytes(b"Upper") >= 5);
         assert!(
-            insensitive.lookup_scratch_bytes("é".as_bytes()) >= 2,
+            map.lookup_scratch_bytes("é".as_bytes()) >= 2,
             "a name that is not ASCII is folded"
         );
-        assert_eq!(sensitive.lookup_scratch_bytes(b"Upper"), 0);
-        assert_eq!(fold_scratch_bytes(b"Upper"), insensitive.lookup_scratch_bytes(b"Upper"));
+        assert_eq!(fold_scratch_bytes(b"Upper"), map.lookup_scratch_bytes(b"Upper"));
     }
 }

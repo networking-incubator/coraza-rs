@@ -573,8 +573,7 @@ Coraza.
 - A `/regex/` key ignores case, and its dot matches a line feed, as in Go Coraza
   3.9.0: `ARGS:/^userId$/` matches `userId`, `UserId` and `USERID`. This holds for
   selectors, exclusions such as `!ARGS:/^userId$/`, `SecRuleUpdateTargetBy*` and
-  `ctl:ruleRemoveTargetBy*`. Under `case_sensitive_args_keys` the argument
-  variables match it as written. A byte escape such as `\xff` matches that byte.
+  `ctl:ruleRemoveTargetBy*`. A byte escape such as `\xff` matches that byte.
 - A selector with a key, and `ARGS_NAMES`, `ARGS_GET_NAMES` and
   `ARGS_POST_NAMES` without one, also see a query, form or multipart
   argument or a file under the name PHP gives it, as in Go Coraza 3.9.0:
@@ -588,16 +587,15 @@ Coraza.
   `ARGS|!ARGS:user_id` still inspects `user.id`. JSON members, cookies and
   `ARGS_PATH` have no PHP name.
 - A literal `*_NAMES` selector ignores case as the other selectors do:
-  `ARGS_GET_NAMES:Id` finds `Id` and `id`. `ARGS_PATH` literals are
-  lowered like Go, so `ARGS_PATH:UserId` becomes `userid` and, under
-  `case_sensitive_args_keys`, does not select a stored `UserId`.
+  `ARGS_GET_NAMES:Id` finds `Id` and `id`.
 - In `MATCHED_VAR_NAME` and `MATCHED_VARS_NAMES`, an element with an empty name has
   a colon after its collection, such as `ARGS:` or `REQUEST_COOKIES:`, as in Go
   Coraza 3.9.0. A count of the whole collection (`&ARGS`) is `ARGS`.
 - Count-mode `MATCHED_VAR_NAME` reports Go's compile-time key, qualified by the
-  variable as Go's `matchVariable` does: `&ARGS:/re/` reports `ARGS:/re/` and
-  `&REQUEST_HEADERS:X-Foo` reports `REQUEST_HEADERS:x-foo`, because the key is
-  lowered for variables outside the case-sensitive selector set.
+  variable as Go's `matchVariable` does. The key is lowered, literal or regex:
+  `&ARGS:/^Id$/` reports `ARGS:/^id$/` and `&REQUEST_HEADERS:X-Foo` reports
+  `REQUEST_HEADERS:x-foo`. The regex itself is compiled as written. An `ARGS_PATH`
+  literal is lowered too: `&ARGS_PATH:UserId` reports `ARGS_PATH:userid`.
 - A `@restpath` template is literal text with `{name}` placeholders, not a
   regular expression, and matches from the start of the value, as in Go Coraza
   3.9.0. Go reads a template that looks like a regular expression literally, so

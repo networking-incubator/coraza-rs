@@ -87,7 +87,7 @@ pub(crate) fn compile_sec_rule_in(
         )));
     }
 
-    let variable_specs = parse_variables_in_mode(vars, config.case_sensitive_args_keys, config.multiphase_evaluation)
+    let variable_specs = parse_variables_in_mode(vars, config.multiphase_evaluation)
         .map_err(|error| CompileError::new(format!("failed to parse variables '{vars}': {error}")))?;
 
     let mut rule = Rule::new();

@@ -33,7 +33,6 @@ use crate::{
     rules::{KeyRegex, VariableKey, VariableSpec},
     seclang::CompileError,
     types::RuleVariable,
-    utils::lowercase_like_go,
 };
 
 /// The result of parsing a variable expression.
@@ -42,20 +41,16 @@ type ParseResult<T> = Result<T, CompileError>;
 /// Parse variable expressions such as `ARGS|ARGS:id|&TX:score`.
 #[cfg(test)]
 pub(crate) fn parse_variables(input: &str) -> ParseResult<Vec<VariableSpec>> {
-    parse_variables_in_mode(input, false, false)
+    parse_variables_in_mode(input, false)
 }
 
-/// Parse variable expressions under the selected argument key and multiphase compilation modes.
+/// Parse variable expressions under the selected multiphase compilation mode.
 ///
 /// In multiphase, a negated selector excludes from the parts of the variable it names, as the
 /// runtime `ctl:ruleRemoveTarget*` path does: `!ARGS_NAMES:x` leaves the values of `x` inspected.
-pub(crate) fn parse_variables_in_mode(
-    input: &str,
-    case_sensitive_args_keys: bool,
-    multiphase: bool,
-) -> ParseResult<Vec<VariableSpec>> {
+pub(crate) fn parse_variables_in_mode(input: &str, multiphase: bool) -> ParseResult<Vec<VariableSpec>> {
     let mut variables = Vec::new();
-    VariableList::parse(input, case_sensitive_args_keys)?.apply_to(&mut variables, multiphase);
+    VariableList::parse(input)?.apply_to(&mut variables, multiphase);
     Ok(variables)
 }
 
@@ -64,7 +59,7 @@ pub(crate) struct VariableList(Vec<Element>);
 
 impl VariableList {
     /// Parse all expressions in a variable list.
-    pub(crate) fn parse(input: &str, case_sensitive_args_keys: bool) -> ParseResult<Self> {
+    pub(crate) fn parse(input: &str) -> ParseResult<Self> {
         if input.is_empty() {
             return Err(CompileError::new("empty variable specification".to_owned()));
         }
@@ -78,7 +73,7 @@ impl VariableList {
             .collect::<ParseResult<Vec<_>>>()?;
         parsed
             .into_iter()
-            .map(|variable| build_element(&variable, case_sensitive_args_keys))
+            .map(|variable| build_element(&variable))
             .collect::<ParseResult<Vec<_>>>()
             .map(Self)
     }
@@ -309,61 +304,36 @@ enum Element {
 }
 
 /// Build a selector or exclusion from one parsed expression.
-fn build_element(variable: &ParsedVariable, case_sensitive_args_keys: bool) -> ParseResult<Element> {
-    let key = variable
-        .key
-        .as_deref()
-        .map(|key| parse_key(variable.variable, key, case_sensitive_args_keys))
-        .transpose()?;
+fn build_element(variable: &ParsedVariable) -> ParseResult<Element> {
+    let key = variable.key.as_deref().map(parse_key).transpose()?;
 
     if variable.markers.is_negation {
         return Ok(Element::Exclude(variable.variable, key));
     }
 
     let mut spec = match key {
-        Some(VariableKey::Regex(regex)) => {
-            let count_key = variable
-                .key
-                .as_deref()
-                .map_or_else(String::new, |key| count_key(variable.variable, key));
-            VariableSpec::new_regex(variable.variable, regex, count_key)
-        },
-        Some(VariableKey::String(key)) => VariableSpec::new_string(variable.variable, key),
+        Some(VariableKey::Regex(regex)) => VariableSpec::new_regex(variable.variable, regex),
+        Some(VariableKey::String(key)) => VariableSpec::new_string(variable.variable, &key),
         None => VariableSpec::new(variable.variable),
     };
     spec.set_count(variable.markers.is_count);
     Ok(Element::Inspect(spec))
 }
 
-/// The selector text Go reports for a count-mode match.
-///
-/// Go's `KeyStr` is the whole written selector, slashes included, lowered for every
-/// variable outside `caseSensitiveVariable` (`internal/corazawaf/rule.go:562-570`); a
-/// literal selector is stored already lowered by [`parse_key`].
-fn count_key(variable: RuleVariable, key: &str) -> String {
-    if variable.has_case_sensitive_selectors() {
-        key.to_owned()
-    } else {
-        lowercase_like_go(key)
-    }
-}
-
 /// Parse a slash-delimited key as a regex, and any other key as a literal.
 ///
-/// A literal key is lowered for every variable outside
-/// [`RuleVariable::has_case_sensitive_selectors`], which only changes a case-sensitive map
-/// such as `ARGS_PATH` under `coraza.rule.case_sensitive_args_keys`: `ARGS_PATH:UserId`
-/// becomes `userid` and no longer selects the stored `UserId`.
-fn parse_key(variable: RuleVariable, key: &str, case_sensitive_args_keys: bool) -> ParseResult<VariableKey> {
+/// A literal is returned as written: `VariableSpec::new_string` and `VariableException::new_string`
+/// lower it.
+fn parse_key(key: &str) -> ParseResult<VariableKey> {
     let Some(pattern) = key
         .strip_prefix('/')
         .and_then(|key| key.strip_suffix('/'))
         .filter(|pattern| !pattern.is_empty())
     else {
-        return Ok(VariableKey::String(count_key(variable, key)));
+        return Ok(VariableKey::String(key.to_owned()));
     };
 
-    KeyRegex::new(variable, pattern, case_sensitive_args_keys)
+    KeyRegex::new(pattern)
         .map(VariableKey::Regex)
         .map_err(|error| CompileError::new(format!("invalid regex pattern '{pattern}': {error}")))
 }
@@ -388,21 +358,9 @@ mod tests {
             .collect()
     }
 
-    /// The sorted values `input` selects from `map` under `case_sensitive_args_keys`.
-    fn matches_case_sensitive(input: &str, map: &Map) -> Vec<String> {
-        let mut values: Vec<String> = parse_variables_in_mode(input, true, false)
-            .expect("test variable expression is valid")
-            .iter()
-            .flat_map(|spec| spec.get_matches(Some(CollectionView::Map(map))))
-            .map(|matched| String::from_utf8_lossy(&matched.value).into_owned())
-            .collect();
-        values.sort_unstable();
-        values
-    }
-
     #[test]
     fn parses_all_values_and_literal_keys() {
-        let mut map = Map::new_case_sensitive(RuleVariable::Args);
+        let mut map = Map::new(RuleVariable::Args);
         map.add("id", b"123");
         map.add("user", b"alice");
 
@@ -427,13 +385,6 @@ mod tests {
         );
         assert_eq!(matches("ARGS:/^Foo$/", RuleVariable::Args, &args), ["1", "2"]);
         assert_eq!(matches("ARGS:/^foo$/", RuleVariable::Args, &args), ["1", "2"]);
-
-        let mut strict = Map::new_case_sensitive(RuleVariable::Args);
-        strict.add("Foo", b"1");
-        strict.add("foo", b"2");
-        assert_eq!(matches_case_sensitive("ARGS:/^Foo$/", &strict), ["1"]);
-        assert_eq!(matches_case_sensitive("ARGS:/^foo$/", &strict), ["2"]);
-        assert!(matches_case_sensitive("ARGS:/^FOO$/", &strict).is_empty());
     }
 
     #[test]
@@ -498,42 +449,24 @@ mod tests {
     }
 
     #[test]
-    fn argument_regex_keys_keep_their_written_case() {
-        let mut strict = Map::new_case_sensitive(RuleVariable::Args);
-        strict.add("userXd", b"1");
-        strict.add("userxd", b"2");
-
-        assert_eq!(matches_case_sensitive("ARGS:/^user\\Sd$/", &strict), ["1", "2"]);
-        // `\W` still means non-word, so it cannot match the upper-case `X`.
-        assert!(matches_case_sensitive("ARGS:/^user\\Wd$/", &strict).is_empty());
-        // An upper-case class stays upper-case.
-        assert!(matches_case_sensitive("ARGS:/^[A-Z]+$/", &strict).is_empty());
-        assert_eq!(matches_case_sensitive("ARGS:/^userXd$/", &strict), ["1"]);
-    }
-
-    #[test]
     fn regex_exclusions_follow_regex_case_rules() {
         let mut args = Map::new(RuleVariable::Args);
         args.add("Foo", b"1");
         args.add("foo", b"2");
         assert!(matches("ARGS|!ARGS:/^Foo$/", RuleVariable::Args, &args).is_empty());
         assert!(matches("ARGS|!ARGS:/^foo$/", RuleVariable::Args, &args).is_empty());
-
-        let mut strict = Map::new_case_sensitive(RuleVariable::Args);
-        strict.add("Foo", b"1");
-        strict.add("foo", b"2");
-        assert_eq!(matches_case_sensitive("ARGS|!ARGS:/^Foo$/", &strict), ["2"]);
-        assert_eq!(matches_case_sensitive("ARGS|!ARGS:/^foo$/", &strict), ["1"]);
     }
 
     #[test]
-    fn every_way_to_exclude_a_regex_key_excludes_the_same_keys() {
+    fn every_way_to_exclude_a_key_excludes_the_same_keys() {
         let ways = |target: &str| {
-            let rule = "SecRule ARGS \"@contains attack\" \"id:1,phase:2,deny,tag:'t',msg:'m'\"\n";
+            // The rule inspects the collection the target names.
+            let collection = target.split_once(':').map_or(target, |(collection, _)| collection);
+            let rule = format!("SecRule {collection} \"@rx .\" \"id:1,phase:2,deny,tag:'t',msg:'m'\"\n");
             let ctl =
                 |ctl: &str| format!("SecAction \"id:2,phase:1,pass,nolog,ctl:ruleRemoveTarget{ctl};{target}\"\n{rule}");
             [
-                format!("SecRule ARGS|!{target} \"@contains attack\" \"id:1,phase:2,deny\""),
+                format!("SecRule {collection}|!{target} \"@rx .\" \"id:1,phase:2,deny\""),
                 format!("{rule}SecRuleUpdateTargetById 1 \"!{target}\""),
                 format!("{rule}SecRuleUpdateTargetByTag t \"!{target}\""),
                 ctl("ById=1"),
@@ -542,6 +475,21 @@ mod tests {
             ]
         };
         for (target, name, excluded) in [
+            // Argument names ignore case, in literal and regex keys and in the names view.
+            ("ARGS:id", "id", true),
+            ("ARGS:id", "ID", true),
+            ("ARGS:id", "Id", true),
+            ("ARGS:id", "idx", false),
+            ("ARGS:Id", "id", true),
+            ("ARGS:Id", "idx", false),
+            ("ARGS:/^id$/", "id", true),
+            ("ARGS:/^id$/", "ID", true),
+            ("ARGS:/^id$/", "Id", true),
+            ("ARGS:/^id$/", "idx", false),
+            ("ARGS_NAMES:id", "id", true),
+            ("ARGS_NAMES:id", "ID", true),
+            ("ARGS_NAMES:id", "Id", true),
+            ("ARGS_NAMES:id", "idx", false),
             ("ARGS:/^returnUrl$/", "returnUrl", true),
             ("ARGS:/^returnUrl$/", "RETURNURL", true),
             ("ARGS:/^returnUrl$/", "returnUrl2", false),
@@ -581,12 +529,6 @@ mod tests {
         // The names view exposes the stored spelling, as Go's `d.key` does.
         assert_eq!(names("ARGS_GET_NAMES:id", RuleVariable::ArgsGetNames, &folded), ["Id"]);
 
-        // Under `case_sensitive_args_keys` the stored key keeps its spelling.
-        let mut exact = Map::new_case_sensitive(RuleVariable::ArgsGet);
-        exact.add("Id", b"secret");
-        assert_eq!(names("ARGS_GET_NAMES:Id", RuleVariable::ArgsGetNames, &exact), ["Id"]);
-        assert!(names("ARGS_GET_NAMES:id", RuleVariable::ArgsGetNames, &exact).is_empty());
-
         let mut headers = Map::new(RuleVariable::RequestHeaders);
         headers.add("X-Foo", b"bar");
         assert_eq!(
@@ -609,22 +551,17 @@ mod tests {
 
     #[test]
     fn args_path_literals_are_lowered_like_go() {
-        // Go's `caseSensitiveVariable` leaves ARGS_PATH out (`internal/corazawaf/rule.go:548`),
-        // so its literal is lowered even when the map keeps stored keys as written.
+        // Lowered like every literal, which a count reports as its key.
         let mut folded = Map::new(RuleVariable::ArgsPath);
         folded.add("UserId", b"1");
         assert_eq!(matches("ARGS_PATH:UserId", RuleVariable::ArgsPath, &folded), ["1"]);
         assert_eq!(matches("ARGS_PATH:userid", RuleVariable::ArgsPath, &folded), ["1"]);
-
-        let mut exact = Map::new_case_sensitive(RuleVariable::ArgsPath);
-        exact.add("UserId", b"1");
-        assert!(matches("ARGS_PATH:UserId", RuleVariable::ArgsPath, &exact).is_empty());
-        assert!(matches("ARGS_PATH:userid", RuleVariable::ArgsPath, &exact).is_empty());
-
-        // Only an already-lowered stored key is reachable through the lowered selector.
-        let mut lower = Map::new_case_sensitive(RuleVariable::ArgsPath);
-        lower.add("userid", b"2");
-        assert_eq!(matches("ARGS_PATH:userid", RuleVariable::ArgsPath, &lower), ["2"]);
+        let counted = parsed("&ARGS_PATH:UserId")
+            .iter()
+            .flat_map(|spec| spec.get_matches(Some(CollectionView::Map(&folded))))
+            .map(|matched| matched.key.to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(counted, ["userid"]);
     }
 
     #[test]
@@ -639,26 +576,31 @@ mod tests {
                 .map(|matched| matched.key.to_string())
                 .collect()
         };
-        // Go reports the compile-time `KeyStr` (`internal/corazawaf/transaction.go:698-704`):
+        // Go reports the compile-time `KeyStr` (`internal/corazawaf/transaction.go:813-822`, v3.9.0):
         // the lowered literal, or the lowered selector with its slashes.
         assert_eq!(counted("&REQUEST_HEADERS:X-Foo"), ["x-foo"]);
         assert_eq!(counted("&REQUEST_HEADERS:/^X-FOO$/"), ["/^x-foo$/"]);
 
         let mut args = Map::new(RuleVariable::Args);
-        args.add("re1", b"one");
-        let counted = parse_variables("&ARGS:/re/")
-            .expect("test variable expression is valid")
+        args.add("Id", b"one");
+        args.add("a b", b"two");
+        let counted = parsed("&ARGS:/^\\S+$/")
             .iter()
             .flat_map(|spec| spec.get_matches(Some(CollectionView::Map(&args))))
-            .map(|matched| matched.key.to_string())
+            .map(|matched| format!("{}={}", matched.key, String::from_utf8_lossy(&matched.value)))
             .collect::<Vec<_>>();
-        // Argument selectors keep their written case, so `KeyStr` is `/re/`.
-        assert_eq!(counted, ["/re/"]);
+        // Only the reported text is lowered: the pattern is compiled as written, so `\S` still refuses the space.
+        assert_eq!(counted, ["/^\\s+$/=1"]);
+
+        // A chain link reads the name a count reports.
+        let chain = "SecRule &ARGS:Id \"@eq 1\" \"id:1,phase:1,deny,status:403,chain\"\n\
+                     SecRule MATCHED_VAR_NAME \"@streq ARGS:id\" \"\"";
+        assert_eq!(interrupting_rule(chain, false, "/?ID=1", b""), Some(1));
     }
 
     #[test]
     fn count_and_negation_apply_to_prior_specs() {
-        let mut map = Map::new_case_sensitive(RuleVariable::Args);
+        let mut map = Map::new(RuleVariable::Args);
         map.add("id", b"123");
         map.add("name", b"alice");
 
@@ -675,14 +617,14 @@ mod tests {
 
     #[test]
     fn multiphase_variable_list_keeps_a_count_whole() {
-        let list = VariableList::parse("&ARGS:/^user/|!ARGS:blocked", false).expect("test variable list is valid");
+        let list = VariableList::parse("&ARGS:/^user/|!ARGS:blocked").expect("test variable list is valid");
         let mut variables = Vec::new();
         list.apply_to(&mut variables, true);
 
         assert_eq!(variables.len(), 1);
         let spec = variables.first().expect("the count is present");
         assert_eq!(spec.variable(), RuleVariable::Args);
-        let mut map = Map::new_case_sensitive(RuleVariable::Args);
+        let mut map = Map::new(RuleVariable::Args);
         map.add("user1", b"one");
         map.add("blocked", b"two");
         let matches = spec.get_matches(Some(CollectionView::Map(&map)));
@@ -692,7 +634,7 @@ mod tests {
 
     #[test]
     fn args_negation_leaves_the_names_family_alone() {
-        let list = VariableList::parse("ARGS_GET_NAMES|!ARGS:foo", false).expect("test variable list is valid");
+        let list = VariableList::parse("ARGS_GET_NAMES|!ARGS:foo").expect("test variable list is valid");
         let mut variables = Vec::new();
         list.apply_to(&mut variables, true);
 
@@ -721,9 +663,8 @@ mod tests {
     }
 
     /// The matches of rule 1 for a request with `query` and `body`, each as `NAME:key=value`.
-    fn matched(rules: &str, case_sensitive: bool, query: &str, content_type: &str, body: &str) -> Vec<String> {
+    fn matched(rules: &str, query: &str, content_type: &str, body: &str) -> Vec<String> {
         let mut parser = crate::seclang::Parser::new();
-        parser.config_mut().case_sensitive_args_keys = case_sensitive;
         parser
             .from_string(&format!("SecRequestBodyAccess On\n{rules}"))
             .expect("test rules compile");
@@ -748,21 +689,19 @@ mod tests {
 
     #[test]
     fn a_selector_with_a_key_finds_the_argument_php_files_under_it() {
-        // The target, whether argument names are case-sensitive, the query, and what Go Coraza 3.9.0 matches, except
-        // where a comment says otherwise.
-        for (target, sensitive, query, want) in [
-            ("ARGS:user_id", false, "user.id=1", &["ARGS:user_id=1"][..]),
-            ("ARGS_GET:user_id", false, "user%20id=1", &["ARGS_GET:user_id=1"]),
-            ("ARGS:user_id", false, "%20user_id=1", &["ARGS:user_id=1"]),
-            ("ARGS:user_id", false, "user%5bid=1", &["ARGS:user_id=1"]),
-            ("ARGS:user_id", false, "user_id%00x=1", &["ARGS:user_id=1"]),
-            ("ARGS:a[b.c]", false, "a[b.c]=1&a[b.c=2", &["ARGS:a[b.c]=1"]),
-            ("ARGS:a_b_c", false, "a[b.c]=1&a[b.c=2", &["ARGS:a_b_c=2"]),
-            ("ARGS:_id]", false, "[id]=1", &[]),
+        // The target, the query, and what Go Coraza 3.9.0 matches, except where a comment says otherwise.
+        for (target, query, want) in [
+            ("ARGS:user_id", "user.id=1", &["ARGS:user_id=1"][..]),
+            ("ARGS_GET:user_id", "user%20id=1", &["ARGS_GET:user_id=1"]),
+            ("ARGS:user_id", "%20user_id=1", &["ARGS:user_id=1"]),
+            ("ARGS:user_id", "user%5bid=1", &["ARGS:user_id=1"]),
+            ("ARGS:user_id", "user_id%00x=1", &["ARGS:user_id=1"]),
+            ("ARGS:a[b.c]", "a[b.c]=1&a[b.c=2", &["ARGS:a[b.c]=1"]),
+            ("ARGS:a_b_c", "a[b.c]=1&a[b.c=2", &["ARGS:a_b_c=2"]),
+            ("ARGS:_id]", "[id]=1", &[]),
             // The arguments sent under the name come first, then the others in the order they were sent in.
             (
                 "ARGS:user_id",
-                false,
                 "user.id=1&user_id=2&x=3&user%20id=4&user_id=5&user.id=6",
                 &[
                     "ARGS:user_id=2",
@@ -772,86 +711,83 @@ mod tests {
                     "ARGS:user_id=6",
                 ],
             ),
-            ("ARGS:user.id", false, "user_id=1&user.id=2", &["ARGS:user.id=2"]),
-            ("ARGS:user_id", false, "User.Id=1", &["ARGS:User_Id=1"]),
-            ("ARGS:User_Id", false, "user.id=1", &["ARGS:user_id=1"]),
-            ("ARGS:User_Id", true, "User.Id=1&user.id=2", &["ARGS:User_Id=1"]),
-            ("ARGS:/^user_id$/", false, "USER.ID=1", &["ARGS:USER_ID=1"]),
-            ("ARGS:/^user_id$/", true, "USER.ID=1&user.id=2", &["ARGS:user_id=2"]),
-            ("ARGS:/^a_\\xff$/", false, "a.%ff=1", &["ARGS:a_\u{fffd}=1"]),
+            ("ARGS:user.id", "user_id=1&user.id=2", &["ARGS:user.id=2"]),
+            ("ARGS:user_id", "User.Id=1", &["ARGS:User_Id=1"]),
+            ("ARGS:User_Id", "user.id=1", &["ARGS:user_id=1"]),
+            (
+                "ARGS:User_Id",
+                "User.Id=1&user.id=2",
+                &["ARGS:User_Id=1", "ARGS:user_id=2"],
+            ),
+            ("ARGS:password", "Password=1", &["ARGS:Password=1"]),
+            ("ARGS:/^user_id$/", "USER.ID=1", &["ARGS:USER_ID=1"]),
+            (
+                "ARGS:/^user_id$/",
+                "USER.ID=1&user.id=2",
+                &["ARGS:USER_ID=1", "ARGS:user_id=2"],
+            ),
+            ("ARGS:/^a_\\xff$/", "a.%ff=1", &["ARGS:a_\u{fffd}=1"]),
             // A regex that matches both names finds the value once; Go finds it under each.
             (
                 "ARGS:/^user/",
-                false,
                 "user.id=1&user_id=2",
                 &["ARGS:user.id=1", "ARGS:user_id=2"],
             ),
             // Also when only some of the names sent for one PHP name match.
             (
                 "ARGS:/^user[._]/",
-                false,
                 "user.id=1&user%20id=2&user.id=3",
                 &["ARGS:user.id=1", "ARGS:user.id=3", "ARGS:user_id=2"],
             ),
-            ("ARGS", false, "user.id=1", &["ARGS:user.id=1"]),
+            ("ARGS", "user.id=1", &["ARGS:user.id=1"]),
             // The names collections list both names.
             (
                 "ARGS_NAMES",
-                false,
                 "user.id=1",
                 &["ARGS_NAMES:user.id=user.id", "ARGS_NAMES:user_id=user_id"],
             ),
-            (
-                "ARGS_NAMES:user_id",
-                false,
-                "user.id=1",
-                &["ARGS_NAMES:user_id=user_id"],
-            ),
+            ("ARGS_NAMES:user_id", "user.id=1", &["ARGS_NAMES:user_id=user_id"]),
             (
                 "ARGS_NAMES:/^user/",
-                false,
                 "user.id=1",
                 &["ARGS_NAMES:user.id=user.id", "ARGS_NAMES:user_id=user_id"],
             ),
             (
                 "ARGS_GET_NAMES:/_id$/",
-                false,
                 "User.Id=1",
                 &["ARGS_GET_NAMES:User_Id=User_Id"],
             ),
-            ("ARGS_NAMES:Id", false, "Id=1", &["ARGS_NAMES:Id=Id"]),
-            ("ARGS_NAMES:Id", true, "Id=1&id=2", &["ARGS_NAMES:Id=Id"]),
+            ("ARGS_NAMES:Id", "Id=1", &["ARGS_NAMES:Id=Id"]),
+            ("ARGS_NAMES:Id", "Id=1&id=2", &["ARGS_NAMES:Id=Id", "ARGS_NAMES:id=id"]),
+            // A count reports its selector lowered.
+            ("&ARGS:Id", "ID=1", &["ARGS:id=1"]),
+            ("&ARGS:/^Id$/", "ID=1", &["ARGS:/^id$/=1"]),
             // A value counts once; Go counts it under each name that matches.
-            ("&ARGS", false, "user.id=1", &["ARGS:=1"]),
-            ("&ARGS:user_id", false, "user.id=1&user_id=2", &["ARGS:user_id=2"]),
-            ("&ARGS:/^user/", false, "user.id=1&user_id=2", &["ARGS:/^user/=2"]),
-            ("&ARGS_NAMES", false, "user.id=1&user_id=2", &["ARGS_NAMES:=2"]),
-            ("&ARGS_NAMES:/^user/", false, "user.id=1", &["ARGS_NAMES:/^user/=1"]),
+            ("&ARGS", "user.id=1", &["ARGS:=1"]),
+            ("&ARGS:user_id", "user.id=1&user_id=2", &["ARGS:user_id=2"]),
+            ("&ARGS:/^user/", "user.id=1&user_id=2", &["ARGS:/^user/=2"]),
+            ("&ARGS_NAMES", "user.id=1&user_id=2", &["ARGS_NAMES:=2"]),
+            ("&ARGS_NAMES:/^user/", "user.id=1", &["ARGS_NAMES:/^user/=1"]),
             // An exclusion covers the name a value is found by.
-            ("ARGS|!ARGS:user_id", false, "user.id=1&user_id=2", &["ARGS:user.id=1"]),
-            ("ARGS|!ARGS:/_id$/", false, "user.id=1", &["ARGS:user.id=1"]),
-            ("ARGS:user_id|!ARGS:user.id", false, "user.id=1", &["ARGS:user_id=1"]),
-            ("ARGS:user_id|!ARGS:user_id", false, "user.id=1", &[]),
+            ("ARGS|!ARGS:user_id", "user.id=1&user_id=2", &["ARGS:user.id=1"]),
+            ("ARGS|!ARGS:/_id$/", "user.id=1", &["ARGS:user.id=1"]),
+            ("ARGS:user_id|!ARGS:user.id", "user.id=1", &["ARGS:user_id=1"]),
+            ("ARGS:user_id|!ARGS:user_id", "user.id=1", &[]),
             // Go goes on to find it as `user_id`.
-            ("ARGS:/^user/|!ARGS:user.id", false, "user.id=1", &[]),
+            ("ARGS:/^user/|!ARGS:user.id", "user.id=1", &[]),
             (
                 "ARGS_NAMES|!ARGS_NAMES:user_id",
-                false,
                 "user.id=1",
                 &["ARGS_NAMES:user.id=user.id"],
             ),
         ] {
             let rule = format!("SecRule {target} \"@unconditionalMatch\" \"id:1,phase:2,pass\"");
-            assert_eq!(
-                matched(&rule, sensitive, query, FORM, ""),
-                want,
-                "{target} with {query}"
-            );
+            assert_eq!(matched(&rule, query, FORM, ""), want, "{target} with {query}");
             // The same pairs in a form, whose collections are named for it.
             let post = |text: &str| text.replace("ARGS_GET", "ARGS_POST");
             let want: Vec<_> = want.iter().map(|item| post(item)).collect();
             assert_eq!(
-                matched(&post(&rule), sensitive, "", FORM, query),
+                matched(&post(&rule), "", FORM, query),
                 want,
                 "{target} with a form {query}"
             );
@@ -877,7 +813,7 @@ mod tests {
                 ctl("ByTag=t"),
                 ctl("ByMsg=m"),
             ] {
-                assert_eq!(matched(&rules, false, "user.id=1", FORM, ""), want, "{rules}");
+                assert_eq!(matched(&rules, "user.id=1", FORM, ""), want, "{rules}");
             }
         }
     }
@@ -905,7 +841,7 @@ mod tests {
                  \"id:2,phase:1,pass,nolog,ctl:requestBodyProcessor=JSON\"\n\
                  SecRule {target} \"@unconditionalMatch\" \"id:1,phase:2,pass\""
             );
-            assert_eq!(matched(&rules, false, "", content_type, body), want, "{target}");
+            assert_eq!(matched(&rules, "", content_type, body), want, "{target}");
         }
     }
 
@@ -1011,7 +947,7 @@ mod tests {
 
     #[test]
     fn regex_negation_and_pipe_inside_regex_are_parsed() {
-        let mut map = Map::new_case_sensitive(RuleVariable::Args);
+        let mut map = Map::new(RuleVariable::Args);
         map.add("id_1", b"1");
         map.add("name", b"2");
 
@@ -1102,8 +1038,7 @@ mod tests {
             assert_eq!(matches(selector, RuleVariable::RequestXML, &xml), ["superuser & guest"]);
         }
 
-        // Selectability does not depend on the key mode, but single-value collections stay
-        // unselectable.
+        // Single-value collections stay unselectable.
         assert!(parse_variables("REQUEST_XML:foo").is_ok());
         assert!(parse_variables("REQUEST_URI:foo").is_err());
     }
@@ -1151,7 +1086,7 @@ mod tests {
 
     #[test]
     fn preserves_upstream_quoting_and_terminal_delimiter_behavior() {
-        let mut args = Map::new_case_sensitive(RuleVariable::Args);
+        let mut args = Map::new(RuleVariable::Args);
         args.add("id", b"123");
 
         assert_eq!(matches("ARGS:'id'", RuleVariable::Args, &args), ["123"]);

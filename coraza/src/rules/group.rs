@@ -49,11 +49,6 @@ pub(crate) struct RuleGroup {
     /// work, so a configuration cannot compile an unbounded number of rules and then
     /// delete them to stay under a rule budget.
     compiled: usize,
-    /// The argument-map mode recorded when these rules were compiled.
-    ///
-    /// A regex key of an argument variable is compiled for it (see `KeyRegex`), so
-    /// `Waf::with_rules` rejects a configuration that changed afterwards.
-    case_sensitive_args_keys: Option<bool>,
     /// The multiphase mode under which this group was compiled, when any rule exists.
     multiphase_evaluation: Option<bool>,
 }
@@ -62,29 +57,6 @@ impl RuleGroup {
     /// Creates an empty rule group.
     pub(crate) fn new() -> Self {
         Self::default()
-    }
-
-    /// Record the argument-map mode for a variable compilation.
-    ///
-    /// Returns an error when rules were already compiled under a different mode, so a
-    /// rule set is never paired with a configuration that would build its argument maps
-    /// the other way.
-    pub(crate) fn record_case_sensitive_args_keys(&mut self, case_sensitive_args_keys: bool) -> Result<(), String> {
-        match self.case_sensitive_args_keys {
-            Some(compiled) if compiled != case_sensitive_args_keys => Err(format!(
-                "case_sensitive_args_keys changed after rules were compiled (was {compiled}, now \
-                 {case_sensitive_args_keys}); compile all rules under one setting"
-            )),
-            _ => {
-                self.case_sensitive_args_keys = Some(case_sensitive_args_keys);
-                Ok(())
-            },
-        }
-    }
-
-    /// The argument-map mode recorded at compile time, if any.
-    pub(crate) fn compiled_case_sensitive_args_keys(&self) -> Option<bool> {
-        self.case_sensitive_args_keys
     }
 
     /// Record the multiphase setting that affects rule compilation.

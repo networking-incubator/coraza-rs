@@ -582,7 +582,7 @@ mod tests {
 
     /// A fresh `REQUEST_XML`.
     fn collection() -> Map {
-        Map::new_case_sensitive(RuleVariable::RequestXML)
+        Map::new(RuleVariable::RequestXML)
     }
 
     /// The keys and values of `map` as text, in order.

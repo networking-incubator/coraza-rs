@@ -166,15 +166,6 @@ pub struct WafConfig {
     /// the limit, unquoted values once all values do. Go applies the limit to arguments only.
     pub argument_limit: usize,
 
-    /// Whether argument collection keys are matched case-sensitively.
-    ///
-    /// Applies to `ARGS`, `ARGS_GET`, `ARGS_POST`, `ARGS_PATH` and their `*_NAMES`
-    /// views. `false`, the default, matches Go Coraza's default behavior, where keyed
-    /// lookups fold case. `true` is equivalent to Go's
-    /// `coraza.rule.case_sensitive_args_keys` build tag. Other collections stay
-    /// case-insensitive, as in Go. There is no SecLang directive for this, as in Go.
-    pub case_sensitive_args_keys: bool,
-
     /// Whether rules may be evaluated in phases earlier than their declared phase when
     /// all selected variables are available. `true` is the runtime equivalent of Go's
     /// `coraza.rule.multiphase_evaluation` build tag; it is selected per WAF, not per
@@ -253,7 +244,6 @@ impl Default for WafConfig {
             collection_timeout: 3600,
             debug_log_level: 0,
             argument_limit: DEFAULT_ARGUMENT_LIMIT,
-            case_sensitive_args_keys: false,
             multiphase_evaluation: false,
             web_app_id: String::new(),
             sensor_id: String::new(),
@@ -281,7 +271,6 @@ mod tests {
         assert_eq!(config.audit_engine, AuditEngineStatus::Off);
         assert!(!config.audit_engine_locked, "a host must opt in to locking the engine");
         assert_eq!(config.argument_limit, 1000);
-        assert!(!config.case_sensitive_args_keys);
         assert!(!config.multiphase_evaluation);
         assert_eq!(config.audit_log_format, AuditLogFormat::Native);
         assert!(!config.request_body_access);

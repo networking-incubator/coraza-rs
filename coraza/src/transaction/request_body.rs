@@ -1514,8 +1514,8 @@ impl<'m> JsonFlattener<'m> {
             }
             self.fold_charged = fold;
         }
-        // The key the collections file the path under, which they fold alike: `ARGS_POST` and `ARGS` follow one
-        // setting. Paths spelled apart from it share its list.
+        // The key the collections file the path under, which they all fold alike. Paths spelled apart from it share
+        // its list.
         let lookup = self.held.first().map_or(Cow::Borrowed(key), |map| map.lookup_key(key));
         let spelled_apart = lookup.as_ref() != key;
         let walk_list = self.values.entries.get(key).map(Vec::len);

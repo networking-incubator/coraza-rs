@@ -103,11 +103,7 @@ impl Waf {
     /// Create a WAF from configuration and compiled rules.
     ///
     /// `RuleGroup` is crate-private, so this is the only place a compiled rule set is
-    /// paired with a configuration; embedders cannot bypass it. The parser records the
-    /// `case_sensitive_args_keys` mode the rules were compiled under because it selects
-    /// the transaction's argument maps; a configuration with a different mode is rejected
-    /// so those maps cannot disagree with the rule set. Key selectors are compiled from
-    /// their variable alone, independently of the mode. The multiphase setting is also
+    /// paired with a configuration; embedders cannot bypass it. The multiphase setting is
     /// recorded when rules are compiled and cannot be changed for the resulting WAF.
     ///
     /// Audit sinks are validated but not opened: [`Waf::activate`] or the first
@@ -126,15 +122,6 @@ impl Waf {
         audit_log_registry: &AuditLogRegistry,
     ) -> Result<Self, ConfigError> {
         validate_config(&config)?;
-        if let Some(compiled) = rules.compiled_case_sensitive_args_keys()
-            && compiled != config.case_sensitive_args_keys
-        {
-            return Err(ConfigError(format!(
-                "case_sensitive_args_keys was {compiled} when the rules were compiled but is {} in the \
-                 configuration",
-                config.case_sensitive_args_keys
-            )));
-        }
         if let Some(compiled) = rules.compiled_multiphase_evaluation()
             && compiled != config.multiphase_evaluation
         {

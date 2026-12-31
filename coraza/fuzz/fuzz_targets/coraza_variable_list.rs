@@ -25,11 +25,7 @@ mod rules {
     pub(crate) struct KeyRegex(Regex);
 
     impl KeyRegex {
-        pub(crate) fn new(
-            _variable: RuleVariable,
-            pattern: &str,
-            _case_sensitive_args_keys: bool,
-        ) -> Result<Self, regex::Error> {
+        pub(crate) fn new(pattern: &str) -> Result<Self, regex::Error> {
             Regex::new(pattern).map(Self)
         }
     }
@@ -62,13 +58,13 @@ mod rules {
             }
         }
 
-        pub(crate) fn new_string(variable: RuleVariable, key: String) -> Self {
+        pub(crate) fn new_string(variable: RuleVariable, key: &str) -> Self {
             let mut spec = Self::new(variable);
-            spec.key = Some(VariableKey::String(key));
+            spec.key = Some(VariableKey::String(key.to_owned()));
             spec
         }
 
-        pub(crate) fn new_regex(variable: RuleVariable, regex: KeyRegex, _count_key: String) -> Self {
+        pub(crate) fn new_regex(variable: RuleVariable, regex: KeyRegex) -> Self {
             let mut spec = Self::new(variable);
             spec.key = Some(VariableKey::Regex(regex));
             spec
@@ -84,10 +80,6 @@ mod rules {
 
         pub(crate) fn add_exception_regex(&mut self, regex: KeyRegex) {
             self.exceptions.push(VariableKey::Regex(regex));
-        }
-
-        pub(crate) fn variable(&self) -> RuleVariable {
-            self.variable
         }
 
         pub(crate) fn written(&self) -> RuleVariable {
@@ -148,17 +140,6 @@ mod types {
     pub(crate) use coraza::types::RuleVariable;
 }
 
-/// The crate's folding helper is `pub(crate)`, so the shim keeps a copy of the
-/// one-line simple mapping: U+0130 folds to `i`, as Go's `strings.ToLower` does.
-mod utils {
-    pub(crate) fn lowercase_like_go(value: &str) -> String {
-        value
-            .chars()
-            .map(|character| character.to_lowercase().next().unwrap_or(character))
-            .collect()
-    }
-}
-
 #[allow(unfulfilled_lint_expectations)]
 #[path = "../../src/seclang/variable_parser.rs"]
 mod variable_parser;
@@ -166,7 +147,7 @@ mod variable_parser;
 fuzz_target!(|data: &[u8]| {
     let input = String::from_utf8_lossy(data);
     let outcome = |multiphase| {
-        variable_parser::parse_variables_in_mode(&input, false, multiphase)
+        variable_parser::parse_variables_in_mode(&input, multiphase)
             .map(|specs| {
                 specs
                     .iter()

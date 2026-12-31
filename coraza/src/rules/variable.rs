@@ -57,7 +57,7 @@ impl CollectionView<'_> {
 /// Key selector for a rule variable.
 #[derive(Debug, Clone)]
 pub(crate) enum VariableKey {
-    /// Match one key, respecting the collection's case sensitivity.
+    /// Match one key, ignoring case.
     String(String),
     /// Match keys selected by a regular expression.
     Regex(KeyRegex),
@@ -136,7 +136,10 @@ impl VariableSpec {
     }
 
     /// Select the value stored under one key.
-    pub(crate) fn new_string(variable: RuleVariable, key: String) -> Self {
+    ///
+    /// The key is lowered, as in Go Coraza's default build, which shows in the key a count reports.
+    pub(crate) fn new_string(variable: RuleVariable, key: &str) -> Self {
+        let key = lowercase_like_go(key);
         Self {
             variable,
             count_key: key.clone(),
@@ -150,14 +153,13 @@ impl VariableSpec {
 
     /// Select values whose keys match `regex`.
     ///
-    /// `count_key` is the selector Go reports for a count-mode match: its `KeyStr` keeps the
-    /// surrounding slashes and is lower-cased for every variable outside
-    /// `caseSensitiveVariable` (`internal/corazawaf/rule.go:562-570`).
-    pub(crate) fn new_regex(variable: RuleVariable, regex: KeyRegex, count_key: String) -> Self {
+    /// A count-mode match reports the pattern with its slashes, lowered, as Go Coraza's `KeyStr`.
+    /// Only that text is lowered: `regex` is compiled from the pattern as written.
+    pub(crate) fn new_regex(variable: RuleVariable, regex: KeyRegex) -> Self {
         Self {
             variable,
+            count_key: format!("/{}/", lowercase_like_go(regex.pattern())),
             key: Some(VariableKey::Regex(regex)),
-            count_key,
             count: false,
             exceptions: Vec::new(),
             path_args: false,
@@ -180,7 +182,7 @@ impl VariableSpec {
         self.exceptions.push(VariableException::new_string(key));
     }
 
-    /// Exclude keys matched by `regex`, using its configured case sensitivity.
+    /// Exclude keys matched by `regex`.
     pub(crate) fn add_exception_regex(&mut self, regex: KeyRegex) {
         self.exceptions.push(VariableException::new_regex(regex));
     }
@@ -491,7 +493,7 @@ mod tests {
     };
 
     fn key_regex(pattern: &str) -> KeyRegex {
-        KeyRegex::new(RuleVariable::Args, pattern, false).expect("test regex is valid")
+        KeyRegex::new(pattern).expect("test regex is valid")
     }
 
     fn excludes(exception: &VariableException, key: &str) -> bool {
@@ -499,7 +501,7 @@ mod tests {
     }
 
     fn args() -> Map {
-        let mut map = Map::new_case_sensitive(RuleVariable::Args);
+        let mut map = Map::new(RuleVariable::Args);
         map.add("id", b"123");
         map.add("user", b"alice");
         map.add("user", b"bob");
@@ -508,11 +510,10 @@ mod tests {
 
     #[test]
     fn selects_a_string_key_and_preserves_value_bytes() {
-        let mut map = Map::new_case_sensitive(RuleVariable::Args);
+        let mut map = Map::new(RuleVariable::Args);
         map.add("id", b"\xff");
 
-        let matches =
-            VariableSpec::new_string(RuleVariable::Args, "id".to_owned()).get_matches(Some(CollectionView::Map(&map)));
+        let matches = VariableSpec::new_string(RuleVariable::Args, "id").get_matches(Some(CollectionView::Map(&map)));
 
         assert_eq!(matches.len(), 1);
         assert_eq!(matches.first().map(|matched| &*matched.key), Some("id"));
@@ -526,7 +527,7 @@ mod tests {
     fn a_selection_is_charged_for_each_growth_of_its_list_before_the_list_grows_and_stops_at_the_budget() {
         use crate::collection::{MatchRef, allocation_bytes};
 
-        let mut map = Map::new_case_sensitive(RuleVariable::Args);
+        let mut map = Map::new(RuleVariable::Args);
         for index in 0..1_000 {
             map.add(&format!("k{index}"), b"v");
         }
@@ -608,7 +609,7 @@ mod tests {
 
     #[test]
     fn borrowed_matches_keep_collection_values_borrowed() {
-        let mut map = Map::new_case_sensitive(RuleVariable::Args);
+        let mut map = Map::new(RuleVariable::Args);
         map.add("id", b"value");
 
         let spec = VariableSpec::new(RuleVariable::Args);
@@ -629,7 +630,7 @@ mod tests {
 
     #[test]
     fn the_key_of_a_selected_value_is_the_text_the_map_stores_even_when_the_name_is_not_utf8() {
-        let mut map = Map::new_case_sensitive(RuleVariable::Args);
+        let mut map = Map::new(RuleVariable::Args);
         map.add_bytes(b"a\xff", "1");
         map.add_bytes(b"a\xfe", "2");
         map.add("ok", "3");
@@ -672,8 +673,7 @@ mod tests {
     fn selects_regex_keys() {
         let map = args();
         let regex = key_regex("us.*");
-        let matches = VariableSpec::new_regex(RuleVariable::Args, regex, "/us.*/".to_owned())
-            .get_matches(Some(CollectionView::Map(&map)));
+        let matches = VariableSpec::new_regex(RuleVariable::Args, regex).get_matches(Some(CollectionView::Map(&map)));
 
         assert_eq!(matches.len(), 2);
         assert!(matches.iter().all(|matched| &*matched.key == "user"));
@@ -682,8 +682,7 @@ mod tests {
     #[test]
     fn empty_string_key_selects_all_values() {
         let map = args();
-        let matches =
-            VariableSpec::new_string(RuleVariable::Args, String::new()).get_matches(Some(CollectionView::Map(&map)));
+        let matches = VariableSpec::new_string(RuleVariable::Args, "").get_matches(Some(CollectionView::Map(&map)));
 
         assert_eq!(matches.len(), 3);
     }
@@ -749,12 +748,10 @@ mod tests {
     fn names_view_literal_selector_is_folded_as_the_map_folds_its_keys() {
         let mut folded_header = Map::new(RuleVariable::RequestHeaders);
         folded_header.add("X-Foo", "value");
-        let mut raw_arg = Map::new_case_sensitive(RuleVariable::Args);
-        raw_arg.add("Id", "value");
+        let mut folded_arg = Map::new(RuleVariable::Args);
+        folded_arg.add("Id", "value");
         let mut folded_get = Map::new(RuleVariable::ArgsGet);
         folded_get.add("Id", b"secret");
-        let mut raw_get = Map::new_case_sensitive(RuleVariable::ArgsGet);
-        raw_get.add("Id", b"secret");
 
         for (variable, map, selector, found) in [
             (
@@ -769,15 +766,13 @@ mod tests {
                 "X-Foo",
                 Some("X-Foo"),
             ),
-            (RuleVariable::ArgsNames, &raw_arg, "Id", Some("Id")),
-            (RuleVariable::ArgsNames, &raw_arg, "id", None),
+            (RuleVariable::ArgsNames, &folded_arg, "Id", Some("Id")),
+            (RuleVariable::ArgsNames, &folded_arg, "id", Some("Id")),
             (RuleVariable::ArgsGetNames, &folded_get, "Id", Some("Id")),
             (RuleVariable::ArgsGetNames, &folded_get, "id", Some("Id")),
-            (RuleVariable::ArgsGetNames, &raw_get, "Id", Some("Id")),
-            (RuleVariable::ArgsGetNames, &raw_get, "id", None),
         ] {
-            let matches = VariableSpec::new_string(variable, selector.to_owned())
-                .get_matches(Some(CollectionView::Names(variable, map)));
+            let matches =
+                VariableSpec::new_string(variable, selector).get_matches(Some(CollectionView::Names(variable, map)));
             let values: Vec<_> = matches.iter().map(|matched| matched.value.as_slice()).collect();
             let expected: Vec<_> = found.map(str::as_bytes).into_iter().collect();
             assert_eq!(values, expected, "{variable:?} with selector {selector:?}");
@@ -830,7 +825,7 @@ mod tests {
     #[test]
     fn args_matches_every_byte_key() {
         // The decoded names of `/?%ff=a&%fe=b`.
-        let mut map = Map::new_case_sensitive(RuleVariable::Args);
+        let mut map = Map::new(RuleVariable::Args);
         map.add_bytes(b"\xff", b"a");
         map.add_bytes(b"\xfe", b"b");
 
@@ -843,7 +838,7 @@ mod tests {
 
     #[test]
     fn names_view_returns_raw_key_bytes() {
-        let mut map = Map::new_case_sensitive(RuleVariable::Args);
+        let mut map = Map::new(RuleVariable::Args);
         map.add_bytes(b"\xff", b"a");
         map.add_bytes(b"\xfe", b"b");
         map.add_bytes(b"a\0b", b"c");
@@ -859,10 +854,10 @@ mod tests {
 
     #[test]
     fn count_mode_reports_the_constructor_selector_text() {
-        let mut map = Map::new_case_sensitive(RuleVariable::Args);
+        let mut map = Map::new(RuleVariable::Args);
         map.add("re1", b"one");
         let regex = key_regex("re");
-        let mut spec = VariableSpec::new_regex(RuleVariable::Args, regex, "/re/".to_owned());
+        let mut spec = VariableSpec::new_regex(RuleVariable::Args, regex);
         spec.set_count(true);
 
         let matches = spec.get_matches(Some(CollectionView::Map(&map)));
@@ -874,7 +869,7 @@ mod tests {
 
     #[test]
     fn args_split_preserves_selectors_counts_and_exceptions() {
-        let mut literal = VariableSpec::new_string(RuleVariable::Args, "user".to_owned());
+        let mut literal = VariableSpec::new_string(RuleVariable::Args, "user");
         literal.add_exception_string("blocked");
         let [path, get, post] = literal.split_args().expect("ARGS splits");
         assert_eq!(path.source(), RuleVariable::ArgsPath);
@@ -892,7 +887,7 @@ mod tests {
         );
         assert_eq!(get.exceptions, post.exceptions);
 
-        let mut regex = VariableSpec::new_regex(RuleVariable::ArgsNames, key_regex("^user"), "/^user/".to_owned());
+        let mut regex = VariableSpec::new_regex(RuleVariable::ArgsNames, key_regex("^user"));
         regex.add_exception_regex(key_regex("blocked"));
         let mut count = regex.clone();
         count.set_count(true);
@@ -908,13 +903,12 @@ mod tests {
 
     #[test]
     fn regex_selectors_match_the_lossy_key_text_without_merging() {
-        let mut args = Map::new_case_sensitive(RuleVariable::Args);
+        let mut args = Map::new(RuleVariable::Args);
         args.add_bytes(b"id\xff", b"a");
         args.add_bytes(b"id\xfe", b"b");
         let regex = key_regex("^id");
 
-        let matches = VariableSpec::new_regex(RuleVariable::Args, regex, "/^id/".to_owned())
-            .get_matches(Some(CollectionView::Map(&args)));
+        let matches = VariableSpec::new_regex(RuleVariable::Args, regex).get_matches(Some(CollectionView::Map(&args)));
 
         assert_eq!(matches.len(), 2);
         assert!(matches.iter().all(|matched| &*matched.key == "id\u{fffd}"));
@@ -926,7 +920,7 @@ mod tests {
         headers.add_bytes(b"X-Key\xfe", b"b");
         let regex = key_regex("^x-key");
 
-        let matches = VariableSpec::new_regex(RuleVariable::RequestHeaders, regex, "/^x-key/".to_owned())
+        let matches = VariableSpec::new_regex(RuleVariable::RequestHeaders, regex)
             .get_matches(Some(CollectionView::Map(&headers)));
 
         assert_eq!(matches.len(), 2);

@@ -603,37 +603,6 @@ impl RuleVariable {
                 | Self::MultipartFilenameLanguage
         )
     }
-
-    /// Whether this variable's keys can be matched case-sensitively.
-    ///
-    /// Only the argument collections can: they use case-sensitive keys when
-    /// `WafConfig::case_sensitive_args_keys` is set, matching Go's
-    /// `coraza.rule.case_sensitive_args_keys` build tag. Every other collection
-    /// stores case-insensitive keys, as Go does by default.
-    pub const fn has_case_sensitive_keys(self) -> bool {
-        matches!(
-            self,
-            Self::Args
-                | Self::ArgsGet
-                | Self::ArgsPost
-                | Self::ArgsPath
-                | Self::ArgsNames
-                | Self::ArgsGetNames
-                | Self::ArgsPostNames
-        )
-    }
-
-    /// Whether this variable's literal key selectors keep their written case.
-    ///
-    /// The others are lowered when the rule loads. `ARGS_PATH` is one of them although its
-    /// map can be case-sensitive, so `ARGS_PATH:UserId` then does not find a stored
-    /// `UserId`. A regex key does not depend on this: its text is never changed.
-    pub const fn has_case_sensitive_selectors(self) -> bool {
-        matches!(
-            self,
-            Self::Args | Self::ArgsGet | Self::ArgsPost | Self::ArgsNames | Self::ArgsGetNames | Self::ArgsPostNames
-        )
-    }
 }
 
 impl fmt::Display for RuleVariable {
@@ -759,60 +728,6 @@ mod tests {
             assert_eq!(parsed, expected);
             assert_eq!(parsed.name(), name);
             assert_eq!(name.to_lowercase().parse::<RuleVariable>().unwrap(), expected);
-        }
-    }
-
-    #[test]
-    fn test_case_sensitive_key_variables() {
-        for variable in [
-            RuleVariable::Args,
-            RuleVariable::ArgsGet,
-            RuleVariable::ArgsPost,
-            RuleVariable::ArgsPath,
-            RuleVariable::ArgsNames,
-            RuleVariable::ArgsGetNames,
-            RuleVariable::ArgsPostNames,
-        ] {
-            assert!(variable.has_case_sensitive_keys(), "{variable:?}");
-        }
-        for variable in [
-            RuleVariable::Files,
-            RuleVariable::FilesNames,
-            RuleVariable::FilesSizes,
-            RuleVariable::MultipartPartHeaders,
-            RuleVariable::MultipartName,
-            RuleVariable::MultipartFilename,
-            RuleVariable::MultipartFilenameCharset,
-            RuleVariable::MultipartFilenameLanguage,
-            RuleVariable::RequestXML,
-            RuleVariable::ResponseArgs,
-            RuleVariable::ResponseXML,
-        ] {
-            assert!(!variable.has_case_sensitive_keys(), "{variable:?}");
-        }
-    }
-
-    #[test]
-    fn test_case_sensitive_selector_variables() {
-        for variable in [
-            RuleVariable::Args,
-            RuleVariable::ArgsGet,
-            RuleVariable::ArgsPost,
-            RuleVariable::ArgsNames,
-            RuleVariable::ArgsGetNames,
-            RuleVariable::ArgsPostNames,
-        ] {
-            assert!(variable.has_case_sensitive_selectors(), "{variable:?}");
-        }
-        // Go's `caseSensitiveVariable` leaves ARGS_PATH out even though the map itself is
-        // case-sensitive under its build tag.
-        for variable in [
-            RuleVariable::ArgsPath,
-            RuleVariable::RequestHeaders,
-            RuleVariable::RequestXML,
-            RuleVariable::XML,
-        ] {
-            assert!(!variable.has_case_sensitive_selectors(), "{variable:?}");
         }
     }
 

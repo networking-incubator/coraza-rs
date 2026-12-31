@@ -196,7 +196,7 @@ impl Transaction {
         let key = key.trim();
         let exception = match key.strip_prefix('/').and_then(|key| key.strip_suffix('/')) {
             Some(pattern) if !pattern.is_empty() => {
-                let Ok(regex) = KeyRegex::new(variable, pattern, self.config.case_sensitive_args_keys) else {
+                let Ok(regex) = KeyRegex::new(pattern) else {
                     return;
                 };
                 VariableException::new_regex(regex)
@@ -484,27 +484,6 @@ mod tests {
                 None,
                 "{first} then {second}"
             );
-        }
-    }
-
-    #[test]
-    fn a_regex_key_keeps_its_case_with_case_sensitive_argument_keys() {
-        let rule = "SecRule ARGS \"@contains bad\" \"id:81,phase:1,deny,tag:'t'\"\n";
-        for rules in [
-            "SecRule ARGS|!ARGS:/^User$/ \"@contains bad\" \"id:81,phase:1,deny\"".to_owned(),
-            format!("{rule}SecRuleUpdateTargetById 81 \"!ARGS:/^User$/\""),
-            format!("{rule}SecRuleUpdateTargetByTag t \"!ARGS:/^User$/\""),
-            format!("SecAction \"id:80,phase:1,ctl:ruleRemoveTargetById=81;ARGS:/^User$/,pass\"\n{rule}"),
-        ] {
-            for (name, interrupted) in [("User", false), ("user", true)] {
-                let mut transaction = transaction_with_config(&rules, |config| config.case_sensitive_args_keys = true);
-                transaction.add_get_argument(name, "bad");
-                assert_eq!(
-                    transaction.process_request_headers().is_some(),
-                    interrupted,
-                    "{name} in {rules}"
-                );
-            }
         }
     }
 

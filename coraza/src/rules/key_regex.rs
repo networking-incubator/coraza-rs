@@ -27,33 +27,26 @@ use regex::{Regex, RegexBuilder};
 use crate::{
     operators::ascii_perl_classes,
     transformations::RegexText,
-    types::RuleVariable,
     utils::lowercase::{lowercase_char, lowercase_key},
 };
 
 /// A `/regex/` key, compiled and matched as Go Coraza 3.9.0 does.
 #[derive(Debug, Clone)]
 pub(crate) struct KeyRegex {
-    /// The pattern as written, for comparing: the text of `regex` does not say whether it ignores case.
+    /// The pattern as written. `PartialEq` compares it, as the text of `regex` does not say whether it ignores case,
+    /// and `VariableSpec::new_regex` lowers it into the key that a count reports.
     pattern: Arc<str>,
     /// The compiled pattern.
     regex: Regex,
     /// Whether each byte of a key is matched as the character of the same value.
     by_byte: bool,
-    /// Whether keys are matched in lower case.
-    folds_keys: bool,
 }
 
 impl KeyRegex {
-    /// Compile `pattern` for the keys of `variable`, with the dot matching a line feed.
-    pub(crate) fn new(
-        variable: RuleVariable,
-        pattern: &str,
-        case_sensitive_args_keys: bool,
-    ) -> Result<Self, regex::Error> {
-        let folds_keys = !(case_sensitive_args_keys && variable.has_case_sensitive_keys());
+    /// Compile `pattern` for keys, which are matched in lower case, with the dot matching a line feed.
+    pub(crate) fn new(pattern: &str) -> Result<Self, regex::Error> {
         // Without a capital, ignoring case only adds keys such as `ſ` for `s`, which an exclusion must not cover.
-        let ignores_case = folds_keys && pattern.chars().any(|c| lowercase_char(c) != c);
+        let ignores_case = pattern.chars().any(|c| lowercase_char(c) != c);
         let by_byte = has_byte_escape(pattern);
         let source = if by_byte {
             // `(?x)` would ignore the characters of these two bytes, which are white space.
@@ -73,11 +66,15 @@ impl KeyRegex {
             pattern: pattern.into(),
             regex,
             by_byte,
-            folds_keys,
         })
     }
 
-    /// Whether the regex matches `key`, which is in lower case if keys are matched so.
+    /// The pattern as written.
+    pub(crate) fn pattern(&self) -> &str {
+        &self.pattern
+    }
+
+    /// Whether the regex matches `key`, which is in lower case.
     ///
     /// `text` is the text its map stores: a UTF-8 key itself, so not checked again, else one the regex must not read.
     pub(crate) fn is_match(&self, key: &[u8], text: &str) -> bool {
@@ -90,23 +87,19 @@ impl KeyRegex {
 
 impl PartialEq for KeyRegex {
     fn eq(&self, other: &Self) -> bool {
-        self.pattern == other.pattern && self.folds_keys == other.folds_keys
+        self.pattern == other.pattern
     }
 }
 
 /// A key to check against exclusions, whose number the rules choose while a client chooses the key.
 ///
-/// Its text in lower case, which most exclusions read, is made at once, and each other one when an exclusion first
-/// reads it.
+/// Its text in lower case, which most exclusions read, is made at once, and the one with each byte as a character
+/// when an exclusion first reads it.
 pub(crate) struct KeyTexts<'k> {
     /// The key as stored.
     key: &'k [u8],
     /// The text of the key in lower case.
     lowered: Cow<'k, str>,
-    /// The text of the key as stored.
-    stored: Option<Cow<'k, str>>,
-    /// The key as stored, each byte as a character.
-    stored_by_byte: Option<Cow<'k, str>>,
     /// The key in lower case, each byte as a character.
     lowered_by_byte: Option<Cow<'k, str>>,
 }
@@ -117,15 +110,13 @@ impl<'k> KeyTexts<'k> {
         Self {
             key,
             lowered: text_of(lowercase_key(key), false),
-            stored: None,
-            stored_by_byte: None,
             lowered_by_byte: None,
         }
     }
 
     /// Whether `regex` matches the key.
     pub(crate) fn matches(&mut self, regex: &KeyRegex) -> bool {
-        regex.regex.is_match(self.text(regex.folds_keys, regex.by_byte))
+        regex.regex.is_match(self.text(regex.by_byte))
     }
 
     /// Whether the key in lower case is `literal`, which is in lower case.
@@ -134,19 +125,14 @@ impl<'k> KeyTexts<'k> {
         self.lowered == literal && std::str::from_utf8(self.key).is_ok()
     }
 
-    /// The text of the key, in lower case if `folds`, for a regex that matches `by_byte` or not.
-    fn text(&mut self, folds: bool, by_byte: bool) -> &str {
+    /// The text of the key in lower case, for a regex that matches `by_byte` or not.
+    fn text(&mut self, by_byte: bool) -> &str {
+        if !by_byte {
+            return &self.lowered;
+        }
         let key = self.key;
-        let text = match (folds, by_byte) {
-            (false, false) => &mut self.stored,
-            (false, true) => &mut self.stored_by_byte,
-            (true, false) => return &self.lowered,
-            (true, true) => &mut self.lowered_by_byte,
-        };
-        text.get_or_insert_with(|| {
-            let key = if folds { lowercase_key(key) } else { Cow::Borrowed(key) };
-            text_of(key, by_byte)
-        })
+        self.lowered_by_byte
+            .get_or_insert_with(|| text_of(lowercase_key(key), true))
     }
 }
 
@@ -195,7 +181,7 @@ fn has_byte_escape(pattern: &str) -> bool {
 #[expect(clippy::expect_used, reason = "test regexes are fixed")]
 mod tests {
     use super::{KeyRegex, KeyTexts};
-    use crate::{types::RuleVariable, utils::lowercase::lowercase_key};
+    use crate::utils::lowercase::lowercase_key;
 
     /// Whether `regex` matches `key` with the text that a map stores beside it.
     fn selects(regex: &KeyRegex, key: &[u8]) -> bool {
@@ -273,7 +259,7 @@ mod tests {
             ("^a..$", b"a\xe2\x82", true),
         ];
         for (pattern, key, matches) in rows {
-            let regex = KeyRegex::new(RuleVariable::Args, pattern, false).expect("test regex is valid");
+            let regex = KeyRegex::new(pattern).expect("test regex is valid");
             assert_eq!(
                 selects(&regex, &lowercase_key(key)),
                 *matches,
@@ -281,17 +267,18 @@ mod tests {
             );
         }
         // Exclusions share the texts of a key, whatever regex made them first.
-        let compile = |case_sensitive_args_keys| {
-            rows.iter().map(move |(pattern, ..)| {
-                KeyRegex::new(RuleVariable::Args, pattern, case_sensitive_args_keys).expect("test regex is valid")
-            })
-        };
-        let regexes: Vec<_> = compile(false).chain(compile(true)).collect();
+        let regexes: Vec<_> = rows
+            .iter()
+            .map(|(pattern, ..)| KeyRegex::new(pattern).expect("test regex is valid"))
+            .collect();
         for (_, key, _) in rows {
             let (lowered, mut texts) = (lowercase_key(key), KeyTexts::new(key));
             for regex in regexes.iter().chain(&regexes) {
-                let read = if regex.folds_keys { &lowered } else { *key };
-                assert_eq!(texts.matches(regex), selects(regex, read), "{regex:?} against {key:?}");
+                assert_eq!(
+                    texts.matches(regex),
+                    selects(regex, &lowered),
+                    "{regex:?} against {key:?}"
+                );
             }
         }
     }
@@ -314,33 +301,13 @@ mod tests {
     }
 
     #[test]
-    fn only_case_sensitive_argument_keys_keep_their_case() {
-        for (variable, case_sensitive_args_keys, folds_keys) in [
-            (RuleVariable::Args, false, true),
-            (RuleVariable::Args, true, false),
-            (RuleVariable::ArgsPath, true, false),
-            (RuleVariable::ArgsGetNames, true, false),
-            (RuleVariable::RequestHeaders, true, true),
-        ] {
-            let regex = KeyRegex::new(variable, "^User$", case_sensitive_args_keys).expect("test regex is valid");
-            assert_eq!(regex.folds_keys, folds_keys, "{variable:?}, {case_sensitive_args_keys}");
-            assert!(selects(&regex, b"User"));
-            assert_eq!(
-                selects(&regex, b"user"),
-                folds_keys,
-                "{variable:?}, {case_sensitive_args_keys}"
-            );
-        }
-    }
-
-    #[test]
     fn a_huge_regex_is_refused() {
         for pattern in [
             "A{1000}{1000}".to_owned(),
             r"\W{1000}".repeat(1000),
             format!("{}{}", "(".repeat(1000), ")".repeat(1000)),
         ] {
-            assert!(KeyRegex::new(RuleVariable::Args, &pattern, false).is_err());
+            assert!(KeyRegex::new(&pattern).is_err());
         }
     }
 }
