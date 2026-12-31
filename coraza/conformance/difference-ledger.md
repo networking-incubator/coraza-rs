@@ -1017,6 +1017,23 @@ v3.9.0 ships, which is newer than the version the fixtures pin. The pinned versi
 not select the multipart processor for `multipart/mixed` either; this engine does, as 3.9.0
 (GHSA-jw4w-cm73-8xmp). The file differs from Go's in:
 
+- Rule 200100, after Go's rules, denies with 400 a request `Content-Type` that holds a
+  control byte other than a tab, a non-ASCII byte outside a quoted parameter value (the
+  only place RFC 9110 allows one in a media type), or a quote that is not closed. Go 3.9.0
+  has no such rule: it does not select the JSON processor for `appl<U+0130>cation/json`,
+  which a backend that lower-cases the media type as Go's `mime.ParseMediaType` does reads
+  as `application/json` (under CRS, rule 920420 scores it and rule 949110 denies it with
+  403 at paranoia level 1). An internal tab, as in `appl<U+0009>ication/json`, still
+  selects no processor and passes these rules: a tab stays allowed, as RFC 9110 allows it
+  in a field value. An unquoted `name=r<U+00E9>sum<U+00E9>.pdf` is refused too. A request
+  with such a `Content-Type` that a later rule denied (such as 200002, 200003, 200010, or
+  949110 with 403 under CRS) now reports 200100 with 400, and a deployment with its own rule
+  id 200100 must renumber it, or the configuration does not load. That is plain evaluation:
+  with multiphase evaluation such a rule can still report first, as 200010 does for
+  `charset=<U+0130>bm037`, with 400. The rule filters bytes and does not parse the
+  media type, so a backend that ignores backslashes or splits on a comma can still read an
+  allowed value differently: `text/plain; a="\"; char<U+0130>set=x; c="` passes here, as
+  in Go 3.9.0.
 - Rule 200003 does not log `MULTIPART_FILE_LIMIT_EXCEEDED`, which this engine never sets.
   Past `SecUploadFileLimit` it sets `MULTIPART_STRICT_ERROR`, so the rule denies as in Go.
 - The upload-handling block: `SecUploadDir`, `SecUploadKeepFiles` and

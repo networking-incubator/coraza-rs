@@ -247,10 +247,12 @@ could not parse is neither inspected nor blocked.
 | 200012 | Denies with 500 when values of a parsed JSON response were dropped at `SecArgumentsLimit`. |
 | 200013 | Denies with 400 a request with several `Content-Type` headers. |
 | 200009 | Denies with 400 when the request target does not parse, holds a raw `#` or is `scheme:rest` (`URI_PARSE_ERROR`). The filter itself answers 400 to an `:authority` that is not a valid authority (for example `a.example:`, `a@b:80`, `[10.0.0.1]:80`) before it selects a policy, so no rule runs for it, and 503 to a plain `CONNECT`, which carries no path (see below). |
+| 200100 | Denies with 400 a `Content-Type` with a control byte other than a tab, a non-ASCII byte outside a quoted parameter value, or a quote that is not closed. |
 
 The file has a single source, the engine copy
 [`coraza/coraza.conf-recommended`](../coraza/coraza.conf-recommended), which has
-the rules of Go Coraza v3.9.0. [`build.rs`](build.rs) derives the built-in file from it on every build:
+the rules of Go Coraza v3.9.0 and rule 200100.
+[`build.rs`](build.rs) derives the built-in file from it on every build:
 it adds a header and comments out `SecDataDir`,
 because this filter has no filesystem. The engine keeps every body in memory,
 so no in-memory limit applies.

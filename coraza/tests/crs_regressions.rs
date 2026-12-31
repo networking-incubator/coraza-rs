@@ -541,6 +541,20 @@ fn crs_pl1_passes_a_quoted_command_line_flag() {
     }
 }
 
+/// The CRS denies this `Content-Type` through 949110 with 403; rule 200100 of the recommended configuration runs
+/// first and denies it with 400.
+#[test]
+fn rule_200100_denies_a_non_ascii_content_type_before_the_crs() {
+    for (waf, multiphase) in engines(1).iter().zip([false, true]) {
+        let (interruption, matched) = run(waf, "/", Some("appl\u{130}cation/json"), br#"{"a":1}"#);
+        assert_eq!(
+            interruption,
+            Some(200_100),
+            "multiphase={multiphase}, matched {matched:?}"
+        );
+    }
+}
+
 /// Rule 921180 writes the name of a repeated argument into its message, which the error log line has before its fields.
 #[test]
 fn crs_921180_does_not_let_an_argument_name_forge_an_error_log_field() {

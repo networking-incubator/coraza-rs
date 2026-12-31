@@ -766,18 +766,29 @@ status=$(request "$temp_dir/response" --header 'Host: recommended.local' \
 check_status 200 "$status" 'recommended baseline passes a well-formed multipart body'
 
 # The engine stores no file content, so it refuses a file part with 413. A Go backend reads `multİpart/form-data`
-# (U+0130) as multipart too, so the ban must see it; recommended.local's limit does not cut this body.
+# (U+0130) as multipart too, so the ban must see it; recommended.local's rule 200100 denies that spelling first, so it
+# goes to p4.local, which has no baseline. Neither limit cuts this body.
 printf '%b' '--X\r\nContent-Disposition: form-data; name="f"; filename="a.txt"\r\n\r\nhello\r\n--X--\r\n' \
     >"$temp_dir/multipart-file"
-for content_type in 'multipart/form-data' $'mult\xc4\xb0part/form-data'; do
+for upload in 'recommended.local multipart/form-data' $'p4.local mult\xc4\xb0part/form-data'; do
+    read -r host content_type <<<"$upload"
     before=$(backend_count /recommended-upload)
-    status=$(request "$temp_dir/response" --header 'Host: recommended.local' \
+    status=$(request "$temp_dir/response" --header "Host: $host" \
         --header "content-type: $content_type; boundary=X" \
         --data-binary "@$temp_dir/multipart-file" http://127.0.0.1:10001/recommended-upload)
     check_status 413 "$status" "upload refused for content type $content_type"
     [[ $(backend_count /recommended-upload) == "$before" ]] \
         || fail "an upload with content type $content_type reached the backend"
 done
+
+before=$(backend_count /recommended-non-ascii-type)
+status=$(request "$temp_dir/response" --header 'Host: recommended.local' \
+    --header $'content-type: mult\xc4\xb0part/form-data; boundary=X' \
+    --data-binary "@$temp_dir/multipart-file" http://127.0.0.1:10001/recommended-non-ascii-type)
+check_status 400 "$status" 'recommended baseline denies a non-ASCII content type'
+require_rule_log /recommended-non-ascii-type 200100
+[[ $(backend_count /recommended-non-ascii-type) == "$before" ]] \
+    || fail 'a non-ASCII content type reached the backend'
 
 # More than `SecArgumentsLimit` (1000) cookies, which pass up to 1000. The default policy has no baseline, so the filter
 # refuses with 413; recommended.local's rule 200004 answers 400 first.
