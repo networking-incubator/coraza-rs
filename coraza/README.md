@@ -531,6 +531,14 @@ stays silent. A negated rule that needs per-line anchors writes `(?m)`. A
 pattern with a `\xHH` escape that is not valid UTF-8 runs on raw bytes with the
 same flags; Go compiles that one without any flag.
 
+`@ipMatch` reads an address as written, without brackets, as in Go. `REMOTE_ADDR`
+never has them, but `SERVER_NAME` keeps them for an IPv6 host: `Host: [::1]:8080`
+gives `[::1]`, which `@ipMatch ::1` does not match. A rule on an IPv6 host names the
+bracketed text instead, for example `SecRule SERVER_NAME "@streq [::1]"` or
+`"@rx ^\[(?:::1|2001:db8::1)\]$"`. These match one spelling only: `SERVER_NAME` keeps
+the address as the client wrote it, lower-cased and without the port, so
+`[0:0:0:0:0:0:0:1]` does not match `[::1]`. List each spelling the rule must cover.
+
 `Parser::register_operator` registers an embedder factory under a name, matched
 case-insensitively and consulted before the built-in names, so an embedder can
 add or override an operator. Registering the same name again replaces the
