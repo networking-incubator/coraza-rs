@@ -76,6 +76,30 @@ fn interruption_of(waf: &Waf, uri: &str, content_types: &[&[u8]], body: &[u8]) -
         .map(|interruption| (interruption.rule_id, interruption.status))
 }
 
+#[test]
+fn json_names_left_out_at_their_own_cap_are_no_dropped_arguments() {
+    // The names read as values after the stray `}` pass their cap, `SecArgumentsLimit`; no argument passes its own.
+    let left_out = &br#"{"a":[},"x",1,"y"[{}],"w"[{}],"z",2}"#[..];
+    let flag_is_0 = "SecRuleRemoveById 200002
+                     SecRule ARGUMENTS_LIMIT_REACHED \"@eq 0\" \"id:1,phase:2,deny,status:403\"";
+    for (extra, body, want) in [
+        // The body error denies it, as before, and not the argument limit.
+        ("", left_out, Some((200_002, 400))),
+        ("SecRuleRemoveById 200002", left_out, None),
+        (flag_is_0, left_out, Some((1, 403))),
+        // A dropped argument still sets the flag.
+        ("", br#"{"a":1,"b":2,"c":3,"d":4}"#, Some((200_005, 400))),
+    ] {
+        let waf = waf(&format!("SecRuleEngine On\nSecArgumentsLimit 3\n{extra}"));
+        let body_text = String::from_utf8_lossy(body);
+        assert_eq!(
+            interruption(&waf, "/", Some("application/json"), body),
+            want,
+            "{extra}: {body_text}"
+        );
+    }
+}
+
 /// `count` `name=value` pairs joined by `&`.
 fn arguments(count: usize) -> String {
     (0..count)

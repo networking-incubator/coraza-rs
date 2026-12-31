@@ -18,7 +18,8 @@
 // Copyright 2022 Juan Pablo Tosso and the OWASP Coraza contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! The names PHP gives the arguments and files of a [`Map`].
+//! The other names the arguments and files of a [`Map`] are filed under: the one PHP gives them, and for a JSON
+//! argument with `ſ` or `K` in its name the one with `s` and `k`. A JSON member name that may be a value is here too.
 
 use std::mem::size_of;
 
@@ -33,10 +34,38 @@ pub(super) type PhpNames = IndexMap<Key, Vec<PhpNamed>, ahash::RandomState>;
 pub(super) struct PhpNamed {
     /// The PHP name in the case it was sent in.
     spelling: Spelling,
-    /// Index of the map entry of the sent name.
-    entry_index: usize,
-    /// Index of the value under that entry.
-    value_index: usize,
+    /// What the name reads.
+    read: Read,
+}
+
+/// What a name of `Map::php_names` reads.
+enum Read {
+    /// A value of the map, by the index of the entry of its sent name and its index under that entry.
+    Value {
+        /// Index of the map entry of the sent name.
+        entry_index: usize,
+        /// Index of the value under that entry.
+        value_index: u32,
+        /// Whether a count with the name as its key reads the value, as it does for a PHP name. A folded JSON name
+        /// is read by the rules for values and names only, so that a count stays what it is without the name.
+        counted: bool,
+    },
+    /// This many of the last bytes of the name itself: a JSON member name that may be a value the walk misread. It
+    /// is no value of the map, so no count, size or limit reads it.
+    NameEnd(usize),
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(
+    size_of::<PhpNamed>() == 4 * size_of::<usize>(),
+    "what a body is charged for a name must not grow with what the name reads"
+);
+
+impl Read {
+    /// Whether a selector reads it: a `count` only a counted value.
+    fn listed(&self, count: bool) -> bool {
+        !count || matches!(self, Self::Value { counted: true, .. })
+    }
 }
 
 /// Bytes of one value in the list of its PHP name.
@@ -57,7 +86,20 @@ impl Map {
         name: &'a Key,
         named: &'a PhpNamed,
     ) -> Option<IndexedValue<'a>> {
-        let (_, values) = self.data.get_index(named.entry_index)?;
+        let value = match named.read {
+            Read::Value {
+                entry_index,
+                value_index,
+                ..
+            } => {
+                let (_, values) = self.data.get_index(entry_index)?;
+                values.get(usize::try_from(value_index).ok()?)?.value()
+            },
+            Read::NameEnd(len) => {
+                let key = named.spelling.as_bytes(name);
+                key.get(key.len().checked_sub(len)?..)?
+            },
+        };
         Some(IndexedValue {
             entry_index,
             value_index,
@@ -65,7 +107,7 @@ impl Map {
             key: named.spelling.as_bytes(name),
             map_key: name,
             key_text: named.spelling.text(name),
-            value: values.get(named.value_index)?.value(),
+            value,
         })
     }
 
@@ -74,8 +116,8 @@ impl Map {
         self.php_names.is_some()
     }
 
-    /// The values whose PHP name is `key` and not the name they were sent under.
-    pub(crate) fn iter_php_name_indexed(&self, key: &[u8]) -> impl Iterator<Item = IndexedValue<'_>> + '_ {
+    /// The values whose PHP name is `key` and not the name they were sent under: for a `count`, only those it reads.
+    pub(crate) fn iter_php_name_indexed(&self, key: &[u8], count: bool) -> impl Iterator<Item = IndexedValue<'_>> + '_ {
         self.php_names
             .as_deref()
             .and_then(|names| names.get_full(self.lookup_key(key).as_ref()))
@@ -84,15 +126,18 @@ impl Map {
                 values
                     .iter()
                     .enumerate()
+                    .filter(move |(_, named)| named.read.listed(count))
                     .filter_map(move |(value_index, named)| self.php_named(entry_index, value_index, name, named))
             })
     }
 
-    /// The values whose (lookup) PHP name `matches` accepts and whose sent name it does not, unless `both`.
+    /// The values whose (lookup) PHP name `matches` accepts and whose sent name it does not, unless `both`: for a
+    /// `count`, only those it reads.
     pub(crate) fn iter_php_names_matching_indexed<'a>(
         &'a self,
         matches: impl Fn(&[u8], &str) -> bool + Copy + 'a,
         both: bool,
+        count: bool,
     ) -> impl Iterator<Item = IndexedValue<'a>> {
         let sent_matches = move |entry_index| {
             self.data
@@ -119,32 +164,53 @@ impl Map {
                 values
                     .iter()
                     .enumerate()
-                    .filter(move |(_, named)| both || !sent_matches(named.entry_index))
+                    .filter(move |(_, named)| match named.read {
+                        _ if !named.read.listed(count) => false,
+                        Read::Value { entry_index, .. } => both || !sent_matches(entry_index),
+                        Read::NameEnd(_) => true,
+                    })
                     .filter_map(move |(value_index, named)| self.php_named(entry_index, value_index, name, named))
             })
     }
 
-    /// [`Map::add_bytes`] for an argument or a file, which is filed under `php_name` too, the name PHP gives it if that
-    /// is another.
+    /// [`Map::add_bytes`] for an argument or a file, which is filed under `php_name` too, the name PHP gives it or
+    /// another it is read by, if that is another.
     pub(crate) fn add_named(&mut self, key: &[u8], php_name: Option<&[u8]>, value: impl AsRef<[u8]>) {
         let lookup = self.lookup_key(key);
         self.add_filed(key, &lookup, value.as_ref());
         if let Some(name) = php_name {
-            self.add_php_name(&lookup, name);
+            self.add_php_name(&lookup, name, true);
         }
     }
 
-    /// Files the last value added under the map key `lookup` under its PHP name, `name`, too.
-    pub(crate) fn add_php_name(&mut self, lookup: &[u8], name: &[u8]) {
+    /// Files the last value added under the map key `lookup` under `name` too: its PHP name, or a folded JSON name,
+    /// which is not `counted`.
+    pub(crate) fn add_php_name(&mut self, lookup: &[u8], name: &[u8], counted: bool) {
         let Some((entry_index, _, values)) = self.data.get_full(lookup) else {
             return;
         };
-        let value_index = values.len().saturating_sub(1);
+        // No list holds four billion values.
+        if let Ok(value_index) = u32::try_from(values.len().saturating_sub(1)) {
+            let read = Read::Value {
+                entry_index,
+                value_index,
+                counted,
+            };
+            self.file_under(name, read);
+        }
+    }
+
+    /// Files the last `len` bytes of `name` under it, for the rules that read values and names: no count reads them.
+    pub(crate) fn add_name_end(&mut self, name: &[u8], len: usize) {
+        self.file_under(name, Read::NameEnd(len));
+    }
+
+    /// Files `read` under `name`.
+    fn file_under(&mut self, name: &[u8], read: Read) {
         let lookup = self.lookup_key(name);
         let named = PhpNamed {
             spelling: Spelling::new(name, &lookup),
-            entry_index,
-            value_index,
+            read,
         };
         let names = self.php_names.get_or_insert_default();
         match names.get_mut(lookup.as_ref()) {
@@ -220,7 +286,7 @@ mod tests {
                 map.add_named(key.as_bytes(), name, value);
             }
             let found: Vec<_> = map
-                .iter_php_name_indexed(b"A_A")
+                .iter_php_name_indexed(b"A_A", false)
                 .map(|found| {
                     let again = map.value_at(found.entry_index, found.value_index, true).unwrap();
                     assert_eq!((again.key, again.value), (found.key, found.value));
@@ -232,7 +298,7 @@ mod tests {
             // The values of the next request take the places of these.
             reset(&mut map);
             map.add("a.a", "7");
-            assert_eq!(map.iter_php_name_indexed(b"a_a").count(), 0);
+            assert_eq!(map.iter_php_name_indexed(b"a_a", false).count(), 0);
         }
     }
 }

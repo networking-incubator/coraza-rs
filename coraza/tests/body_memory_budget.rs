@@ -330,6 +330,48 @@ fn json_arguments_stop_at_the_budget_and_keep_the_leaves_before_it() {
 }
 
 #[test]
+fn json_names_the_budget_leaves_out_do_not_set_the_argument_limit_flag() {
+    // Which extras rules see: the colonless values `x0` and `x499`, and the folded names `0s` and `499s`.
+    let waf = waf("SecRule ARGS_POST \"@streq x0\" \"id:1,phase:2,pass,log\"\n\
+         SecRule ARGS_POST \"@streq x499\" \"id:2,phase:2,pass,log\"\n\
+         SecRule ARGS_POST:json.0s \"@eq 1\" \"id:3,phase:2,pass,log\"\n\
+         SecRule ARGS_POST:json.499s \"@eq 1\" \"id:4,phase:2,pass,log\"");
+    // Each name is filed under its name with `s` too, or after the stray `}` read as a value too, where there is room.
+    let folded: String = (0..500).map(|index| format!("\"{index}\u{17f}\":1,")).collect();
+    let colonless: String = (0..500).map(|index| format!("\"x{index}\",0,")).collect();
+    // The rules that see extras at each budget: none, some (the first colonless value only), all.
+    for (body, seen) in [
+        (format!("{{{folded}\"tail\":1}}"), [&[][..], &[], &[3, 4]]),
+        (format!("{{\"a\":[}},{colonless}\"tail\":1}}"), [&[][..], &[1], &[1, 2]]),
+    ] {
+        let run = |budget| {
+            let mut tx = request(&waf, "application/json", Some(budget));
+            tx.process_request_body(body.as_bytes());
+            tx
+        };
+        let fits = smallest_budget(1 << 24, |budget| !run(budget).request_body_stopped_by_memory_budget());
+        // No room for them, room for some, room for all.
+        for (budget, seen) in [fits, fits + 70 * 1024, fits * 8].into_iter().zip(seen) {
+            let tx = run(budget);
+            assert!(!tx.request_body_stopped_by_memory_budget(), "{budget}");
+            assert!(values_of(&tx, RuleVariable::ArgsPost).len() > 500, "{budget}");
+            let ids: Vec<i32> = tx
+                .matched_rules()
+                .iter()
+                .map(|rule| rule.rule.id())
+                .filter(|id| *id < 10)
+                .collect();
+            assert_eq!(ids, seen, "{budget}");
+            assert_eq!(
+                tx.get_variable(RuleVariable::ArgumentsLimitReached, None).as_deref(),
+                Some("0"),
+                "{budget}"
+            );
+        }
+    }
+}
+
+#[test]
 fn the_stack_of_open_json_containers_is_charged_to_the_budget() {
     let waf = waf("");
     // One leaf, 1,000 objects deep: its path and copies alone fit the smaller budget.

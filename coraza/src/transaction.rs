@@ -3659,6 +3659,28 @@ mod tests {
     }
 
     #[test]
+    fn a_json_response_member_is_found_under_its_name_with_s_too() {
+        let waf = build_waf(
+            "SecResponseBodyAccess On\n\
+             SecResponseBodyMimeType application/json\n\
+             SecAction \"id:161,phase:3,ctl:responseBodyProcessor=JSON,pass\"\n\
+             SecRule RESPONSE_ARGS:json.pass \"@streq v\" \"id:162,phase:4,deny,status:403\"",
+        );
+        let mut tx = waf.new_transaction_with_id("json-response-folded-name");
+        tx.process_request_headers();
+        tx.process_request_body(b"");
+        tx.add_response_header("Content-Type", "application/json");
+        tx.process_response_headers(200, "HTTP/1.1");
+        let body = "{\"pa\u{17f}\u{17f}\":\"v\"}";
+        let interruption = tx.process_response_body(body.as_bytes());
+        assert_eq!(interruption.map(|item| item.rule_id), Some(162));
+
+        // Stored once, under the name that was sent.
+        let sent = ("json.pa\u{17f}\u{17f}".as_bytes().to_vec(), b"v".to_vec());
+        assert_eq!(byte_entries(&tx, RuleVariable::ResponseArgs), [sent]);
+    }
+
+    #[test]
     fn args_key_lookup_folds_case_and_reports_the_original_name() {
         let waf = build_waf("SecRule ARGS:name \"@contains attack\" \"id:170,phase:1,deny,status:403\"");
 

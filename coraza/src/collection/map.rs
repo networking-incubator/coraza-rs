@@ -66,11 +66,12 @@ pub struct Map {
     /// dozens of them do not grow: a full word per map measurably slowed short requests. It saturates, which
     /// four billion values of memory would never reach.
     values: u32,
-    /// The values whose sent name PHP changes, by the name PHP gives them, in insertion order. `None` for nearly every
-    /// request.
+    /// The values also read under another name, by that name, in insertion order: the one PHP gives a sent name, and
+    /// for a JSON name with `ſ` or `K` the one with `s` and `k`. A JSON member name that may be a value is filed here
+    /// too, as its own value. `None` for nearly every request.
     ///
     /// Such a name is not one more value: only a selector with a key and the names views read it, not a count of the
-    /// map, a limit, a size, a macro or the audit log.
+    /// map, a limit, a size, a macro or the audit log. No count at all reads a folded name or a name that is a value.
     php_names: Option<Box<PhpNames>>,
 }
 

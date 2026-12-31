@@ -585,7 +585,10 @@ Coraza.
   With a key a count does see it: `&ARGS:user_id` is 1 for `user.id=1`, as in Go.
   The body memory budget is charged for both forms of a name that PHP changes.
   `ARGS|!ARGS:user_id` still inspects `user.id`. JSON members, cookies and
-  `ARGS_PATH` have no PHP name.
+  `ARGS_PATH` have no PHP name. A JSON member name with `ſ` (U+017F) or `K`
+  (U+212A) is also read with `s` and `k` by the rules for values and names, as
+  Go Coraza 3.9.0 files it: `ARGS:json.pass` finds `{"paſſ":"v"}`. No count
+  reads that name: `&ARGS:json.pass` stays 0, where Go gives 1.
 - A literal `*_NAMES` selector ignores case as the other selectors do:
   `ARGS_GET_NAMES:Id` finds `Id` and `id`.
 - In `MATCHED_VAR_NAME` and `MATCHED_VARS_NAMES`, an element with an empty name has
@@ -984,6 +987,11 @@ A parse that the budget stopped leaves the rules 64 KiB at least, so that the
 rule that denies on the body error, the baseline's 200002, can still record its
 match and answer.
 
+A JSON body's members are kept first. A name read as a value after a stray
+bracket, and filing a value under a name with `s` or `k` too, take only what the
+budget then has left past those 64 KiB. What does not fit is left out. It is no
+dropped argument, so it does not set `ARGUMENTS_LIMIT_REACHED`.
+
 `Transaction::rule_evaluation_stopped_by_memory_budget` reports that rule
 evaluation stopped, in every engine mode, for a host that lets a `DetectionOnly`
 transaction through. The flag is the signal; the returned interruption follows
@@ -991,7 +999,12 @@ the engine mode, so under `DetectionOnly`, or when a rule switched the engine
 `Off` before the refused charge, none is returned (and no further rule runs
 either). The Envoy connector refuses from the flag in every mode. Below the
 budget the matches, the scores and the verdict are those of a transaction with
-none; without a budget, the crate's default, nothing is charged.
+none; without a budget, the crate's default, nothing is charged. Two exceptions
+come from the JSON values read again after a stray bracket and the names read with
+`s` and `k` for U+017F and U+212A: rules that match them charge the budget like any
+value, so they can stop evaluation where a body without them finishes, and a budget
+with no room for them leaves them out without a signal, so those rules do not see
+them.
 
 What a rule needs for one value while it evaluates it is not charged: it is gone
 when the value is, and bounded by the policy and the largest value, never by the

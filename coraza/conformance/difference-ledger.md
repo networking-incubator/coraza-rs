@@ -61,6 +61,13 @@ which PHP reads as `user_id`:
 - A regex gives the values it finds only by their PHP name last, name by name in the order the
   names first came. In 3.9.0 the order of those names changes from run to run.
 - A custom body processor's arguments and files have a PHP name too.
+- A JSON value whose name has U+017F or U+212A is read with `s` and `k` for them by the rules for
+  values and names: `ARGS:json.pass` finds `{"pa\u017f\u017f":"v"}`. No count, `ARGS_COMBINED_SIZE`,
+  `SecArgumentsLimit` or macro reads that name: `&ARGS:json.pass` is 0 and `&ARGS` is 1. 3.9.0 adds
+  a second argument under it and counts it (1 and 2), and an exclusion of the sent name leaves that
+  argument inspected. Here an exclusion of the sent name removes the value from a keyless target
+  (`ARGS|!ARGS:json.pa\u017f\u017f` does not see it), while a keyed target still selects it by its
+  folded name (`ARGS:json.pass|!ARGS:json.pa\u017f\u017f` sees it, as in 3.9.0).
 
 ## Rule files that end inside a directive
 
@@ -519,8 +526,16 @@ adding them requires a shared-corpus fixture first.
   after each value. A token that takes a bracket out of step can turn the values
   after it into member names. A name that then has no value is published as its
   own value (`x` in `{"a":[{b:{}},"x"]}`), where Go drops it; it counts towards
-  `SecArgumentsLimit`. A name that takes the next string as its value stays a
-  name (`x` in `{"a":[{b:{}},"x","y"]}`), as in Go. An extra quote, also one in a
+  `SecArgumentsLimit`. After a `}` closes an array or a `]` closes an object, as
+  the second `}` of `{"a":[{b:{}},"x","y"]}` does, a name with a value but no `:`
+  after it is read as its own value too by the rules for values and names (`ARGS`,
+  `ARGS:json.x`), where Go reads it only as a name. No count or size reads it:
+  `&ARGS`, `&ARGS:json.x`, `&ARGS_NAMES` and `ARGS_COMBINED_SIZE` are what they
+  are without it, as in Go. These names are capped apart, at the count of
+  `SecArgumentsLimit` and the bytes of the flatten budget below. One left out
+  there, or for the body memory budget, is no dropped argument and does not set
+  `ARGUMENTS_LIMIT_REACHED`; neither does a folded name the budget leaves out.
+  Elsewhere such a name is only a name, as in Go. An extra quote, also one in a
   comment or in a literal, hides the text it leaves outside the strings, here and
   in Go. A string in an object or a list that the body ends in is not published,
   only the name it belongs to, as its own value; Go publishes a string whose last

@@ -818,6 +818,86 @@ mod tests {
         }
     }
 
+    /// Selects the JSON body processor for a JSON content type.
+    const JSON_PROCESSOR: &str = "SecRule REQUEST_HEADERS:Content-Type \"@contains json\" \
+                                  \"id:3,phase:1,pass,nolog,ctl:requestBodyProcessor=JSON\"\n";
+
+    #[test]
+    fn a_selector_finds_a_json_member_under_its_name_with_s_and_k_and_a_name_read_as_a_value() {
+        let long_s = "{\"pa\u{17f}\u{17f}\":\"v\"}";
+        let kelvin = "{\"\u{212a}ey\":\"v\"}";
+        let empty = "{\"pa\u{17f}\u{17f}\":{}}";
+        // `x` follows a bracket of the other kind, so it may be a value.
+        let stray = r#"{"a":[{b:{}},"x","y"]}"#;
+        // The target, the body, and what Go Coraza 3.9.0 matches, except where a comment says otherwise.
+        for (target, body, want) in [
+            ("ARGS:json.pass", long_s, &["ARGS:json.pass=v"][..]),
+            ("ARGS_POST:json.pass", long_s, &["ARGS_POST:json.pass=v"]),
+            ("ARGS:/^json\\.pass$/", long_s, &["ARGS:json.pass=v"]),
+            ("ARGS_NAMES:json.pass", long_s, &["ARGS_NAMES:json.pass=json.pass"]),
+            ("ARGS:json.pass", empty, &["ARGS:json.pass="]),
+            // A count is what it is without the folded name; Go counts its copy.
+            ("&ARGS:json.pass", long_s, &["ARGS:json.pass=0"]),
+            ("&ARGS:/^json\\.pass$/", long_s, &["ARGS:/^json\\.pass$/=0"]),
+            ("&ARGS_NAMES:json.pass", long_s, &["ARGS_NAMES:json.pass=0"]),
+            ("&ARGS", long_s, &["ARGS:=1"]),
+            ("&ARGS_NAMES", long_s, &["ARGS_NAMES:=1"]),
+            // An exclusion of the folded name leaves the sent one.
+            ("ARGS|!ARGS:json.pass", long_s, &["ARGS:json.pa\u{17f}\u{17f}=v"]),
+            ("ARGS:json.pass|!ARGS:json.pass", long_s, &[]),
+            // Names are not case-sensitive, so `K` is filed as `k` already.
+            ("&ARGS:json.key", kelvin, &["ARGS:json.key=1"]),
+            ("ARGS:json.pass", "{\"pass\":\"v\"}", &["ARGS:json.pass=v"]),
+            // Only `ſ` and `K` are folded: this is a Cyrillic `ѕ`.
+            ("ARGS:json.pass", "{\"pa\u{455}\u{455}\":\"v\"}", &[]),
+            // Go Coraza reads `x` only as a name. Here the rules for values and names read it as a value too, and
+            // the counts and the size are what they are without it.
+            ("ARGS", stray, &["ARGS:json.a=1", "ARGS:json.x=y", "ARGS:json.x=x"]),
+            ("ARGS:json.x", stray, &["ARGS:json.x=y", "ARGS:json.x=x"]),
+            ("ARGS:/x$/", stray, &["ARGS:json.x=y", "ARGS:json.x=x"]),
+            ("ARGS|!ARGS:json.x", stray, &["ARGS:json.a=1"]),
+            ("&ARGS", stray, &["ARGS:=2"]),
+            ("&ARGS:json.x", stray, &["ARGS:json.x=1"]),
+            ("&ARGS:/x$/", stray, &["ARGS:/x$/=1"]),
+            ("&ARGS_NAMES", stray, &["ARGS_NAMES:=2"]),
+            ("ARGS_COMBINED_SIZE", stray, &["ARGS_COMBINED_SIZE:=14"]),
+        ] {
+            let rules = format!("{JSON_PROCESSOR}SecRule {target} \"@unconditionalMatch\" \"id:1,phase:2,pass\"");
+            assert_eq!(
+                matched(&rules, "", "application/json", body),
+                want,
+                "{target} with {body}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_exclusion_of_a_folded_name_keeps_the_sent_one() {
+        let rule = "SecRule ARGS \"@unconditionalMatch\" \"id:1,phase:2,pass,tag:'t',msg:'m'\"\n";
+        let ctl = |ctl: &str| {
+            format!("SecAction \"id:2,phase:1,pass,nolog,ctl:ruleRemoveTarget{ctl};ARGS:json.pass\"\n{rule}")
+        };
+        for rules in [
+            format!("{rule}SecRuleUpdateTargetById 1 \"!ARGS:json.pass\""),
+            format!("{rule}SecRuleUpdateTargetByTag t \"!ARGS:json.pass\""),
+            ctl("ById=1"),
+            ctl("ByTag=t"),
+            ctl("ByMsg=m"),
+        ] {
+            let rules = format!("{JSON_PROCESSOR}{rules}");
+            for (body, want) in [
+                ("{\"pa\u{17f}\u{17f}\":\"v\"}", &["ARGS:json.pa\u{17f}\u{17f}=v"][..]),
+                ("{\"pass\":\"v\"}", &[]),
+            ] {
+                assert_eq!(
+                    matched(&rules, "", "application/json", body),
+                    want,
+                    "{rules} with {body}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn fields_and_files_of_a_multipart_body_have_a_php_name_and_json_members_do_not() {
         let multipart = "--b\r\nContent-Disposition: form-data; name=\"up.f\"; filename=\"a.txt\"\r\n\r\nhey\r\n\
