@@ -977,14 +977,6 @@ impl Transaction {
         reason = "initializes the transaction's typed variable collections"
     )]
     pub(crate) fn with_rules(config: Arc<WafConfig>, rules: Arc<RuleGroup>, id: impl Into<String>) -> Self {
-        let case_sensitive_args_keys = config.case_sensitive_args_keys;
-        let map = |variable: RuleVariable| {
-            if case_sensitive_args_keys && variable.has_case_sensitive_keys() {
-                Map::new_case_sensitive(variable)
-            } else {
-                Map::new(variable)
-            }
-        };
         let flag = |variable: RuleVariable| {
             let mut value = Single::new(variable);
             value.set("0");
@@ -1053,39 +1045,39 @@ impl Transaction {
             args_combined_size: 0,
             args_combined_size_value: flag(RuleVariable::ArgsCombinedSize),
             arguments_limit_reached: flag(RuleVariable::ArgumentsLimitReached),
-            args: map(RuleVariable::Args),
-            args_get: map(RuleVariable::ArgsGet),
-            args_post: map(RuleVariable::ArgsPost),
-            request_xml: map(RuleVariable::RequestXML),
-            response_args: map(RuleVariable::ResponseArgs),
-            response_xml: map(RuleVariable::ResponseXML),
-            files: map(RuleVariable::Files),
-            files_names: map(RuleVariable::FilesNames),
-            files_sizes: map(RuleVariable::FilesSizes),
+            args: Map::new(RuleVariable::Args),
+            args_get: Map::new(RuleVariable::ArgsGet),
+            args_post: Map::new(RuleVariable::ArgsPost),
+            request_xml: Map::new(RuleVariable::RequestXML),
+            response_args: Map::new(RuleVariable::ResponseArgs),
+            response_xml: Map::new(RuleVariable::ResponseXML),
+            files: Map::new(RuleVariable::Files),
+            files_names: Map::new(RuleVariable::FilesNames),
+            files_sizes: Map::new(RuleVariable::FilesSizes),
             audit_file_sizes: Vec::new(),
             files_combined_size: flag(RuleVariable::FilesCombinedSize),
-            multipart_name: map(RuleVariable::MultipartName),
-            multipart_filename: map(RuleVariable::MultipartFilename),
-            multipart_filename_charset: map(RuleVariable::MultipartFilenameCharset),
-            multipart_filename_language: map(RuleVariable::MultipartFilenameLanguage),
-            multipart_part_headers: map(RuleVariable::MultipartPartHeaders),
+            multipart_name: Map::new(RuleVariable::MultipartName),
+            multipart_filename: Map::new(RuleVariable::MultipartFilename),
+            multipart_filename_charset: Map::new(RuleVariable::MultipartFilenameCharset),
+            multipart_filename_language: Map::new(RuleVariable::MultipartFilenameLanguage),
+            multipart_part_headers: Map::new(RuleVariable::MultipartPartHeaders),
             multipart_strict_error: flag(RuleVariable::MultipartStrictError),
             multipart_duplicate_part_header: flag(RuleVariable::MultipartDuplicatePartHeader),
             multipart_invalid_quoting: flag(RuleVariable::MultipartInvalidQuoting),
-            args_path: map(RuleVariable::ArgsPath),
-            request_headers: map(RuleVariable::RequestHeaders),
-            request_cookies: map(RuleVariable::RequestCookies),
+            args_path: Map::new(RuleVariable::ArgsPath),
+            request_headers: Map::new(RuleVariable::RequestHeaders),
+            request_cookies: Map::new(RuleVariable::RequestCookies),
             cookie_count: 0,
             unquoted_count: 0,
-            response_headers: map(RuleVariable::ResponseHeaders),
-            tx: map(RuleVariable::TX),
+            response_headers: Map::new(RuleVariable::ResponseHeaders),
+            tx: Map::new(RuleVariable::TX),
             matched_var: Single::new(RuleVariable::MatchedVar),
             matched_var_name: Single::new(RuleVariable::MatchedVarName),
-            matched_vars: map(RuleVariable::MatchedVars),
+            matched_vars: Map::new(RuleVariable::MatchedVars),
             matched_vars_dirty: true,
             matched_vars_entry: None,
             dynamic_pm_matcher: Mutex::new(None),
-            rule: map(RuleVariable::Rule),
+            rule: Map::new(RuleVariable::Rule),
             request_uri: Single::new(RuleVariable::RequestURI),
             computed: Box::new(ComputedVariables {
                 request_uri_raw: Single::new(RuleVariable::RequestURIRaw),
@@ -3849,7 +3841,7 @@ Content-Disposition: form-data; name=\"text\"; filename=\"ok.txt\"\r\n\
         let mut tx = Transaction::new("xml-case");
         tx.request_xml.add("Secret", b"value");
 
-        let matches = tx.find_matches(&VariableSpec::new_string(RuleVariable::RequestXML, "secret".to_owned()));
+        let matches = tx.find_matches(&VariableSpec::new_string(RuleVariable::RequestXML, "secret"));
 
         assert_eq!(matches.len(), 1);
         assert_eq!(matches.first().map(|item| &*item.key), Some("Secret"));
@@ -3885,49 +3877,23 @@ Content-Disposition: form-data; name=\"text\"; filename=\"ok.txt\"\r\n\
     }
 
     #[test]
-    fn case_sensitive_args_keys_option_limits_sensitivity_to_arguments() {
-        let rule = "SecRule ARGS:password \"@contains secret\" \"id:175,phase:1,deny,status:403\"";
+    fn a_macro_argument_key_ignores_case() {
+        let waf = build_waf("SecRule REQUEST_HEADERS:X-Next \"@streq %{ARGS_GET.ReturnUrl}\" \"id:178,phase:1,deny\"");
 
-        let default_waf = build_waf(rule);
-
-        let mut parser = crate::seclang::Parser::new();
-        parser.config_mut().case_sensitive_args_keys = true;
-        parser.from_string(rule).unwrap();
-        let strict_waf = parser.into_waf().unwrap();
-
-        let mut tx = default_waf.new_transaction_with_id("args-default-case");
-        tx.add_get_argument("Password", b"a secret");
-        assert_eq!(tx.process_request_headers().map(|item| item.rule_id), Some(175));
-
-        let mut tx = strict_waf.new_transaction_with_id("args-strict-case");
-        tx.add_get_argument("Password", b"a secret");
-        tx.add_request_header("X-Trace", b"value");
-
-        assert_eq!(tx.process_request_headers(), None);
-        assert_eq!(
-            tx.get_variable(RuleVariable::ArgsGet, Some("Password")).as_deref(),
-            Some("a secret")
-        );
-        assert_eq!(tx.get_variable(RuleVariable::ArgsGet, Some("password")), None);
-        let exact = VariableSpec::new_string(RuleVariable::Args, "Password".to_owned());
-        let folded = VariableSpec::new_string(RuleVariable::Args, "password".to_owned());
-        assert_eq!(tx.find_matches(&exact).len(), 1);
-        assert!(tx.find_matches(&folded).is_empty());
-        // Collections other than the arguments stay case-insensitive, as in Go.
-        assert_eq!(
-            tx.get_variable(RuleVariable::RequestHeaders, Some("x-trace"))
-                .as_deref(),
-            Some("value")
-        );
-        assert_eq!(
-            tx.get_variable(RuleVariable::RequestHeaders, Some("X-TRACE"))
-                .as_deref(),
-            Some("value")
-        );
+        for name in ["returnurl", "ReturnUrl", "RETURNURL"] {
+            let mut tx = waf.new_transaction_with_id("macro-key-case");
+            tx.add_get_argument(name, b"/home");
+            tx.add_request_header("X-Next", "/home");
+            assert_eq!(
+                tx.process_request_headers().map(|item| item.rule_id),
+                Some(178),
+                "{name}"
+            );
+        }
     }
 
     #[test]
-    fn args_regex_key_selector_ignores_case_in_default_mode() {
+    fn args_regex_key_selector_ignores_case() {
         for pattern in ["userId", "userid"] {
             let waf = build_waf(&format!(
                 "SecRule ARGS:/^{pattern}$/ \"@contains attack\" \"id:176,phase:1,deny,status:403\""
@@ -3949,26 +3915,6 @@ Content-Disposition: form-data; name=\"text\"; filename=\"ok.txt\"\r\n\
                 );
             }
         }
-    }
-
-    #[test]
-    fn args_regex_key_selector_is_exact_in_strict_mode() {
-        let mut parser = crate::seclang::Parser::new();
-        parser.config_mut().case_sensitive_args_keys = true;
-        parser
-            .from_string("SecRule ARGS:/^userId$/ \"@contains attack\" \"id:177,phase:1,deny,status:403\"")
-            .unwrap();
-        let waf = parser.into_waf().unwrap();
-
-        for supplied in ["USERID", "UserId"] {
-            let mut tx = waf.new_transaction_with_id("args-regex-strict-miss");
-            tx.add_get_argument(supplied, b"an attack");
-            assert_eq!(tx.process_request_headers(), None, "{supplied}");
-        }
-
-        let mut tx = waf.new_transaction_with_id("args-regex-strict-hit");
-        tx.add_get_argument("userId", b"an attack");
-        assert_eq!(tx.process_request_headers().map(|item| item.rule_id), Some(177));
     }
 
     #[test]
@@ -4007,7 +3953,7 @@ Content-Disposition: form-data; name=\"text\"; filename=\"ok.txt\"\r\n\
         let mut tx = Transaction::new("tx-1");
         tx.add_get_argument("id", b"\xff");
         tx.add_path_argument("route", "admin");
-        let spec = VariableSpec::new_string(RuleVariable::Args, "id".to_owned());
+        let spec = VariableSpec::new_string(RuleVariable::Args, "id");
         tx.set_request_uri(b"/\xff");
         let uri_spec = VariableSpec::new(RuleVariable::RequestURI);
 
@@ -4298,8 +4244,8 @@ Content-Disposition: form-data; name=\"text\"; filename=\"ok.txt\"\r\n\
     fn headers_are_case_insensitive_and_name_variables_select_keys() {
         let mut tx = Transaction::new("tx-3");
         tx.add_request_header("X-Trace", b"\xff");
-        let spec = VariableSpec::new_string(RuleVariable::RequestHeaders, "x-trace".to_owned());
-        let names_spec = VariableSpec::new_string(RuleVariable::RequestHeadersNames, "x-trace".to_owned());
+        let spec = VariableSpec::new_string(RuleVariable::RequestHeaders, "x-trace");
+        let names_spec = VariableSpec::new_string(RuleVariable::RequestHeadersNames, "x-trace");
 
         assert_eq!(
             tx.find_matches(&spec).first().map(|matched| matched.value.as_slice()),
@@ -4390,12 +4336,12 @@ Content-Disposition: form-data; name=\"text\"; filename=\"ok.txt\"\r\n\
             Some("")
         );
 
-        let binary = VariableSpec::new_string(RuleVariable::ArgsPost, "bin".to_owned());
+        let binary = VariableSpec::new_string(RuleVariable::ArgsPost, "bin");
         assert_eq!(
             tx.find_matches(&binary).first().map(|matched| matched.value.as_slice()),
             Some(&b"\xff"[..])
         );
-        let invalid_escape = VariableSpec::new_string(RuleVariable::ArgsPost, "bad".to_owned());
+        let invalid_escape = VariableSpec::new_string(RuleVariable::ArgsPost, "bad");
         assert_eq!(
             tx.find_matches(&invalid_escape)
                 .first()
@@ -4510,7 +4456,7 @@ field value\r\n\
 --boundary--";
         assert_eq!(tx.process_request_body(body), None);
 
-        let files = tx.find_matches(&VariableSpec::new_string(RuleVariable::Files, String::new()));
+        let files = tx.find_matches(&VariableSpec::new_string(RuleVariable::Files, ""));
         assert_eq!(
             files.iter().map(|matched| matched.value.as_slice()).collect::<Vec<_>>(),
             [&b"first.txt"[..], &b"second.txt"[..]],
@@ -8321,7 +8267,7 @@ payload\r\n\
     fn process_uri_recovers_query_arguments_and_byte_values() {
         let mut tx = Transaction::new("uri-recovery");
         tx.process_uri("/search?q=ATTACK%00&y=1", "GET", "HTTP/1.1");
-        let spec = VariableSpec::new_string(RuleVariable::ArgsGet, "q".to_owned());
+        let spec = VariableSpec::new_string(RuleVariable::ArgsGet, "q");
         assert_eq!(
             tx.find_matches(&spec).first().map(|matched| matched.value.as_slice()),
             Some(&b"ATTACK\0"[..])
@@ -8341,7 +8287,7 @@ payload\r\n\
             raw.get_variable(RuleVariable::QueryString, None).as_deref(),
             Some("q=a\x00&y=1")
         );
-        let spec = VariableSpec::new_string(RuleVariable::ArgsGet, "q".to_owned());
+        let spec = VariableSpec::new_string(RuleVariable::ArgsGet, "q");
         assert_eq!(
             raw.find_matches(&spec).first().map(|matched| matched.value.as_slice()),
             Some(&b"a\0"[..])
@@ -8458,7 +8404,7 @@ payload\r\n\
         tx.add_request_header("Cookie", "a=1; b=2; a=3");
         tx.add_request_header("cookie", " a=4 ;");
         let values = |tx: &Transaction, key: &str| {
-            let spec = VariableSpec::new_string(RuleVariable::RequestCookies, key.to_owned());
+            let spec = VariableSpec::new_string(RuleVariable::RequestCookies, key);
             tx.find_matches(&spec)
                 .into_iter()
                 .map(|matched| String::from_utf8_lossy(&matched.value).into_owned())

@@ -159,8 +159,6 @@ struct Case {
     content_type: String,
     /// Extra configuration, such as a larger argument limit.
     configuration: &'static str,
-    /// Whether `ARGS` and its kin keep the case of their keys.
-    case_sensitive: bool,
     /// Whether rules are evaluated in more than one phase, which keeps a second list of the matches.
     multiphase: bool,
     /// The body.
@@ -180,7 +178,6 @@ fn case(label: &'static str, processor: &'static str, configuration: &'static st
         processor,
         content_type: content_type.to_owned(),
         configuration,
-        case_sensitive: false,
         multiphase: false,
         body,
     }
@@ -197,7 +194,6 @@ impl Case {
 /// A transaction that has read the headers of `case`'s request, under `budget`.
 fn prepared(case: &Case, budget: Option<usize>) -> Transaction {
     let mut parser = Parser::new();
-    parser.config_mut().case_sensitive_args_keys = case.case_sensitive;
     parser.config_mut().multiphase_evaluation = case.multiphase;
     parser
         .from_string(&format!(
@@ -1468,42 +1464,28 @@ fn a_name_is_charged_what_its_collections_allocate_for_it() {
     let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
     let long = "k".repeat(4096);
     let lowercase = format!("{}=1", "\u{e9}".repeat(16));
-    let form = |label, case_sensitive, body: String| Case {
-        case_sensitive,
-        ..case(label, "urlencoded", "SecArgumentsLimit 100000", body.into_bytes())
-    };
+    let form = |label, body: String| case(label, "urlencoded", "SecArgumentsLimit 100000", body.into_bytes());
     let cases = [
         // The second value shares the key the first made in each collection.
-        form("a 4 KiB name twice", false, format!("{long}=1&{long}=2")),
-        // A case-sensitive collection keeps one copy of a name, its map key, which every value shares.
-        form(
-            "a 600 KiB name in case-sensitive collections",
-            true,
-            format!("{}=1", "k".repeat(600 * 1024)),
-        ),
+        form("a 4 KiB name twice", format!("{long}=1&{long}=2")),
+        // A name that is its own lowercase form is kept once, as its map key.
+        form("a 600 KiB name", format!("{}=1", "k".repeat(600 * 1024))),
         // A name that is not UTF-8 keeps a lossy text, whose buffer doubles beside the old one while it is built.
-        form(
-            "a name that is not UTF-8 in case-sensitive collections",
-            true,
-            format!("{}=1", "%FF".repeat(16 * 1024)),
-        ),
+        form("a name that is not UTF-8", format!("{}=1", "%FF".repeat(16 * 1024))),
         // A name that is its own lowercase form is filed under itself, whatever its bytes.
         form(
             "a lowercase name that is not ASCII, repeated",
-            false,
             vec![lowercase.as_str(); 2000].join("&"),
         ),
         // A list that grows gives back the one it replaced.
-        form("a thousand values of one name", false, vec!["a=1"; 1000].join("&")),
+        form("a thousand values of one name", vec!["a=1"; 1000].join("&")),
         // Distinct names grow the tables of keys, which are charged as large as they are allocated.
         form(
             "two thousand names",
-            false,
             (0..2000).map(|i| format!("a{i}=1")).collect::<Vec<_>>().join("&"),
         ),
         form(
             "two thousand names with a dot",
-            false,
             (0..2000).map(|i| format!("a.{i}=1")).collect::<Vec<_>>().join("&"),
         ),
         case(

@@ -665,9 +665,7 @@ mod tests {
         // With PHP names, 300 rounds grow lists of names to 512 slots at least and tables to 896.
         for (mut map, named, rounds) in [
             (Map::new(RuleVariable::Args), false, 1_500),
-            (Map::new_case_sensitive(RuleVariable::Args), false, 1_500),
             (Map::new(RuleVariable::Args), true, 300),
-            (Map::new_case_sensitive(RuleVariable::Args), true, 300),
         ] {
             for round in 0..rounds {
                 for key in keys {

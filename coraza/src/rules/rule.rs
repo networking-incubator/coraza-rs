@@ -2083,13 +2083,13 @@ mod tests {
         tx.add_request_header("X-Foo", b"bar");
         assert!(tx.process_request_headers().is_none());
         // Go reports the compile-time `KeyStr`, not the written selector
-        // (`internal/corazawaf/transaction.go:698-704`).
+        // (`internal/corazawaf/transaction.go:813-822`, v3.9.0).
         assert_eq!(
             tx.get_variable(RuleVariable::MatchedVarName, None).as_deref(),
             Some("REQUEST_HEADERS:x-foo")
         );
 
-        let waf = build_waf("SecRule &ARGS:/re/ \"@ge 1\" \"id:964,phase:1,pass\"");
+        let waf = build_waf("SecRule &ARGS:/Re/ \"@ge 1\" \"id:964,phase:1,pass\"");
         let mut tx = waf.new_transaction_with_id("count-args-name");
         tx.add_get_argument("re1", b"one");
         assert!(tx.process_request_headers().is_none());
