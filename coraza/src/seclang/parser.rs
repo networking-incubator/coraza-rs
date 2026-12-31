@@ -51,9 +51,9 @@ use std::{
 
 use winnow::{
     ModalResult, Parser as _,
-    combinator::{alt, eof, not, repeat_till, terminated},
+    combinator::{alt, delimited, eof, not, preceded, repeat_till, separated_pair, terminated},
     error::EmptyError,
-    token::{rest, take_until},
+    token::{one_of, rest, take_till, take_until, take_while},
 };
 
 use crate::{
@@ -71,7 +71,7 @@ use crate::{
         CompileError, parse_actions,
         rule_compiler::{
             DefaultActions, apply_actions, compile_sec_action_in, compile_sec_marker, compile_sec_rule_in,
-            warn_block_without_default,
+            double_quoted, strip_wrapping_quotes, warn_block_without_default,
         },
         variable_parser::VariableList,
     },
@@ -171,6 +171,9 @@ struct DirectiveOptions<'a> {
 
     /// The directive as written, continuation lines joined
     raw: &'a str,
+
+    /// The argument as written, quotes included
+    written: &'a str,
 
     /// Mutable reference to WAF configuration
     waf_config: &'a mut WafConfig,
@@ -832,17 +835,9 @@ impl Parser {
             return Err(self.error("empty directive".to_owned()));
         }
 
-        let (directive_name, mut opts) = match line.split_once(' ') {
-            Some((name, rest)) => (name, rest.to_owned()),
-            None => (line, String::new()),
-        };
-
+        let (directive_name, options) = line.split_once(' ').unwrap_or((line, ""));
         let directive_lower = directive_name.to_lowercase();
-
-        if opts.len() >= 2 && opts.starts_with('"') && opts.ends_with('"') {
-            opts.remove(0);
-            opts.truncate(opts.len() - 1);
-        }
+        let opts = strip_wrapping_quotes(options).to_owned();
 
         if directive_lower == "include" {
             if self.include_count >= MAX_INCLUDE_RECURSION {
@@ -878,6 +873,7 @@ impl Parser {
                 file: &self.state.current_file,
                 line: self.state.current_line,
                 raw: line,
+                written: options,
                 waf_config: &mut self.waf_config,
                 rules: &mut self.rules,
                 default_actions: &mut self.default_actions,
@@ -1083,7 +1079,6 @@ fn directive_handler(name: &str) -> Option<Directive> {
         | "secpcrematchlimitrecursion"
         | "secruleperftime"
         | "secrulescript"
-        | "secruleupdatetargetbymsg"
         | "sectmpdir"
         | "secunicodemap" => Ignored,
         _ => return None,
@@ -1159,8 +1154,7 @@ fn directive_sec_rule(options: &mut DirectiveOptions<'_>) -> Result<(), String> 
 fn directive_sec_action(options: &mut DirectiveOptions<'_>) -> Result<(), String> {
     options.rules.record_compilation();
     // `opts` has lost its outer quotes, which tell where a quoted list ends
-    let (_, list) = options.raw.split_once(' ').unwrap_or_default();
-    let rule = compile_sec_action_in(list, options.default_actions, options.action_compile_context);
+    let rule = compile_sec_action_in(options.written, options.default_actions, options.action_compile_context);
     add_rule(options, rule)
 }
 
@@ -1178,7 +1172,8 @@ fn directive_sec_default_action(options: &mut DirectiveOptions<'_>) -> Result<()
 /// `SecMarker` LABEL
 fn directive_sec_marker(options: &mut DirectiveOptions<'_>) -> Result<(), String> {
     options.rules.record_compilation();
-    let rule = compile_sec_marker(&options.opts);
+    // Not `opts`, which can have lost a pair of single quotes
+    let rule = compile_sec_marker(options.written);
     add_rule(options, rule)
 }
 
@@ -1332,13 +1327,50 @@ fn directive_sec_rule_update_target_by_id(options: &mut DirectiveOptions<'_>) ->
     Ok(())
 }
 
+/// TAG and TARGETS of `SecRuleUpdateTargetByTag`, as written: each in double quotes (a
+/// backslash escapes the next character), in single quotes, or bare up to a blank.
+fn tag_and_targets(arguments: &str) -> Option<(&str, &str)> {
+    fn quoted<'i>(input: &mut &'i str) -> winnow::Result<&'i str, EmptyError> {
+        alt((double_quoted, delimited('\'', take_till(0.., '\''), '\''))).parse_next(input)
+    }
+    fn bare<'i>(input: &mut &'i str) -> winnow::Result<&'i str, EmptyError> {
+        // A quote left at the end is a typo: `t"` does not name the tag `t"`, nor `!ARGS:x"` the
+        // key `x"`
+        preceded(not(one_of(['"', '\''])), take_till(1.., char::is_whitespace))
+            .verify(|word: &str| !word.ends_with('"'))
+            .parse_next(input)
+    }
+    separated_pair(
+        alt((quoted, bare)),
+        take_while(1.., char::is_whitespace),
+        alt((quoted, bare)),
+    )
+    .parse(arguments)
+    .ok()
+    // Go Coraza reads `" t"` as `t` and `"ARGS:q "` as `ARGS:q`: refuse the blank rather than keep it
+    .filter(|(tag, targets): &(&str, &str)| {
+        !tag.is_empty() && !targets.is_empty() && !tag.starts_with(char::is_whitespace) && targets.trim() == *targets
+    })
+}
+
 /// `SecRuleUpdateTargetByTag` TAG "VARIABLES"
 ///
 /// Adds VARIABLES to every rule tagged TAG, as [`directive_sec_rule_update_target_by_id`]
 /// does.
 fn directive_sec_rule_update_target_by_tag(options: &mut DirectiveOptions<'_>) -> Result<(), String> {
-    let (tag, variables) =
-        split_last_argument(&options.opts).ok_or("syntax error: SecRuleUpdateTargetByTag TAG \"VARIABLES\"")?;
+    // Not `opts`: it has lost the quotes of TAG and VARIABLES when both use the same ones
+    let arguments = options.written.trim();
+    let (tag, variables) = tag_and_targets(arguments).ok_or_else(|| {
+        // Without quotes in the first two words, a third is likely the rest of a TAG with a blank
+        let mut words = arguments.split_whitespace();
+        let blank_in_tag = words.by_ref().take(2).all(|word| !word.contains(['"', '\''])) && words.next().is_some();
+        let hint = if blank_in_tag {
+            "; quote a TAG that has a blank"
+        } else {
+            ""
+        };
+        format!("syntax error: SecRuleUpdateTargetByTag TAG \"VARIABLES\"{hint}")
+    })?;
     let multiphase_evaluation = options.waf_config.multiphase_evaluation;
     options.rules.record_multiphase_evaluation(multiphase_evaluation)?;
     let variables = VariableList::parse(variables).map_err(|e| e.message)?;
@@ -2396,6 +2428,7 @@ UnknownDirective
             ("SecResponseBodyMimeType \" \"", "expected a content type"),
             ("SecResponseBodyMimeType \"", "expected a content type"),
             ("SecResponseBodyMimeType ''", "expected a content type"),
+            ("SecMarker \"\"", "requires an argument"),
         ] {
             let error = Parser::new().from_string(directive).err();
             assert!(
@@ -2624,6 +2657,163 @@ UnknownDirective
         ] {
             let error = Parser::new().from_string(rules).unwrap_err();
             assert!(error.message.contains(reason), "{rules}: {error:?}");
+        }
+    }
+
+    #[test]
+    fn an_update_target_that_would_do_nothing_is_a_load_error() {
+        const UNKNOWN: &str = "unknown directive";
+        const BY_TAG: &str = "syntax error: SecRuleUpdateTargetByTag TAG \"VARIABLES\"";
+        const BY_TAG_HINT: &str =
+            "syntax error: SecRuleUpdateTargetByTag TAG \"VARIABLES\"; quote a TAG that has a blank";
+        // `ById` already refused a third argument, reading it as one of its ids.
+        const BY_ID: &str = "invalid rule id or range";
+        for (directive, reason) in [
+            ("SecRuleUpdateTargetByMsg \"m\" \"ARGS_GET\"", UNKNOWN),
+            ("SecRuleUpdateTargetByMsg m ARGS_GET", UNKNOWN),
+            ("secRuleUpdateTargetByMSG \"m\" \"ARGS_GET\"", UNKNOWN),
+            ("SecRuleUpdateTargetByTag \"t\" \"ARGS\" \"ARGS_GET\"", BY_TAG),
+            ("SecRuleUpdateTargetByTag t \"ARGS\" \"ARGS_GET\"", BY_TAG),
+            ("SecRuleUpdateTargetByTag t ARGS ARGS_GET", BY_TAG_HINT),
+            ("SecRuleUpdateTargetByTag \"t\" ARGS ARGS_GET", BY_TAG),
+            ("SecRuleUpdateTargetByTag t ARGS \"ARGS_GET\"", BY_TAG_HINT),
+            ("SecRuleUpdateTargetByTag \"my tag\" \"ARGS\" \"ARGS_GET\"", BY_TAG),
+            ("SecRuleUpdateTargetByTag \"t ARGS ARGS_GET\"", BY_TAG),
+            ("SecRuleUpdateTargetByTag t\tARGS\tARGS_GET", BY_TAG_HINT),
+            ("SecRuleUpdateTargetByTag t\u{a0}ARGS \"ARGS_GET\"", BY_TAG_HINT),
+            // One argument is not a TAG with a blank, and a quote inside a word stops the hint
+            ("SecRuleUpdateTargetByTag t", BY_TAG),
+            ("SecRuleUpdateTargetByTag don't log \"ARGS_GET\"", BY_TAG),
+            // Nothing follows TARGETS, and a blank comes before it
+            ("SecRuleUpdateTargetByTag \"my tag\"\" \"ARGS_GET\"", BY_TAG),
+            ("SecRuleUpdateTargetByTag \"\"my tag\"\" \"ARGS_GET\"", BY_TAG),
+            ("SecRuleUpdateTargetByTag \"t\"\"ARGS\" \"ARGS_GET\"", BY_TAG),
+            ("SecRuleUpdateTargetByTag t\"ARGS\"\"ARGS_GET\"", BY_TAG),
+            ("SecRuleUpdateTargetByTag \"t\"ARGS_GET", BY_TAG),
+            // An empty argument, a quoted TAG that starts with a blank, or quoted TARGETS with one at either end
+            ("SecRuleUpdateTargetByTag \"\" \"ARGS_GET\"", BY_TAG),
+            ("SecRuleUpdateTargetByTag t ''", BY_TAG),
+            ("SecRuleUpdateTargetByTag \" my tag\" ARGS_GET", BY_TAG),
+            ("SecRuleUpdateTargetByTag \" my tag\" \"ARGS_GET\"", BY_TAG),
+            ("SecRuleUpdateTargetByTag ' my tag' ARGS_GET", BY_TAG),
+            ("SecRuleUpdateTargetByTag ' my tag' \"ARGS_GET\"", BY_TAG),
+            ("SecRuleUpdateTargetByTag \"\tmy tag\" ARGS_GET", BY_TAG),
+            ("SecRuleUpdateTargetByTag \"\u{a0}my tag\" ARGS_GET", BY_TAG),
+            ("SecRuleUpdateTargetByTag \"t\" \"ARGS_GET:q \"", BY_TAG),
+            ("SecRuleUpdateTargetByTag t \"ARGS_GET:q \"", BY_TAG),
+            ("SecRuleUpdateTargetByTag t 'ARGS_GET:q '", BY_TAG),
+            ("SecRuleUpdateTargetByTag \"t\" \" ARGS_GET\"", BY_TAG),
+            ("SecRuleUpdateTargetByTag \"t\" \"ARGS_GET:q\t\"", BY_TAG),
+            ("SecRuleUpdateTargetByTag \"t\" \"ARGS_GET:q\u{a0}\"", BY_TAG),
+            ("SecRuleUpdateTargetByTag \"t\" \"ARGS_GET \"", BY_TAG),
+            // A bare argument that ends in a quote, escaped or not
+            (r#"SecRuleUpdateTargetByTag t !ARGS:x""#, BY_TAG),
+            (r#"SecRuleUpdateTargetByTag t !ARGS:x\""#, BY_TAG),
+            (r#"SecRuleUpdateTargetByTag a\" ARGS_GET"#, BY_TAG),
+            // These applied: TAG and TARGETS are two arguments, quotes close, a tag with a blank is quoted
+            (r#"SecRuleUpdateTargetByTag t" ARGS_GET"#, BY_TAG),
+            (r#"SecRuleUpdateTargetByTag t" "ARGS_GET""#, BY_TAG),
+            (r#"SecRuleUpdateTargetByTag t\\" ARGS_GET"#, BY_TAG),
+            ("SecRuleUpdateTargetByTag \"t ARGS_GET\"", BY_TAG),
+            ("SecRuleUpdateTargetByTag \"t ARGS_GET", BY_TAG),
+            ("SecRuleUpdateTargetByTag t \"ARGS_GET", BY_TAG),
+            ("SecRuleUpdateTargetByTag \"t\" ARGS_GET\"", BY_TAG),
+            ("SecRuleUpdateTargetByTag my tag \"ARGS_GET\"", BY_TAG_HINT),
+            ("SecRuleUpdateTargetById 1 \"ARGS\" \"ARGS_GET\"", BY_ID),
+            ("SecRuleUpdateTargetById 1 ARGS ARGS_GET", BY_ID),
+        ] {
+            let mut parser = Parser::new();
+            // Only a `SecRule` is skipped, so these still stop the parse.
+            parser.skip_failed_directives();
+            let result = parser.from_string(directive);
+            assert!(
+                result.as_ref().is_err_and(|error| match reason {
+                    UNKNOWN | BY_ID => error.message.contains(reason),
+                    // `BY_TAG` is also part of the message with the hint, so compare the end
+                    _ => error.message.ends_with(reason),
+                }),
+                "{directive}: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_two_argument_update_target_adds_the_target() {
+        // Only an action update gives a `SecRule` a tag with a bare quote
+        const RULE: &str = r#"SecRule ARGS_POST "@streq hit" "id:1,phase:1,deny,tag:t,tag:'my tag',tag:'say \"hi\" now',tag:'say \"hi\"',tag:'a\"',tag:'x\"y'"
+SecRuleUpdateActionById 1 tag:a"b"#;
+        for directive in [
+            "SecRuleUpdateTargetById 1 \"ARGS_GET\"",
+            "SecRuleUpdateTargetById 1 ARGS_GET",
+            "SecRuleUpdateTargetByTag t ARGS_GET",
+            "SecRuleUpdateTargetByTag \"t\" \"ARGS_GET\"",
+            "SecRuleUpdateTargetByTag 't' \"ARGS_GET\"",
+            "SecRuleUpdateTargetByTag t 'ARGS_GET'",
+            "SecRuleUpdateTargetByTag \"my tag\" \"ARGS_GET|ARGS_POST\"",
+            "SecRuleUpdateTargetByTag 'my tag' 'ARGS_GET'",
+            "SecRuleUpdateTargetByTag  \"my tag\" ARGS_GET",
+            r#"SecRuleUpdateTargetByTag "say \"hi\" now" "ARGS_GET""#,
+            r#"SecRuleUpdateTargetByTag "say \"hi\"" "ARGS_GET""#,
+            r#"SecRuleUpdateTargetByTag "a\"" "ARGS_GET""#,
+            r#"SecRuleUpdateTargetByTag x\"y "ARGS_GET""#,
+            r#"SecRuleUpdateTargetByTag a"b ARGS_GET"#,
+        ] {
+            // Without the added `ARGS_GET`, the rule reads no argument in phase 1.
+            let rules = format!("{RULE}\n{directive}");
+            assert_eq!(interruption_after(&rules, "/?q=hit"), Some((1, 403)), "{directive}");
+        }
+        // A blank at the end of a quoted TAG is part of it: rule 1 keeps its targets
+        let rules = "SecRule ARGS_POST \"@streq hit\" \"id:1,phase:1,deny,tag:t\"\n\
+                     SecRule ARGS_POST \"@streq hit\" \"id:2,phase:1,deny,tag:'t '\"\n\
+                     SecRuleUpdateTargetByTag \"t \" ARGS_GET";
+        assert_eq!(interruption_after(rules, "/?q=hit"), Some((2, 403)));
+    }
+
+    #[test]
+    fn skip_after_reaches_a_marker_in_any_quoting() {
+        // The marker as written, and the `skipAfter` value that names it
+        for (marker, label) in [
+            ("' END '", "' END '"),
+            ("'END'", "END"),
+            ("\"'END'\"", "END"),
+            ("''END''", "\"'END'\""),
+            ("'\"END\"'", "'\"END\"'"),
+            (" \"END\"", "END"),
+            (" \"'END'\"", "\"'END'\""),
+        ] {
+            let rules = format!(
+                "SecAction id:1,phase:1,pass,skipAfter:{label}\n\
+                 SecRule ARGS \"@streq hit\" \"id:2,phase:1,deny\"\n\
+                 SecMarker {marker}\n\
+                 SecRule ARGS \"@streq hit\" \"id:3,phase:1,deny\""
+            );
+            assert_eq!(interruption_after(&rules, "/?q=hit"), Some((3, 403)), "{marker}");
+        }
+    }
+
+    #[test]
+    fn a_quote_pair_around_the_argument_is_removed() {
+        const RULE: &str = "SecRule ARGS \"@streq hit\" \"id:1,phase:2,deny,tag:t,msg:'m'\"";
+        for (directive, denied) in [
+            ("SecRuleRemoveByTag 't'", None),
+            ("SecRuleRemoveByMsg 'm'", None),
+            ("Include 'x.conf'", None),
+            // An unmatched quote stays, and `''` does too, as in Go: neither names the tag
+            ("SecRuleRemoveByTag 't\"", Some((1, 403))),
+            ("SecRuleRemoveByTag ''", Some((1, 403))),
+        ] {
+            let data = Memory::new([("x.conf".to_owned(), b"SecRuleRemoveByTag t\n".to_vec())]);
+            let mut parser = Parser::new().with_rule_data(Arc::new(data));
+            parser.from_string(&format!("{RULE}\n{directive}")).unwrap();
+            assert_eq!(interruption_of(parser, "/?q=hit"), denied, "{directive}");
+        }
+        // A `SecAction` list in any of these quotings loads, `chain` included
+        for quoting in ["'{}'", "\"'{}'\"", "'\"{}\"'", "\" '{}' \"", "''{}''"] {
+            let list = quoting.replace("{}", "id:2,phase:1,deny,chain");
+            for (value, denied) in [("hit", Some((2, 403))), ("miss", None)] {
+                let rules = format!("SecAction {list}\nSecRule ARGS \"@streq {value}\"");
+                assert_eq!(interruption_after(&rules, "/?q=hit"), denied, "{rules}");
+            }
         }
     }
 
@@ -3699,8 +3889,22 @@ UnknownDirective
                 "SecRule ARGS \"@missing x\" \"id:130,phase:1,pass,chain\"\nSecAction \"\"\"t:none,chain\"\"\"",
                 loads,
             ),
-            // Single quotes around the options stay, unlike in Go
-            ("SecRule 'ARGS id:1,phase:1,chain'", loads),
+            // Single quotes around the options come off too, as in Go, so the last token declares a
+            // chain
+            ("SecRule 'ARGS id:1,phase:1,chain'", None),
+            // A `SecAction` link declares a chain in the quotes that it loads with
+            (
+                "SecRule ARGS \"@missing x\" \"id:130,phase:1,pass,chain\"\nSecAction 't:none,chain'",
+                None,
+            ),
+            (
+                "SecRule ARGS \"@missing x\" \"id:130,phase:1,pass,chain\"\nSecAction \"'t:none,chain'\"",
+                None,
+            ),
+            (
+                "SecRule ARGS \"@missing x\" \"id:130,phase:1,pass,chain\"\nSecAction '\"t:none,chain\"'",
+                None,
+            ),
         ] {
             assert_eq!(
                 interruption_of(read_skipping(&then_denying_attack(malformed)), "/?q=attack"),
