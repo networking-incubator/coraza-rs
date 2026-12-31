@@ -1051,8 +1051,7 @@ text (`setenv:seen_%{MATCHED_VAR}=1` stored `seen_%{MATCHED_VAR}`). Use `setvar:
   `SecRuleUpdateActionById` with only ranges that hold no rule compiles no action, so it loads and does nothing, as
   with any unknown action. An embedder can still register its own action under that name.
 - A rule that names `ENV` fails to load: in a target, a macro or a rule update (`unknown variable`), and in a `ctl`
-  target removal (`invalid ctl command`). `SecRuleUpdateTargetByMsg` is ignored here, so its targets are not read and
-  it loads. `RuleVariable::Env` is gone.
+  target removal (`invalid ctl command`). `RuleVariable::Env` is gone.
 - With `Parser::skip_failed_directives` such a rule is skipped whole, its `deny` too, also when only its `msg` names
   `ENV`.
 - Where no macro is read, such as in `tag` or `skipAfter`, `%{ENV.x}` stays text, as for any name; a `redirect` to a
@@ -1061,6 +1060,33 @@ text (`setenv:seen_%{MATCHED_VAR}=1` stored `seen_%{MATCHED_VAR}`). Use `setvar:
   `msg:'x' setenv:a=1` loads with a warning, `msg:x setenv:a=1` without one.
 - Go's `direcenvstives.yaml` and `variables.yaml` profiles use both; `tests/go_profiles_replay.rs` runs them with
   `setvar` and `TX`.
+
+## Refused target updates
+
+An update that changes nothing leaves a rule wrongly thought to read a target.
+
+- `SecRuleUpdateTargetByMsg` is not implemented (`unknown directive`), where Go 3.9.0 applies it. It loaded and changed
+  nothing. Matching on message text is fragile: use `SecRuleUpdateTargetById` or `SecRuleUpdateTargetByTag`. No CRS
+  rule uses it.
+- `SecRuleUpdateTargetByTag` takes TAG and TARGETS, each bare or in double or single quotes. Anything else is a syntax
+  error, such as a third argument, which loaded and changed nothing when the last argument was a variable list. A quoted
+  TAG that starts with a blank and quoted TARGETS that start or end with one are errors too. An unquoted tag with a
+  space used to apply: quote it.
+- Go 3.9.0 applies, and this refuses: one pair of quotes around both (`"t ARGS_GET"`, `'t ARGS_GET'`), an unclosed
+  double quote, `""t"" ARGS_GET` and a stray double quote after a bare tag (`t" ARGS_GET`). The same holds for a blank
+  at the start of the tag (`" t" "ARGS_GET"`, which Go reads as `t`) or at the end of TARGETS (`"t" "ARGS_GET:q "`),
+  but only with TAG and TARGETS both in double quotes. In other quotings Go refuses the line or changes nothing. It
+  also refuses a blank at the start of TARGETS. Update a rule whose tag starts with a blank by id. The Kubernetes
+  operator's validation accepts `"t ARGS_GET"` and `'t ARGS_GET'` at its revision `6cea472b`, so a rule set can pass
+  there and fail to load here (networking-incubator/waf-planning#114).
+- A quoted tag with a space works here, where Go 3.9.0 refuses it. `'t' 'ARGS_GET'` updates the tag `t` here. Go 3.9.0
+  reads the tag as `t'` and changes nothing, or fails with `unknown variable` when a rule is tagged `t'`.
+- TAG and TARGETS in double quotes keep their escapes. `"a\""` names the tag `a\"` and `"ARGS_GET:q\""` the key `q\"`,
+  where Go 3.9.0 (and this engine before) read `a\` and `q\`.
+
+Still open: an update can change nothing, as in Go, with a blank at the end of a key in `SecRuleUpdateTargetById`
+(`1 "!ARGS:q "`) or a stray single quote after a bare tag (`t' ARGS_GET`). It is tracked in
+networking-incubator/waf-planning#114.
 
 ## Recommended configuration
 

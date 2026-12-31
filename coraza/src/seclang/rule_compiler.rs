@@ -182,6 +182,10 @@ pub(crate) fn compile_sec_action_in(
     action_context: ActionCompileContext<'_>,
 ) -> CompileResult<Rule> {
     let mut actions = input.trim();
+    // As `evaluate_line` does; a list in double quotes ends at its closing quote instead
+    if actions.starts_with('\'') {
+        actions = strip_wrapping_quotes(actions);
+    }
     if actions.starts_with('"') {
         actions = double_quoted
             .parse(actions)
@@ -388,9 +392,11 @@ impl DefaultActions {
     }
 }
 
-/// A `SecMarker` rule: a skip target with label `input`, quotes removed.
+/// A `SecMarker` rule: a skip target with label `input`, the argument as written, quotes removed.
 pub(crate) fn compile_sec_marker(input: &str) -> CompileResult<Rule> {
-    let label = remove_matching_quotes(input.trim());
+    // A pair of double quotes comes off before the trim, then one matching pair after it
+    let unquoted = input.strip_prefix('"').and_then(|rest| rest.strip_suffix('"'));
+    let label = remove_matching_quotes(unquoted.unwrap_or(input).trim());
     if label.is_empty() {
         return Err(CompileError::new("SecMarker requires a label".to_owned()));
     }
@@ -493,14 +499,16 @@ pub(super) fn directive_chain_status(line: &str, action_context: ActionCompileCo
     Some(declares_chain(actions, action_context))
 }
 
-/// Removes the pair of double quotes around a directive's options, if any, as
-/// `Parser::evaluate_line` and Go's `evaluateLine` do before they dispatch it. Only one
-/// pair: the next quote can be the one that closes the action list.
-fn strip_wrapping_quotes(options: &str) -> &str {
-    options
-        .strip_prefix('"')
-        .and_then(|rest| rest.strip_suffix('"'))
-        .unwrap_or(options)
+/// Removes the pair of quotes around a directive's options, if any, before
+/// `Parser::evaluate_line` dispatches it, as Go's `evaluateLine` does. Only one pair: the
+/// next quote can be the one that closes the action list. Go keeps options shorter than
+/// three bytes: `''` stays here too, but `""` goes and is then an empty argument.
+pub(super) fn strip_wrapping_quotes(options: &str) -> &str {
+    if options == "''" {
+        options
+    } else {
+        remove_matching_quotes(options)
+    }
 }
 
 /// The contents of the last double-quoted string in `data`; escaped quotes are skipped.
@@ -530,7 +538,7 @@ fn trailing_quoted(data: &str) -> Option<&str> {
 
 /// `"..."`, in which a backslash escapes the character after it; returns what's between
 /// the quotes, escapes kept.
-fn double_quoted<'i>(input: &mut &'i str) -> winnow::Result<&'i str, EmptyError> {
+pub(super) fn double_quoted<'i>(input: &mut &'i str) -> winnow::Result<&'i str, EmptyError> {
     delimited('"', quoted_text, '"').parse_next(input)
 }
 

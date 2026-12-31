@@ -2009,21 +2009,6 @@
       },
       {
         "names": [
-          "SecRuleUpdateTargetByMsg"
-        ],
-        "state": "accepted_without_effect",
-        "requires_features": [],
-        "reference_revision": "d9cc9befc2721fd217ce1660a0e91aca1157221d",
-        "producer": "coraza/src/seclang/parser.rs:directive_handler",
-        "evaluator": "coraza/src/seclang/parser.rs:Parser::evaluate_line",
-        "go_reference": null,
-        "fixtures": [],
-        "differences": [
-          "Registered as an ignored directive. The inspected Go handler is also inactive or an explicit compatibility no-op."
-        ]
-      },
-      {
-        "names": [
           "SecRuleUpdateTargetByTag"
         ],
         "state": "implemented",
@@ -2033,7 +2018,11 @@
         "evaluator": "coraza/src/seclang/parser.rs:directive_sec_rule_update_target_by_tag",
         "go_reference": null,
         "fixtures": [],
-        "differences": []
+        "differences": [
+          "TAG and TARGETS are each one argument, so forms that Go applies, such as one pair of quotes around both, are load errors. A quoted TAG can have a blank, which Go refuses (ledger, Refused target updates).",
+          "Double quotes keep their escapes: \"a\\\"\" names a\\\", where Go reads a\\.",
+          "'t' 'ARGS_GET' updates the tag t; Go 3.9.0 reads the tag as t' and changes nothing, or fails with unknown variable when a rule is tagged t'."
+        ]
       },
       {
         "names": [
