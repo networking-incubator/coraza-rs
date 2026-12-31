@@ -164,8 +164,6 @@ pub enum RuleVariable {
     /// `JSON` - JSON data (collection)
     #[expect(clippy::upper_case_acronyms, reason = "matches the SecLang variable name")]
     JSON,
-    /// `ENV` - Process environment variables (collection)
-    Env,
     /// `URLENCODED_ERROR` - Set to 1 if URL parsing failed
     UrlencodedError,
     /// `RESPONSE_ARGS` - Response parsed arguments (collection)
@@ -325,7 +323,6 @@ const VARIABLES: &[(RuleVariable, &str)] = &[
     (RuleVariable::TX, "TX"),
     (RuleVariable::Rule, "RULE"),
     (RuleVariable::JSON, "JSON"),
-    (RuleVariable::Env, "ENV"),
     (RuleVariable::UrlencodedError, "URLENCODED_ERROR"),
     (RuleVariable::ResponseArgs, "RESPONSE_ARGS"),
     (RuleVariable::ResponseXML, "RESPONSE_XML"),
@@ -388,7 +385,7 @@ impl RuleVariable {
     /// with differences.
     ///
     /// `None` represents Go's `PhaseUnknown`: the variable may depend on rule state, be filled
-    /// in any phase (`ARGS_PATH`, `ENV`, `GEO`), change between phases (`TIME*`,
+    /// in any phase (`ARGS_PATH`, `GEO`), change between phases (`TIME*`,
     /// `ARGS_COMBINED_SIZE`) or be only useful for logging. Under multiphase evaluation a rule
     /// without a chain does not read such a variable before its own phase. This mapping is used by
     /// multiphase inference and variable skipping.
@@ -499,7 +496,6 @@ impl RuleVariable {
             | Self::ArgsCombinedSize
             | Self::ArgsPath
             | Self::Geo
-            | Self::Env
             | Self::Time
             | Self::TimeDay
             | Self::TimeEpoch
@@ -598,7 +594,6 @@ impl RuleVariable {
                 | Self::Rule
                 | Self::JSON
                 | Self::XML
-                | Self::Env
                 | Self::ResponseArgs
                 | Self::RequestXML
                 | Self::ResponseXML
@@ -739,7 +734,6 @@ mod tests {
             ("REQUEST_HEADERS", RuleVariable::RequestHeaders),
             ("RESPONSE_HEADERS", RuleVariable::ResponseHeaders),
             ("GEO", RuleVariable::Geo),
-            ("ENV", RuleVariable::Env),
             ("TIME", RuleVariable::Time),
             ("TIME_YEAR", RuleVariable::TimeYear),
             ("ARGUMENTS_LIMIT_REACHED", RuleVariable::ArgumentsLimitReached),
@@ -793,7 +787,6 @@ mod tests {
             RuleVariable::RequestXML,
             RuleVariable::ResponseArgs,
             RuleVariable::ResponseXML,
-            RuleVariable::Env,
         ] {
             assert!(!variable.has_case_sensitive_keys(), "{variable:?}");
         }
@@ -970,7 +963,6 @@ mod tests {
                     RuleVariable::ArgsCombinedSize,
                     RuleVariable::ArgsPath,
                     RuleVariable::Geo,
-                    RuleVariable::Env,
                     RuleVariable::Time,
                     RuleVariable::TimeDay,
                     RuleVariable::TimeEpoch,

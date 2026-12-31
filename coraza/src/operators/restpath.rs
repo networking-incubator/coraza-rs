@@ -1312,7 +1312,6 @@ SecRule REQUEST_URI "@restpath /p/{Id}" "id:2,phase:1,pass""#;
         for (action, flag) in [
             ("setvar:tx.public=1", "TX:public"),
             ("setvar:tx.public", "TX:public"),
-            ("setenv:public=1", "ENV:public"),
             // Past `i64`, the runtime stores the text.
             ("setvar:tx.public=+9223372036854775808", "TX:public"),
             ("setvar:tx.public=+18446744073709551615", "TX:public"),
@@ -1559,7 +1558,7 @@ SecRule REQUEST_URI "@restpath /p/{Id}" "id:2,phase:1,pass""#;
             ),
             (
                 "phase:1,allow",
-                "REQUEST_METHOD \"@streq POST\" \"setenv:f=%{Args_Names}\"",
+                "REQUEST_METHOD \"@streq POST\" \"setvar:tx.f=%{Args_Names}\"",
             ),
             ("phase:1,allow,setvar:tx.%{ARGS.a}=1", "REQUEST_METHOD \"@streq POST\""),
             // `msg` and `logdata` name them, and `RULE` reads them back.
@@ -1576,10 +1575,10 @@ SecRule REQUEST_URI "@restpath /p/{Id}" "id:2,phase:1,pass""#;
                 "phase:1,allow",
                 "REQUEST_METHOD \"@streq POST\" \"msg:'%{ARGS_PATH.a}',setvar:tx.f=%{RULE.msg}\"",
             ),
-            // The key does not parse with the rest, and only the value is expanded.
+            // A text with a broken macro counts as reading them.
             (
                 "phase:1,allow",
-                "REQUEST_METHOD \"@streq POST\" \"setenv:f%{=%{ARGS_PATH.a}\"",
+                "REQUEST_METHOD \"@streq POST\" \"skipAfter:%{=%{ARGS_PATH.a}\"",
             ),
         ] {
             cases.push((chain(first, link, X), targets));
@@ -1842,8 +1841,8 @@ SecRule REQUEST_URI "@restpath /p/{Id}" "id:2,phase:1,pass""#;
             ),
             (
                 format!(
-                    "SecRule REQUEST_FILENAME \"!@restpath /users/{{id}}\" \"id:1,phase:1,pass,setenv:public=1\"\n\
-                     SecRule ENV:public \"@eq 1\" \"id:3,phase:1,allow\"\n{admin}"
+                    "SecRule REQUEST_FILENAME \"!@restpath /users/{{id}}\" \"id:1,phase:1,pass,setvar:tx.public=1\"\n\
+                     SecRule TX:public \"@eq 1\" \"id:3,phase:1,allow\"\n{admin}"
                 ),
                 &[("/users/1", "-"), ("/users/1/admin", "1R"), ("/other", "-")],
             ),

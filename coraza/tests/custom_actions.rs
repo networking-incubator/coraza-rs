@@ -237,23 +237,23 @@ fn the_last_disruptive_action_wins_across_builtin_and_custom_actions() {
 #[test]
 fn no_rule_runs_early_past_a_host_action_under_multiphase() {
     for multiphase in [false, true] {
-        let mut parser = Parser::new();
-        parser.config_mut().multiphase_evaluation = multiphase;
-        parser
-            .register_action("seth", set_value_factory(ActionType::Nondisruptive, "1"))
-            .unwrap();
+        let transaction = |rules: &str| {
+            let mut parser = Parser::new();
+            parser.config_mut().multiphase_evaluation = multiphase;
+            parser
+                .register_action("seth", set_value_factory(ActionType::Nondisruptive, "1"))
+                .unwrap();
+            parser.from_string(rules).unwrap();
+            parser.compile().unwrap().new_transaction()
+        };
         // The allow needs the chain to read `TX:h` before the host action of the first rule has written it.
-        parser
-            .from_string(
-                "SecRule REQUEST_METHOD \"@streq GET\" \"id:1,phase:2,pass,seth:h\"\n\
-                 SecRule REQUEST_METHOD \"@streq GET\" \"id:2,phase:2,pass,chain\"\n\
-                 SecRule &TX:h \"@eq 0\" \"setvar:tx.ok=+1\"\n\
-                 SecRule TX:ok \"@eq 1\" \"id:3,phase:2,allow\"\n\
-                 SecRule REQUEST_METHOD \"@streq GET\" \"id:4,phase:2,deny\"",
-            )
-            .unwrap();
-
-        let mut tx = parser.compile().unwrap().new_transaction();
+        let mut tx = transaction(
+            "SecRule REQUEST_METHOD \"@streq GET\" \"id:1,phase:2,pass,seth:h\"\n\
+             SecRule REQUEST_METHOD \"@streq GET\" \"id:2,phase:2,pass,chain\"\n\
+             SecRule &TX:h \"@eq 0\" \"setvar:tx.ok=+1\"\n\
+             SecRule TX:ok \"@eq 1\" \"id:3,phase:2,allow\"\n\
+             SecRule REQUEST_METHOD \"@streq GET\" \"id:4,phase:2,deny\"",
+        );
         tx.process_uri("/", "GET", "HTTP/1.1");
         tx.process_request_headers();
         tx.process_request_body(b"");
@@ -263,6 +263,29 @@ fn no_rule_runs_early_past_a_host_action_under_multiphase() {
             Some(4),
             "multiphase={multiphase}"
         );
+
+        // This chain only denies, and adds to nothing that a stricter rule reads: only the host action's fence keeps
+        // it from reading `TX:h` with the headers, before the action has written it.
+        for writer in [
+            "SecAction \"id:1,phase:2,pass,seth:h\"",
+            "SecRule ARGS_POST \"@rx .\" \"id:1,phase:2,pass,seth:h\"",
+        ] {
+            let mut tx = transaction(&format!(
+                "SecRequestBodyAccess On\n{writer}\n\
+                 SecRule REQUEST_METHOD \"@streq POST\" \"id:2,phase:2,deny,chain\"\n\
+                 SecRule &TX:h \"@eq 0\" \"t:none\""
+            ));
+            tx.process_uri("/", "POST", "HTTP/1.1");
+            tx.add_request_header("Content-Type", "application/x-www-form-urlencoded");
+            tx.process_request_headers();
+            tx.process_request_body(b"a=1");
+
+            assert_eq!(
+                tx.interruption().map(|found| found.rule_id),
+                None,
+                "{writer} multiphase={multiphase}"
+            );
+        }
     }
 }
 

@@ -248,7 +248,7 @@ impl Rule {
             .flatten()
             .any(|text| text.variables().any(|(variable, _)| path_arguments.contains(&variable)));
         // A macro reads them as a target does, in the operator or an action of any link. A text that does not parse
-        // whole counts too: `setenv` expands its value alone, which may still read them.
+        // whole counts too, so that a broken one fails closed.
         let names_them = |text: &String| {
             text.contains("%{")
                 && Macro::new(text).map_or(true, |parsed| {
@@ -1129,7 +1129,6 @@ impl Rule {
         matches!(
             variable,
             RuleVariable::TX
-                | RuleVariable::Env
                 | RuleVariable::MatchedVar
                 | RuleVariable::MatchedVarName
                 | RuleVariable::MatchedVars
@@ -1673,7 +1672,7 @@ mod tests {
     fn selected_tx_values_survive_per_match_tx_mutation() {
         // The first match rewrites or deletes a later selected key; that key must still be
         // evaluated as it was when the rule selected it.
-        for effect in ["setvar:TX.second=miss", "setvar:!TX.second"] {
+        for (effect, left) in [("setvar:TX.second=miss", Some("miss")), ("setvar:!TX.second", None)] {
             let waf = build_waf(&format!(
                 "SecRule TX \"@streq hit\" \"id:971,phase:1,pass,{effect},setvar:TX.visits=+1\""
             ));
@@ -1695,29 +1694,12 @@ mod tests {
                 Some("2"),
                 "{effect}"
             );
+            assert_eq!(
+                tx.get_variable(RuleVariable::TX, Some("second")).as_deref(),
+                left,
+                "{effect}"
+            );
         }
-    }
-
-    #[test]
-    fn selected_env_values_survive_per_match_env_mutation() {
-        let waf = build_waf(
-            "SecAction \"id:972,phase:1,pass,setenv:first=hit,setenv:second=hit\"\n\
-             SecRule ENV \"@streq hit\" \"id:973,phase:1,pass,setenv:second=miss\"",
-        );
-        let mut tx = waf.new_transaction_with_id("env-snapshot");
-
-        assert!(tx.process_request_headers().is_none());
-
-        let matched = tx.matched_rules().iter().find(|rule| rule.rule.id() == 973).unwrap();
-        assert_eq!(
-            matched.matches.iter().map(|item| &*item.key).collect::<Vec<_>>(),
-            ["first", "second"]
-        );
-        assert!(matched.matches.iter().all(|item| item.value == b"hit"));
-        assert_eq!(
-            tx.get_variable(RuleVariable::Env, Some("second")).as_deref(),
-            Some("miss")
-        );
     }
 
     /// The text a match keeps of its expanded `msg` and `logdata`, which CRS's `logdata` fills with the matched value.

@@ -1160,19 +1160,6 @@
       },
       {
         "names": [
-          "setenv"
-        ],
-        "state": "implemented",
-        "requires_features": [],
-        "reference_revision": "d9cc9befc2721fd217ce1660a0e91aca1157221d",
-        "producer": "coraza/src/actions/mod.rs:compile_action",
-        "evaluator": "coraza/src/transaction.rs:Transaction::apply_setenv",
-        "go_reference": null,
-        "fixtures": [],
-        "differences": []
-      },
-      {
-        "names": [
           "setvar"
         ],
         "state": "implemented",
@@ -2295,19 +2282,6 @@
         "producer": "coraza/src/transaction/variables.rs:variable_storage!",
         "evaluator": "coraza/src/transaction/variables.rs:Transaction::get_variable",
         "go_reference": "internal/corazawaf/waf.go:283",
-        "fixtures": [],
-        "differences": []
-      },
-      {
-        "names": [
-          "ENV"
-        ],
-        "state": "implemented",
-        "requires_features": [],
-        "reference_revision": "d9cc9befc2721fd217ce1660a0e91aca1157221d",
-        "producer": "coraza/src/transaction/variables.rs:variable_storage!",
-        "evaluator": "coraza/src/transaction/variables.rs:Transaction::get_variable",
-        "go_reference": "internal/variables/variables.go",
         "fixtures": [],
         "differences": []
       },

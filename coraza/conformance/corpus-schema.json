@@ -577,7 +577,7 @@
           }
         },
         "collections": {
-          "description": "Relevant TX, ENV or other collection values. Order is preserved when it is observable.",
+          "description": "Relevant TX or other collection values. Order is preserved when it is observable.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/collection"

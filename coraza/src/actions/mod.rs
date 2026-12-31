@@ -241,7 +241,6 @@ impl CompiledAction {
         match self.name.as_str() {
             "pass" => Effect::Logs,
             "allow" | "skip" | "skipafter" => Effect::Skips,
-            "setenv" => Effect::Loosens,
             "ctl" => {
                 let (name, value) = self.argument.split_once('=').unwrap_or_default();
                 match name {
@@ -343,7 +342,6 @@ impl CompiledAction {
             "skipafter" => tx.set_skip_after(&self.argument),
             "setvar" => tx.apply_setvar(&self.argument),
             "ctl" => tx.apply_ctl(&self.argument),
-            "setenv" => tx.apply_setenv(&self.argument),
             // shortcut: process execution and persistent collection effects are deferred.
             _ => {},
         }
@@ -728,17 +726,6 @@ pub(crate) fn compile_action(
                 action.implementation = ActionImplementation::BodyProcessor(Arc::clone(factory));
             }
             Some(action)
-        },
-        "setenv" => {
-            require_argument(argument)?;
-            let (key, value) = argument
-                .split_once('=')
-                .ok_or_else(|| ActionError::InvalidArguments("setenv requires format: key=value".to_owned()))?;
-            if key.trim().is_empty() || value.is_empty() {
-                return Err(ActionError::InvalidArguments("missing env key or value".to_owned()));
-            }
-            Macro::new(value)?;
-            Some(compiled(name, argument, ActionType::Nondisruptive))
         },
         _ => return Err(ActionError::UnknownAction(name)),
     };

@@ -115,4 +115,7 @@ checks that the profile is refused, then drops that line and loads the rest with
 `Parser::skip_failed_directives` (`REFUSED_PROFILES`). `transformations.yaml` uses
 `t:md5`, which is not a transformation of this crate: the replay checks that the
 profile is refused, then runs it with `t:sha1`, rule 777 expecting the SHA-1
-digest and rule 778 its length (`MD5_AS_SHA1`).
+digest and rule 778 its length (`MD5_AS_SHA1`). `direcenvstives.yaml` and
+`variables.yaml` use `setenv`, which is not an action of this crate: the replay checks
+that each profile is refused, then runs it with `setvar:tx.env_`, `TX:env_` and
+`%{tx.env_` in place of `setenv:`, `ENV:` and `%{env.` (`SETENV_PROFILES`).

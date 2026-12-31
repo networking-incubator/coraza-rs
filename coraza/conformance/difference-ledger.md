@@ -79,7 +79,7 @@ case ID and fixture hash are kept so the case stays traceable.
 
 | Case ID | Fixture SHA-256 | Resolution |
 | --- | --- | --- |
-| `args-get-invalid-utf8-names` | `3c9133937f99186e0ef69373aef20e1a5382ce02ece6b94936da02a4c07cb95f` | Resolved end to end. URL-decoded query and form argument names are decoded to bytes in the transaction and stored byte-exactly, so `/?%ff=a&%fe=b` yields two `ARGS_GET` keys, the single bytes `0xff` and `0xfe`, with values `a` and `b`, and the same names in a URL-encoded body yield two `ARGS_POST` keys. Go Coraza v3.8.1 reports the same keys. Argument collections match Go's default key case behavior: keyed lookups fold case, while stored keys keep their original bytes and spelling, so case folding never merges two distinct byte keys. `WafConfig::case_sensitive_args_keys` defaults to `false` and is the equivalent of Go's `coraza.rule.case_sensitive_args_keys` build tag: when enabled, only `ARGS`, `ARGS_GET`, `ARGS_POST`, `ARGS_PATH` and their `*_NAMES` views become case-sensitive, while files, multipart, XML, `RESPONSE_ARGS`, `TX`, `RULE` and `ENV` stay case-insensitive as in Go. Text interfaces use a lossy view but do not decide which entries exist. |
+| `args-get-invalid-utf8-names` | `3c9133937f99186e0ef69373aef20e1a5382ce02ece6b94936da02a4c07cb95f` | Resolved end to end. URL-decoded query and form argument names are decoded to bytes in the transaction and stored byte-exactly, so `/?%ff=a&%fe=b` yields two `ARGS_GET` keys, the single bytes `0xff` and `0xfe`, with values `a` and `b`, and the same names in a URL-encoded body yield two `ARGS_POST` keys. Go Coraza v3.8.1 reports the same keys. Argument collections match Go's default key case behavior: keyed lookups fold case, while stored keys keep their original bytes and spelling, so case folding never merges two distinct byte keys. `WafConfig::case_sensitive_args_keys` defaults to `false` and is the equivalent of Go's `coraza.rule.case_sensitive_args_keys` build tag: when enabled, only `ARGS`, `ARGS_GET`, `ARGS_POST`, `ARGS_PATH` and their `*_NAMES` views become case-sensitive, while files, multipart, XML, `RESPONSE_ARGS`, `TX` and `RULE` stay case-insensitive as in Go. Text interfaces use a lossy view but do not decide which entries exist. |
 | `json-invalid-utf8-keys` | `5475fd660355bbc435ec9208d8cb01b6cb2206e28a7ad500af8ff4b4782d9a05` | Resolved end to end. Flattened JSON argument keys are published to `ARGS_POST`, `ARGS` and `RESPONSE_ARGS` as the exact key bytes instead of a lossy `String`, so `{"k\xff":1,"k\xfe":2}` yields two distinct keys, `json.k\xff` and `json.k\xfe`, with values `1` and `2`. Go Coraza v3.8.1 reports the same keys. JSON parsing, flattening order, budgets and error semantics are unchanged, and values and `TX.json_request_body`/`TX.json_response_body` stay byte-exact. |
 | `transform-base64decodeext-forgiving` | `d0db3a9154efe2f64b3fdad2f2cb8be26f6561e1679b0be302ab805adfe1109f` | Resolved. `t:base64DecodeExt` skips bytes outside the Base64 alphabet, `=` included, and maps the base64url `-` and `_` characters to `+` and `/`, matching Go Coraza v3.9.0. `\xc2\xa9dzBzV==` decodes to `w0s` on both sides; URL-safe tokens and invalid bytes between valid groups decode identically. `t:base64Decode` skips the same bytes, and `-` and `_` too, also as in v3.9.0; v3.8.1 stopped at the first one, which let a stray byte hide the value. It does not read base64url: PHP, Python, Perl and Java's MIME decoder skip a stray `-` or `_`, so reading them as digits would let one hide the value again. |
 | `transform-jsdecode-braced-escape` | `00ba0dfd13fd6810393903d8cf8459be76bab3b0adaf13e7331c38e4bfaec3f8` | Resolved. `t:jsDecode` decodes ES2015 `\u{H...H}` escapes of one to six hex digits, after any number of leading zeros as in Go Coraza v3.9.0, in addition to the four-digit `\uHHHH` form, so `\u{41}` becomes `A` on both sides. Go's lower-byte truncation and full-width ASCII fold, checked against the resolved value, apply: supplementary values such as `\u{1F600}` and out-of-range scalars such as `\u{110000}` both collapse to `0x00`, and empty, over-long or unterminated bodies fall back to the simple escape. |
@@ -207,12 +207,12 @@ adding them requires a shared-corpus fixture first.
   exclude them. `&ARGS` and `&ARGS_NAMES` are one count, taken with the body
   and, by a rule of another phase, also in that phase, so its actions can run
   twice.
-  `ARGS_PATH`, `ARGS_COMBINED_SIZE`, `ENV`, `GEO` and `TIME*` have no inferred
+  `ARGS_PATH`, `ARGS_COMBINED_SIZE`, `GEO` and `TIME*` have no inferred
   phase, and a rule without a chain reads one only in its own phase. Changed: it
   also no longer reads `TX` or another variable without an inferred phase before
   its own phase; it still reads those in each later phase it runs in. A rule of
-  a later phase on `ARGS_PATH`, `ARGS_COMBINED_SIZE`, `ENV`, `GEO` or `TIME*`
-  no longer acts with the headers.
+  a later phase on `ARGS_PATH`, `ARGS_COMBINED_SIZE`, `GEO` or `TIME*` no longer
+  acts with the headers.
 - Under multiphase a phase 1 rule reads `ARGS` whole in its phase; one without a
   chain reads only the body part again with the body. A rule on `ARGS` or
   `ARGS_NAMES` that uses its own matches or captures, other than by a later link
@@ -221,8 +221,8 @@ adding them requires a shared-corpus fixture first.
   names (`ARGS_GET:x`) and the last match can differ. A phase 5 rule that reads
   `MATCHED_VAR` may see another match than with multiphase off.
 - Multiphase chains differ from Go Coraza v3.9.0 where a link before the last
-  has a `setvar`, `setenv` or custom non-disruptive action: the chain runs only
-  in its rule's phase, so that these run once and in rule order. Go runs it in
+  has a `setvar` or custom non-disruptive action: the chain runs only in its
+  rule's phase, so that these run once and in rule order. Go runs it in
   earlier phases too and skips the actions of values it matched before. Here it
   denies later, and an exclusion, `allow` or `skip` of its own phase that comes
   before it applies. A chain with a `SecAction` link, or whose rule has no id,
@@ -1009,6 +1009,27 @@ rules skipped calls `Parser::skip_failed_directives`.
 A `from_string` or `from_file` call that fails, with skipping or without, poisons the parser:
 every later parse or `compile` returns an error, so nothing is built on a partly read
 configuration. Go 3.9.0's parser stays usable after an error.
+
+## Removed `setenv` and `ENV`
+
+The `setenv` action and the `ENV` variable do not exist here. Only `setenv` wrote `ENV`: nothing filled it beforehand
+and the engine never read the process environment, so it was a second `TX`. `setenv` also kept its name as literal
+text (`setenv:seen_%{MATCHED_VAR}=1` stored `seen_%{MATCHED_VAR}`). Use `setvar:tx.*`. CRS uses neither.
+
+- A rule with `setenv` fails to load (`unknown action: setenv`), in every directive that gives a rule its actions. A
+  `SecRuleUpdateActionById` with only ranges that hold no rule compiles no action, so it loads and does nothing, as
+  with any unknown action. An embedder can still register its own action under that name.
+- A rule that names `ENV` fails to load: in a target, a macro or a rule update (`unknown variable`), and in a `ctl`
+  target removal (`invalid ctl command`). `SecRuleUpdateTargetByMsg` is ignored here, so its targets are not read and
+  it loads. `RuleVariable::Env` is gone.
+- With `Parser::skip_failed_directives` such a rule is skipped whole, its `deny` too, also when only its `msg` names
+  `ENV`.
+- Where no macro is read, such as in `tag` or `skipAfter`, `%{ENV.x}` stays text, as for any name; a `redirect` to a
+  target with it sends it as written.
+- A `setenv` that follows another action without its comma is part of that action's value, as for any unknown name:
+  `msg:'x' setenv:a=1` loads with a warning, `msg:x setenv:a=1` without one.
+- Go's `direcenvstives.yaml` and `variables.yaml` profiles use both; `tests/go_profiles_replay.rs` runs them with
+  `setvar` and `TX`.
 
 ## Recommended configuration
 

@@ -152,10 +152,10 @@ can see: captures are cleared before each rule, and a reader of
 `HIGHEST_SEVERITY` keeps its place) runs before its own phase. It can then see
 only part of its targets, so it can block a request that passes with multiphase
 off, or add more than once. Any other rule waits for its phase: one
-with `allow`, `skip`, `skipAfter`, `setenv`, a host action, a `ctl` that
-removes rules or targets, sets the rule engine or is about a request or response
-body, or any other `setvar` (a text, a subtraction, a value from the request, a
-name with a macro, the sum of a `TX` name that can hold a text). So does a rule
+with `allow`, `skip`, `skipAfter`, a host action, a `ctl` that removes rules or
+targets, sets the rule engine or is about a request or response body, or any
+other `setvar` (a text, a subtraction, a value from the request, a name with a
+macro, the sum of a `TX` name that can hold a text). So does a rule
 with a target that reads its own `MATCHED_VARS`, `MATCHED_VARS_NAMES` or
 captures (`TX:0` to `TX:9`).
 
@@ -182,10 +182,10 @@ target and a use of a name, such a target counts as reading every name, so that
 loading stays fast.
 
 Rules share more than `TX`: no rule runs early past one with `@restpath`, a
-custom operator, `setenv` or a host action, nor past or before one of phases 1
-to 4 that reads `HIGHEST_SEVERITY`, or `MATCHED_VAR` or `MATCHED_VAR_NAME` in its
-first link, so with such a rule in phase 2 the rules after it block in their own
-phase instead of early.
+custom operator or a host action, nor past or before one of phases 1 to 4 that
+reads `HIGHEST_SEVERITY`, or `MATCHED_VAR` or `MATCHED_VAR_NAME` in its first
+link, so with such a rule in phase 2 the rules after it block in their own phase
+instead of early.
 
 A phase 5 rule that reads `MATCHED_VAR` or `MATCHED_VAR_NAME` may see another
 match than without multiphase evaluation; phase 5 cannot stop a request.
@@ -204,8 +204,8 @@ multiphase evaluation. A later link that tests all of `MATCHED_VARS`, without a
 key, count or exclusion, is not such a use: it asks whether any matched value
 passes, so what passes on a part of the values passes on all of them. What is
 filled after its own phase it reads again in that later phase. There it
-interrupts and logs, and its `setvar`, `setenv`, `allow`, `skip` and `ctl`s
-about rules or bodies do nothing and its `@restpath` adds no path arguments;
+interrupts and logs, and its `setvar`, `allow`, `skip` and `ctl`s about rules
+or bodies do nothing and its `@restpath` adds no path arguments;
 captures and the `ctl`s for the audit and debug logs still apply and a host
 action runs in full. Later rules do not see its `MATCHED_VAR` or severity in
 `HIGHEST_SEVERITY`, which the audit entry still has. What a `skipAfter`, an
@@ -230,9 +230,9 @@ body in `phase:1` (the default is phase 2), and one about the response body
 before phase 4. Score body data in phase 2: a phase 1 rule reads the body only
 after its own phase, where its `setvar` does nothing.
 
-A chain runs only in its own phase when a link before the last has a `setvar`,
-`setenv` or custom non-disruptive action, when it has a `SecAction` link, when a
-link fills after the phase of the rule, or when its rule has no id. Any other
+A chain runs only in its own phase when a link before the last has a `setvar` or
+custom non-disruptive action, when it has a `SecAction` link, when a link fills
+after the phase of the rule, or when its rule has no id. Any other
 chain can run in more than one phase, and add in each. Write such a chain in
 phase 1 or 2 when it must stop a request before the backend. A known limit: a
 chain that uses its own last match or a count, and whose head mixes early data
@@ -628,8 +628,8 @@ Coraza.
   but deny unless every value passes, as in
   `SecRule ARGS_PATH:name "!@rx ^[a-z.]+$" "id:1,phase:1,deny"`.
 - Those `@restpath` rules only block, log or add to a score. A rule that can let
-  a request through (`allow`, `skip`, `skipAfter`, `setenv`, a `setvar` other
-  than adding a number or one macro, a host action, or a `ctl` other than
+  a request through (`allow`, `skip`, `skipAfter`, a `setvar` other than adding
+  a number or one macro, a host action, or a `ctl` other than
   logging, a body processor, or switching the engine, body access or a forced
   body variable on) is also checked against Go's reading, the path as sent with
   an open end. A rule that denies is not one, unless it switches the engine to
@@ -942,9 +942,9 @@ they allocate it, each match (value, message, data, its slot, and its key unless
 the match before has the same one, which the two then share), the entry
 it adds to `MATCHED_VARS` (held until the next rule clears it), the buffers
 `MATCHED_VAR` and `MATCHED_VAR_NAME` grow to, the `TX` entries `setvar` and
-`capture` write and the `ENV` entries `setenv` writes (each net of the value it
-replaces, or of the entry `setvar:!tx.key` removes; a removed capture key `TX:0`
-to `TX:9` is charged if a later capture or the next rule has to make it again),
+`capture` write (each net of the value it replaces, or of the entry
+`setvar:!tx.key` removes; a removed capture key `TX:0` to `TX:9` is charged if a
+later capture or the next rule has to make it again),
 the path arguments an operator adds to
 `ARGS_PATH` and `ARGS`, the matched rule's record (the rule's
 metadata the record copies, meaning its text, `msg` and `logdata` templates,
@@ -1004,9 +1004,9 @@ copies of the value (one per group of its pattern, `G` counting the whole match,
 and the first ten again in the operator's outputs; nine nested groups that each
 hold the whole value measure 19, and CRS 4.31.0's own `capture` rules have at
 most three groups), a `multiMatch` rule one per transformation that changes the
-value (4.3 for six). `setvar` expands its key and value and `setenv` expands its
-value before the write is checked against the budget, even if the write is
-refused. Each field's temporary size depends on its expanded length: repeated
+value (4.3 for six). `setvar` expands its key and value before the write is
+checked against the budget, even if the write is refused. Each field's temporary
+size depends on its expanded length: repeated
 references append the same value once per reference. `msg` and `logdata` are cut
 before they are copied (a value that is not UTF-8 is converted only as far as
 the cut, three source bytes past it at most; the temporary text can be up to

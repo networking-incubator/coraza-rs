@@ -1989,7 +1989,7 @@ fn the_path_arguments_a_rule_writes_are_charged_and_a_repeated_one_is_charged_on
 }
 
 #[test]
-fn setenv_is_charged_like_setvar_and_a_rewritten_variable_is_charged_once() {
+fn a_rewritten_variable_is_charged_once_and_a_refused_write_is_not_made() {
     const SIZE: usize = 50_000;
     let body = format!("a={}", "v".repeat(SIZE));
     let needed = |actions: &str| {
@@ -2006,9 +2006,9 @@ fn setenv_is_charged_like_setvar_and_a_rewritten_variable_is_charged_once() {
         (budget, run(1 << 30))
     };
     let (none, _) = needed("");
-    let (three, tx) = needed(",setenv:e1=%{MATCHED_VAR},setenv:e2=%{MATCHED_VAR},setenv:e3=%{MATCHED_VAR}");
+    let (three, tx) = needed(",setvar:tx.e1=%{MATCHED_VAR},setvar:tx.e2=%{MATCHED_VAR},setvar:tx.e3=%{MATCHED_VAR}");
     assert_eq!(
-        tx.get_variable(RuleVariable::Env, Some("e3")).map(|value| value.len()),
+        tx.get_variable(RuleVariable::TX, Some("e3")).map(|value| value.len()),
         Some(SIZE)
     );
     assert!(
@@ -2017,7 +2017,7 @@ fn setenv_is_charged_like_setvar_and_a_rewritten_variable_is_charged_once() {
         three - none
     );
     // One variable written three times holds one value: the budget needs the peak of a rewrite, which is two.
-    let (same, _) = needed(",setenv:e=%{MATCHED_VAR},setenv:e=%{MATCHED_VAR},setenv:e=%{MATCHED_VAR}");
+    let (same, _) = needed(",setvar:tx.e=%{MATCHED_VAR},setvar:tx.e=%{MATCHED_VAR},setvar:tx.e=%{MATCHED_VAR}");
     // The rule's record, a few kilobytes, is charged after its actions, when the variable holds one value, so it is
     // not part of the peak of a rewrite as it is of the baseline's.
     assert!(
@@ -2029,24 +2029,29 @@ fn setenv_is_charged_like_setvar_and_a_rewritten_variable_is_charged_once() {
         same + SIZE / 2 <= three,
         "a rewritten variable is given back what it replaced: {same} against {three} for three"
     );
-    // What was refused is not written.
-    let refused = (0..three)
+    // What was refused is not written: a stopped budget holds whole variables from the first on, and had room for them
+    // (the rule's record, as above, is the 4 KiB).
+    let between = (0..three)
         .step_by(4_096)
         .map(|budget| {
             let mut tx = request(&waf(
-                "SecRule ARGS_POST \"@rx .\" \"id:60,phase:2,pass,nolog,setenv:e1=%{MATCHED_VAR},setenv:e2=%{MATCHED_VAR},setenv:e3=%{MATCHED_VAR}\"",
+                "SecRule ARGS_POST \"@rx .\" \"id:60,phase:2,pass,nolog,setvar:tx.e1=%{MATCHED_VAR},setvar:tx.e2=%{MATCHED_VAR},setvar:tx.e3=%{MATCHED_VAR}\"",
             ), "application/x-www-form-urlencoded", Some(budget));
             tx.process_request_body(body.as_bytes());
-            tx
+            (budget, tx)
         })
-        .filter(rules_stopped)
-        // The stop is at the write that was refused: the first variable holds its value and the second is not there,
-        // and not a stop before any `setenv` ran, which leaves `e2` absent as well.
-        .filter(|tx| tx.get_variable(RuleVariable::Env, Some("e1")).map(|value| value.len()) == Some(SIZE))
-        .filter(|tx| tx.get_variable(RuleVariable::Env, Some("e2")).is_none())
-        .inspect(|tx| assert!(tx.get_variable(RuleVariable::Env, Some("e3")).is_none()))
+        .filter(|(_, tx)| rules_stopped(tx))
+        .map(|(budget, tx)| {
+            let sizes =
+                ["e1", "e2", "e3"].map(|key| tx.get_variable(RuleVariable::TX, Some(key)).map(|value| value.len()));
+            let written = sizes.iter().take_while(|size| **size == Some(SIZE)).count();
+            assert!(sizes.iter().skip(written).all(Option::is_none), "{budget}: {sizes:?}");
+            assert!(written == 0 || budget + 4 * 1024 >= none + written * SIZE, "{written} written at {budget}");
+            written
+        })
+        .filter(|written| *written == 1)
         .count();
-    assert!(refused > 0, "no budget stopped between the variables");
+    assert!(between > 0, "no budget stopped between the variables");
 }
 
 #[test]
