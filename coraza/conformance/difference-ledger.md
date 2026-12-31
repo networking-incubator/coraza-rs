@@ -191,7 +191,11 @@ adding them requires a shared-corpus fixture first.
   allows, skips, removes rules or their targets, or turns the engine off,
   without `severity`, reads as Go does there, unless its template holds an
   encoded `/`, `?` or `%` or its chain reads `MATCHED_VAR` (see the README;
-  `coraza/src/operators/restpath.rs`).
+  `coraza/src/operators/restpath.rs`). A rule with a host action, even one that
+  denies, is one that can let a request through, as the action can do anything
+  on a match. With the engine already off, as after `ctl:ruleEngine=Off` or a
+  host action in an earlier link of the chain, the refusal is not enforced and
+  the request passes, as in Go Coraza 3.9.0.
 - A `@restpath` template that looks like a regular expression, such as
   `^/users/{id}`, is a load error. Go Coraza 3.9.0 loads it and reads it
   literally, so `!@restpath` denies the paths it means to let through. Templates

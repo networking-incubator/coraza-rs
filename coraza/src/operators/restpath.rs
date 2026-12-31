@@ -496,7 +496,7 @@ mod tests {
 
     use super::{Operator as _, Outputs, rest_path};
     use crate::{
-        actions::{ActionType, CustomAction, RuleMetadata},
+        actions::{ActionType, CustomAction, RuleMetadata, tests::RunResponseHeaders},
         seclang::Parser,
         transaction::{AllowScope, Transaction, VariableCollection},
         types::RuleVariable::{
@@ -1199,6 +1199,15 @@ SecRule REQUEST_URI "@restpath /p/{Id}" "id:2,phase:1,pass""#;
                 Ok(note)
             }),
         )?;
+        for (name, action_type) in [("runphase", ActionType::Nondisruptive), ("runflow", ActionType::Flow)] {
+            parser.register_action(
+                name,
+                Arc::new(move |_| {
+                    let run: Box<dyn CustomAction> = Box::new(RunResponseHeaders(action_type));
+                    Ok(run)
+                }),
+            )?;
+        }
         parser.from_string(&format!("SecRuleEngine {engine}\nSecRequestBodyAccess On\n{rules}"))?;
         let mut tx = parser.compile()?.new_transaction();
         tx.process_uri(uri, "POST", "HTTP/1.1");
@@ -1611,6 +1620,96 @@ SecRule REQUEST_URI "@restpath /p/{Id}" "id:2,phase:1,pass""#;
             cases.push((format!("{projects},{first},chain\"\nSecRule {link}\n{X}"), allowed));
         }
         check_decisions(&cases)
+    }
+
+    /// A host action can turn the engine off on a match, before the `deny` of its rule applies.
+    #[test]
+    fn a_denying_rule_with_a_host_action_is_refused_where_only_the_decoded_path_matches() -> Result<(), Box<dyn Error>>
+    {
+        const OFF: &str = r#"SecAction "id:3,phase:3,pass,ctl:ruleEngine=Off""#;
+        const OFF_BY_ID: &str = r#"SecRule ARGS_PATH:id "@streq 1" "id:3,phase:3,pass,ctl:ruleEngine=Off""#;
+        const LATER: &str = r#"SecRule ARGS_GET:x "@streq a" "id:2,phase:2,deny""#;
+        const LINK: &str = r#"SecRule REQUEST_METHOD "@streq POST""#;
+        let disarmed: &[_] = &[("/users/1?x=a", "-"), REFUSED, ("/x%2F1?x=a", "2")];
+        let denied: &[_] = &[("/users/1?x=a", "1"), ("/users%2F1?x=a", "1"), ("/x%2F1?x=a", "2")];
+        let mut cases: Vec<Decisions<'_>> = [
+            (format!("{ID} \"id:1,phase:1,deny,runphase\""), disarmed),
+            (format!("{ID} \"id:1,phase:1,drop,runphase\""), disarmed),
+            (
+                format!("{ID} \"id:1,phase:1,redirect:https://example.com/,runphase\""),
+                disarmed,
+            ),
+            (
+                format!("{ID} \"id:1,phase:1,deny,chain\"\n{LINK} \"runphase\""),
+                disarmed,
+            ),
+            // On a middle link too.
+            (
+                format!("{ID} \"id:1,phase:1,deny,chain\"\n{LINK} \"runphase,chain\"\n{LINK}"),
+                disarmed,
+            ),
+            // Whatever its type, before the `deny` applies.
+            (format!("{ID} \"id:1,phase:1,runflow,deny\""), disarmed),
+            (format!("{ID} \"id:1,phase:2,deny,runphase\""), disarmed),
+            (
+                format!("{ID} \"id:1,phase:1,deny,runphase,t:lowercase\""),
+                &[("/users/1?x=a", "-"), ("/users%2f1?x=a", "1R"), ("/x%2f1?x=a", "2")],
+            ),
+            (
+                "SecRule REQUEST_FILENAME \"@restpath /users%2F{id}\" \"id:1,phase:1,deny,runphase\"".to_owned(),
+                &[("/users/1?x=a", "1R"), ("/x/1?x=a", "2")],
+            ),
+            (
+                "SecRule REQUEST_URI \"!@restpath /users/{id}\" \"id:1,phase:1,deny,runphase\"".to_owned(),
+                &[
+                    PLAIN,
+                    REFUSED,
+                    ("/users/1/extra?x=a", "1R"),
+                    ("/users%2F1/extra?x=a", "1R"),
+                ],
+            ),
+            (
+                format!("SecDefaultAction \"phase:1,deny,runphase\"\n{ID} \"id:1,phase:1,block\""),
+                disarmed,
+            ),
+            (
+                format!("{ID} \"id:1,phase:1,deny\"\nSecRuleUpdateActionById 1 \"runphase\""),
+                disarmed,
+            ),
+            // Without the host action, as before.
+            (format!("{ID} \"id:1,phase:1,deny\""), denied),
+            (format!("{ID} \"id:1,phase:1,deny,chain\"\n{LINK}"), denied),
+        ]
+        .into_iter()
+        .map(|(rules, targets)| (format!("{rules}\n{OFF}\n{LATER}"), targets))
+        .collect();
+        // The phase a host action runs reads the captured path arguments.
+        let captured: &[_] = &[
+            ("/users/1?x=a", "-"),
+            ("/users/1%2Fz?x=a", "1R"),
+            ("/users/1%2F..%2Fadmin?x=a", "1R"),
+            ("/users/1%3Fz?x=a", "1R"),
+        ];
+        for rules in [
+            format!("{ID} \"id:1,phase:1,deny,runphase\""),
+            format!("{ID} \"id:1,phase:1,deny,chain\"\n{LINK} \"runphase\""),
+            format!("{ID} \"id:1,phase:1,deny,chain\"\n{LINK} \"runphase,chain\"\n{LINK}"),
+        ] {
+            cases.push((format!("{rules}\n{OFF_BY_ID}\n{LATER}"), captured));
+        }
+        // A known limit: an engine turned off before the `@restpath` link is reached leaves nothing to refuse it.
+        cases.push((
+            format!("{LINK} \"id:1,phase:1,deny,ctl:ruleEngine=Off,chain\"\n{ID}\n{LATER}"),
+            &[("/users/1?x=a", "-"), ("/users%2F1?x=a", "-")],
+        ));
+        check_decisions(&cases)?;
+        // With `DetectionOnly` the refusal is only recorded, and the host action still turns the engine off.
+        let rules = format!("{ID} \"id:1,phase:1,deny,runphase\"\n{OFF}\n{LATER}");
+        for multiphase in [false, true] {
+            assert_eq!(verdict(&rules, "DetectionOnly", multiphase, "/users/1?x=a")?, "-");
+            assert_eq!(verdict(&rules, "DetectionOnly", multiphase, "/users%2F1?x=a")?, "1R");
+        }
+        Ok(())
     }
 
     /// Whatever else a rule does, what it would block without its relaxing action stays blocked.
