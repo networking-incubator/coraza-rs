@@ -945,9 +945,25 @@ fn transformation_by_name(name: &str) -> Option<transformations::Transformation>
 
 #[cfg(test)]
 #[expect(clippy::unwrap_used, reason = "action tests use fixed inputs")]
-mod tests {
-    use super::{ActionCompileContext, ActionType, RuleMetadata, compile_action};
-    use crate::types::{RulePhase, RuleSeverity};
+pub(crate) mod tests {
+    use super::{ActionCompileContext, ActionType, CustomAction, RuleMetadata, compile_action};
+    use crate::{
+        transaction::Transaction,
+        types::{RulePhase, RuleSeverity},
+    };
+
+    /// Runs a later phase inside a rule, as an embedder's action can.
+    pub(crate) struct RunResponseHeaders(pub(crate) ActionType);
+
+    impl CustomAction for RunResponseHeaders {
+        fn action_type(&self) -> ActionType {
+            self.0
+        }
+
+        fn evaluate(&self, _rule: &RuleMetadata, tx: &mut Transaction) {
+            tx.process_response_headers(200, "HTTP/1.1");
+        }
+    }
 
     #[test]
     fn metadata_actions_update_rule_metadata() {

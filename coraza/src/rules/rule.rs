@@ -231,8 +231,13 @@ impl Rule {
     fn denies(&self) -> bool {
         let links = || std::iter::once(self).chain(&self.chain);
         let ends = |action: &CompiledAction| ["deny", "drop", "redirect"].iter().any(|name| action.is_builtin(name));
+        // A host action can do anything on a match, such as turn the engine off before the `deny` applies.
+        let hosted = links()
+            .flat_map(|link| &link.actions)
+            .any(|action| matches!(action.implementation, ActionImplementation::Custom(_)));
         // In a chain, what a link before the last sets stays when a later one fails.
         self.actions.iter().any(ends)
+            && !hosted
             && !links()
                 .flat_map(|link| &link.actions)
                 .any(|action| action.argument.starts_with("ruleEngine=") && lets_through(action))
@@ -247,12 +252,8 @@ impl Rule {
     /// later rule let the request through.
     pub(crate) fn finalize_path_readings(&mut self) {
         // A host action can do anything when Go's reading matches, such as run a phase that turns the engine off before
-        // the `deny` applies, so a rule with one reads a path one way.
-        let hosted = std::iter::once(&*self)
-            .chain(&self.chain)
-            .flat_map(|link| &link.actions)
-            .any(|action| matches!(action.implementation, ActionImplementation::Custom(_)));
-        let ending = usize::from(self.denies() && !hosted);
+        // the `deny` applies, so a rule with one reads a path one way (see [`Self::denies`]).
+        let ending = usize::from(self.denies());
         std::iter::once(&mut self.metadata)
             .chain(self.chain.iter_mut().map(|link| &mut link.metadata))
             .rev()
@@ -316,9 +317,13 @@ impl Rule {
             .map(VariableSpec::variable)
             .any(|target| path_arguments.contains(&target) || logs_them && target == RuleVariable::Rule)
             || operators.chain(arguments).any(names_them);
+        // A host action can read them too, as in a phase it runs.
+        let hosted = links()
+            .flat_map(|link| &link.actions)
+            .any(|action| matches!(action.implementation, ActionImplementation::Custom(_)));
         let links = self.chain.iter_mut().filter_map(|link| link.operator.as_mut());
         for operator in self.operator.iter_mut().chain(links) {
-            operator.set_deciding(only_skips, reads_path_arguments);
+            operator.set_deciding(only_skips, reads_path_arguments || hosted);
         }
     }
 
@@ -966,8 +971,8 @@ impl Rule {
 
     /// Whether this link of a rule that can let a request through reads the request two ways: Go's answer for a value
     /// differs from the one the rule gives, the path as sent and the decoded one disagree, a transformation changes
-    /// what Go reads in a path with an escape, or a target or a macro reads path arguments that Go and we capture
-    /// differently.
+    /// what Go reads in a path with an escape, or a target, a macro or a host action may read path arguments that Go
+    /// and we capture differently.
     fn restpath_refuses(&self, tx: &Transaction, id: i32, phase: RulePhase, top_level: bool) -> bool {
         let Some((operator, as_go, reads_path_arguments)) =
             self.operator.as_ref().and_then(RuleOperator::deciding_rest_path)
@@ -1324,7 +1329,7 @@ mod tests {
 
     use super::{CollectiveMatches, MAX_MATCH_TEXT_BYTES, Rule};
     use crate::{
-        actions::{ActionType, CustomAction, RuleMetadata},
+        actions::{ActionType, CustomAction, RuleMetadata, tests::RunResponseHeaders},
         collection::{MatchData, key_bytes_read},
         operators::OperatorEnum,
         seclang::Parser,
@@ -2201,19 +2206,6 @@ mod tests {
         }
     }
 
-    /// Runs a later phase inside a rule, as an embedder's action can.
-    struct RunResponseHeaders;
-
-    impl CustomAction for RunResponseHeaders {
-        fn action_type(&self) -> ActionType {
-            ActionType::Nondisruptive
-        }
-
-        fn evaluate(&self, _rule: &RuleMetadata, tx: &mut Transaction) {
-            tx.process_response_headers(200, "HTTP/1.1");
-        }
-    }
-
     #[test]
     fn a_path_deny_with_a_host_action_reads_the_path_one_way() {
         // Were Go's reading of `admin/.` to match rule 1, its action would run phase 3, which turns the engine off
@@ -2225,7 +2217,10 @@ mod tests {
         ] {
             let mut parser = Parser::new();
             parser
-                .register_action("runphase", Arc::new(|_| Ok(Box::new(RunResponseHeaders))))
+                .register_action(
+                    "runphase",
+                    Arc::new(|_| Ok(Box::new(RunResponseHeaders(ActionType::Nondisruptive)))),
+                )
                 .unwrap();
             parser
                 .from_string(&format!(
@@ -2249,7 +2244,10 @@ mod tests {
     fn a_match_after_a_phase_run_inside_the_rule_is_recorded_under_its_own_name() {
         let mut parser = Parser::new();
         parser
-            .register_action("runphase", Arc::new(|_| Ok(Box::new(RunResponseHeaders))))
+            .register_action(
+                "runphase",
+                Arc::new(|_| Ok(Box::new(RunResponseHeaders(ActionType::Nondisruptive)))),
+            )
             .unwrap();
         parser
             .from_string(

@@ -633,10 +633,11 @@ Coraza.
   a number or one macro, a host action, or a `ctl` other than
   logging, a body processor, or switching the engine, body access or a forced
   body variable on) is also checked against Go's reading, the path as sent with
-  an open end. A rule that denies is not one, unless it switches the engine to
-  `Off` or `DetectionOnly`, as `deny,ctl:ruleEngine=Off` does, or a link before
-  the last of its chain has an action listed above. An addition such as
-  `setvar:tx.trusted=+1` makes none either, also where a later `allow` reads it.
+  an open end. A rule that denies is not one, unless it has a host action in any
+  link, switches the engine to `Off` or `DetectionOnly`, as
+  `deny,ctl:ruleEngine=Off` does, or a link before the last of its chain has an
+  action listed above. An addition such as `setvar:tx.trusted=+1` makes none
+  either, also where a later `allow` reads it.
 
   A `!@restpath` whose actions only allow, skip, remove rules or their targets,
   or turn the engine off, answers as Go does, unless the rule denies, uses
@@ -650,8 +651,12 @@ Coraza.
   operator or actions, reads `ARGS`, `ARGS_NAMES`, `ARGS_PATH` or
   `ARGS_COMBINED_SIZE`, directly or back through `RULE` from a `msg` or
   `logdata`, and the two readings capture different values. A `%{` that does not
-  parse counts as such a macro. A refused rule runs none of its actions, though
-  earlier links of a chain have.
+  parse counts as such a macro, and a host action in any link counts as reading
+  them. A refused rule runs none of its actions, so the 403 replaces its `deny`,
+  `drop`, `redirect` and custom `status`, and it is not in `matched_rules()`.
+  Earlier links of a chain have run theirs: where one of them has turned the
+  engine off (`ctl:ruleEngine=Off` or a host action), the refusal is not
+  enforced, and the request passes, as in Go Coraza.
   With `DetectionOnly` the refusal is only recorded, and no rule takes Go's
   answer. A template that holds `%2F`, `%3F` or `%25` can refuse a URL without
   escapes: `@restpath /users%2F{id}` with `skip` refuses `/users/1`. A number
