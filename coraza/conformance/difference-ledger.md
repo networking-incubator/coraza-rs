@@ -233,6 +233,16 @@ adding them requires a shared-corpus fixture first.
   too. Go Coraza 3.9.0 reads it in parts (`internal/corazawaf/rule.go`), so
   names (`ARGS_GET:x`) and the last match can differ. A phase 5 rule that reads
   `MATCHED_VAR` may see another match than with multiphase off.
+- Under multiphase with request body access on, a phase 1 rule without a chain
+  that reads what the request body fills and has a `setvar` is a load error, also
+  when it denies, drops, redirects or blocks, as under `DetectionOnly` that stops
+  nothing. Go Coraza 3.9.0 loads it and, running it with the body, keeps what its
+  `setvar` writes, so a score it adds can block in phase 2; release v0.0.3 kept
+  the score too. Here the `setvar` of a rule read after its phase does nothing,
+  so the score would be lost without notice
+  (`coraza/src/rules/multiphase.rs`). With access off such a rule loads,
+  and where a phase 1 `ctl:requestBodyAccess=On` then turns access on, the score
+  is still lost.
 - Multiphase chains differ from Go Coraza v3.9.0 where a link before the last
   has a `setvar` or custom non-disruptive action: the chain runs only in its
   rule's phase, so that these run once and in rule order. Go runs it in

@@ -177,6 +177,13 @@ impl VariableSpec {
         self.count
     }
 
+    /// Whether a keyless exclusion, such as `!ARGS` after `ARGS`, took every value.
+    pub(crate) fn selects_nothing(&self) -> bool {
+        self.exceptions
+            .iter()
+            .any(|exception| exception.key.as_deref() == Some(""))
+    }
+
     /// Exclude a key without regard to case.
     pub(crate) fn add_exception_string(&mut self, key: &str) {
         self.exceptions.push(VariableException::new_string(key));
