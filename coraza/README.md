@@ -921,6 +921,13 @@ Coraza.
   part that only declares `multipart/...`. So is `curl -F "f=@a.txt,b.txt"`, which
   sends one nested `multipart/mixed` part: send `-F "f=@a.txt" -F "f=@b.txt"`
   instead.
+- A `ProcessPartial` cut in a part's header name, after a lone CR or in a bad
+  header line sets the strict and body errors, so rules 200002 and 200003 deny
+  it, as in Go Coraza 3.9.0. A cut after the colon of a good line, after a
+  complete line, in a part's body or right after a delimiter line sets neither
+  by itself. A custom rule that allows on `REQBODY_ERROR` or
+  `MULTIPART_STRICT_ERROR` now also skips later rules for a cut that sets them,
+  as in Go.
 - A multipart part with `Content-Transfer-Encoding: quoted-printable` is
   decoded as Go's `mime/multipart` does, and published twice when decoding
   changes it: the decoded body first, as Go publishes it, then the body as it

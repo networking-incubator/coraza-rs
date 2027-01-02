@@ -692,27 +692,28 @@ impl<'a> MultipartParser<'a> {
     }
 }
 
-/// Parse the part a body limit cut before its closing delimiter.
+/// Parse the last part of a body that ends before its closing delimiter, cut by a body limit or ended by the client.
+/// The caller reports the latter as `missing final boundary`.
 ///
-/// Go's `NextPart` reports the unfinished header block as `io.EOF`, which the
-/// multipart body processor treats as the end of a partial body, while a malformed
-/// complete header line is still an error.
+/// An unfinished header block gives no part. Its lines, the unfinished one too, are checked as Go's
+/// `ReadMIMEHeader` checks them before it reaches `io.EOF`: a name without its colon, a lone carriage return and any
+/// other bad line are errors, while a cut after the colon of a good line or after a line ending is not.
 fn parse_truncated_part<'a>(
     data: &'a [u8],
     total_header_bytes: &mut usize,
     reserve: Reserve<'_>,
 ) -> Result<Option<Part<'a>>, ParseError> {
     if find_header_end(data).is_none() {
-        if let Some(end) = data.iter().rposition(|&byte| byte == b'\n') {
-            let complete = data.get(..end.saturating_add(1)).unwrap_or_default();
-            if complete.len() > MAX_HEADER_BLOCK {
+        // `data` is empty when nothing follows the delimiter line: nothing to check or to charge.
+        if !data.is_empty() {
+            if data.len() > MAX_HEADER_BLOCK {
                 return Err(ParseError::Limit(format!(
                     "part header block is {} bytes, limit is {MAX_HEADER_BLOCK}",
-                    complete.len()
+                    data.len()
                 )));
             }
-            reserve(complete)?;
-            parse_headers(complete)?;
+            reserve(data)?;
+            parse_headers(data)?;
         }
         return Ok(None);
     }
@@ -1744,7 +1745,7 @@ fn find_subsequence_where(
     reason = "parser tests use fixed multipart fixtures"
 )]
 mod tests {
-    use super::*;
+    use super::{super::go_flags_the_cut, *};
 
     #[test]
     fn test_multipart_with_file() {
@@ -2094,6 +2095,120 @@ DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD
         let body = b"--a\nContent-Disposition: form-data; name=\"t\"";
         let parts = MultipartParser::new("a", body).truncated(true).parse_ok().unwrap();
         assert!(parts.is_empty());
+    }
+
+    #[test]
+    fn a_limit_cut_inside_a_header_block_is_an_error_where_go_has_one() {
+        let field = "Content-Disposition: form-data; name=f";
+        let file = "Content-Disposition: form-data; name=u; filename=\"a.txt\"\nContent-Type: text/plain";
+        // Continuation lines, which need no colon.
+        let folded = "Content-Disposition: form-data;\n name=f;\n\tx=y";
+        for nl in ["\r\n", "\n"] {
+            for (first, second) in [(field, file), (file, field), (folded, file), (file, folded)] {
+                let delimiter = format!("--b{nl}");
+                let first = format!("{first}\n\n").replace('\n', nl);
+                let second = format!("{second}\n\n").replace('\n', nl);
+                let head = format!("{delimiter}{first}v{nl}{delimiter}");
+                let body = format!("{head}{second}PAY{nl}--b--{nl}");
+                let blocks = [
+                    delimiter.len()..delimiter.len() + first.len(),
+                    head.len()..head.len() + second.len(),
+                ];
+                for cut in 0..=body.len() {
+                    let read = body.as_bytes().get(..cut).unwrap();
+                    let parser = MultipartParser::new("b", read).truncated(true);
+                    let (parts, error) = parser.parse();
+                    let flagged = blocks.iter().any(|block| go_flags_the_cut(read, block));
+                    assert_eq!(error.is_some(), flagged, "{cut} of {body:?}");
+                    let inside = blocks.iter().any(|block| block.start < cut && cut < block.end);
+                    assert!(!inside || error.is_some() || parser.cut_open(), "{cut} of {body:?}");
+                    // The parts before the cut are kept.
+                    let complete = blocks.iter().filter(|block| block.end <= cut).count();
+                    assert_eq!(parts.len(), complete, "{cut} of {body:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_unfinished_header_block_is_checked_as_go_reads_it() {
+        // The last column: whether the lines are well formed, so that the oracle of the cut tests is checked too.
+        for (block, flagged, checks_the_oracle) in [
+            ("", false, true),
+            ("\r", true, true),
+            // A first line that is a fold.
+            (" ", true, true),
+            ("\t", true, true),
+            // Names.
+            ("X Y", true, true),
+            ("X Y: 1", false, true),
+            ("X(:", true, false),
+            (":", true, false),
+            // Values.
+            ("X: a\u{1}", true, false),
+            ("X: a\r", true, true),
+            ("X: a\r\n", false, true),
+            // Folds.
+            ("X: a\r\n ", false, true),
+            ("X: a\r\n \r", true, true),
+            ("X: a\r\n b", false, true),
+            // A bad complete line stays an error.
+            ("XA\r\nX: a", true, false),
+            ("X: a\u{1}\r\nY:", true, false),
+            // Lines that look like a delimiter.
+            ("X: a\r\n--", true, false),
+            ("X: a\r\n--b-", true, false),
+        ] {
+            let body = format!("--b\r\n{block}");
+            let parser = MultipartParser::new("b", body.as_bytes()).truncated(true);
+            let (parts, error) = parser.parse();
+            assert_eq!(error.is_some(), flagged, "{body:?}");
+            assert!(parts.is_empty(), "{body:?}");
+            if checks_the_oracle {
+                let rest = "--b\r\n".len()..usize::MAX;
+                assert_eq!(go_flags_the_cut(body.as_bytes(), &rest), flagged, "{body:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_bad_unfinished_header_line_is_reported_as_go_reports_it() {
+        // Cut by the limit, and ended by the client, where `missing final boundary` would otherwise follow.
+        for truncated in [true, false] {
+            let parser = MultipartParser::new("b", b"--b\r\nContent-Dis").truncated(truncated);
+            let message = parser.parse().1.map(|error| error.go_message());
+            assert_eq!(
+                message.as_deref(),
+                Some("malformed MIME header: missing colon: \"Content-Dis\""),
+                "{truncated}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unfinished_header_block_is_bounded_and_reserved_whole_before_it_is_parsed() {
+        // The complete line is within the limit, and only the unfinished one goes over it.
+        let mut block = b"X: 1\r\nY: ".to_vec();
+        block.resize(MAX_HEADER_BLOCK, b'a');
+        assert!(matches!(parse_truncated_part(&block, &mut 0, &|_| Ok(())), Ok(None)));
+        block.push(b'a');
+        assert!(matches!(
+            parse_truncated_part(&block, &mut 0, &|_| Ok(())),
+            Err(ParseError::Limit(_))
+        ));
+
+        // The second line is bad, so a refusal that is returned was asked for before the parse.
+        let block = b"X: 1\r\nbad";
+        let asked = std::cell::RefCell::new(Vec::new());
+        let refuse = |data: &[u8]| {
+            asked.borrow_mut().extend_from_slice(data);
+            Err(ParseError::Budget)
+        };
+        assert!(matches!(
+            parse_truncated_part(block, &mut 0, &refuse),
+            Err(ParseError::Budget)
+        ));
+        assert_eq!(asked.into_inner(), block);
     }
 
     #[test]
@@ -2999,9 +3114,17 @@ more\r\n\
                 let whole = MultipartParser::new(boundary, body.as_bytes());
                 assert_eq!(whole.parse_ok().unwrap().len(), 2, "{body:?}");
                 assert!(!whole.ambiguous(), "{body:?}");
+                // Each part's header block, from its first header to its data.
+                let block_len = part.find("l1").unwrap() - part.find("Content-Disposition").unwrap();
+                let blocks: Vec<_> = body
+                    .match_indices("Content-Disposition")
+                    .map(|(start, _)| start..start + block_len)
+                    .collect();
                 for cut in 0..=body.len() {
-                    let parser = MultipartParser::new(boundary, body.as_bytes().get(..cut).unwrap()).truncated(true);
-                    assert!(parser.parse().1.is_none(), "{cut} of {body:?}");
+                    let read = body.as_bytes().get(..cut).unwrap();
+                    let parser = MultipartParser::new(boundary, read).truncated(true);
+                    let flagged = blocks.iter().any(|block| go_flags_the_cut(read, block));
+                    assert_eq!(parser.parse().1.is_some(), flagged, "{cut} of {body:?}");
                     assert!(!parser.ambiguous(), "{cut} of {body:?}");
                 }
             }
@@ -3091,15 +3214,25 @@ more\r\n\
 
     #[test]
     fn ambiguous_text_before_a_cut_an_error_or_a_budget_stop_is_kept() {
-        for body in ["junk\r\n--", " --b", "--bX", "--b x", "--b--\r\nx"]
+        for (body, flagged) in ["junk\r\n--", " --b", "--bX", "--b x", "--b--\r\nx"]
             .map(str::to_owned)
             .into_iter()
             .chain(["x--b", "x\n--b", "x\r\n --b", "x\r\n--bX", "x\r\n--b x", "x--b\r\n--b"].map(field))
+            .map(|body| (body, false))
             // Cut inside a header block.
-            .chain(["\r", "\r\n", "X: a\n", "X: a\r\n ", "X Y"].map(|block| format!("--b\r\n{block}")))
+            .chain(
+                [
+                    ("\r", true),
+                    ("\r\n", false),
+                    ("X: a\n", false),
+                    ("X: a\r\n ", false),
+                    ("X Y", true),
+                ]
+                .map(|(block, flagged)| (format!("--b\r\n{block}"), flagged)),
+            )
         {
             let parser = MultipartParser::new("b", body.as_bytes()).truncated(true);
-            assert!(parser.parse().1.is_none(), "{body:?}");
+            assert_eq!(parser.parse().1.is_some(), flagged, "{body:?}");
             assert!(parser.ambiguous(), "{body:?}");
         }
         for body in [
@@ -3164,8 +3297,10 @@ more\r\n\
         let head = format!("--b\r\n{block}\r\n\r\n");
         let body = format!("{head}--zz\r\n\r\np\r\n--zz--\r\n--b--\r\n");
         for cut in 0..=body.len() {
-            let parser = MultipartParser::new("b", body.as_bytes().get(..cut).unwrap()).truncated(true);
-            assert!(parser.parse().1.is_none(), "{cut}");
+            let read = body.as_bytes().get(..cut).unwrap();
+            let parser = MultipartParser::new("b", read).truncated(true);
+            let flagged = go_flags_the_cut(read, &("--b\r\n".len()..head.len()));
+            assert_eq!(parser.parse().1.is_some(), flagged, "{cut}");
             // As in Go, a header block the limit cut is no part.
             assert_eq!(parser.ambiguous(), cut >= head.len(), "{cut}");
         }
