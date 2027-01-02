@@ -33,8 +33,9 @@ use crate::{
 /// retries with the local dialect identifiers after a miss, and takes `ATTACH`,
 /// `COPY`, `DETACH` and `VACUUM` only as a statement after `;`. A value that still
 /// misses and holds a control byte that upstream reads on through inside a word
-/// (`0x01` to `0x08`, `0x0E` to `0x1F`) is read once more by the detector's lexer
-/// with those bytes as blanks, so `1<0x01>or<0x01>1=1` matches. The lexer does
+/// (`0x01` to `0x08`, `0x0E` to `0x1F`) is read again by the detector's lexer
+/// with those bytes as blanks, inside backtick identifiers too, so
+/// `1<0x01>or<0x01>1=1` and `` 1 or `if<0x01>exists`(1) `` match. The lexer does
 /// this for every caller of that function, without copying the value.
 /// Returns true if SQL injection patterns are detected in the input. When a match
 /// is found, the SQL fingerprint (such as `s&sos`) is captured in field 0.
@@ -123,6 +124,11 @@ mod tests {
             // comment on that pass.
             b"admin\"--\x01",
             b"admin\"--\x01x",
+            // A backtick identifier is looked up whole, so `if<0x01>exists` is the function only once the
+            // bytes are blanks inside it.
+            b"1 or `IF\x01EXISTS`(1",
+            b"1 or `if\x0eexists`(1)",
+            b"1 or `PROCEDURE\x1fANALYSE`(1)",
         ] {
             let mut out = Outputs::new(true);
             assert_eq!(
@@ -165,6 +171,9 @@ mod tests {
             b"name\x1fvalue\x1eother\x1fthing\x1e",
             b"\x01",
             b"1\x7for\x7f1=1",
+            b"1 or `a\x01b`(1)",
+            b"1 or `if\x7fexists`(1)",
+            b"hello `a\x01b` world",
         ] {
             assert_eq!(
                 detect_sqli().evaluate_outcome(&tx, benign, &mut Outputs::default()),

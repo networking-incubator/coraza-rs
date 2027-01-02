@@ -810,7 +810,8 @@ fn bench_sqli_fallback(args: &Args, rows: &mut Vec<(&'static str, Timings)>) -> 
     }
 
     // `@detectSQLi` itself: a miss pays one scan for control bytes, and a miss that holds one pays a second
-    // detector pass, which the lexer runs on the same bytes with those control bytes ending words.
+    // detector pass, which the lexer runs on the same bytes with those control bytes ending words. A miss that
+    // holds a backtick too pays a third, with them blank inside backtick identifiers.
     let tx = Transaction::new("micro-bench-detect-sqli");
     let operator_cases = [
         ("sqli/operator_plain_miss", b"ordinary request parameter".as_slice()),

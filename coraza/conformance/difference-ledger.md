@@ -143,13 +143,15 @@ adding them requires a shared-corpus fixture first.
   `admin"--<0x01>`; Go Coraza and libinjection read the first as one word. This
   was an engine retry on a copy of the value; it is now part of
   `sqli_with_strict_fallback()`, so a direct `libperfusion` caller of it gives
-  the same verdict, and nothing is copied. Unlike the
-  copy, a control byte inside a backtick identifier stays part of it, so
-  `` 1 or `if<0x01>exists`(1) ``, which the copy read as the function `IF EXISTS`,
-  is not matched; no database reads a control byte inside a quoted identifier as
-  a blank. Default `sqli()` is unchanged. That SQL Server reads these bytes as
-  blanks was not confirmed on a database: sqlmap's `space2mssqlblank` tamper
-  script uses `0x01` to `0x0F`, and `0x10` to `0x1F` rest on secondary sources.
+  the same verdict, and nothing is copied. A value with a backtick that still
+  misses is read a third time with these bytes as blanks inside backtick
+  identifiers too, so `` 1 or `if<0x01>exists`(1) `` is read as the function
+  `IF EXISTS` and matched, as the copy was; Go Coraza passes it. No database is
+  known to read a control byte inside a quoted identifier as a blank, so this
+  errs towards a false positive. Default `sqli()` is unchanged. That SQL Server
+  reads these bytes as blanks was not confirmed on a database: sqlmap's
+  `space2mssqlblank` tamper script uses `0x01` to `0x0F`, and `0x10` to `0x1F`
+  rest on secondary sources.
   Cases are pinned in `libperfusion/tests/regressions.rs` and
   `coraza/src/operators/detection.rs`.
 - Body-limit `Reject` under `SecRuleEngine DetectionOnly`. Go Coraza sets a blocking

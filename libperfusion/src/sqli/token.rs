@@ -118,6 +118,15 @@ impl Token {
         self.val[..last].copy_from_slice(&value[..last]);
     }
 
+    /// Writes a space over each byte of the value that `is_blank` picks.
+    pub(crate) fn blank(&mut self, is_blank: fn(u8) -> bool) {
+        for byte in &mut self.val[..self.len] {
+            if is_blank(*byte) {
+                *byte = b' ';
+            }
+        }
+    }
+
     /// Upstream's `st_assign_char`.
     pub(crate) fn assign_char(&mut self, ty: TokenType, pos: usize, value: u8) {
         self.assign(ty, pos, &[value]);

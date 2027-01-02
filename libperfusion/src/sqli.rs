@@ -425,33 +425,44 @@ pub(crate) fn detect_with_dialect(input: &[u8]) -> Option<(Fingerprint, Dialect)
 /// An input that still misses and holds a control byte that upstream reads on
 /// through inside a word (see [`lexer::has_unread_control_byte`]) is read once
 /// more, the same two ways, with the lexer's `control_bytes_end_words` set, so
-/// `1<0x01>or<0x01>1=1` reads as `1 or 1=1`. That reading scans the same bytes
-/// again, without a copy, and only after a miss, so it can turn a miss into a
-/// hit but never a hit into a miss.
+/// `1<0x01>or<0x01>1=1` reads as `1 or 1=1`. One that misses again and holds a
+/// backtick is read a third time with `control_bytes_blank_in_backticks` set
+/// too, so `` `if<0x01>exists` `` is the function `IF EXISTS`. It comes last to
+/// keep the second's hits: `` 1<0x01>or<0x01>`if<0x01>exists` `` is `1&n`
+/// there, and the function would give `1&f`, which is not listed. These
+/// readings scan the same bytes again, without a copy, and only after a miss,
+/// so they can turn a miss into a hit but never a hit into a miss.
 pub(crate) fn detect_with_strict_fallback(input: &[u8]) -> Option<Fingerprint> {
     if input.is_empty() {
         return None;
     }
 
-    if let Some(fingerprint) = detect_default_then_strict(input, false) {
+    if let Some(fingerprint) = detect_default_then_strict(input, false, false) {
         return Some(fingerprint);
     }
     if !lexer::has_unread_control_byte(input) {
         return None;
     }
-    detect_default_then_strict(input, true)
+    if let Some(fingerprint) = detect_default_then_strict(input, true, false) {
+        return Some(fingerprint);
+    }
+    if !contains(input, b'`') {
+        return None;
+    }
+    detect_default_then_strict(input, true, true)
 }
 
 /// The default lookup, then the strict one if the default pass missed and saw
 /// a strict-only identifier, each with the lexer's `control_bytes_end_words`
-/// set as given.
-fn detect_default_then_strict(input: &[u8], control_bytes_end_words: bool) -> Option<Fingerprint> {
+/// and `control_bytes_blank_in_backticks` set as given.
+fn detect_default_then_strict(input: &[u8], end_words: bool, blank_in_backticks: bool) -> Option<Fingerprint> {
     let saw_strict_word = core::cell::Cell::new(false);
     let lookup = DefaultSqlLookup {
         saw_strict_word: &saw_strict_word,
     };
     let mut state = State::with_lookup(input, Quote::None, Dialect::Ansi, lookup);
-    state.lexer.control_bytes_end_words = control_bytes_end_words;
+    state.lexer.control_bytes_end_words = end_words;
+    state.lexer.control_bytes_blank_in_backticks = blank_in_backticks;
     if let Some((fingerprint, _)) = detect_state(&mut state) {
         return Some(fingerprint);
     }
@@ -460,7 +471,8 @@ fn detect_default_then_strict(input: &[u8], control_bytes_end_words: bool) -> Op
     }
 
     let mut state = State::with_lookup(input, Quote::None, Dialect::Ansi, StrictSqlLookup);
-    state.lexer.control_bytes_end_words = control_bytes_end_words;
+    state.lexer.control_bytes_end_words = end_words;
+    state.lexer.control_bytes_blank_in_backticks = blank_in_backticks;
     detect_state(&mut state).map(|(fingerprint, _)| fingerprint)
 }
 
@@ -498,14 +510,9 @@ mod tests {
     use super::{detect_default_then_strict, detect_with_strict_fallback, lexer};
 
     /// What the generated inputs are made of: SQL words, operators, quotes,
-    /// comments, brackets and literals whose reading depends on the byte after
-    /// them. Backticks are left out: the lexer looks a backtick identifier up
-    /// whole, so a space inside one can make it a function (`` `if exists` ``)
-    /// where the control byte it replaced does not, and no database reads a
-    /// control byte inside a quoted identifier as a blank (see
-    /// `sqli_strict_fallback_reads_control_bytes_as_blanks_after_a_miss` in
-    /// `tests/regressions.rs`).
-    const FRAGMENTS: [&[u8]; 34] = [
+    /// comments, brackets, halves of backtick phrases and literals whose
+    /// reading depends on the byte after them.
+    const FRAGMENTS: [&[u8]; 39] = [
         b"1",
         b"0",
         b"'",
@@ -540,6 +547,11 @@ mod tests {
         b"$1",
         b"[",
         b"]",
+        b"`",
+        b"`if",
+        b"exists`(1)",
+        b"`procedure",
+        b"analyse`(1)",
     ];
 
     /// What goes after a fragment: nothing, white space, the control bytes
@@ -589,35 +601,42 @@ mod tests {
     #[test]
     fn control_byte_reading_matches_the_input_with_spaces() {
         let mut random = Random(0x9E37_79B9_7F4A_7C15);
-        let mut gained = 0_usize;
-        for _ in 0..3_000 {
+        // How many inputs only the second reading, and only the third, flag.
+        let mut gained = [0_usize; 2];
+        for _ in 0..10_000 {
             let mut input = Vec::new();
             for _ in 0..=random.below(6) {
                 input.extend_from_slice(FRAGMENTS[random.below(FRAGMENTS.len())]);
                 input.extend_from_slice(SEPARATORS[random.below(SEPARATORS.len())]);
             }
 
-            // Outside backtick identifiers, the same verdict and fingerprint as
-            // the copy with spaces, the strict lookup included.
-            let expected = detect_default_then_strict(&spaced(&input), false);
+            // The same verdict and fingerprint as the copy with spaces, the
+            // strict lookup included, once backtick identifiers read the
+            // control bytes as blanks too.
+            let expected = detect_default_then_strict(&spaced(&input), false, false);
             assert_eq!(
-                detect_default_then_strict(&input, true),
+                detect_default_then_strict(&input, true, true),
                 expected,
                 "{}",
                 input.escape_ascii()
             );
 
-            // The public function reads it so only after a miss, so a hit
-            // stays the hit, and its fingerprint, of the first reading.
-            let first = detect_default_then_strict(&input, false);
+            // The public function reads it so only after misses, so a hit
+            // stays the hit, and its fingerprint, of an earlier reading.
+            let first = detect_default_then_strict(&input, false, false);
+            let second = detect_default_then_strict(&input, true, false);
             assert_eq!(
                 detect_with_strict_fallback(&input),
-                first.or(expected),
+                first.or(second).or(expected),
                 "{}",
                 input.escape_ascii()
             );
-            gained += usize::from(first.is_none() && expected.is_some());
+            gained[0] += usize::from(first.is_none() && second.is_some());
+            gained[1] += usize::from(first.or(second).is_none() && expected.is_some());
         }
-        assert!(gained > 0, "no generated input needed the second reading");
+        assert!(
+            gained.iter().all(|&count| count > 0),
+            "no generated input needed a later reading: {gained:?}"
+        );
     }
 }

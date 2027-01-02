@@ -172,8 +172,8 @@ fn pinned_go_oracle_matches_corpus_and_binary_cases() {
         "libperfusion public parity mismatches:\n{}",
         result.mismatches.join("\n\n")
     );
-    assert_eq!(cases.len(), 869, "pinned differential case inventory changed");
-    assert_eq!(result.comparisons, 17_380, "defined oracle field coverage changed");
+    assert_eq!(cases.len(), 877, "pinned differential case inventory changed");
+    assert_eq!(result.comparisons, 17_540, "defined oracle field coverage changed");
     assert_eq!(
         result.oracle_errors, 0,
         "pinned Go module must complete every result field"
@@ -441,6 +441,29 @@ fn append_additional_direct_cases(cases: &mut Vec<(String, Vec<u8>)>) {
         ),
         ("xss-url-prefix-at-end", b"<a href=nodata>".as_slice()),
         ("xss-cdata-after-script-hit", b"<script><![CDATA[]]]".as_slice()),
+        // Control bytes stay part of a word, variable or backtick identifier for
+        // `sqli()`, as upstream reads them; only `sqli_with_strict_fallback()`
+        // reads them as blanks.
+        ("sql-control-byte-tautology", b"1\x01or\x011=1".as_slice()),
+        ("sql-control-byte-quoted-tautology", b"x'\x08or\x08'1'='1".as_slice()),
+        ("sql-control-byte-union", b"-1\x0eunion\x1fselect\x1f1,2".as_slice()),
+        ("sql-control-byte-variable", b"@x\x1for\x1f1=1".as_slice()),
+        (
+            "sql-control-byte-backtick-if-exists",
+            b"1 or `IF\x01EXISTS`(1".as_slice(),
+        ),
+        (
+            "sql-control-byte-backtick-if-not-exists",
+            b"1 or `if\x0enot\x0eexists`(1)".as_slice(),
+        ),
+        (
+            "sql-control-byte-backtick-procedure-analyse",
+            b"1 or `PROCEDURE\x1fANALYSE`(1)".as_slice(),
+        ),
+        (
+            "sql-control-byte-backtick-after-control-byte",
+            b"1\x01or\x01`if\x01exists`".as_slice(),
+        ),
     ] {
         cases.push((id.to_owned(), bytes.to_vec()));
     }

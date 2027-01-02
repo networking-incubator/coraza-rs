@@ -284,17 +284,19 @@ pub(crate) struct Lexer<'a, L = BuiltinSqlLookup> {
     /// and makes up a blank comment body ([`Self::is_blank`]). Where a token
     /// starts they are skipped either way.
     ///
-    /// Inside a quoted token they stay bytes of its value. A backtick
-    /// identifier is looked up whole ([`Self::parse_tick`]), so
-    /// `` `if<0x01>exists` `` stays a bareword where `` `if exists` `` is the
-    /// function `IF EXISTS`: this reading matches the input with spaces only
-    /// outside backtick identifiers.
+    /// Inside a quoted token they stay bytes of its value, in a backtick
+    /// identifier too unless [`Self::control_bytes_blank_in_backticks`] is set.
     ///
     /// Off by default, as upstream reads them; [`Self::reset`] keeps it. Only
-    /// the second reading of an input that missed turns it on (see
-    /// `detect_with_strict_fallback`), so it can add a detection but never
+    /// the later readings of an input that missed turn it on (see
+    /// `detect_with_strict_fallback`), so they can add a detection but never
     /// remove one.
     pub(crate) control_bytes_end_words: bool,
+    /// Whether the bytes of [`is_unread_control`] are spaces in a backtick
+    /// identifier, which is looked up whole ([`Self::parse_tick`]), so
+    /// `` `if<0x01>exists` `` is the function `IF EXISTS`. Off by default;
+    /// [`Self::reset`] keeps it.
+    pub(crate) control_bytes_blank_in_backticks: bool,
     pub stats: Stats,
 }
 
@@ -313,6 +315,7 @@ impl<'a, L: SqlLookup> Lexer<'a, L> {
             dialect,
             lookup,
             control_bytes_end_words: false,
+            control_bytes_blank_in_backticks: false,
             stats: Stats::default(),
         }
     }
@@ -631,6 +634,9 @@ impl<'a, L: SqlLookup> Lexer<'a, L> {
     /// `MySQL` backticks: a cross between a string and a bareword.
     fn parse_tick(&self, pos: usize, cur: &mut Token) -> usize {
         let end = parse_string_core(self.s, pos, cur, b'`', 1);
+        if self.control_bytes_blank_in_backticks {
+            cur.blank(is_unread_control);
+        }
         cur.ty = if self.lookup.lookup_word(cur.value()) == Some(TokenType::Function) {
             TokenType::Function
         } else {
