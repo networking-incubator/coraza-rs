@@ -280,6 +280,16 @@ pub fn url_decode_uni(input: &[u8]) -> TransformationResult {
 /// that is not UTF-8 becomes `%uffHH`, which `t:urlDecodeUni` turns back into that byte; `%u00HH` would give the
 /// letter it looks like. Go keeps the byte, so CRS 942100, which has `multiMatch`, misses `1'\xff OR 1=1--` there.
 pub(crate) fn utf8_to_unicode(input: &[u8]) -> TransformationResult {
+    utf8_escapes(input, true)
+}
+
+/// [`utf8_to_unicode`] as Go Coraza 3.9.0 gives it, which keeps a byte that is not UTF-8.
+pub(crate) fn utf8_to_unicode_go(input: &[u8]) -> TransformationResult {
+    utf8_escapes(input, false)
+}
+
+/// [`utf8_to_unicode`], escaping a byte that is not UTF-8 only with `escape_invalid`.
+fn utf8_escapes(input: &[u8], escape_invalid: bool) -> TransformationResult {
     if input.is_ascii() {
         return (input.to_vec(), false, None);
     }
@@ -294,11 +304,20 @@ pub(crate) fn utf8_to_unicode(input: &[u8]) -> TransformationResult {
         let Some(&byte) = rest.first() else {
             break;
         };
-        let (code, length) = decode_overlong(rest).unwrap_or_else(|| (0xFF00 | u32::from(byte), 1));
+        let (code, length) = match decode_overlong(rest) {
+            Some(overlong) => overlong,
+            None if escape_invalid => (0xFF00 | u32::from(byte), 1),
+            None => {
+                output.push(byte);
+                rest = rest.get(1..).unwrap_or_default();
+                continue;
+            },
+        };
         append_unicode_escape(&mut output, code);
         rest = rest.get(length..).unwrap_or_default();
     }
-    (output, true, None)
+    let changed = escape_invalid || output != input;
+    (output, changed, None)
 }
 
 /// Decodes an overlong two, three or four byte UTF-8 form at the start of `bytes` to its code point and length.
@@ -451,7 +470,7 @@ fn hex_digit(value: u8) -> u8 {
 
 #[cfg(test)]
 mod tests {
-    use super::{css_decode, escape_seq_decode, js_decode, url_decode_uni, utf8_to_unicode};
+    use super::{css_decode, escape_seq_decode, js_decode, url_decode_uni, utf8_to_unicode, utf8_to_unicode_go};
 
     fn assert_result(
         transformation: fn(&[u8]) -> super::TransformationResult,
@@ -596,5 +615,12 @@ mod tests {
         // `t:urlDecodeUni`, which follows in CRS, gives the bytes back.
         let bytes: Vec<u8> = (0x80..=0xFF).collect();
         assert_eq!(url_decode_uni(&utf8_to_unicode(&bytes).0).0, bytes);
+    }
+
+    #[test]
+    fn utf8_to_unicode_go_keeps_bytes_that_are_not_utf8() {
+        assert_result(utf8_to_unicode_go, b"x\xa0y\xe2\x82", b"x\xa0y\xe2\x82", false);
+        assert_result(utf8_to_unicode_go, b"\xa0\xc3\xa9\xff", b"\xa0%u00e9\xff", true);
+        assert_result(utf8_to_unicode_go, b"\xc0\xaf\xed\xa0\x80", b"%u002f\xed\xa0\x80", true);
     }
 }

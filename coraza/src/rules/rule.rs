@@ -261,7 +261,8 @@ impl Rule {
             .for_each(|metadata| metadata.transformations.read_paths_once());
     }
 
-    /// Mark the `@restpath` operators of a rule whose match can let a request through, once its actions are final.
+    /// Mark the `@restpath` operators of a rule whose match can let a request through, or the `!@restpath` that ends a
+    /// rule that only denies, once its actions are final.
     pub(crate) fn finalize_restpath(&mut self) {
         use RuleVariable::{
             Args, ArgsCombinedSize, ArgsNames, ArgsPath, MatchedVar, MatchedVarName, MatchedVars, MatchedVarsNames,
@@ -269,6 +270,16 @@ impl Rule {
         /// How a macro that reads what matched starts, in any case.
         const MATCHED: &[u8] = b"%{matched_var";
         if self.lets_nothing_through() {
+            // Reading a path as written too only adds matches. As in [`Self::finalize_path_readings`], only the link
+            // whose match ends the request does: the last one of a rule that denies.
+            if self.denies()
+                && let Some(operator) = self
+                    .chain
+                    .last_mut()
+                    .map_or(&mut self.operator, |link| &mut link.operator)
+            {
+                operator.set_reads_as_written();
+            }
             return;
         }
         let links = || std::iter::once(&*self).chain(&self.chain);
@@ -806,6 +817,7 @@ impl Rule {
                             let chain = &self.metadata.transformations;
                             let (slots, errors) = chain.multimatch(&value.value, true, deny_ends_request(tx));
                             Self::log_transformation_errors(tx, id, value.variable, &errors);
+                            let mut go_missed = None;
                             for slot in slots {
                                 let made = matched_values.len();
                                 // One result per step of the chain, so a step counts once, whichever reading matched.
@@ -833,6 +845,9 @@ impl Rule {
                                 })
                                 .flatten();
                                 let (outputs, outcome, matched) = other.unwrap_or_else(|| {
+                                    let values =
+                                        (value.variable, slot.primary.as_bytes(), &*value.value, &mut go_missed);
+                                    let outcome = self.read_as_written(tx, operator, values, outcome);
                                     let matched = (outcome == OperatorOutcome::Matched)
                                         .then(|| Self::new_match(tx, target, slot.primary))
                                         .flatten();
@@ -1083,6 +1098,7 @@ impl Rule {
                 return Some(other);
             }
         }
+        let outcome = self.read_as_written(tx, operator, (variable, &candidate, input, &mut None), outcome);
         if Self::is_miss(outcome, &outputs) {
             return None;
         }
@@ -1128,6 +1144,34 @@ impl Rule {
             missed.push(reading);
         }
         None
+    }
+
+    /// The outcome of `value`, made of `raw`, which no reading of the chain matched. For a `!@restpath` that
+    /// [`Self::finalize_restpath`] marked, it is a match where a transformation changed the path and Go Coraza, which
+    /// reads the template as written, misses what its own transformations make of `raw`, and only while the rule's
+    /// `deny` ends the request. Asked after the other readings, so that what they capture is published as before.
+    /// `go_missed` keeps Go's answer for `raw`, which is the same for every step of it.
+    fn read_as_written(
+        &self,
+        tx: &Transaction,
+        operator: &RuleOperator,
+        (variable, value, raw, go_missed): (RuleVariable, &[u8], &[u8], &mut Option<bool>),
+        outcome: OperatorOutcome,
+    ) -> OperatorOutcome {
+        let Some(rest_path) = operator.as_written_rest_path() else {
+            return outcome;
+        };
+        let go_misses =
+            |value: &[u8]| !rest_path.evaluate_variable(tx, (variable, value), &mut Outputs::default(), true);
+        let missed = outcome == OperatorOutcome::NotMatched
+            && deny_ends_request(tx)
+            && rest_path.changed_path(tx, variable, value)
+            && *go_missed.get_or_insert_with(|| {
+                self.metadata
+                    .transformations
+                    .any_as_go(raw, self.metadata.multi_match, go_misses)
+            });
+        if missed { OperatorOutcome::Matched } else { outcome }
     }
 
     /// Log an operator argument only at Trace level, where value exposure is explicit.

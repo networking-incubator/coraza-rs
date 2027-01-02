@@ -26,6 +26,18 @@ use crate::{
     types::{RuleEngineStatus, RuleVariable},
 };
 
+/// What the rule of a `@restpath` asks of it beyond its own match, set once the rule's actions are final.
+#[derive(Debug, Clone, Copy)]
+enum RestPathRole {
+    /// The rule can let a request through. Such a rule is refused where Go Coraza reads the request differently.
+    Deciding {
+        /// Whether the operator answers as Go does.
+        as_go: bool,
+    },
+    /// A `!@restpath` that ends a rule that only denies: it also reads a changed path as written.
+    AsWritten,
+}
+
 /// An operator and whether SecLang negates its result.
 #[derive(Debug, Clone)]
 pub(crate) struct RuleOperator {
@@ -33,9 +45,8 @@ pub(crate) struct RuleOperator {
     operator: OperatorEnum,
     /// Whether to invert the operator result.
     negated: bool,
-    /// For the `@restpath` of a rule that can let a request through, whether it answers as Go does. Such a rule is
-    /// refused where Go Coraza reads the request differently.
-    deciding: Option<bool>,
+    /// What the rule asks of the operator, should it be a `@restpath`.
+    role: Option<RestPathRole>,
     /// Whether a target or a macro of the rule reads path arguments.
     reads_path_arguments: bool,
 }
@@ -46,7 +57,7 @@ impl RuleOperator {
         Self {
             operator,
             negated,
-            deciding: None,
+            role: None,
             reads_path_arguments: false,
         }
     }
@@ -81,7 +92,9 @@ impl RuleOperator {
                 // The path arguments are those of both readings, whoever answers.
                 let mut matched = operator.evaluate_variable(tx, (variable, input), out, false);
                 // With `DetectionOnly` nothing is stopped, so no rule takes Go's answer.
-                if self.deciding == Some(true) && tx.rule_engine() == RuleEngineStatus::On {
+                if matches!(self.role, Some(RestPathRole::Deciding { as_go: true }))
+                    && tx.rule_engine() == RuleEngineStatus::On
+                {
                     matched = operator.evaluate_variable(tx, (variable, input), &mut Outputs::default(), true);
                 }
                 if matched {
@@ -96,6 +109,21 @@ impl RuleOperator {
             OperatorOutcome::Matched if self.negated => OperatorOutcome::NotMatched,
             OperatorOutcome::NotMatched if self.negated => OperatorOutcome::Matched,
             outcome => outcome,
+        }
+    }
+
+    /// Mark a `!@restpath` that also reads a changed path as written, once the rule's actions are final.
+    pub(crate) fn set_reads_as_written(&mut self) {
+        if self.negated {
+            self.role = Some(RestPathRole::AsWritten);
+        }
+    }
+
+    /// The `@restpath` that [`Self::set_reads_as_written`] marked.
+    pub(crate) fn as_written_rest_path(&self) -> Option<&RestPath> {
+        match (&self.operator, self.role) {
+            (OperatorEnum::RestPath(operator), Some(RestPathRole::AsWritten)) => Some(operator),
+            _ => None,
         }
     }
 
@@ -115,15 +143,19 @@ impl RuleOperator {
         let escapes = matches!(&self.operator, OperatorEnum::RestPath(operator) if operator.template_escapes());
         // Only `!@restpath` answers as Go does: without negation there is one answer, and with an escape in the
         // template Go can match where we do not. Those are refused where Go's answer differs.
-        self.deciding = Some(only_skips && self.negated && !escapes);
+        self.role = Some(RestPathRole::Deciding {
+            as_go: only_skips && self.negated && !escapes,
+        });
         self.reads_path_arguments = reads_path_arguments;
     }
 
     /// The `@restpath` of a rule that can let a request through, whether it answers as Go does, and whether a target,
     /// a macro or a host action may read its path arguments.
     pub(crate) fn deciding_rest_path(&self) -> Option<(&RestPath, bool, bool)> {
-        match (&self.operator, self.deciding) {
-            (OperatorEnum::RestPath(operator), Some(as_go)) => Some((operator, as_go, self.reads_path_arguments)),
+        match (&self.operator, self.role) {
+            (OperatorEnum::RestPath(operator), Some(RestPathRole::Deciding { as_go })) => {
+                Some((operator, as_go, self.reads_path_arguments))
+            },
             _ => None,
         }
     }

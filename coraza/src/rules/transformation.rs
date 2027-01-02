@@ -33,7 +33,7 @@ use crate::{
     transformations::{
         CustomTransformation, Transformation, TransformationError, TransformationResult, cmd_line, cmd_line_go,
         cmd_line_powershell, cmd_line_primary, normalise_path, normalise_path_as_go, normalise_path_win,
-        normalise_path_win_as_go, path_can_differ, win_path_can_differ,
+        normalise_path_win_as_go, path_can_differ, utf8_to_unicode_go, win_path_can_differ,
     },
 };
 
@@ -498,6 +498,30 @@ impl TransformationChain {
         ((value != primary).then_some(value), errors)
     }
 
+    /// Whether `found` holds for a value Go Coraza 3.9.0 gives the operator for `input`: what the whole chain makes of
+    /// it, or with `every_step`, as for `multiMatch`, also what any step on the way does. Unlike
+    /// [`Self::apply_reading_fallback`], this is Go's output whatever the rule reads.
+    #[cold]
+    pub(crate) fn any_as_go(&self, input: &[u8], every_step: bool, found: impl Fn(&[u8]) -> bool) -> bool {
+        let mut value = Cow::Borrowed(input);
+        for step in &self.transformations {
+            if every_step && found(&value) {
+                return true;
+            }
+            let result = match &step.function {
+                // Ours escapes a byte that is not UTF-8, which Go keeps.
+                TransformationFunction::Builtin(_) if step.name.eq_ignore_ascii_case("utf8toUnicode") => {
+                    Some(utf8_to_unicode_go(&value))
+                },
+                function => function.apply_reading(&value, Reading::Go),
+            };
+            if let Some((transformed, _, None)) = result {
+                value = Cow::Owned(transformed);
+            }
+        }
+        found(&value)
+    }
+
     /// Apply all transformations in multi-match mode.
     ///
     /// In multi-match mode, the chain collects all intermediate values that
@@ -767,7 +791,7 @@ mod tests {
     }
 
     #[test]
-    fn custom_transform_error_keeps_previous_value_in_both_modes() {
+    fn custom_transform_error_keeps_previous_value_in_every_mode() {
         let mut chain = TransformationChain::new();
         assert!(chain.add_custom("custom", Arc::new(ErrorWithOutput)).is_ok());
         add(&mut chain, "AppendA", append_a);
@@ -785,6 +809,8 @@ mod tests {
             errors.iter().map(TransformationError::message).collect::<Vec<_>>(),
             ["custom error"]
         );
+
+        assert!(chain.any_as_go(b"input", false, |value| value == b"inputA"));
     }
 
     // Ported from: coraza/internal/corazawaf/rule_test.go::TestExecuteTransformationsMultiMatch
