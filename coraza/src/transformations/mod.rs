@@ -41,7 +41,7 @@ pub(crate) use encoding::{
     url_encode,
 };
 pub use escape::{css_decode, js_decode, url_decode_uni};
-pub(crate) use escape::{escape_seq_decode, utf8_to_unicode};
+pub(crate) use escape::{escape_seq_decode, utf8_to_unicode, utf8_to_unicode_go};
 pub use simple::cmd_line;
 pub(crate) use simple::{
     cmd_line_go, cmd_line_powershell, cmd_line_primary, compress_whitespace, lowercase, remove_comments,

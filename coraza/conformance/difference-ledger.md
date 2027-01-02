@@ -186,18 +186,26 @@ adding them requires a shared-corpus fixture first.
   case ID or fixture hash yet.
 - `@restpath` on `REQUEST_URI` and `REQUEST_FILENAME` matches the path as sent
   or decoded, and `!@restpath` needs the template to reach the end; Go Coraza
-  3.9.0 reads the path as sent and leaves the end open. A rule that can let a
-  request through refuses the request (403,
-  `coraza-rs/engine/RestPathAmbiguous`) where the readings disagree, such as a
-  path that goes on after a `!@restpath` template; a `!@restpath` that only
-  allows, skips, removes rules or their targets, or turns the engine off,
-  without `severity`, reads as Go does there, unless its template holds an
-  encoded `/`, `?` or `%` or its chain reads `MATCHED_VAR` (see the README;
-  `coraza/src/operators/restpath.rs`). A rule with a host action, even one that
-  denies, is one that can let a request through, as the action can do anything
-  on a match. With the engine already off, as after `ctl:ruleEngine=Off` or a
-  host action in an earlier link of the chain, the refusal is not enforced and
-  the request passes, as in Go Coraza 3.9.0.
+  3.9.0 reads the path as sent and leaves the end open. A value that a
+  transformation changed, other than by lowercasing alone, is matched against
+  the decoded template. Where the template holds `%2F`, `%3F` or `%25`, a
+  `!@restpath` also matches where Go, reading the template as written, does, but
+  keeps the path arguments of the decoded match where Go sets none. It does so
+  only on the last link of a rule that denies, drops or redirects and cannot let
+  a request through, and only while that ends the request: any other link or rule
+  keeps the decoded match, so a chain head or a scoring `!@restpath /a%2Fb/{id}`
+  with `t:normalizePath` lets `/x/../a/b/1` pass, which Go denies, and a phase 5
+  one does not match it. A rule that can let a request through refuses the
+  request (403, `coraza-rs/engine/RestPathAmbiguous`) where the readings
+  disagree, such as a path that goes on after a `!@restpath` template; a
+  `!@restpath` that only allows, skips, removes rules or their targets, or turns
+  the engine off, without `severity`, reads as Go does there, unless its
+  template holds an encoded `/`, `?` or `%` or its chain reads `MATCHED_VAR` (see
+  the README; `coraza/src/operators/restpath.rs`). A rule with a host action,
+  even one that denies, is one that can let a request through, as the action can
+  do anything on a match. With the engine already off, as after
+  `ctl:ruleEngine=Off` or a host action in an earlier link of the chain, the
+  refusal is not enforced and the request passes, as in Go Coraza 3.9.0.
 - A `@restpath` template that looks like a regular expression, such as
   `^/users/{id}`, is a load error. Go Coraza 3.9.0 loads it and reads it
   literally, so `!@restpath` denies the paths it means to let through. Templates

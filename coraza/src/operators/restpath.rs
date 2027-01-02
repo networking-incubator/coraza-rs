@@ -44,7 +44,9 @@ use crate::{
 /// `REQUEST_URI` and `REQUEST_FILENAME` are decoded already, so that holds for them only while a rule leaves the value
 /// untransformed or only lowercases it; after another change, match `REQUEST_URI_RAW`. For those two variables, while
 /// that holds, the value as sent and the decoded one are both read, in a path also with a `?` from `%3F` as part of its
-/// segment; `REQUEST_URI_RAW` and other values are read as sent only. A name keeps each distinct value.
+/// segment; `REQUEST_URI_RAW` and other values are read as sent only. After another change, a `!@restpath` that ends a
+/// rule that only denies also matches a path that misses the template as written, where Go does too. A name keeps each
+/// distinct value.
 #[derive(Debug, Clone)]
 pub struct RestPath {
     /// The template, optionally after `scheme://host`.
@@ -258,6 +260,17 @@ impl RestPath {
     /// Whether the template holds an encoded `/`, `?` or `%`, which the decoded reading takes as the byte.
     pub(crate) fn template_escapes(&self) -> bool {
         self.target.as_str() != self.decoded_target.as_str()
+    }
+
+    /// Whether `value` is a path that a transformation changed and that Go Coraza may answer otherwise: we match it
+    /// against the decoded template, Go against the template as written. A shortcut that bounds the cost of asking Go,
+    /// not a guard: what Go's transformations make of the value decides.
+    pub(crate) fn changed_path(&self, tx: &Transaction, variable: RuleVariable, value: &[u8]) -> bool {
+        let filename = variable == RuleVariable::RequestFilename;
+        (filename || variable == RuleVariable::RequestURI)
+            // Without an escape the template reads the same either way.
+            && self.template_escapes()
+            && tx.sent_target().tied(filename, value).is_none()
     }
 
     /// Whether a path `value` reads otherwise than Go's `go` in a way our answer does not show: decoded, with the end
@@ -1217,6 +1230,7 @@ SecRule REQUEST_URI "@restpath /p/{Id}" "id:2,phase:1,pass""#;
         if tx.interruption().is_none() {
             tx.process_request_body(b"p=a");
         }
+        tx.process_logging()?;
         let refused = match tx.engine_events().len() {
             0 => "",
             1 => "R",
@@ -1270,6 +1284,8 @@ SecRule REQUEST_URI "@restpath /p/{Id}" "id:2,phase:1,pass""#;
     const ID: &str = r#"SecRule REQUEST_FILENAME "@restpath /users/{id}""#;
     const X: &str = r#"SecRule ARGS_GET:x "@streq a" "id:2,phase:1,deny""#;
     const SCORE: &str = r#"SecRule TX:s "@ge 5" "id:2,phase:1,deny""#;
+    /// The operator and the start of the actions of a negated rule whose template has an escaped `/`.
+    const NOT_ESCAPED: &str = "\"!@restpath /a%2Fb/{id}\" \"id:1,phase:1";
     const PLAIN: (&str, &str) = ("/users/1?x=a", "2");
     const REFUSED: (&str, &str) = ("/users%2F1?x=a", "1R");
 
@@ -1872,12 +1888,299 @@ SecRule REQUEST_URI "@restpath /p/{Id}" "id:2,phase:1,pass""#;
                 ),
                 &[("/api/users/1?x=a", "2"), ("/api/users/1%2F..?x=a", "1R")],
             ),
-            // A rule that only denies reads a transformed value against the decoded template, and is not refused.
+            // A rule that only denies reads a changed value as written too, and is not refused.
             (
                 "SecRule REQUEST_FILENAME \"!@restpath /a%2Fb/{id}\" \"id:1,phase:1,deny,t:normalizePath\"".to_owned(),
-                &[("/x/../a/b/1", "-"), ("/a%2Fb/1", "-"), ("/a%2Fc/1", "1")],
+                &[("/x/../a/b/1", "1"), ("/a%2Fb/1", "-"), ("/a%2Fc/1", "1")],
             ),
         ])
+    }
+
+    /// A `!@restpath` that ends a rule that only denies also reads a changed path as written, as Go does.
+    #[test]
+    fn a_negated_rule_that_only_denies_reads_a_changed_path_as_written_too() -> Result<(), Box<dyn Error>> {
+        let denied: &[(&str, &str)] = &[
+            ("/a%2Fb/1", "-"),
+            ("/a%2Fb/1?q=1", "-"),
+            ("/x/../a/b/1", "1"),
+            ("/./a/b/1", "1"),
+            ("//a%2Fb/1", "1"),
+            ("/x/../a%2Fb/1", "1"),
+            ("/x/../a/b/1?q=1", "1"),
+            ("/other", "1"),
+        ];
+        let mut cases = Vec::new();
+        for variable in ["REQUEST_URI", "REQUEST_FILENAME"] {
+            for transformations in [
+                "t:normalizePath",
+                "t:normalizePathWin",
+                "t:urlDecodeUni,t:normalizePath",
+                "t:lowercase,t:normalizePath",
+                "multiMatch,t:normalizePath",
+            ] {
+                cases.push((
+                    format!("SecRule {variable} {NOT_ESCAPED},deny,{transformations}\""),
+                    denied,
+                ));
+            }
+            // A later `multiMatch` step and a changed value with no escape of its own.
+            for transformations in ["multiMatch,t:urlDecodeUni", "t:urlDecodeUni"] {
+                cases.push((
+                    format!("SecRule {variable} {NOT_ESCAPED},deny,{transformations}\""),
+                    &[("/a%2Fb/1", "-"), ("/a%2Fb/1+2", "1")],
+                ));
+            }
+        }
+        // A `deny` from `SecDefaultAction` counts, and an update that keeps it changes nothing.
+        cases.push((
+            format!("SecDefaultAction \"phase:1,deny,log\"\nSecRule REQUEST_URI {NOT_ESCAPED},t:normalizePath\""),
+            &[("/x/../a/b/1", "1"), ("/a%2Fb/1", "-")],
+        ));
+        cases.push((
+            format!("SecRule REQUEST_URI {NOT_ESCAPED},deny,t:normalizePath\"\nSecRuleUpdateActionById 1 \"nolog\""),
+            &[("/x/../a/b/1", "1")],
+        ));
+        // Later rules read the path arguments of the decoded path.
+        for reader in [
+            "ARGS_PATH:id \"@streq 1\"",
+            "ARGS:id \"@streq 1\"",
+            "ARGS_NAMES \"@streq id\"",
+            "ARGS_COMBINED_SIZE \"@ge 3\"",
+        ] {
+            cases.push((
+                format!(
+                    "SecRule REQUEST_URI {NOT_ESCAPED},pass,t:normalizePath\"\nSecRule {reader} \"id:2,phase:1,deny\""
+                ),
+                &[("/x/../a/b/1", "2"), ("/a%2Fb/1", "2")],
+            ));
+        }
+        // The negated rule as the last link of a chain.
+        cases.push((
+            "SecRule REQUEST_METHOD \"@streq POST\" \"id:1,phase:1,deny,chain\"\n\
+             SecRule REQUEST_URI \"!@restpath /a%2Fb/{id}\" \"t:normalizePath\""
+                .to_owned(),
+            &[("/x/../a/b/1", "1"), ("/a%2Fb/1", "-")],
+        ));
+        // Whatever else the match does, the request ends with it.
+        for actions in [
+            "deny,severity:CRITICAL",
+            "deny,setvar:tx.n=+1",
+            "deny,setvar:tx.x=0",
+            "deny,skip:1",
+        ] {
+            cases.push((
+                format!("SecRule REQUEST_URI {NOT_ESCAPED},{actions},t:normalizePath\""),
+                &[("/x/../a/b/1", "1"), ("/a%2Fb/1", "-")],
+            ));
+        }
+        // A later rule reads the path arguments of a reading that is not the first, as before.
+        cases.push((
+            format!(
+                "SecRule REQUEST_URI {NOT_ESCAPED},pass,t:cmdLine\"\n\
+                 SecRule ARGS_PATH:id \"@contains `\" \"id:2,phase:1,deny\""
+            ),
+            &[("/a/b/1%60", "2")],
+        ));
+        check_decisions(&cases)
+    }
+
+    /// A value that our transformations change and Go Coraza's may not, as `t:cmdLine` drops the backtick Go keeps, is
+    /// read as Go gives it.
+    #[test]
+    fn a_negated_rule_reads_a_changed_path_as_go_transforms_it() -> Result<(), Box<dyn Error>> {
+        let mut cases: Vec<Decisions<'_>> = Vec::new();
+        for variable in ["REQUEST_URI", "REQUEST_FILENAME"] {
+            let head = format!("SecRule {variable} {NOT_ESCAPED},deny");
+            cases.push((
+                format!("{head},t:cmdLine\""),
+                &[("/a%2Fb/1%60", "-"), ("/a%2Fb/1%5C", "1")],
+            ));
+            cases.push((
+                format!("{head},t:utf8toUnicode\""),
+                &[("/a%2Fb/%e9", "-"), ("/a%2Fb/%c3%a9", "1")],
+            ));
+            for transformations in ["t:cmdLine", "t:utf8toUnicode"] {
+                cases.push((
+                    format!("{head},multiMatch,{transformations}\""),
+                    &[("/a%2Fb/1%60", "-"), ("/a%2Fb/%e9", "-")],
+                ));
+            }
+            // Go misses a step that its last one takes back.
+            cases.push((
+                format!("SecRule {variable} \"!@restpath /1%2F2/{{id}}\" \"id:1,phase:1,deny,multiMatch,t:uppercase,t:lowercase\""),
+                &[("/1%2F2/x", "1")],
+            ));
+            // Without `multiMatch` Go reads no step on the way.
+            cases.push((
+                format!("SecRule {variable} \"!@restpath /a%25{{id}}\" \"id:1,phase:1,deny,t:uppercase,t:lowercase,t:removeWhitespace\""),
+                &[("/a%2525x%20y", "-")],
+            ));
+        }
+        check_decisions(&cases)
+    }
+
+    /// A `!@restpath` keeps its answer in a rule that does not deny, and in every link of a chain but its last.
+    #[test]
+    fn a_negated_rule_whose_match_does_not_end_the_request_keeps_its_answer() -> Result<(), Box<dyn Error>> {
+        let rule = |actions: &str| format!("SecRule REQUEST_URI {NOT_ESCAPED},{actions},t:normalizePath");
+        let traversal: &[(&str, &str)] = &[("/x/../a/b/1?x=a", "2")];
+        let cases: Vec<Decisions<'_>> = vec![
+            (
+                format!("{}\"\n{SCORE}", rule("pass,setvar:tx.s=+5")),
+                &[("/x/../a/b/1", "-")],
+            ),
+            (
+                format!(
+                    "{}\"\nSecRule ARGS_POST \"@streq a\" \"id:2,phase:2,deny\"",
+                    rule("pass,ctl:requestBodyProcessor=JSON")
+                ),
+                traversal,
+            ),
+            (
+                format!(
+                    "{}\"\nSecRule &TX:s \"@eq 0\" \"id:2,phase:2,deny\"",
+                    rule("pass,setvar:tx.s=+1")
+                ),
+                traversal,
+            ),
+            (
+                format!(
+                    "{},chain\"\nSecRule REQUEST_METHOD \"@streq GET\"\n\
+                     SecRule &TX:n \"@eq 0\" \"id:2,phase:2,deny\"",
+                    rule("deny,setvar:tx.n=+1")
+                ),
+                traversal,
+            ),
+            // A chain that fails after a link would leave what the link matched in `MATCHED_VAR`.
+            (
+                format!(
+                    "SecRule ARGS_GET:x \"@streq a\" \"id:3,phase:1,pass\"\n{},chain\"\n\
+                     SecRule REQUEST_METHOD \"@streq GET\"\nSecRule MATCHED_VAR \"@streq a\" \"id:2,phase:1,deny\"",
+                    rule("deny").replace("id:1", "id:4")
+                ),
+                traversal,
+            ),
+            // A link between the head and the last keeps its answer too.
+            (
+                "SecRule REQUEST_METHOD \"@streq POST\" \"id:1,phase:1,deny,chain\"\n\
+                 SecRule REQUEST_URI \"!@restpath /a%2Fb/{id}\" \"t:normalizePath,chain\"\n\
+                 SecRule REQUEST_METHOD \"@streq POST\""
+                    .to_owned(),
+                &[("/x/../a/b/1", "-")],
+            ),
+            // A rule that does not deny leaves `MATCHED_VAR`.
+            (
+                format!(
+                    "SecRule ARGS_GET:x \"@streq a\" \"id:3,phase:1,pass\"\n{}\"\n\
+                     SecRule MATCHED_VAR \"@streq a\" \"id:2,phase:1,deny\"",
+                    rule("pass").replace("id:1", "id:4")
+                ),
+                traversal,
+            ),
+            (
+                format!("SecRuleEngine DetectionOnly\n{}\"", rule("deny")),
+                &[("/x/../a/b/1", "-")],
+            ),
+            // A phase 5 match ends nothing.
+            (
+                format!("{}\"", rule("deny").replace("phase:1", "phase:5")),
+                &[("/x/../a/b/1", "-"), ("/other", "1")],
+            ),
+            // An update that replaces the `deny`.
+            (
+                format!("{}\"\nSecRuleUpdateActionById 1 \"pass\"", rule("deny")),
+                &[("/x/../a/b/1", "-")],
+            ),
+        ];
+        check_decisions(&cases)
+    }
+
+    /// Go Coraza is asked only about a path of `REQUEST_URI` or `REQUEST_FILENAME` that a transformation changed, and
+    /// for a template with an escape.
+    #[test]
+    fn only_a_changed_path_of_an_escaped_template_is_asked_about() -> Result<(), Box<dyn Error>> {
+        const ESCAPED: &str = "/a%2Fb/{id}";
+        let cases = [
+            (ESCAPED, RequestURI, "/a/b/1", true),
+            (ESCAPED, RequestFilename, "/a/b/1", true),
+            // As sent, or that lowercased.
+            (ESCAPED, RequestURI, "/x/../A/b/1", false),
+            (ESCAPED, RequestFilename, "/x/../a/b/1", false),
+            (ESCAPED, RequestURIRaw, "/a/b/1", false),
+            (ESCAPED, Args, "/a/b/1", false),
+            ("/a/b/{id}", RequestURI, "/a/b/1", false),
+        ];
+        let mut tx = Transaction::new("restpath");
+        tx.process_uri("/x/../A/b/1", "GET", "HTTP/1.1");
+        for (template, variable, value, want) in cases {
+            let got = rest_path(template)?.changed_path(&tx, variable, value.as_bytes());
+            assert_eq!(got, want, "{template} {variable:?} {value}");
+        }
+        Ok(())
+    }
+
+    /// Rules that let through, values read as sent and templates without an escape keep their answers.
+    #[test]
+    fn only_a_changed_value_of_a_negated_rule_is_read_as_written() -> Result<(), Box<dyn Error>> {
+        const LATER: &str = r#"SecRule ARGS_GET:x "@streq a" "id:2,phase:2,deny""#;
+        let mut cases: Vec<Decisions<'_>> = Vec::new();
+        // A rule that can let a request through keeps its answer: refused where the readings disagree.
+        for actions in [
+            "allow",
+            "pass,skip:1",
+            "pass,ctl:ruleEngine=Off",
+            "deny,ctl:ruleEngine=Off",
+            "allow,multiMatch,t:lowercase",
+        ] {
+            cases.push((
+                format!(
+                    "SecRule REQUEST_URI {NOT_ESCAPED},{actions},t:normalizePath\"\nSecRule ARGS_GET:x \"@streq a\" \
+                     \"id:2,phase:1,deny\""
+                ),
+                &[("/a%2Fb/1?x=a", "2"), ("/x/../a/b/1?x=a", "1R"), ("/other?x=a", "-")],
+            ));
+        }
+        // What a link before the last assigns stays when a later one fails, so such a chain can let a request through.
+        cases.push((
+            format!(
+                "SecRule REQUEST_URI {NOT_ESCAPED},deny,setvar:tx.x=0,t:normalizePath,chain\"\n\
+                 SecRule REQUEST_METHOD \"@streq POST\""
+            ),
+            &[("/a%2Fb/1", "-"), ("/x/../a/b/1", "1R")],
+        ));
+        // In `DetectionOnly` the refusal is only recorded: the rule must still answer as before, or its `skip` would
+        // hide the rule that switches the engine on.
+        cases.push((
+            format!(
+                "SecRuleEngine DetectionOnly\nSecRule REQUEST_URI {NOT_ESCAPED},pass,skip:1,t:normalizePath\"\n\
+                 SecAction \"id:7,phase:1,pass,ctl:ruleEngine=On\"\n{LATER}"
+            ),
+            &[("/x/../a/b/1?x=a", "2R")],
+        ));
+        // `t:lowercase` alone ties a value to the target, and a raw URI is read as sent: neither is read as written.
+        cases.push((
+            format!("SecRule REQUEST_URI {NOT_ESCAPED},deny,t:lowercase,t:normalizePath\""),
+            &[("/A%2FB/1", "-"), ("/X/../A%2FB/1", "1")],
+        ));
+        cases.push((
+            format!("SecRule REQUEST_URI_RAW {NOT_ESCAPED},deny\""),
+            &[("/%61%2Fb/1", "-"), ("/a/b/1", "1")],
+        ));
+        // Not negated, or without an escape in the template, nothing changes.
+        cases.push((
+            "SecRule REQUEST_URI \"@restpath /a%2Fb/{id}\" \"id:1,phase:1,deny,t:normalizePath\"".to_owned(),
+            &[
+                ("/a%2Fb/1", "1"),
+                ("/x/../a/b/1", "1"),
+                ("/other", "-"),
+                ("/x/../other", "-"),
+            ],
+        ));
+        cases.push((
+            "SecRule REQUEST_URI \"!@restpath /users/{id}\" \"id:1,phase:1,deny,t:normalizePath\"".to_owned(),
+            &[("/users/1", "-"), ("/x/../users/1", "-"), ("/users/1/x", "1")],
+        ));
+        check_decisions(&cases)
     }
 
     #[test]

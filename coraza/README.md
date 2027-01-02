@@ -629,8 +629,12 @@ Coraza.
   for each longer path. A query may follow a template without one; a template
   that holds a query has to match to the very end. For such a rule, a target
   with a raw `#` before its query never passes. A transformed value is matched
-  against the decoded template only: with `t:normalizePath`,
-  `!@restpath /a%2Fb/{id}` lets `/x/../a/b/1` pass, which Go Coraza does not. A
+  against the decoded template. Where the template holds `%2F`, `%3F` or `%25`
+  and the change is more than lowercasing, some rules also deny where Go Coraza,
+  reading the template as written, does: with `t:normalizePath`,
+  `!@restpath /a%2Fb/{id}` does not let `/x/../a/b/1` pass. Such a rule denies,
+  drops or redirects and cannot let a request through; in a chain, only its last
+  link does this. It happens only while the engine is `On`, outside phase 5. A
   placeholder also takes `..`, so add `t:normalizePath` to a `!@restpath` rule
   on `REQUEST_FILENAME`. `ARGS_PATH` gets the values of both readings while the
   variable is untransformed or only lowercased, so `/users/admin%2Fx` gives
