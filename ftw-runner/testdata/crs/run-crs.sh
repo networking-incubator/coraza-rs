@@ -31,12 +31,22 @@ conf="$policy/crs-test.conf"
 manifest="$out/result.json"
 failed="$out/failed.txt"
 
+# The runner writes its audit log under TMPDIR; without one, keep it out of /tmp.
+export TMPDIR="${TMPDIR:-$out/tmp}"
+
 rm -rf "$policy"
-mkdir -p "$policy"
-cp -RL "$CORAZA_REF/coraza.conf-recommended" "$CRS_DIR/crs-setup.conf.example" \
-    "$CRS_DIR/rules" "$CRS_DIR/tests/regression/plugins" "$policy/"
+mkdir -p "$policy" "$TMPDIR"
+cp -RL "$CRS_DIR/crs-setup.conf.example" "$CRS_DIR/rules" "$CRS_DIR/tests/regression/plugins" "$policy/"
+# This engine has no SecRequestBodyInMemoryLimit (bodies stay in memory) and
+# refuses the directive.
+sed '/^SecRequestBodyInMemoryLimit /d' "$CORAZA_REF/coraza.conf-recommended" >"$policy/coraza.conf-recommended"
+tests="$out/crs-tests"
+rm -rf "$tests"
+cp -RL "$CRS_DIR/tests/regression/tests" "$tests"
 # A read-only source gives read-only copies, which the next run could not remove.
-chmod -R u+w "$policy"
+chmod -R u+w "$policy" "$tests"
+# Holds only comments, no tests, which the runner refuses.
+rm "$tests/REQUEST-920-PROTOCOL-ENFORCEMENT/920539.yaml"
 
 # Starts like Go Coraza's CRS harness: engine defaults, the response MIME type
 # it sets, the CRS test settings, then the CRS configuration and rules. Unlike
@@ -87,8 +97,8 @@ cargo build --release -p coraza --example ftw_server_async --features async-serv
 cd "$root/ftw-runner"
 GOWORK=off GOTOOLCHAIN=local go run . \
     --rules "$conf" \
-    --test-dir "$CRS_DIR/tests/regression/tests" \
-    --expected-files 336 \
+    --test-dir "$tests" \
+    --expected-files 335 \
     --expected-tests 5328 \
     --expected-stages 5334 \
     --expected-rules 681 \

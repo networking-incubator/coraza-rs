@@ -17,12 +17,15 @@ CRS_DIR=/path/to/coreruleset \
   ./run-crs.sh
 ```
 
-`FTW_CRS_OUT` overrides the artifact directory (default `target/ftw-crs`). The
+`FTW_CRS_OUT` overrides the artifact directory (default `target/ftw-crs`).
+Temporary files go to `TMPDIR`, or to the `tmp` folder there when it is unset. The
 script writes `result.json` and `failed.txt` there, builds the release FTW
 server, and runs the runner in conformance mode. It also replaces the
 `crs-policy` folder there with `crs-test.conf` and copies of the files that
 configuration includes: the server reads that folder into memory, so its
-`Include` and data-file paths are relative.
+`Include` and data-file paths are relative. The `crs-tests` folder there is replaced
+with a copy of the regression tests without `920539.yaml`, which holds only
+comments and which the runner refuses as a file with no tests.
 
 ## Configuration
 
@@ -30,7 +33,8 @@ The generated configuration starts like Go Coraza's CRS harness and then loads
 the CRS test plugins in the order CRS documents:
 
 1. `<CORAZA_REF>/coraza.conf-recommended` — the pinned engine's recommended
-   configuration.
+   configuration, without its `SecRequestBodyInMemoryLimit` line: this engine
+   refuses that directive.
 2. `SecResponseBodyMimeType text/plain` — as the Go harness sets it.
 3. Rule `900005` from the CRS `tests/regression/README.md` test settings
    (detection-only engine, paranoia level 4, argument limits), verbatim.
@@ -49,7 +53,7 @@ directory for every engine, and `crs-test-plugin-before.conf` is the only
 coverage of the plugin collect rules 901600 to 901660.
 
 The runner is invoked with the inventory of this CRS revision:
-`--expected-files 336 --expected-tests 5328 --expected-stages 5334
+`--expected-files 335 --expected-tests 5328 --expected-stages 5334
 --expected-rules 681`.
 
 ## Result
