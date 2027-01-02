@@ -2361,7 +2361,10 @@ fn folded_json_name(name: &[u8]) -> Option<Vec<u8>> {
 #[cfg(test)]
 #[expect(clippy::unwrap_used, reason = "multipart tests use fixed fixtures")]
 mod multipart_tests {
-    use crate::transaction::{Transaction, tests::engine_states};
+    use crate::{
+        body_processors::multipart::go_flags_the_cut,
+        transaction::{Transaction, tests::engine_states},
+    };
 
     /// Process `body` as `multipart/form-data` and return the transaction.
     fn process(body: &[u8]) -> Transaction {
@@ -3571,10 +3574,124 @@ DATA\r\n\
     #[test]
     fn a_disposition_cut_by_the_limit_is_not_ambiguous() {
         let body = b"--b\r\nContent-Disposition: form-data; name=\"it's\"; filename=\"C:\\a{b}.txt\"; filename*=utf-8''a.txt\r\n\r\nDATA\r\n--b--\r\n";
+        let headers = after(body, b"--b\r\n")..after(body, b"\r\n\r\n");
         for limit in 1..body.len() {
             let tx = process_cut_at(body, limit);
-            assert_eq!(tx.multipart_strict_error.get(), "0", "cut at {limit}");
+            // As in Go, a cut in the header's name or after a lone carriage return is a strict error of its own,
+            // but no quoting one.
+            let flagged = go_flags_the_cut(body.get(..limit).unwrap(), &headers);
+            let strict = if flagged { "1" } else { "0" };
+            assert_eq!(tx.multipart_strict_error.get(), strict, "cut at {limit}");
+            assert_eq!(tx.reqbody_error.get(), strict, "cut at {limit}");
             assert_eq!(tx.multipart_invalid_quoting.get(), "0", "cut at {limit}");
+        }
+    }
+
+    #[test]
+    fn recommended_rules_deny_a_body_cut_inside_a_part_header() {
+        let crlf = FIELD_FILE_FIELD;
+        let lf = String::from_utf8(crlf.to_vec())
+            .unwrap()
+            .replace("\r\n", "\n")
+            .into_bytes();
+        // The start of the first and of the second part's headers.
+        let first = after(crlf, b"--b\r\n");
+        let delimiter = after(crlf, b"0123456789\r\n--b\r\n");
+        let lf_delimiter = after(&lf, b"0123456789\n--b\n");
+        // A cut this far in, in either body, has read the first part.
+        let first_part_read = lf_delimiter;
+        let name = crlf.get(..delimiter + 10).unwrap();
+        let colon = crlf.get(..delimiter + 25).unwrap();
+        // After the delimiter line, inside `Content-Disposition` and after its colon; then a body that ends there and
+        // is as long as the limit, which is read as cut: after the colon it is not the client's unfinished body.
+        for (body, limit, rule, strict) in [
+            (crlf, delimiter, None, "0"),
+            (crlf, delimiter + 10, Some(200_002), "1"),
+            (crlf, delimiter + 25, None, "0"),
+            (crlf, first + 10, Some(200_002), "1"),
+            (name, name.len(), Some(200_002), "1"),
+            (colon, colon.len(), None, "0"),
+            (lf.as_slice(), lf_delimiter + 10, Some(200_002), "1"),
+            (lf.as_slice(), lf_delimiter + 25, None, "0"),
+        ] {
+            let tx = process_with_rules(
+                body,
+                &format!(
+                    "{}\nSecRuleEngine On\nSecRequestBodyLimit {limit}\nSecRequestBodyLimitAction ProcessPartial",
+                    crate::seclang::RECOMMENDED_CONF
+                ),
+            );
+            let case = format!("{limit} of {}", body.len());
+            assert_eq!(
+                tx.interruption().map(|interruption| interruption.rule_id),
+                rule,
+                "{case}"
+            );
+            assert_eq!(tx.multipart_strict_error.get(), strict, "{case}");
+            let field = (limit >= first_part_read).then_some(&b"0123456789"[..]);
+            assert_eq!(tx.args_post.first(b"f1"), field, "{case}");
+        }
+    }
+
+    #[test]
+    fn a_host_that_refuses_uploads_refuses_a_body_cut_inside_a_part_header() {
+        // Nothing is left out past the limit, so only the error of the header cut says that parts may be unread.
+        let body = b"--b\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\nv\r\n--b\r\nContent-Dis";
+        let mut tx = multipart_tx(
+            &format!(
+                "SecRuleEngine On\nSecRequestBodyAccess On\nSecRequestBodyLimit {}\n\
+                 SecRequestBodyLimitAction ProcessPartial",
+                body.len()
+            ),
+            "b",
+            |config| config.reject_multipart_file_uploads = true,
+        );
+        assert_eq!(
+            tx.process_request_body(body).map(|interruption| interruption.status),
+            Some(413)
+        );
+    }
+
+    #[test]
+    fn an_unfinished_header_line_counts_against_the_body_memory_budget() {
+        let mut body = b"--b\r\nX: ".to_vec();
+        body.resize(8000, b'a');
+        for (budget, stopped, error) in [(20_000, true, "1"), (1 << 20, false, "0")] {
+            let mut tx = multipart_tx(
+                "SecRequestBodyAccess On\nSecRequestBodyLimit 4000\nSecRequestBodyLimitAction ProcessPartial",
+                "b",
+                |_config| {},
+            );
+            tx.set_body_memory_budget(Some(budget));
+            tx.process_request_body(&body);
+            assert_eq!(tx.request_body_stopped_by_memory_budget(), stopped, "{budget}");
+            assert_eq!(tx.reqbody_error.get(), error, "{budget}");
+        }
+    }
+
+    #[test]
+    fn a_cut_after_a_part_header_colon_sets_no_error_a_rule_could_skip_on() {
+        let body = b"--b\r\nContent-Disposition: form-data; name=\"id\"\r\n\r\nattack\r\n\
+--b\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\ny\r\n--b--\r\n";
+        // Byte 88 follows the colon of the second part's header.
+        for rules in [
+            "SecRule REQBODY_ERROR \"@eq 1\" \"id:3,phase:2,allow,nolog\"\n\
+             SecRule ARGS_POST \"@contains attack\" \"id:4,phase:2,deny,status:403\"",
+            "SecRule ARGS_POST \"@contains attack\" \"id:4,phase:2,deny,status:403,chain\"\n\
+             SecRule MULTIPART_STRICT_ERROR \"!@eq 1\" \"t:none\"",
+        ] {
+            let tx = process_with_rules(
+                body,
+                &format!(
+                    "SecRuleEngine On\nSecRequestBodyAccess On\nSecRequestBodyLimit 88\n\
+                     SecRequestBodyLimitAction ProcessPartial\n{rules}"
+                ),
+            );
+            assert_eq!(
+                tx.interruption().map(|interruption| interruption.rule_id),
+                Some(4),
+                "{rules}"
+            );
         }
     }
 

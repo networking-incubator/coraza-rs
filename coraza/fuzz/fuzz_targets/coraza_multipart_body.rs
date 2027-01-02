@@ -24,6 +24,9 @@ use libfuzzer_sys::fuzz_target;
 const MULTIPART_RULES: &str = "SecRequestBodyAccess On\n\
                                SecAction \"id:1,phase:1,ctl:requestBodyProcessor=MULTIPART,pass\"";
 
+/// Body limits under `ProcessPartial` that cut most inputs: in the first part's headers, its body or a later part.
+const PARTIAL_LIMITS: [usize; 4] = [16, 40, 64, 256];
+
 /// Boundary for inputs that carry no newline, so their bytes still reach the parser.
 ///
 /// Delimiters are only recognised at the start of a line, so in a newline-free body this
@@ -31,15 +34,24 @@ const MULTIPART_RULES: &str = "SecRequestBodyAccess On\n\
 /// rather than an accidental split. It is absent from the seed corpus and fits RFC 2046.
 const FALLBACK_BOUNDARY: &[u8] = b"coraza-fuzz-fallback";
 
-/// The compiled WAF is immutable, so build it once instead of compiling rules per input.
-fn multipart_waf() -> &'static Waf {
-    static WAF: OnceLock<Waf> = OnceLock::new();
-    WAF.get_or_init(|| {
-        let mut parser = Parser::new();
-        parser
-            .from_string(MULTIPART_RULES)
-            .expect("fuzz multipart rules compile");
-        parser.into_waf().expect("fuzz multipart WAF is valid")
+/// The compiled WAFs are immutable, so build them once instead of compiling rules per input: the one with no body
+/// limit of its own, then one for each of [`PARTIAL_LIMITS`].
+fn multipart_wafs() -> &'static [Waf] {
+    static WAFS: OnceLock<Vec<Waf>> = OnceLock::new();
+    WAFS.get_or_init(|| {
+        let partial = PARTIAL_LIMITS.map(|limit| {
+            format!("\nSecRequestBodyLimit {limit}\nSecRequestBodyLimitAction ProcessPartial")
+        });
+        std::iter::once(String::new())
+            .chain(partial)
+            .map(|limit| {
+                let mut parser = Parser::new();
+                parser
+                    .from_string(&format!("{MULTIPART_RULES}{limit}"))
+                    .expect("fuzz multipart rules compile");
+                parser.into_waf().expect("fuzz multipart WAF is valid")
+            })
+            .collect()
     })
 }
 
@@ -68,7 +80,13 @@ fuzz_target!(|data: &[u8]| {
         _ => format!("text/plain; boundary={boundary}"),
     };
 
-    let mut tx = multipart_waf().new_transaction();
+    // The high bit, which no seed of plain text sets, puts the body under one of the limits, chosen by the next two.
+    let limit = if mode & 0x80 == 0 {
+        0
+    } else {
+        1 + usize::from((mode >> 5) & 3)
+    };
+    let mut tx = multipart_wafs()[limit].new_transaction();
     tx.add_request_header("Content-Type", content_type);
     tx.process_request_headers();
     let _ = tx.process_request_body(body);

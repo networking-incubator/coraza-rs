@@ -247,6 +247,28 @@ fn boundary_is_ambiguous(content_type: &[u8], boundary: &[u8]) -> bool {
             .any(|&byte| byte == b'\\' || (byte != b'\t' && !matches!(byte, b' '..=b'~')))
 }
 
+/// Whether Go Coraza 3.9.0 reports an error for `read`, a multipart body that ends inside the header block of
+/// well-formed lines at `block`: its unfinished line has no colon yet, or ends in a lone carriage return. A folded
+/// line needs no colon, unless it is the block's first. True for lines shorter than 4096 bytes. An oracle for tests,
+/// independent of the parser they check.
+#[cfg(test)]
+pub(crate) fn go_flags_the_cut(read: &[u8], block: &std::ops::Range<usize>) -> bool {
+    if read.len() >= block.end {
+        return false;
+    }
+    let mut lines = read
+        .get(block.start..)
+        .unwrap_or_default()
+        .rsplit(|&byte| byte == b'\n');
+    let line = lines.next().unwrap_or_default();
+    let first = lines.next().is_none();
+    match line.first() {
+        None => false,
+        Some(b' ' | b'\t') => first || line.ends_with(b"\r"),
+        Some(_) => line.ends_with(b"\r") || !line.contains(&b':'),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{MemoryBudget, parse};

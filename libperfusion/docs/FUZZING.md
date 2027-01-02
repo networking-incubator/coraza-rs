@@ -29,7 +29,9 @@ targets in `coraza/fuzz`.
 - `coraza_json_body` feeds each input as a JSON request body.
 - `coraza_multipart_body` feeds each input as a multipart request body. Its
   first byte selects one of four content types, including ones the parser must
-  reject, and the bytes before the first newline are the boundary.
+  reject, and the bytes before the first newline are the boundary. The high bit
+  of that byte runs the body under `SecRequestBodyLimitAction ProcessPartial`
+  with a limit of 16, 40, 64 or 256 bytes.
 - `coraza_xml_body` feeds each input as an XML request body, with no memory
   budget and under a small one, and again under
   `SecRequestBodyLimitAction ProcessPartial` with body limits of 16, 64 and 256

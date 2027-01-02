@@ -848,6 +848,20 @@ Two forms are flagged here only:
 - A space or tab at the end of a `Content-Disposition` line. formidable 1 reads
   `filename=f0 ` as a field, whose value `ARGS_POST` does not hold as it is a file here.
 
+With `ProcessPartial`, a cut inside a part header line is checked as Go 3.9.0 checks it: in a
+name, after a lone CR or in a line that is already bad it sets `MULTIPART_STRICT_ERROR` and
+`REQBODY_ERROR`, while after the colon of a good line or after a complete line the cut sets
+neither; a body that ends mid-header exactly at the limit counts as cut. These rules are for
+the cut by itself: a folded line, a name with a space or a line of 4096 bytes or more still
+sets `MULTIPART_STRICT_ERROR` as described above. Two differences, both in `REQBODY_ERROR`
+only, as both engines set the strict error:
+
+- an unfinished line with no colon or otherwise bad, other than a leading fold or one that ends
+  in a CR, cut at exactly 4096 x k bytes of that line, sets it here and not in Go (its read
+  buffer);
+- an unfinished block a few hundred bytes or less under 10 MiB, with a good line, sets it in
+  Go, whose header size limit is reached first, and not here.
+
 ## Nested multipart parts
 
 A part whose `Content-Type` holds `multipart/`, in any case, sets `MULTIPART_STRICT_ERROR`:
@@ -872,7 +886,7 @@ the limit), judged by the rules of that replay, found in what a quoted-printable
 part publishes only the deviations below. It found 345 other differences, each the
 same for the body with the encoding header renamed, so none is about decoding (a body
 without its closing delimiter and no limit is a body error here and a strict error
-alone in Go, and a cut inside a header line is an error in Go and none here).
+alone in Go).
 
 The deviations are all toward inspecting more than Go does, because decoding a
 part must never make this engine inspect less than the part as it was sent.
