@@ -316,6 +316,13 @@ denial, except by a [trailer refusal](#request-trailers). A request that ends
 without body bytes, with an empty last DATA frame or with trailers alone, is not
 reported unread either.
 
+The filter runs
+[multiphase evaluation](../coraza/README.md#multiphase-evaluation-profile), so
+with request body access on, a policy with a phase 1 rule without a chain that
+has a `setvar` and reads what the body fills, such as `ARGS`, fails to load,
+also when the rule denies, drops, redirects or blocks: write it in `phase:2`, or
+read `ARGS_GET` for the query only.
+
 With request body access on, as it is for a policy without a
 `SecRequestBodyAccess` line, a CRS-only one included, the filter holds each
 request body until it ends and inspects it before Envoy forwards any of it. A

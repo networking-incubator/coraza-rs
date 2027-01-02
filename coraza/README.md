@@ -228,7 +228,17 @@ A `ctl` about a body has no effect once that body is past, with or without
 multiphase evaluation, and the parser warns of it: write one about the request
 body in `phase:1` (the default is phase 2), and one about the response body
 before phase 4. Score body data in phase 2: a phase 1 rule reads the body only
-after its own phase, where its `setvar` does nothing.
+after its own phase, where its `setvar` does nothing. So with multiphase
+evaluation and `SecRequestBodyAccess` on, `Parser::compile` refuses a phase 1
+rule without a chain that has a `setvar` and a target the request body fills
+(`ARGS`, `ARGS_NAMES`, `ARGS_POST`, `REQUEST_BODY`, `FILES`, `XML` and so on),
+also when it denies, drops, redirects or blocks: under `DetectionOnly` its
+action stops nothing and the score would be lost. Write it in phase 2, or target
+`ARGS_GET` or `ARGS_GET_NAMES` to read the query only. The rule is judged as the
+whole configuration leaves it: what `SecDefaultAction`,
+`SecRuleUpdateActionById` and `SecRuleUpdateTargetById` or `ByTag` add counts,
+and a removed rule, or a target that `!ARGS` excludes whole, does not. A key
+exclusion such as `!ARGS:id` does not lift the refusal.
 
 A chain runs only in its own phase when a link before the last has a `setvar` or
 custom non-disruptive action, when it has a `SecAction` link, when a link fills

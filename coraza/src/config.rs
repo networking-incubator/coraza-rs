@@ -170,6 +170,12 @@ pub struct WafConfig {
     /// all selected variables are available. `true` is the runtime equivalent of Go's
     /// `coraza.rule.multiphase_evaluation` build tag; it is selected per WAF, not per
     /// transaction. There is no SecLang directive for this setting.
+    ///
+    /// With it and [`request_body_access`](Self::request_body_access) on,
+    /// [`Parser::compile`](crate::seclang::Parser::compile) refuses a phase 1 rule without a chain that has a `setvar`
+    /// and reads what the request body fills, also when it denies, drops,
+    /// redirects or blocks: the rule reads that
+    /// only after its phase, where its `setvar` does nothing.
     pub multiphase_evaluation: bool,
 
     /// Application id (`SecWebAppId`).

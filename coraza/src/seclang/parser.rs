@@ -66,7 +66,7 @@ use crate::{
     debug_log::DebugLogger,
     operators::{CustomOperatorFactory, CustomOperators, Datasets, OperatorContext},
     rule_data::{Memory, RuleData, read_to_string},
-    rules::{Rule, RuleGroup, RuleObserver},
+    rules::{Rule, RuleGroup, RuleObserver, loses_body_setvar},
     seclang::{
         CompileError, parse_actions,
         rule_compiler::{
@@ -511,10 +511,27 @@ impl Parser {
     ///
     /// # Errors
     ///
-    /// Returns an error when a parse failed or the parsed configuration is invalid for WAF construction.
+    /// Returns an error when a parse failed, when the parsed configuration is invalid for WAF construction, or, with
+    /// [`WafConfig::multiphase_evaluation`] and [`WafConfig::request_body_access`] on, when a phase 1 rule without a
+    /// chain reads what the request body fills and has a `setvar`, also when it denies, drops, redirects or blocks,
+    /// since `DetectionOnly` lets the request go on: multiphase evaluation would lose the `setvar`.
     pub fn compile(mut self) -> Result<Waf, ConfigError> {
         if let Some(first) = &self.failed {
             return Err(ConfigError(format!("{POISONED}: {first}")));
+        }
+        // Judged on the whole configuration, so that what the later directives change counts. Without body access the
+        // engine reads no body, unless a `ctl` turns it on.
+        if self.waf_config.multiphase_evaluation
+            && self.waf_config.request_body_access
+            && let Some(rule) = self.rules.iter().find(|rule| loses_body_setvar(rule))
+        {
+            let meta = rule.metadata();
+            return Err(ConfigError(format!(
+                "{}:{}: rule {}: multiphase evaluation reads the request body only after a phase 1 rule's own phase, \
+                 where its setvar does nothing; write it as phase:2, or read ARGS_GET or ARGS_GET_NAMES for the query \
+                 only",
+                meta.file, meta.line, meta.id
+            )));
         }
         self.rules.finalize(self.waf_config.multiphase_evaluation);
         Waf::with_rules(
@@ -2105,6 +2122,98 @@ SecRule ARGS:q "@rx \"q\"" "id:3,phase:1,pass""#,
                 .from_string("SecRule REQUEST_URI \"@contains /\" \"id:1,phase:2,pass\"")
                 .unwrap();
             assert!(parser.into_waf().is_ok(), "{multiphase_evaluation}");
+        }
+    }
+
+    #[test]
+    fn multiphase_refuses_a_setvar_that_a_phase_1_rule_would_lose_on_body_data() {
+        // Each configuration has rule 2, mostly with the `setvar` of a score.
+        let rule = |target: &str, phase: u8, actions: &str| {
+            format!("SecRule {target} \"@rx a\" \"id:2,phase:{phase},{actions}\"")
+        };
+        let score = |target: &str| rule(target, 1, "pass,setvar:tx.s=+5");
+        let args = |actions: &str| rule("ARGS", 1, actions);
+        let then = |rules: String, directive: &str| format!("{rules}\n{directive}");
+        let default = |actions: &str, rules: String| format!("SecDefaultAction \"phase:1,log,{actions}\"\n{rules}");
+        let update = |target: &str, directive: &str| then(score(target), directive);
+        let tagged = |target: &str| rule(target, 1, "pass,tag:t,msg:m,setvar:tx.s=+5");
+        let chain = |head: &str, link: &str| {
+            format!(
+                "{}\nSecRule REQUEST_URI \"@rx /\" \"{link}\"",
+                args(&format!("pass,chain{head}"))
+            )
+        };
+        #[rustfmt::skip]
+        let cases = [
+            // The request body fills or adds to each of these.
+            ("ARGS", score("ARGS"), true),
+            ("ARGS with a key", score("ARGS:q"), true),
+            ("ARGS_NAMES", score("ARGS_NAMES"), true),
+            ("ARGS_POST", score("ARGS_POST"), true),
+            ("ARGS_POST_NAMES", score("ARGS_POST_NAMES"), true),
+            ("REQUEST_BODY", score("REQUEST_BODY"), true),
+            ("FILES", score("FILES"), true),
+            ("MULTIPART_PART_HEADERS", score("MULTIPART_PART_HEADERS"), true),
+            ("REQBODY_ERROR", score("REQBODY_ERROR"), true),
+            ("XML", score("XML:/*"), true),
+            ("a count", score("&ARGS"), true),
+            ("with a header", score("ARGS|REQUEST_HEADERS"), true),
+            ("a text", args("pass,setvar:tx.s=bad"), true),
+            ("a removal", args("pass,setvar:!tx.s"), true),
+            ("allow", args("allow,setvar:tx.s=+5"), true),
+            ("block without a default", args("block,setvar:tx.s=+5"), true),
+            ("block by a default of pass", default("pass", args("block,setvar:tx.s=+5")), true),
+            // Ending the request does not save the score: under `DetectionOnly` the request goes on.
+            ("deny", args("deny,setvar:tx.s=+5"), true),
+            ("drop", args("drop,setvar:tx.s=+5"), true),
+            ("redirect", args("redirect:/a,setvar:tx.s=+5"), true),
+            ("block by a default of deny", default("deny", args("block,setvar:tx.s=+5")), true),
+            ("deny by default", default("deny", args("setvar:tx.s=+5")), true),
+            ("drop by default", default("drop", args("setvar:tx.s=+5")), true),
+            ("redirect by default", default("redirect:/a", args("setvar:tx.s=+5")), true),
+            ("deny added", then(score("ARGS"), "SecRuleUpdateActionById 2 \"deny\""), true),
+            ("setvar by default", default("pass,setvar:tx.s=+5", args("t:none")), true),
+            ("target added by id", update("ARGS_GET", "SecRuleUpdateTargetById 2 \"ARGS\""), true),
+            ("target added by tag", then(tagged("ARGS_GET"), "SecRuleUpdateTargetByTag t \"ARGS_POST\""), true),
+            ("setvar added", then(args("pass"), "SecRuleUpdateActionById 2 \"setvar:tx.s=+5\""), true),
+            ("moved to phase 1", then(rule("ARGS", 2, "pass,setvar:tx.s=+5"), "SecRuleUpdateActionById 2 \"phase:1\""), true),
+            ("deny replaced", then(args("deny,setvar:tx.s=+5"), "SecRuleUpdateActionById 2 \"pass\""), true),
+            ("an excluded key", update("ARGS", "SecRuleUpdateTargetById 2 \"!ARGS:id\""), true),
+            ("ARGS_POST excluded from ARGS, which it leaves whole", update("ARGS", "SecRuleUpdateTargetById 2 \"!ARGS_POST\""), true),
+            ("after another rule", then("SecAction \"id:1,phase:2,pass\"".to_owned(), &score("ARGS")), true),
+            // The body adds nothing to these, or the rule has no score to lose.
+            ("body access off", update("ARGS", "SecRequestBodyAccess Off"), false),
+            ("ARGS_GET", score("ARGS_GET"), false),
+            ("ARGS_GET_NAMES", score("ARGS_GET_NAMES"), false),
+            ("headers and URI", score("REQUEST_HEADERS|REQUEST_URI"), false),
+            ("no inferred phase", score("ARGS_COMBINED_SIZE|ARGS_PATH"), false),
+            ("response data", score("RESPONSE_BODY"), false),
+            ("phase 2", rule("ARGS", 2, "pass,setvar:tx.s=+5"), false),
+            ("no setvar", args("pass"), false),
+            ("no target", "SecAction \"id:2,phase:1,pass,setvar:tx.s=+5\"".to_owned(), false),
+            ("a chain", chain(",setvar:tx.s=+5", "t:none"), false),
+            ("the last link of a chain", chain("", "setvar:tx.s=+5"), false),
+            ("removed by id", then(score("ARGS"), "SecRuleRemoveById 2"), false),
+            ("removed by tag", then(tagged("ARGS"), "SecRuleRemoveByTag t"), false),
+            ("removed by msg", then(tagged("ARGS"), "SecRuleRemoveByMsg m"), false),
+            ("all of ARGS excluded", update("ARGS", "SecRuleUpdateTargetById 2 \"!ARGS\""), false),
+            ("all of ARGS excluded in the rule", score("ARGS|!ARGS"), false),
+        ];
+        for (name, rules, refused) in &cases {
+            for multiphase in [false, true] {
+                let mut parser = Parser::new();
+                parser.config_mut().multiphase_evaluation = multiphase;
+                parser.config_mut().request_body_access = true;
+                parser.from_string(rules).unwrap();
+                let error = parser.compile().map(|_| ()).map_err(|error| error.to_string());
+                if multiphase && *refused {
+                    let told = ["rule 2:", "phase:2", "ARGS_GET", "ARGS_GET_NAMES"];
+                    let tells = |error: &String| told.iter().all(|text| error.contains(text));
+                    assert!(error.as_ref().is_err_and(tells), "{name}: {error:?}");
+                } else {
+                    assert_eq!(error, Ok(()), "{name}, multiphase={multiphase}");
+                }
+            }
         }
     }
 

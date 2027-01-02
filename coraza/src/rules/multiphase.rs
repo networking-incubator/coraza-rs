@@ -127,6 +127,19 @@ pub(crate) fn multiphase_skip_variable(rule: &Rule, variable: &VariableSpec, pha
     false
 }
 
+/// Whether the `setvar` of `rule` would be lost: a phase 1 rule without a chain reads what the request body fills only
+/// after its phase, where it writes nothing.
+pub(crate) fn loses_body_setvar(rule: &Rule) -> bool {
+    let metadata = rule.metadata();
+    metadata.phase == RulePhase::RequestHeaders
+        && !metadata.has_chain
+        && rule.actions().iter().any(|action| action.is_builtin("setvar"))
+        && rule
+            .variables()
+            .iter()
+            .any(|target| target.multiphase_phase() == Some(RulePhase::RequestBody) && !target.selects_nothing())
+}
+
 /// Whether `rule` uses its own last match, other than to log it: in a target or an operator of a later link, or in an
 /// action.
 fn takes_match(rule: &Rule) -> bool {
@@ -1461,7 +1474,6 @@ mod tests {
             // Still early: a sum, also of a value set with the headers or beside a `ctl` for the logs.
             case("sum summed in phase 1", format!("{P} \"id:2,phase:2,pass,setvar:tx.s=+5\"\n{total}"), PASS, DENY),
             case("sum of a phase 1 value", format!("SecAction \"id:2,phase:1,pass,setvar:tx.w=5\"\n{P} \"id:3,phase:2,pass,ctl:auditLogParts=+E,setvar:tx.s=+%{{tx.w}}\"\n{total}"), PASS, DENY),
-            case("sum of a phase 1 rule on body data", format!("SecRule ARGS \"@streq attack\" \"id:2,phase:1,pass,setvar:tx.s=+5\"\n{READ}"), PASS, PASS),
         ]);
         assert_decisions(&cases);
     }
@@ -1528,12 +1540,14 @@ mod tests {
             case("body turned on", format!("SecRequestBodyAccess Off\n{}\n{BODY}", ctl("ctl:requestBodyAccess=On")), PASS, PASS),
             case("body turned on after the body rule", format!("SecRequestBodyAccess Off\n{BODY}\n{}", ctl("ctl:requestBodyAccess=On")), PASS, PASS),
             case("body turned on behind an allow", format!("SecRequestBodyAccess Off\n{never}\n{}\n{BODY}", ctl("ctl:requestBodyAccess=On")), PASS, PASS),
+            // Without body access a phase 1 rule reads the query in its own phase, where its `setvar` counts.
+            case("body access off, a phase 1 sum on the query", format!("SecRequestBodyAccess Off\nSecRule ARGS \"@streq attack\" \"id:2,phase:1,pass,setvar:tx.s=+5\"\n{READ}"), DENY, DENY),
             case("body processor", format!("{}\n{json}", ctl("ctl:requestBodyProcessor=JSON")), PASS, PASS),
             case("body processor that hides the body", format!("{}\n{}", ctl("ctl:forceRequestBodyVariable=On,ctl:requestBodyProcessor=JSON,setvar:tx.x=1"), rule("REQUEST_BODY", "@contains attack", 2)), DENY, DENY),
             case("response body turned on behind a skip", format!("SecResponseBodyAccess Off\nSecResponseBodyMimeType text/plain\n{}\n{on}\n{leak}", ctl("skip:1").replace("id:2,phase:2", "id:4,phase:3")), PASS, PASS),
             // After its own phase a rule writes nothing.
-            case("late sum before an allow", format!("SecRule ARGS \"@streq attack2\" \"id:5,phase:1,pass,setvar:tx.ok=+1\"\nSecRule TX:/^ok$/ \"@ge 1\" \"id:6,phase:2,allow\"\n{deny}"), DENY, DENY),
-            case("negative sum after its phase", format!("{five}\nSecRule ARGS_POST:a \"@streq attack\" \"id:3,phase:1,pass,setvar:tx.s=+-5\"\n{READ}"), DENY, DENY),
+            case("late sum before an allow", format!("{response}\nSecRule RESPONSE_BODY \"@contains attack\" \"id:5,phase:2,pass,setvar:tx.ok=+1\"\nSecRule TX:/^ok$/ \"@ge 1\" \"id:6,phase:4,allow\"\n{leak}"), DENY, DENY),
+            case("negative sum after its phase", format!("{response}\n{five}\nSecRule RESPONSE_BODY \"@contains attack\" \"id:3,phase:2,pass,setvar:tx.s=+-5\"\n{}", READ.replace("phase:2", "phase:4")), DENY, DENY),
             case("skip of a chain with request data in a link", format!("SecAction \"id:4,phase:1,pass,setvar:tx.x=1\"\nSecRule TX:x \"@eq 1\" \"id:2,phase:2,pass,skipAfter:M,chain\"\n{P}\n{deny}\nSecMarker M"), PASS, PASS),
             case("removal by a tag with a semicolon", format!("{}\n{}", ctl("ctl:ruleRemoveByTag=a;b"), deny.replace("deny", "deny,tag:'a;b'")), PASS, PASS),
             case("removal by a message with a semicolon", format!("{}\n{}", ctl("ctl:ruleRemoveByMsg=a;b"), deny.replace("deny", "deny,msg:'a;b'")), PASS, PASS),
@@ -1543,13 +1557,13 @@ mod tests {
             case("chain link that counts the arguments", format!("{P} \"id:1,phase:2,deny,chain\"\nSecRule &ARGS:a \"@eq 0\""), PASS, PASS),
             case("chain starter read again in the phase of the rule", format!("{P} \"id:1,phase:3,deny,chain\"\nSecRule ARGS_POST:none|RESPONSE_HEADERS:x-path \"@contains attack\""), DENY, DENY),
             // A rule that sets a value still reads late what is filled after its phase, but sets nothing then.
-            case("phase 1 deny on body data, with a value", rule("ARGS", "@streq attack2", 1).replace("deny", "deny,setvar:tx.f=1"), PASS, DENY),
+            case("late deny with a value", format!("{response}\n{}", rule("RESPONSE_BODY", "@contains attack", 2).replace("deny", "deny,setvar:tx.f=1")), PASS, DENY),
             case("phase 1 deny on body data, with a ctl", rule("ARGS", "@streq attack2", 1).replace("deny", "deny,ctl:ruleRemoveById=9"), PASS, DENY),
             case("phase 1 ctl on body data removes no rule", format!("SecRule ARGS \"@streq attack2\" \"id:2,phase:1,pass,ctl:ruleRemoveById=1\"\n{BODY}"), DENY, DENY),
-            case("phase 1 sum on body data, with a skipAfter", format!("SecRule ARGS \"@streq attack2\" \"id:2,phase:1,pass,skipAfter:M,setvar:tx.s=+5\"\nSecMarker M\n{READ}"), PASS, PASS),
-            case("phase 1 deny on body data, value by default", format!("SecDefaultAction \"phase:1,log,pass,setvar:tx.x=1\"\n{}", rule("ARGS", "@streq attack2", 1)), PASS, DENY),
-            case("phase 1 deny on body data, with a value that a rule reads", format!("{}\n{}", rule("ARGS", "@streq attack2", 1).replace("deny", "deny,setvar:tx.f=1"), rule("TX:f", "@eq 2", 2).replace("id:1", "id:2")), PASS, DENY),
-            case("phase 1 value on body data that a rule reads", format!("SecRule ARGS \"@streq attack2\" \"id:2,phase:1,pass,setvar:tx.f=1\"\n{}", rule("TX:f", "@eq 1", 2)), PASS, PASS),
+            case("late sum with a skipAfter", format!("{response}\nSecRule RESPONSE_BODY \"@contains attack\" \"id:2,phase:2,pass,skipAfter:M,setvar:tx.s=+5\"\nSecMarker M\n{}", READ.replace("phase:2", "phase:4")), PASS, PASS),
+            case("late deny with a value by default", format!("{response}\nSecDefaultAction \"phase:2,log,pass,setvar:tx.x=1\"\n{}", rule("RESPONSE_BODY", "@contains attack", 2)), PASS, DENY),
+            case("late deny with a value that a rule reads", format!("{response}\n{}\n{}", rule("RESPONSE_BODY", "@contains attack", 2).replace("deny", "deny,setvar:tx.f=1"), rule("TX:f", "@eq 2", 4).replace("id:1", "id:2")), PASS, DENY),
+            case("late value that a rule reads", format!("{response}\nSecRule RESPONSE_BODY \"@contains attack\" \"id:2,phase:2,pass,setvar:tx.f=1\"\n{}", rule("TX:f", "@eq 1", 4)), PASS, PASS),
             // In its own phase a rule also reads what is filled later, as without multiphase evaluation.
             case("unfilled variable read by a deny, then allow:phase", format!("SecAction \"id:2,phase:2,allow:phase\"\n{}", rule("REQBODY_ERROR", "!@eq 1", 1)), DENY, DENY),
             case("unfilled variable read by an allow", format!("{}\n{deny}", rule("REQBODY_ERROR", "!@eq 1", 1).replace("id:1", "id:3").replace("deny", "allow")), PASS, PASS),
@@ -1587,7 +1601,7 @@ mod tests {
             format!("{first}\nSecRule {second}")
         };
         let value = |actions: &str| {
-            let first = format!("SecRule ARGS \"@rx (.*)\" \"id:3,phase:1,pass,{actions}\"");
+            let first = format!("SecRule ARGS \"@rx (.*)\" \"id:3,phase:2,pass,{actions}\"");
             format!("{first}\n{}", rule("TX:v", "@streq attack", 2))
         };
         // No rule writes path arguments: `ARGS` read whole keeps the values of a name together, so its last match is
@@ -2037,8 +2051,10 @@ mod tests {
             // With multiphase on only: a rule also runs after or before its own phase.
             ("phase 1 count, body arguments", rule("&ARGS", "@gt 2", 1), "/", "a=1&b=2&c=3", 0, PASS, DENY),
             ("phase 1 count of names, body arguments", rule("&ARGS_NAMES", "@gt 2", 1), "/", "a=1&b=2&c=3", 0, PASS, DENY),
+            // One header counts in phase 1, the other in phase 3, where the rule runs again.
             ("phase 1 count adds nothing after its phase", format!(
-                "SecRule &ARGS \"@gt 0\" \"id:2,phase:1,pass,setvar:tx.score=+1\"\n{}", rule("TX:score", "@eq 2", 2)), "/?a=1", "", 0, PASS, PASS),
+                "SecRule &REQUEST_HEADERS:content-type|&RESPONSE_HEADERS:x-path \"@eq 1\" \"id:2,phase:1,pass,setvar:tx.score=+1\"\n{}",
+                rule("TX:score", "@eq 2", 3)), "/", "", 0, PASS, PASS),
             ("phase 1 rule, body argument", attack("ARGS", 1), "/", "q=attack", 0, PASS, DENY),
             ("phase 1 rule, tx set in phase 2", format!(
                 "SecAction \"id:4,phase:2,pass,setvar:tx.f=yes\"\n{}", rule("TX:f|ARGS_POST", "@streq yes", 1)), "/", "", 0, PASS, DENY),

@@ -31,6 +31,7 @@ mod variable;
 
 pub(crate) use group::{RuleGroup, RuleObserver};
 pub(crate) use key_regex::{KeyRegex, KeyTexts};
+pub(crate) use multiphase::loses_body_setvar;
 pub(crate) use operator::RuleOperator;
 pub(crate) use plain_names::{PlainNames, plain_names_missed};
 pub(crate) use rule::Rule;
